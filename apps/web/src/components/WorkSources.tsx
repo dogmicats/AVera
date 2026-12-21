@@ -2,7 +2,35 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertCircle, CheckCircle2, RefreshCw } from 'lucide-react';
 import { transport } from '@/adapters/transport';
+import type { SourceSyncHealth } from '@/api/averaV1';
+import {
+  describeSourceHealth,
+  formatHealthClock,
+  getFeedIssuePriority,
+  normalizeSourceHealth,
+  sanitizeHealthText,
+} from '@/components/FeedSyncStatus';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
+
+export interface PoolIntakeFeedSync {
+  kind: 'plugin_job' | 'actor_radar' | 'passive';
+  job_id?: string;
+  plugin_id?: string;
+  sub_id?: number;
+  actor_name?: string;
+  last_sync_at?: string;
+  last_ok_at?: string;
+  last_summary?: string;
+  last_error?: string;
+  last_status?: string;
+  schedule_mode?: 'immediate' | 'night_only' | 'manual' | '';
+  sla_minutes?: number;
+  state?: string;
+  enabled?: boolean;
+  can_sync?: boolean;
+  can_configure?: boolean;
+  health?: SourceSyncHealth;
+}
 
 export interface PoolIntakeFeed {
   key: string;
@@ -10,6 +38,9 @@ export interface PoolIntakeFeed {
   total: number;
   review: number;
   channel: string;
+  last_seen?: string;
+  history_count?: number;
+  sync?: PoolIntakeFeedSync;
 }
 
 export interface PoolIntakeItem {
@@ -36,6 +67,8 @@ export interface WorkSourcesProps {
   authKey: string;
   serverBase: string;
   selectedChannel: string;
+  showFeeds?: boolean;
+  showClues?: boolean;
   conflictCount?: number;
   issuesCount?: number;
   onSelectFeed: (feedKey: string, label: string) => void;
@@ -102,6 +135,8 @@ export const WorkSources: React.FC<WorkSourcesProps> = ({
   authKey,
   serverBase,
   selectedChannel,
+  showFeeds = true,
+  showClues = true,
   conflictCount = 0,
   issuesCount = 0,
   onSelectFeed,
@@ -350,12 +385,14 @@ export const WorkSources: React.FC<WorkSourcesProps> = ({
     }
   };
 
-  const showConflictRow = conflictCount > 0 || (issuesCount > 0 && !isLoading && totalClues === 0);
+  const showConflictRow = showClues && (conflictCount > 0 || (issuesCount > 0 && !isLoading && totalClues === 0));
+  const hasVisibleFeeds = showFeeds && feeds.length > 0;
+  if (!hasVisibleFeeds && !showClues && !showConflictRow) return null;
 
   return (
-    <div className="space-y-2.5 border-t border-[var(--stroke)] pt-2.5 text-xs">
+    <div className={showFeeds && showClues ? 'space-y-2.5 border-t border-[var(--stroke)] pt-2.5 text-xs' : 'space-y-2.5 text-xs'}>
       {/* 细分订阅来源快捷筛选（仅本人可见，不暴露匿名 key，不参与派发策略，不跨源相加总数） */}
-      {feeds.length > 0 && (
+      {hasVisibleFeeds && (
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
             <span>按我的订阅来源筛选</span>
@@ -374,12 +411,53 @@ export const WorkSources: React.FC<WorkSourcesProps> = ({
               const label = sanitizeText(feed.label) || '未命名订阅来源';
               const active = selectedChannel === feed.key;
               const badge = feed.review > 0 ? feed.review : feed.total > 0 ? feed.total : null;
+              const health = normalizeSourceHealth(feed.sync?.health);
+              const info = health ? describeSourceHealth(health) : null;
+              const legacyErr = !health && Boolean(
+                feed.sync?.last_error || feed.sync?.last_status === 'error' || feed.sync?.last_status === 'failed',
+              );
+              const historyCount = typeof feed.history_count === 'number' && feed.history_count > 0
+                ? Math.trunc(feed.history_count)
+                : 0;
+              const statusShort = info && info.status !== 'ok'
+                ? info.shortLabel
+                : legacyErr
+                  ? '异常'
+                  : '';
+              const statusToneClass = info
+                ? (info.tone === 'danger'
+                  ? 'text-[var(--danger)]'
+                  : info.tone === 'info'
+                    ? 'text-[var(--ink)]'
+                    : 'text-[var(--gold)]')
+                : 'text-[var(--danger)]';
+              const tipParts = info
+                ? [
+                    label,
+                    info.statusLabel,
+                    info.sourceOkClock ? `来源更新：${info.sourceOkClock}` : '还没有获取到完整清单',
+                    info.summary,
+                    historyCount > 0 ? `往期补齐 ${historyCount} 部` : '',
+                  ].filter(Boolean)
+                : [
+                    label,
+                    legacyErr ? (sanitizeHealthText(feed.sync?.last_error) || '上次同步未完成') : '',
+                    feed.sync?.last_ok_at
+                      ? `上次同步成功：${formatHealthClock(feed.sync.last_ok_at)}`
+                      : feed.sync?.last_sync_at
+                        ? `最近检查：${formatHealthClock(feed.sync.last_sync_at)}`
+                        : feed.last_seen
+                          ? `最近记录：${formatHealthClock(feed.last_seen)}`
+                          : '',
+                    historyCount > 0 ? `往期补齐 ${historyCount} 部` : '',
+                  ].filter(Boolean);
               return (
                 <GlassCapsule
                   key={feed.key}
                   size="sm"
                   active={active}
                   aria-pressed={active}
+                  title={tipParts.join(' · ')}
                   onClick={() => onSelectFeed(active ? '' : feed.key, active ? '' : label)}
                 >
                   <span className="max-w-40 truncate">{label}</span>
@@ -391,15 +469,50 @@ export const WorkSources: React.FC<WorkSourcesProps> = ({
                       {badge}
                     </span>
                   )}
+                  {statusShort && (
+                    <span className={`text-[10px] font-medium ${statusToneClass}`}>
+                      {statusShort}
+                    </span>
+                  )}
                 </GlassCapsule>
               );
             })}
           </div>
-          {selectedIsFeed && (
-            <p className="text-[11px] text-[var(--text-dim)]">
-              已按单个订阅来源筛选；此处仅用于查看，不单独配置派发策略。
-            </p>
-          )}
+          {(() => {
+            if (selectedIsFeed) {
+              const selectedFeed = feeds.find((f) => f.key === selectedChannel);
+              const selectedHealth = normalizeSourceHealth(selectedFeed?.sync?.health);
+              const selectedInfo = selectedHealth && selectedHealth.status !== 'ok'
+                ? describeSourceHealth(selectedHealth)
+                : null;
+              const selectedHistory = typeof selectedFeed?.history_count === 'number' && selectedFeed.history_count > 0
+                ? Math.trunc(selectedFeed.history_count)
+                : 0;
+              return (
+                <div className="space-y-1 text-[11px] text-[var(--text-dim)]">
+                  <p>仅查看这个来源，不会改变下载设置。</p>
+                  {selectedInfo && (
+                    <p className={selectedInfo.tone === 'danger' ? 'text-[var(--danger)]' : 'text-[var(--gold)]'}>
+                      {selectedInfo.statusLabel}：{selectedInfo.summary}
+                      {selectedInfo.nextStep ? ` 下一步：${selectedInfo.nextStep}` : ''}
+                    </p>
+                  )}
+                  {selectedHistory > 0 && (
+                    <p>往期补齐 {selectedHistory} 部，可在「历史」里查看。</p>
+                  )}
+                </div>
+              );
+            }
+            const issueCount = feeds.filter((f) => getFeedIssuePriority(f) > 0).length;
+            if (issueCount > 0) {
+              return (
+                <p className="text-[11px] text-[var(--gold)]">
+                  有 {issueCount} 个订阅来源状态需关注，点选来源或在上方来源状态条查看详情。
+                </p>
+              );
+            }
+            return null;
+          })()}
         </div>
       )}
 
@@ -419,6 +532,7 @@ export const WorkSources: React.FC<WorkSourcesProps> = ({
       )}
 
       {/* 待核对线索（需核实编号的入库线索） */}
+      {showClues && (
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-[var(--text-primary)] font-medium">
@@ -610,6 +724,7 @@ export const WorkSources: React.FC<WorkSourcesProps> = ({
           </div>
         )}
       </div>
+      )}
     </div>
   );
 };

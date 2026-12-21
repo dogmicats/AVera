@@ -4,6 +4,30 @@ export type DownloadState = 'queued' | 'waiting_login' | 'waiting_destination' |
   'waiting_space' | 'waiting_resource' | 'sending' | 'submitted' | 'running' | 'downloaded' |
   'needs_review' | 'failed' | 'completed' | 'cancelled';
 
+export interface TaskObservation {
+  status: 'watching' | 'stalled' | 'unknown' | 'waiting';
+  last_progress_at: number | null;
+  last_success_at: number | null;
+  checked_at: number | null;
+  next_check_at: number | null;
+  queue_role?: 'occupied' | 'waiting';
+  capacity_known: boolean;
+}
+export interface RemoteCancelCapability {
+  scope: 'intermediate' | 'cloud';
+  confirmation: string;
+}
+export type RemoteCancelStatus = 'pending' | 'unknown' | 'confirmed';
+export interface QueueAlert {
+  key: string;
+  provider: string;
+  waiting: number;
+  stalled: number;
+  occupied: number;
+  capacity: number;
+  observed_at: number;
+  expires_at: number;
+}
 export interface DownloadTask {
   task_id: string;
   canonical_key: string;
@@ -34,9 +58,16 @@ export interface DownloadTask {
   matched_source_id?: number;
   check_hint?: string;
   receipt_uncertain?: boolean;
+  inventory_checked_at?: number;
+  remote_outcome?: 'failed' | 'downloaded';
+  auto_check?: boolean;
   awaiting_version_check?: boolean;
+  remote_queue_state?: 'remote_queued' | 'remote_stalled' | 'running_stalled';
+  observation?: TaskObservation;
+  remote_cancel?: RemoteCancelCapability;
+  cancel_status?: RemoteCancelStatus;
 }
-export type DownloadAction = 'pause' | 'resume' | 'cancel' | 'prioritize' | 'normalize' | 'check';
+export type DownloadAction = 'pause' | 'resume' | 'cancel' | 'dismiss' | 'prioritize' | 'normalize' | 'check';
 export type DownloadTab = 'active' | 'review' | 'completed' | 'all';
 export interface AccountSetup {
   revision: string;
@@ -119,6 +150,7 @@ export interface BatchChoice {
   last?: { name: string; count: number };
 }
 export interface DownloadList {
+  server_time?: number;
   completed_view?: boolean;
   link_shelf?: boolean;
   saved_count?: number;
@@ -137,16 +169,28 @@ export interface DownloadList {
   edition_routes?: EditionRoute[];
   batch_choices?: BatchChoice[];
   retarget?: boolean;
+  queue_alerts?: QueueAlert[];
   can_download: boolean;
 }
 const base = '/api/v1/downloads';
 const send = <T,>(path: string, body: Record<string, unknown>) =>
   transport.request<T>(base + path, { method: 'POST', body: JSON.stringify(body) });
-export function listDownloads(tab: DownloadTab, offset: number, limit = 30) {
-  return transport.request<DownloadList>(base + '?tab=' + tab + '&offset=' + offset + '&limit=' + limit);
+export function listDownloads(tab: DownloadTab, offset: number, limit = 30, queue?: string) {
+  const queueParam = queue ? '&queue=' + encodeURIComponent(queue) : '';
+  return transport.request<DownloadList>(base + '?tab=' + tab + '&offset=' + offset + '&limit=' + limit + queueParam);
 }
 export const changeDownload = (task: DownloadTask, action: DownloadAction) =>
   send<DownloadTask>('/tasks/' + encodeURIComponent(task.task_id), { action, revision: task.revision });
+export const currentInventoryMatch = (taskId: string) =>
+  transport.request<{ item_id?: number; source_id?: number }>(
+    base + '/tasks/' + encodeURIComponent(taskId) + '/inventory-match',
+  );
+export const remoteCancelDownload = (task: DownloadTask, confirmation: string) =>
+  send<DownloadTask>('/tasks/' + encodeURIComponent(task.task_id) + '/remote-cancel', {
+    revision: task.revision,
+    confirm: true,
+    confirmation,
+  });
 const providerPath = (provider: string) => '/providers/' + encodeURIComponent(provider);
 export interface LoginStatus {
   state: string;
@@ -282,13 +326,13 @@ export const downloadChoices = () => transport.request<DownloadChoices>(base + '
 export const chooseRoute = (protocol: DownloadProtocol, provider: string, previous: string) =>
   send<{ protocol: DownloadProtocol; provider: string }>('/routes', { protocol, provider, previous });
 export const selectDownload = (itemId: number, selectedUri: string, provider: string, useRoute: boolean, selectionRevision?: string, planRevision?: string, folderKey?: string, onceFolderId?: string) =>
-  send<{ created: boolean; task: DownloadTask }>('/selections', {
+  send<{ created: boolean; task: DownloadTask; work_revision?: string }>('/selections', {
     item_id: itemId, selected_uri: selectedUri, provider, use_route: useRoute,
     ...(selectionRevision ? { selection_revision: selectionRevision } : {}),
     ...(planRevision ? { plan_revision: planRevision, ...(onceFolderId ? { once_folder_id: onceFolderId } : { folder_key: folderKey || '' }) } : {}),
   });
 
-export type TransferAction = Exclude<DownloadAction, 'cancel'> | 'retry';
+export type TransferAction = Exclude<DownloadAction, 'cancel' | 'dismiss'> | 'retry';
 export interface TransferRow {
   id: string;
   kind: 'cloud' | 'local';
@@ -324,9 +368,18 @@ export async function controlTransfer(row: TransferRow, action: TransferAction) 
   if (row.kind === 'cloud' && action !== 'retry') {
     const result = await send<DownloadTask>('/tasks/' + encodeURIComponent(row.id), { action, revision: row.revision });
     if (action === 'check') {
-      if (result.state === 'completed') return result.receipt_uncertain ? '片库已有 · 网盘回执未知' : '已确认入库';
+      if (result.state === 'completed') {
+        if (!result.receipt_uncertain) return '已确认入库';
+        if (result.remote_outcome === 'failed') return '目标版本已入库 · 网盘回报失败';
+        if (result.remote_outcome === 'downloaded') return '目标版本已入库，网盘也已确认下载完成';
+        return '目标版本已入库 · 网盘回执未确认';
+      }
       if (result.awaiting_version_check) return '暂时无法确认版本，等来源刷新后再次核对。未重新发送。';
-      if (result.state === 'needs_review') return '结果仍未确定，请在接收端核对。未重新发送。';
+      if (result.state === 'needs_review') {
+        return result.auto_check === true
+          ? '暂未确认入库，新文件入库后会自动核对，未重新发送。'
+          : '暂未确认入库，未重新发送。';
+      }
       return '已核对原任务，未重新发送。';
     }
     return result.paused ? '已暂停排队' : '已更新排队状态';
@@ -418,7 +471,7 @@ export interface CompletedWork {
   number: string;
   title: string;
   updated_at: string;
-  cloud: (Pick<DownloadTask,'task_id'|'provider'|'intent'|'matched_item_id'|'matched_source_id'|'match_library'> & {
+  cloud: (Pick<DownloadTask,'task_id'|'provider'|'intent'|'matched_item_id'|'matched_source_id'|'match_library'|'inventory_checked_at'|'remote_outcome'> & {
     state: 'downloaded' | 'completed'; already_present: boolean; receipt_uncertain?: boolean; reason?: string;
   })[];
   local: { item_id: number; local_source_id: number; target_name: string }[];

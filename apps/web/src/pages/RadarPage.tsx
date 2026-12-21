@@ -1,5 +1,13 @@
 import { SaveResource } from '@/components/downloads/SaveResource';
-import { downloadChoices } from '@/api/downloads';
+import {
+  changeDownload,
+  downloadChoices,
+  previewDownloads,
+  selectDownload,
+  transfersChanged,
+  type DownloadChoices,
+  type DownloadTask,
+} from '@/api/downloads';
 import { PoolHandoff, describeResource } from '@/components/PoolHandoff';
 import {
   PoolReviewAutoToggle,
@@ -25,6 +33,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ClipboardCopy,
+  Download,
   GalleryHorizontalEnd,
   LayoutGrid,
   Layers,
@@ -58,14 +67,18 @@ import {
   fetchPoolItems,
   listReceivingTools,
   fetchPoolTombstones,
+  recheckWantedPool,
   restoreTombstone,
   retryPoolDelivery,
   setPoolTarget,
   sniffLinksForItem,
+  sniffPoolItem,
+  syncPoolIntakeFeed,
   updatePoolChannel,
   type PoolChannelConfig,
   type PoolItem,
   type WaitTarget,
+  type WaitTargetEdition,
 } from '@/api/averaV1';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
@@ -80,12 +93,32 @@ import {
 } from '@/components/ui/GlassKit';
 import { ArrivalsEntry } from '@/components/Arrivals';
 import { SubscriptionReviewEntries } from '@/components/plugins/SubscriptionReviewEntries';
-import { WorkSources, type PoolIntakeFeed } from '@/components/WorkSources';
+import { WorkSources, type PoolIntakeFeed, type PoolIntakeResponse } from '@/components/WorkSources';
+import {
+  FeedSyncStatus,
+  describeSourceHealth,
+  formatFeedScheduleLabel,
+  formatHealthClock,
+  formatHealthRelativeTime,
+  formatSyncResultToast,
+  isFeedLegacyStale,
+  normalizeSourceHealth,
+  sanitizeHealthText,
+  sanitizeSourceLabel,
+  selectFocusedIntakeFeed,
+} from '@/components/FeedSyncStatus';
 
 type MainMode = 'radar' | 'pool' | 'tombstones';
 type PoolView = 'cards' | 'swipe';
-type PoolDecision = 'want' | 'tombstone' | 'defer' | 'cancel' | 'undo' | 'revert';
-type PoolLink = NonNullable<PoolItem['links']>[number] & { badges?: string[] };
+type PoolDecision = 'want' | 'tombstone' | 'defer' | 'cancel' | 'undo' | 'revert' | 'promote';
+type PoolLink = NonNullable<PoolItem['links']>[number] & {
+  badges?: string[];
+  marks?: string[];
+  version_key?: string;
+  version_label?: string;
+  protocol?: string;
+  quality_score?: number;
+};
 
 interface PoolSummaryCounts {
   review: number;
@@ -94,7 +127,7 @@ interface PoolSummaryCounts {
   issues: number;
 }
 
-const VALID_POOL_STATES = new Set(['', 'review', 'recent', 'history', 'wanted', 'deferred', 'fulfilled', 'needs_review', 'new', 'upgrade_available']);
+const VALID_POOL_STATES = new Set(['', 'review', 'recent', 'history', 'wanted', 'deferred', 'fulfilled', 'needs_review', 'new', 'upgrade_available', 'folded_compilation']);
 function parsePoolStateParam(raw: string | null): string | undefined {
   if (raw == null) return undefined;
   const clean = raw.trim();
@@ -469,6 +502,277 @@ function channelLabel(channel: string, name?: string) {
   return channel?.startsWith('custom:') ? channel.slice(7) : '其他来源';
 }
 
+interface ResolvedDefaultRoute {
+  provider: string;
+  useRoute: boolean;
+  selectionRevision?: string;
+  serviceName: string;
+  folderName: string;
+}
+
+function linkProtocol(uri: string): 'ed2k' | 'magnet' {
+  return /^ed2k:/i.test(uri) ? 'ed2k' : 'magnet';
+}
+
+function resolveDefaultDownloadRoute(
+  choices: DownloadChoices | undefined,
+  uri: string,
+): ResolvedDefaultRoute | null {
+  if (!choices || !uri) return null;
+  const proto = linkProtocol(uri);
+  if (choices.restricted) {
+    const rule = choices.selection?.routes?.[proto];
+    if (!rule || !rule.available || !rule.provider || !choices.selection?.revision) return null;
+    return {
+      provider: rule.provider,
+      useRoute: false,
+      selectionRevision: choices.selection.revision,
+      serviceName: rule.name || rule.provider,
+      folderName: rule.folder || rule.label || '',
+    };
+  }
+  const routeProvider = choices.routes?.[proto];
+  if (routeProvider) {
+    const svc = choices.services.find(s => s.id === routeProvider);
+    if (!svc) return null;
+    return {
+      provider: svc.id,
+      useRoute: true,
+      serviceName: svc.name || svc.id,
+      folderName: '',
+    };
+  }
+  if (choices.services.length === 1) {
+    const sole = choices.services[0];
+    return {
+      provider: sole.id,
+      useRoute: false,
+      serviceName: sole.name || sole.id,
+      folderName: '',
+    };
+  }
+  return null;
+}
+
+function summarizeDefaultDownloadRoute(choices: DownloadChoices | undefined): { ready: boolean; summary: string } {
+  if (!choices) return { ready: false, summary: '' };
+  if (choices.restricted) {
+    const mag = choices.selection?.routes?.magnet;
+    const ed = choices.selection?.routes?.ed2k;
+    const magOk = Boolean(mag?.available && mag.provider);
+    const edOk = Boolean(ed?.available && ed.provider);
+    if (!magOk && !edOk) return { ready: false, summary: '' };
+    if (magOk && edOk && mag!.provider === ed!.provider && (mag!.folder || '') === (ed!.folder || '')) {
+      const name = mag!.name || mag!.provider;
+      const folder = mag!.folder || mag!.label || '默认目录';
+      return { ready: true, summary: `${name} · ${folder}` };
+    }
+    const parts: string[] = [];
+    if (magOk) parts.push(`磁力 → ${mag!.name || mag!.provider}${mag!.folder ? `（${mag!.folder}）` : ''}`);
+    if (edOk) parts.push(`ED2K → ${ed!.name || ed!.provider}${ed!.folder ? `（${ed!.folder}）` : ''}`);
+    return { ready: true, summary: parts.join(' · ') };
+  }
+  const magId = choices.routes?.magnet;
+  const edId = choices.routes?.ed2k;
+  const magSvc = magId ? choices.services.find(s => s.id === magId) : undefined;
+  const edSvc = edId ? choices.services.find(s => s.id === edId) : undefined;
+  if (magSvc || edSvc) {
+    if (magSvc && edSvc && magSvc.id === edSvc.id) {
+      return { ready: true, summary: `${magSvc.name} · 默认目录` };
+    }
+    const parts: string[] = [];
+    if (magSvc) parts.push(`磁力 → ${magSvc.name}`);
+    if (edSvc) parts.push(`ED2K → ${edSvc.name}`);
+    return { ready: true, summary: parts.join(' · ') };
+  }
+  if (choices.services.length === 1) {
+    return { ready: true, summary: `${choices.services[0].name} · 默认目录` };
+  }
+  return { ready: false, summary: '' };
+}
+
+function pickBestRoutableLink(links: PoolLink[], choices: DownloadChoices | undefined): PoolLink | null {
+  if (!links.length) return null;
+  const routable = links.find(l => resolveDefaultDownloadRoute(choices, l.uri) !== null);
+  return routable ?? links[0];
+}
+
+interface QuickVersionOption {
+  key: string;
+  label: string;
+  link: PoolLink;
+  protocolLabel: string;
+}
+
+function inferLinkVersion(link: PoolLink): { key: string; label: string } {
+  if (typeof link.version_key === 'string' && typeof link.version_label === 'string' && link.version_label) {
+    return { key: link.version_key, label: link.version_label };
+  }
+  const rawBadges = Array.isArray(link.marks) && link.marks.length
+    ? link.marks
+    : Array.isArray(link.badges)
+      ? link.badges.filter(b => !['ED2K', 'Magnet', 'MAGNET'].includes(b))
+      : [];
+  if (rawBadges.length) {
+    const clean = Array.from(new Set(rawBadges));
+    return { key: clean.join('|'), label: clean.join(' · ') };
+  }
+  const name = describeResource(link).toUpperCase();
+  const marks: string[] = [];
+  if (/流出|LEAKED/.test(name)) marks.push('流出');
+  else if (/LTX|RESTORED/.test(name)) marks.push('LTX');
+  else if (/(?:^|[-_.\s\[])UC(?=$|[-_.\s\]])|破解/.test(name)) marks.push('破解');
+  else if (/(?:^|[-_.\s\[])U(?=$|[-_.\s\]])|无码/.test(name)) marks.push('无码');
+  if (/(?:^|[-_.\s\[])(C|UC|CHS|CHT|SUB)(?=$|[-_.\s\]])|中字|中文|字幕/.test(name)) marks.push('中字');
+  if (/4K|2160P/.test(name)) marks.push('4K');
+  else if (/1080P/.test(name)) marks.push('1080P');
+  return marks.length ? { key: marks.join('|'), label: marks.join(' · ') } : { key: '', label: '普通版' };
+}
+
+function groupDistinctRoutableVersions(
+  links: PoolLink[],
+  choices: DownloadChoices | undefined,
+): QuickVersionOption[] {
+  const routable = links.filter(l => resolveDefaultDownloadRoute(choices, l.uri) !== null);
+  const byVersion = new Map<string, QuickVersionOption>();
+  for (const link of routable) {
+    const ver = inferLinkVersion(link);
+    if (!byVersion.has(ver.key)) {
+      byVersion.set(ver.key, {
+        key: ver.key,
+        label: ver.label,
+        link,
+        protocolLabel: linkProtocol(link.uri) === 'ed2k' ? 'ED2K' : '磁力',
+      });
+    }
+  }
+  return Array.from(byVersion.values());
+}
+
+function readQuickDownloadPref(authKey: string): boolean {
+  try {
+    const raw = window.localStorage.getItem(`avera:pool:quick_dl:${authKey}`);
+    if (raw === '0') return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function readPreferEdition(authKey: string): WaitTargetEdition {
+  try {
+    const raw = window.localStorage.getItem(`avera:pool:prefer_edition:${authKey}`);
+    if (raw === 'cracked' || raw === 'ltx' || raw === 'uncensored') return raw;
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+const EDITION_TIER: Record<WaitTargetEdition, number> = {
+  '': 0,
+  cracked: 1,
+  ltx: 2,
+  uncensored: 3,
+};
+
+const EDITION_LABELS: Record<WaitTargetEdition, string> = {
+  '': '版本不限',
+  cracked: '破解版',
+  ltx: 'LTX/流出',
+  uncensored: '无码流出',
+};
+
+function linkEditionTier(link: PoolLink): number {
+  const tokens: string[] = [];
+  if (Array.isArray(link.marks)) tokens.push(...link.marks);
+  if (Array.isArray(link.badges)) tokens.push(...link.badges);
+  if (link.version_label) tokens.push(link.version_label);
+  tokens.push(describeResource(link));
+  const joined = tokens.join(' ').toUpperCase();
+  if (/流出|LEAKED|无码|UNCENSORED|(?:^|[-_.\s\[])U(?=$|[-_.\s\]])/.test(joined)) return 3;
+  if (/LTX|RESTORED/.test(joined)) return 2;
+  if (/破解|(?:^|[-_.\s\[])UC(?=$|[-_.\s\]])/.test(joined)) return 1;
+  return 0;
+}
+
+function marksEditionTier(marks?: string[]): number {
+  if (!marks?.length) return 0;
+  let best = 0;
+  for (const m of marks) {
+    const u = String(m || '').toUpperCase();
+    if (/流出|无码|LEAKED|UNCENSORED/.test(u)) best = Math.max(best, 3);
+    else if (/LTX|RESTORED/.test(u)) best = Math.max(best, 2);
+    else if (/破解|UC/.test(u)) best = Math.max(best, 1);
+  }
+  return best;
+}
+
+function linkMatchesEdition(link: PoolLink, minEdition: WaitTargetEdition): boolean {
+  if (!minEdition) return true;
+  return linkEditionTier(link) >= EDITION_TIER[minEdition];
+}
+
+function effectiveMinEdition(item: ReviewItem, preferEdition: WaitTargetEdition): WaitTargetEdition {
+  const wt = item.wait_target?.min_edition;
+  if (wt === 'cracked' || wt === 'ltx' || wt === 'uncensored') return wt;
+  return preferEdition;
+}
+
+type CardResourceState = 'ready' | 'edition_missing' | 'upcoming' | 'searched_empty' | 'unsearched';
+
+function resolveCardResourceInfo(
+  item: ReviewItem,
+  loadedLinks: PoolLink[],
+  targetEdition: WaitTargetEdition,
+  sniffedEmpty: boolean,
+): {
+  state: CardResourceState;
+  totalCount: number;
+  matchingCount: number;
+  crackedCount: number;
+  matchingLinks: PoolLink[];
+} {
+  const totalCount = loadedLinks.length > 0 ? loadedLinks.length : (item.work?.resource_count ?? 0);
+  const matchingLinks = targetEdition
+    ? loadedLinks.filter(l => linkMatchesEdition(l, targetEdition))
+    : loadedLinks;
+  const crackedCount = loadedLinks.length > 0
+    ? loadedLinks.filter(l => linkEditionTier(l) >= 1).length
+    : (item.work?.cracked_resource_count ?? 0);
+
+  let matchingCount = 0;
+  if (loadedLinks.length > 0) {
+    matchingCount = matchingLinks.length;
+  } else if (totalCount > 0) {
+    if (!targetEdition) {
+      matchingCount = totalCount;
+    } else if (targetEdition === 'cracked') {
+      matchingCount = crackedCount;
+    } else if (item.wait_target?.min_edition === targetEdition && typeof item.work?.matching_resource_count === 'number') {
+      matchingCount = item.work.matching_resource_count;
+    } else {
+      matchingCount = marksEditionTier(item.work?.available_marks) >= EDITION_TIER[targetEdition] ? 1 : 0;
+    }
+  }
+
+  if (totalCount > 0 && matchingCount > 0) {
+    return { state: 'ready', totalCount, matchingCount, crackedCount, matchingLinks };
+  }
+  if (totalCount > 0 && matchingCount === 0 && targetEdition) {
+    return { state: 'edition_missing', totalCount, matchingCount: 0, crackedCount, matchingLinks: [] };
+  }
+  const relDate = (item.release_date || '').trim();
+  const todayIso = new Date().toISOString().slice(0, 10);
+  if (item.work?.resource_state === 'upcoming' || (/^\d{4}-\d{2}-\d{2}$/.test(relDate) && relDate > todayIso)) {
+    return { state: 'upcoming', totalCount: 0, matchingCount: 0, crackedCount: 0, matchingLinks: [] };
+  }
+  if (sniffedEmpty || item.work?.resource_state === 'searched_empty' || Boolean(item.work?.sniffed_at)) {
+    return { state: 'searched_empty', totalCount: 0, matchingCount: 0, crackedCount: 0, matchingLinks: [] };
+  }
+  return { state: 'unsearched', totalCount: 0, matchingCount: 0, crackedCount: 0, matchingLinks: [] };
+}
+
 const POOL_FILTERS = [
   { key: 'review', label: '待挑选' },
   { key: 'recent', label: '新收录' },
@@ -483,17 +787,29 @@ const STATE_LABELS: Record<string, string> = {
   new: '待挑选', pending: '待挑选', review: '待挑选', upgrade_available: '待挑选',
   recent: '新收录', history: '历史回填', needs_review: '待核对',
   wanted: '想看', deferred: '稍后决定', tombstoned: '已跳过',
+  folded_compilation: '已折叠合集',
   owned_sufficient: '已有片源', fulfilled: '已有片源',
 };
 
 const MIN_RES_OPTIONS: ReadonlyArray<[WaitTarget['min_resolution'], string]> = [[0, '画质不限'], [720, '至少720p'], [1080, '至少1080p'], [2160, '至少4K']];
-const canEditWaitTarget = (it: PoolItem) => !['tombstoned', 'ignored', 'deferred'].includes(it.state);
+const MIN_EDITION_OPTIONS: ReadonlyArray<[WaitTargetEdition, string]> = [
+  ['', '版本不限'],
+  ['cracked', '破解及以上'],
+  ['ltx', 'LTX/流出'],
+  ['uncensored', '无码流出'],
+];
+const canEditWaitTarget = (it: PoolItem) => !['tombstoned', 'ignored', 'deferred', 'folded_compilation'].includes(it.state);
 const normalizeWaitTarget = (t?: WaitTarget | null): WaitTarget => ({
   require_local: Boolean(t?.require_local),
   min_resolution: t?.min_resolution === 720 || t?.min_resolution === 1080 || t?.min_resolution === 2160 ? t.min_resolution : 0,
   subtitled: Boolean(t?.subtitled),
+  min_edition: t?.min_edition === 'cracked' || t?.min_edition === 'ltx' || t?.min_edition === 'uncensored' ? t.min_edition : '',
 });
+const hasAnyWaitTargetRule = (t?: WaitTarget | null) => Boolean(
+  t && (t.require_local || t.min_resolution > 0 || t.subtitled || (t.min_edition && t.min_edition.length > 0)),
+);
 const formatWaitTarget = (t?: WaitTarget | null) => t ? [
+  t.min_edition === 'uncensored' ? '无码流出' : t.min_edition === 'ltx' ? 'LTX/流出' : t.min_edition === 'cracked' ? '破解版' : '',
   t.require_local ? '本地' : '',
   t.min_resolution === 2160 ? '4K+' : t.min_resolution === 1080 ? '1080p+' : t.min_resolution === 720 ? '720p+' : '',
   t.subtitled ? '中字' : '',
@@ -1343,6 +1659,18 @@ export const RadarPage: React.FC = () => {
     : undefined;
   const [drawer, setDrawer] = useState<'subscribe' | 'import' | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [radarMenuOpen, setRadarMenuOpen] = useState(false);
+  const [cluesOpen, setCluesOpen] = useState(false);
+  const [quickDownloadPref, setQuickDownloadPref] = useState<boolean>(() => readQuickDownloadPref(authKey));
+  const [preferEdition, setPreferEdition] = useState<WaitTargetEdition>(() => readPreferEdition(authKey));
+  const [quickBusyId, setQuickBusyId] = useState<number | null>(null);
+  const [quickPick, setQuickPick] = useState<{ itemId: number; options: QuickVersionOption[] } | null>(null);
+  const [sniffedEmptyKeys, setSniffedEmptyKeys] = useState<Record<string, boolean>>({});
+  const [recheckingWanted, setRecheckingWanted] = useState(false);
+  const [syncingFeedKey, setSyncingFeedKey] = useState('');
+  const [checkingFeedStatus, setCheckingFeedStatus] = useState(false);
+  const feedSyncReqRef = React.useRef(0);
+  const feedCheckReqRef = React.useRef(0);
   const [mode, setMode] = useState<MainMode>(initialMode);
   const [offset, setOffset] = useState(() => initialPopSnap?.offset ?? 0);
   const [query, setQuery] = useState(() => focusKey || initialPopSnap?.query || '');
@@ -1371,7 +1699,7 @@ export const RadarPage: React.FC = () => {
   const [retryConfirmId, setRetryConfirmId] = useState<number | null>(null);
   const [retryingId, setRetryingId] = useState<number | null>(null);
   const retryBusyRef = React.useRef(false), retryReqRef = React.useRef(0);
-  const busy = handingOff || deciding || batchBusy || savingTargetId !== null || retryingId !== null;
+  const busy = handingOff || deciding || batchBusy || savingTargetId !== null || retryingId !== null || quickBusyId !== null;
   const busyRef = React.useRef(busy);
   busyRef.current = busy;
   const poolViewRef = React.useRef<PoolView>(poolView);
@@ -1430,6 +1758,58 @@ export const RadarPage: React.FC = () => {
     retry: false,
     staleTime: 30_000,
   });
+
+  const {
+    data: poolIntakeQuick,
+    refetch: refetchPoolIntake,
+    isFetching: fetchingPoolIntake,
+  } = useQuery({
+    queryKey: ['v1-pool-intake', authKey, transportCfg.serverBase, 0],
+    queryFn: ({ signal }) =>
+      transport.request<PoolIntakeResponse>('/api/v1/pool/intake?offset=0&limit=20', { signal }),
+    enabled: mode === 'pool' && canOpenShelf && !bossMode,
+    retry: false,
+    staleTime: 15_000,
+    gcTime: 0,
+  });
+  const quickFeeds = bossMode ? [] : (Array.isArray(poolIntakeQuick?.feeds) ? poolIntakeQuick.feeds : []);
+  const { focused: focusedQuickFeed, otherIssues: otherQuickIssueFeeds } = selectFocusedIntakeFeed(quickFeeds, channel);
+  const [showAllQuickFeeds, setShowAllQuickFeeds] = useState(false);
+
+  useEffect(() => {
+    setQuickDownloadPref(readQuickDownloadPref(authKey));
+    setPreferEdition(readPreferEdition(authKey));
+    setSniffedEmptyKeys({});
+    setCluesOpen(false);
+    setQuickPick(null);
+  }, [authKey]);
+
+  const toggleQuickDownloadPref = () => {
+    setQuickDownloadPref((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(`avera:pool:quick_dl:${authKey}`, next ? '1' : '0');
+      } catch { /* ignore storage quota errors */ }
+      pushToast(next ? '已开启：点「要」将按默认去向一步加入下载中心' : '已切换：点「要」仅标记想看，不自动下载', 'info');
+      return next;
+    });
+  };
+
+  const togglePreferEdition = () => {
+    setPreferEdition((prev) => {
+      const next: WaitTargetEdition = prev === 'cracked' ? '' : 'cracked';
+      try {
+        window.localStorage.setItem(`avera:pool:prefer_edition:${authKey}`, next);
+      } catch { /* ignore storage quota errors */ }
+      pushToast(
+        next === 'cracked'
+          ? '已切换「只要破解版」：仅有普通源时会改为「等破解源」，不会误下普通版'
+          : '已切换「版本不限」：任意可用源均可直接下载',
+        'info',
+      );
+      return next;
+    });
+  };
 
   const { data: poolChannelsRaw = [], refetch: refetchChannels } = useQuery({
     queryKey: ['v1-pool-channels', authKey],
@@ -1798,12 +2178,14 @@ export const RadarPage: React.FC = () => {
       const msg = decision === 'want'
         ? `${label} 已加入想看`
         : decision === 'tombstone'
-          ? `${label} 已跳过`
+          ? `${label} 已逐出，以后订阅不再拉回`
           : decision === 'defer'
             ? `${label} 已设为稍后决定`
             : decision === 'cancel'
               ? `${label} 已取消想看（保留档案，不影响已有下载）`
-              : decision === 'revert' ? `${label} 已撤销上次选择` : `${label} 已恢复待挑选`;
+              : decision === 'promote'
+                ? `${label} 已认定为常规作品并移回待挑选`
+                : decision === 'revert' ? `${label} 已撤销上次选择` : `${label} 已恢复待挑选`;
       const next = typeof receipt.revision === 'string' ? receipt.revision : '';
       latestItemRevisionRef.current.set(item.id, { authKey: reqAuthKey, revision: next });
       pushToast(msg, decision === 'want' ? 'accent' : 'info', next && decision !== 'revert' ? {
@@ -1860,7 +2242,7 @@ export const RadarPage: React.FC = () => {
   const handleUndoFromToastRef = React.useRef(handleUndoFromToast);
   handleUndoFromToastRef.current = handleUndoFromToast;
 
-  useEffect(() => { targetReqRef.current += 1; retryReqRef.current += 1; retryBusyRef.current = false; setTargetOpenId(null); setRetryConfirmId(null); setRetryingId(null); }, [mode, channel, stateFilter, offset, poolSearch, poolView, currentSwipe?.id, authUser]);
+  useEffect(() => { targetReqRef.current += 1; retryReqRef.current += 1; retryBusyRef.current = false; setTargetOpenId(null); setRetryConfirmId(null); setRetryingId(null); setQuickPick(null); }, [mode, channel, stateFilter, offset, poolSearch, poolView, currentSwipe?.id, authUser]);
   useEffect(() => () => { targetReqRef.current += 1; retryReqRef.current += 1; }, []);
   useEffect(() => {
     if (targetOpenId !== null && !poolItems.some(x => x.id === targetOpenId && canEditWaitTarget(x))) setTargetOpenId(null);
@@ -1894,7 +2276,7 @@ export const RadarPage: React.FC = () => {
 
   const handleSaveTarget = async (item: PoolItem, next: WaitTarget | null) => {
     if (targetBusyRef.current || busy || poolError || transport.isDemoMode() || !canEditWaitTarget(item)) return;
-    if (next && !next.require_local && next.min_resolution === 0 && !next.subtitled) return;
+    if (next && !hasAnyWaitTargetRule(next)) return;
     const reqId = ++targetReqRef.current;
     const label = item.number || item.canonical_key;
     const isOwned = Boolean(item.owned) || item.state === 'owned_sufficient' || item.state === 'fulfilled';
@@ -1917,20 +2299,557 @@ export const RadarPage: React.FC = () => {
     }
   };
 
+  const canDownloadAccess = !transport.isDemoMode() && (isAdmin || authUser?.can_download !== false);
+  const liveChoices = choices.isError ? undefined : choices.data;
+  const defaultRouteSummary = summarizeDefaultDownloadRoute(liveChoices);
+  const quickDownloadActive = canDownloadAccess && quickDownloadPref && defaultRouteSummary.ready;
+
+  const resolveCardResources = (item: ReviewItem): PoolLink[] => {
+    if (sniffedMap[item.canonical_key]?.length) return sniffedMap[item.canonical_key];
+    if (item.links?.length) return item.links;
+    const imported = Array.isArray(item.payload?.links) ? item.payload.links : [];
+    return imported
+      .filter((uri): uri is string => typeof uri === 'string' && /^(magnet:|ed2k:)/i.test(uri))
+      .map(uri => ({ uri }));
+  };
+
+  const handleUndoQuickDownload = async (
+    item: ReviewItem,
+    task: DownloadTask,
+    workRevision: string,
+    reqAuthKey: string,
+  ) => {
+    if (authKeyRef.current !== reqAuthKey || bossModeRef.current || transport.isDemoMode()) return;
+    if (decideBusyRef.current || busyRef.current) {
+      pushToast('正在处理上一项操作，请稍后再撤回', 'info');
+      return;
+    }
+    const label = item.number || item.canonical_key;
+    decideBusyRef.current = true;
+    setQuickBusyId(item.id);
+    try {
+      let taskCancelled = false;
+      try {
+        await changeDownload(task, 'cancel');
+        taskCancelled = true;
+        transfersChanged();
+      } catch {
+        // Task may already have been submitted or changed; keep user informed cleanly.
+      }
+      if (workRevision) {
+        try {
+          await postPoolDecisionV1(item.id, 'revert', workRevision);
+          if (poolViewRef.current === 'swipe') {
+            setReviewedIds(prev => prev.filter(id => id !== item.id));
+          }
+        } catch {
+          // Best-effort revert of pool decision.
+        }
+      }
+      pushToast(
+        taskCancelled
+          ? `${label} 已撤回下载并放回待挑选`
+          : `${label} 下载任务状态已变化，请到下载中心核对`,
+        taskCancelled ? 'info' : 'danger',
+      );
+      await refreshPoolAndRadar();
+    } finally {
+      decideBusyRef.current = false;
+      setQuickBusyId(null);
+    }
+  };
+  const handleUndoQuickDownloadRef = React.useRef(handleUndoQuickDownload);
+  handleUndoQuickDownloadRef.current = handleUndoQuickDownload;
+
+  const handleCardSniff = async (item: ReviewItem) => {
+    if (!authUser || bossMode || sniffing || transport.isDemoMode()) return;
+    const seq = ++sniffSequence.current;
+    const owner = authKeyRef.current;
+    const ck = item.canonical_key;
+    const label = item.number || ck;
+    setSniffing(ck);
+    try {
+      const res = await sniffPoolItem(item.id);
+      if (seq !== sniffSequence.current || owner !== authKeyRef.current) return;
+      const failed = (res.failed_sources ?? []).filter(s => ['javdb', 'javbus', 'sukebei'].includes(s));
+      setSniffIssues(prev => ({ ...prev, [ck]: failed }));
+      if (res.skipped_unreleased || res.resource_state === 'upcoming') {
+        setSniffedMap(prev => ({ ...prev, [ck]: [] }));
+        pushToast(`${label} 尚未发售，暂不搜源`, 'info');
+        return;
+      }
+      const links: PoolLink[] = (res.items || [])
+        .filter(l => /^(magnet:\?|ed2k:\/\/)/i.test(l.uri))
+        .map(l => ({
+          uri: l.uri,
+          kind: l.kind || l.protocol || 'magnet',
+          label: l.label || l.title || l.uri,
+          size_text: l.size_text || '',
+          score: l.score ?? l.quality_score ?? 0,
+          badges: l.badges || [],
+          marks: l.marks || [],
+          version_key: l.version_key,
+          version_label: l.version_label,
+        }));
+      setSniffedMap(prev => ({ ...prev, [ck]: links }));
+      setSniffedEmptyKeys(prev => ({ ...prev, [ck]: links.length === 0 }));
+      const crackedCnt = res.cracked_resource_count ?? links.filter(l => linkEditionTier(l) >= 1).length;
+      if (links.length === 0) {
+        pushToast(`已全网嗅探 ${label}，暂未发现可用源`, 'info');
+      } else if (effectiveMinEdition(item, preferEdition) && crackedCnt === 0) {
+        pushToast(`${label} 搜到 ${links.length} 条普通源，暂无破解版，可点「等破解源」`, 'info');
+      } else {
+        pushToast(
+          `为 ${label} 搜到 ${links.length} 条资源${crackedCnt > 0 ? `（含 ${crackedCnt} 条破解）` : ''}`,
+          'accent',
+        );
+      }
+      void refreshPool();
+    } catch (e) {
+      if (seq === sniffSequence.current && owner === authKeyRef.current) {
+        pushToast(`搜源失败，${radarError(e)}`, 'danger');
+      }
+    } finally {
+      if (seq === sniffSequence.current) setSniffing('');
+    }
+  };
+
+  const handleRecheckWanted = async () => {
+    if (recheckingWanted || busy || transport.isDemoMode() || bossMode) return;
+    setRecheckingWanted(true);
+    try {
+      const res = await recheckWantedPool(6);
+      const parts = [
+        `已复查 ${res.checked} 部缺源想看`,
+        res.newly_matched > 0 ? `新发现匹配源 ${res.newly_matched} 部` : '暂未发现新匹配源',
+        res.skipped_cooldown > 0 ? `${res.skipped_cooldown} 部近期已查跳过` : '',
+      ].filter(Boolean);
+      pushToast(parts.join('，'), res.newly_matched > 0 ? 'accent' : 'info');
+      await refreshPoolAndRadar();
+    } catch (e) {
+      pushToast(`复查想看失败，${radarError(e)}`, 'danger');
+    } finally {
+      setRecheckingWanted(false);
+    }
+  };
+
+  const handleSyncIntakeFeed = async (feed: PoolIntakeFeed) => {
+    const sync = feed.sync;
+    if (!sync?.can_sync || syncingFeedKey || checkingFeedStatus || transport.isDemoMode() || bossMode) return;
+    const reqId = ++feedSyncReqRef.current;
+    const reqAuthKey = authKeyRef.current;
+    setSyncingFeedKey(feed.key);
+    try {
+      const res = await syncPoolIntakeFeed(
+        sync.kind === 'plugin_job'
+          ? { job_id: sync.job_id, run_now: true }
+          : { actor_name: sync.actor_name, run_now: true },
+      );
+      if (feedSyncReqRef.current !== reqId || authKeyRef.current !== reqAuthKey || bossModeRef.current) return;
+      const toast = formatSyncResultToast(feed.label, res);
+      pushToast(toast.message, toast.tone);
+      await refreshPoolAndRadar();
+    } catch (e) {
+      if (feedSyncReqRef.current === reqId && authKeyRef.current === reqAuthKey && !bossModeRef.current) {
+        pushToast(`同步「${feed.label}」失败，${radarError(e)}`, 'danger');
+      }
+    } finally {
+      if (feedSyncReqRef.current === reqId) {
+        setSyncingFeedKey('');
+      }
+    }
+  };
+
+  const handleCheckIntakeStatus = async () => {
+    if (checkingFeedStatus || syncingFeedKey || transport.isDemoMode() || bossMode) return;
+    const reqId = ++feedCheckReqRef.current;
+    const reqAuthKey = authKeyRef.current;
+    setCheckingFeedStatus(true);
+    try {
+      const result = await refetchPoolIntake();
+      if (feedCheckReqRef.current !== reqId || authKeyRef.current !== reqAuthKey || bossModeRef.current) return;
+      if (result.isError) {
+        pushToast('未能核对最新来源状态，请稍后再试', 'danger');
+      } else {
+        pushToast('已核对最新来源状态', 'info');
+      }
+    } finally {
+      if (feedCheckReqRef.current === reqId) {
+        setCheckingFeedStatus(false);
+      }
+    }
+  };
+
+  const handleToggleFeedSchedule = async (feed: PoolIntakeFeed) => {
+    const sync = feed.sync;
+    if (!sync?.can_configure || !sync.job_id || syncingFeedKey || checkingFeedStatus || transport.isDemoMode() || bossMode) return;
+    const reqId = ++feedSyncReqRef.current;
+    const reqAuthKey = authKeyRef.current;
+    const nextMode: 'immediate' | 'night_only' = sync.schedule_mode === 'immediate' ? 'night_only' : 'immediate';
+    const nextSla = nextMode === 'immediate' ? 60 : 360;
+    setSyncingFeedKey(feed.key);
+    try {
+      await syncPoolIntakeFeed({
+        job_id: sync.job_id,
+        schedule_mode: nextMode,
+        sla_minutes: nextSla,
+        run_now: false,
+      });
+      if (feedSyncReqRef.current !== reqId || authKeyRef.current !== reqAuthKey || bossModeRef.current) return;
+      pushToast(
+        nextMode === 'immediate'
+          ? `「${feed.label}」已切换为每小时全天自动同步`
+          : `「${feed.label}」已切换为仅夜间自动同步`,
+        'accent',
+      );
+      await refreshPool();
+    } catch (e) {
+      if (feedSyncReqRef.current === reqId && authKeyRef.current === reqAuthKey && !bossModeRef.current) {
+        pushToast(`切换同步周期失败，${radarError(e)}`, 'danger');
+      }
+    } finally {
+      if (feedSyncReqRef.current === reqId) {
+        setSyncingFeedKey('');
+      }
+    }
+  };
+
+  const handleQuickWant = async (item: ReviewItem, explicitLink?: PoolLink) => {
+    if (decideBusyRef.current || busyRef.current || historicalDecision(item) || bossModeRef.current || transport.isDemoMode()) return;
+    const targetEdition = explicitLink ? '' : effectiveMinEdition(item, preferEdition);
+    const alreadyDelivered = Boolean(item.delivery && item.delivery.state !== 'failed');
+    const cardInfo = resolveCardResourceInfo(
+      item,
+      resolveCardResources(item),
+      targetEdition,
+      Boolean(sniffedEmptyKeys[item.canonical_key]),
+    );
+    const label = item.number || item.canonical_key;
+
+    // 仅标想看模式（不自动下载）：若开了「只要破解版」，同时写入版本等待条件
+    if (!quickDownloadActive || alreadyDelivered || item.state === 'fulfilled') {
+      setQuickPick(null);
+      if (!quickDownloadActive && targetEdition && !item.wait_target?.min_edition && canEditWaitTarget(item)) {
+        await handleSaveTarget(item, { ...normalizeWaitTarget(item.wait_target), min_edition: targetEdition });
+        return;
+      }
+      await handleDecision(item, 'want');
+      return;
+    }
+
+    // 明确「仅有普通源、缺目标版本」：不误下普通版，一键设为等破解源
+    if (!explicitLink && cardInfo.state === 'edition_missing' && targetEdition) {
+      setQuickPick(null);
+      await handleSaveTarget(item, { ...normalizeWaitTarget(item.wait_target), min_edition: targetEdition });
+      return;
+    }
+
+    // 未发售 / 已嗅探无源：直接进盯源（若偏好破解版则写入 min_edition）
+    if (!explicitLink && (cardInfo.state === 'upcoming' || cardInfo.state === 'searched_empty')) {
+      setQuickPick(null);
+      if (targetEdition && canEditWaitTarget(item)) {
+        await handleSaveTarget(item, { ...normalizeWaitTarget(item.wait_target), min_edition: targetEdition });
+        return;
+      }
+      await handleDecision(item, 'want');
+      return;
+    }
+
+    const reqId = ++decideReqRef.current;
+    const reqAuthKey = authKeyRef.current;
+    decideBusyRef.current = true;
+    setQuickBusyId(item.id);
+    if (explicitLink) setQuickPick(null);
+    try {
+      let links = explicitLink ? [explicitLink] : resolveCardResources(item);
+      if (!links.length && item.work?.resource_count) {
+        const resData = await transport.request<{ canonical_key: string; items: PoolLink[] }>(
+          `/api/v1/pool/items/${item.id}/resources`,
+          { method: 'POST', body: '{}' },
+        );
+        if (decideReqRef.current !== reqId || authKeyRef.current !== reqAuthKey) return;
+        links = (resData.items || []).filter(link => /^(magnet:\?|ed2k:\/\/)/i.test(link.uri));
+        if (links.length) {
+          setSniffedMap(prev => ({ ...prev, [item.canonical_key]: links }));
+        }
+      } else if (!links.length && !explicitLink && cardInfo.state === 'unsearched') {
+        // 从未嗅探过：先现场全网嗅探，再按真实结果决定下载还是盯源
+        const sniffRes = await sniffPoolItem(item.id);
+        if (decideReqRef.current !== reqId || authKeyRef.current !== reqAuthKey) return;
+        links = (sniffRes.items || [])
+          .filter(l => /^(magnet:\?|ed2k:\/\/)/i.test(l.uri))
+          .map(l => ({
+            uri: l.uri,
+            kind: l.kind || l.protocol || 'magnet',
+            label: l.label || l.title || l.uri,
+            size_text: l.size_text || '',
+            score: l.score ?? l.quality_score ?? 0,
+            badges: l.badges || [],
+            marks: l.marks || [],
+            version_key: l.version_key,
+            version_label: l.version_label,
+          }));
+        setSniffedMap(prev => ({ ...prev, [item.canonical_key]: links }));
+        setSniffedEmptyKeys(prev => ({ ...prev, [item.canonical_key]: links.length === 0 }));
+      }
+
+      if (!links.length) {
+        decideBusyRef.current = false;
+        setQuickBusyId(null);
+        if (targetEdition && canEditWaitTarget(item)) {
+          await setPoolTarget(item.id, { ...normalizeWaitTarget(item.wait_target), min_edition: targetEdition });
+          pushToast(`${label} 已全网嗅探，暂未发现源，已加入「等${EDITION_LABELS[targetEdition]}」`, 'info');
+          await refreshPoolAndRadar();
+        } else {
+          await postPoolDecisionV1(item.id, 'want', item.work?.revision);
+          pushToast(`${label} 已全网嗅探，暂未发现可用源，已加入持续盯源`, 'info');
+          await refreshPoolAndRadar();
+        }
+        return;
+      }
+
+      const candidateLinks = targetEdition ? links.filter(l => linkMatchesEdition(l, targetEdition)) : links;
+      if (targetEdition && !candidateLinks.length) {
+        setSniffedMap(prev => ({ ...prev, [item.canonical_key]: links }));
+        await setPoolTarget(item.id, { ...normalizeWaitTarget(item.wait_target), min_edition: targetEdition });
+        pushToast(
+          `${label} 仅有 ${links.length} 条普通源，暂无${EDITION_LABELS[targetEdition]}；已加入「等${EDITION_LABELS[targetEdition]}」，未误下普通版`,
+          'accent',
+        );
+        await refreshPoolAndRadar();
+        return;
+      }
+
+      if (!explicitLink) {
+        const distinctVersions = groupDistinctRoutableVersions(candidateLinks, liveChoices);
+        if (distinctVersions.length > 1) {
+          setQuickPick({ itemId: item.id, options: distinctVersions });
+          return;
+        }
+      }
+
+      const picked = explicitLink ?? pickBestRoutableLink(candidateLinks, liveChoices);
+      const route = picked ? resolveDefaultDownloadRoute(liveChoices, picked.uri) : null;
+      if (!picked || !route) {
+        setSniffedMap(prev => ({ ...prev, [item.canonical_key]: links }));
+        pushToast(`${label} 的链接协议尚未配置默认下载服务，已展开链接供选择`, 'info');
+        return;
+      }
+
+      const pvRes = await previewDownloads([{
+        item_id: item.id,
+        selected_uri: picked.uri,
+        provider: route.provider,
+        use_route: route.useRoute,
+        selection_revision: route.selectionRevision,
+      }]);
+      if (decideReqRef.current !== reqId || authKeyRef.current !== reqAuthKey) return;
+      const pv = Array.isArray(pvRes.items) ? pvRes.items[0] : undefined;
+      if (!pv) {
+        pushToast(`${label} 未能生成下载计划，请重试`, 'danger');
+        return;
+      }
+      if (!pv.can_confirm) {
+        setSniffedMap(prev => ({ ...prev, [item.canonical_key]: links }));
+        if (pv.existing) {
+          pushToast(`${label}：${pv.note || '片库或下载中心已有记录'}`, 'info', {
+            label: '查看下载中心',
+            run: () => navigate('/downloads'),
+          });
+          await refreshPoolAndRadar();
+        } else {
+          const needSetup = pv.service_state === 'waiting_login' || pv.service_state === 'waiting_destination';
+          pushToast(
+            `${label} 暂未能直接入队：${pv.note || '请检查下载服务或目录设置'}`,
+            'info',
+            needSetup ? { label: '去设置', run: () => navigate('/downloads?settings=1') } : undefined,
+          );
+        }
+        return;
+      }
+
+      const selected = await selectDownload(
+        item.id,
+        picked.uri,
+        route.provider,
+        route.useRoute,
+        route.selectionRevision,
+        pv.revision,
+        pv.folder_key || '',
+      );
+      if (decideReqRef.current !== reqId || authKeyRef.current !== reqAuthKey) return;
+      setQuickPick(null);
+      transfersChanged();
+
+      if (poolViewRef.current === 'swipe') {
+        setReviewedIds(prev => [...prev, item.id]);
+      }
+      setSelectedIds(prev => prev.filter(id => id !== item.id));
+
+      const verTag = inferLinkVersion(picked).label;
+      const verSuffix = verTag && verTag !== '普通版' ? `（${verTag}）` : '';
+      const destText = [pv.service || route.serviceName, pv.folder || route.folderName].filter(Boolean).join(' · ');
+      const task = selected.task;
+      const canUndoNow = Boolean(selected.created && task.actions?.includes('cancel'));
+      if (!selected.created) {
+        pushToast(`${label}${verSuffix} 在下载中心已有记录，保留原排位`, 'info', {
+          label: '查看队列',
+          run: () => navigate('/downloads'),
+        });
+      } else {
+        pushToast(
+          `${label}${verSuffix} 已加入下载${destText ? `（${destText}）` : ''}，1 分钟内可撤回`,
+          'accent',
+          canUndoNow
+            ? {
+                label: '撤回',
+                run: () => {
+                  void handleUndoQuickDownloadRef.current(item, task, selected.work_revision || '', reqAuthKey);
+                },
+              }
+            : { label: '查看队列', run: () => navigate('/downloads') },
+        );
+      }
+      await refreshPoolAndRadar();
+    } catch (e) {
+      if (decideReqRef.current === reqId && authKeyRef.current === reqAuthKey) {
+        void choices.refetch();
+        pushToast(`${label} 加入下载失败，${radarError(e)}`, 'danger');
+        void refreshPool();
+      }
+    } finally {
+      if (decideReqRef.current === reqId && authKeyRef.current === reqAuthKey) {
+        decideBusyRef.current = false;
+        setQuickBusyId(null);
+      }
+    }
+  };
+
+  const handleBatchQuickWant = async () => {
+    if (!selectedOnPage.length || busy || poolError) return;
+    if (!quickDownloadActive || selectedBatchTool) {
+      await handleBatchDecide('want');
+      return;
+    }
+    const reqId = ++batchReqRef.current;
+    const reqAuthKey = authKeyRef.current;
+    const targets = poolItems.filter(it => selectedOnPage.includes(it.id));
+    setBatchBusy(true);
+    let queued = 0;
+    let wantedOnly = 0;
+    let existingCnt = 0;
+    const failedIds: number[] = [];
+    try {
+      for (const item of targets) {
+        if (batchReqRef.current !== reqId || authKeyRef.current !== reqAuthKey) return;
+        try {
+          let links = resolveCardResources(item);
+          if (!links.length && item.work?.resource_count) {
+            const resData = await transport.request<{ canonical_key: string; items: PoolLink[] }>(
+              `/api/v1/pool/items/${item.id}/resources`,
+              { method: 'POST', body: '{}' },
+            );
+            links = (resData.items || []).filter(link => /^(magnet:\?|ed2k:\/\/)/i.test(link.uri));
+          }
+          const targetEdition = effectiveMinEdition(item, preferEdition);
+          const candidateLinks = targetEdition ? links.filter(l => linkMatchesEdition(l, targetEdition)) : links;
+          const picked = pickBestRoutableLink(candidateLinks, liveChoices);
+          const route = picked ? resolveDefaultDownloadRoute(liveChoices, picked.uri) : null;
+          if (!picked || !route) {
+            if (targetEdition && canEditWaitTarget(item)) {
+              await setPoolTarget(item.id, { ...normalizeWaitTarget(item.wait_target), min_edition: targetEdition });
+            } else {
+              await postPoolDecisionV1(item.id, 'want', item.work?.revision);
+            }
+            wantedOnly += 1;
+            continue;
+          }
+          const pvRes = await previewDownloads([{
+            item_id: item.id,
+            selected_uri: picked.uri,
+            provider: route.provider,
+            use_route: route.useRoute,
+            selection_revision: route.selectionRevision,
+          }]);
+          const pv = Array.isArray(pvRes.items) ? pvRes.items[0] : undefined;
+          if (pv?.can_confirm) {
+            const sel = await selectDownload(
+              item.id,
+              picked.uri,
+              route.provider,
+              route.useRoute,
+              route.selectionRevision,
+              pv.revision,
+              pv.folder_key || '',
+            );
+            if (sel.created) queued += 1;
+            else existingCnt += 1;
+          } else if (pv?.existing) {
+            existingCnt += 1;
+          } else {
+            await postPoolDecisionV1(item.id, 'want', item.work?.revision);
+            wantedOnly += 1;
+          }
+        } catch {
+          failedIds.push(item.id);
+        }
+      }
+      if (batchReqRef.current !== reqId || authKeyRef.current !== reqAuthKey) return;
+      if (queued > 0) transfersChanged();
+      const parts = [
+        queued > 0 ? `已加入下载 ${queued} 部` : '',
+        wantedOnly > 0 ? `仅加入想看 ${wantedOnly} 部` : '',
+        existingCnt > 0 ? `已有记录 ${existingCnt} 部` : '',
+        failedIds.length > 0 ? `失败 ${failedIds.length} 部` : '',
+      ].filter(Boolean);
+      pushToast(parts.join('，') || '批量处理完成', failedIds.length > 0 ? 'danger' : 'accent', queued > 0 ? {
+        label: '查看队列',
+        run: () => navigate('/downloads'),
+      } : undefined);
+      if (failedIds.length > 0) {
+        setSelectedIds(failedIds);
+        setBatchMode(true);
+      } else {
+        exitBatch();
+      }
+      await refreshPoolAndRadar();
+    } finally {
+      if (batchReqRef.current === reqId && authKeyRef.current === reqAuthKey) {
+        setBatchBusy(false);
+      }
+    }
+  };
+
   useEffect(() => {
-    if (mode !== 'pool' || poolView !== 'swipe' || !currentSwipe || busy || drawer || moreOpen || createPoolOpen || policyOpen || targetOpenId !== null || previewPoolAnchor !== null || poolReview.confirmEnableOpen || poolReview.confirmItemId !== null) return;
+    if (mode !== 'pool' || poolView !== 'swipe' || !currentSwipe || busy || drawer || moreOpen || cluesOpen || createPoolOpen || policyOpen || targetOpenId !== null || previewPoolAnchor !== null || poolReview.confirmEnableOpen || poolReview.confirmItemId !== null) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.repeat || e.isComposing || e.ctrlKey || e.altKey || e.metaKey || e.defaultPrevented) return;
       if (document.querySelector('dialog[data-review-page][open]')) return;
       if (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest('input, textarea, select, [role="dialog"]'))) return;
+      if (quickPick?.itemId === currentSwipe.id) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setQuickPick(null);
+          return;
+        }
+        if (/^[1-9]$/.test(e.key)) {
+          const pickedOpt = quickPick.options[Number(e.key) - 1];
+          if (pickedOpt) {
+            e.preventDefault();
+            void handleQuickWant(currentSwipe, pickedOpt.link);
+            return;
+          }
+        }
+      }
       const key = e.key.toLowerCase();
       if (key !== 'y' && key !== 's' && key !== 'n') return;
       e.preventDefault();
-      void handleDecision(currentSwipe, key === 'y' ? 'want' : key === 's' ? 'defer' : 'tombstone');
+      if (key === 'y') void handleQuickWant(currentSwipe);
+      else void handleDecision(currentSwipe, key === 's' ? 'defer' : 'tombstone');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [mode, poolView, currentSwipe, busy, drawer, moreOpen, createPoolOpen, policyOpen, targetOpenId, previewPoolAnchor, poolReview.confirmEnableOpen, poolReview.confirmItemId]);
+  }, [mode, poolView, currentSwipe, busy, drawer, moreOpen, cluesOpen, createPoolOpen, policyOpen, targetOpenId, previewPoolAnchor, poolReview.confirmEnableOpen, poolReview.confirmItemId, quickDownloadActive, quickPick]);
 
   const openResources = async (item: ReviewItem) => {
     if (!authUser || bossMode || sniffing || transport.isDemoMode()) return;
@@ -1958,8 +2877,12 @@ export const RadarPage: React.FC = () => {
   useEffect(() => {
     if (!bossMode) return;
     sniffSequence.current += 1;
+    feedSyncReqRef.current += 1;
+    feedCheckReqRef.current += 1;
     setSniffedMap({});
     setSniffing('');
+    setSyncingFeedKey('');
+    setCheckingFeedStatus(false);
   }, [bossMode]);
 
   const handleSniff = async (ck: string, source?: SniffSource) => {
@@ -2080,11 +3003,15 @@ export const RadarPage: React.FC = () => {
     latestItemRevisionRef.current.clear();
     batchReqRef.current += 1;
     syncReqIdRef.current += 1;
+    feedSyncReqRef.current += 1;
+    feedCheckReqRef.current += 1;
     syncActiveRef.current = false;
     syncStartedAtRef.current = 0;
     setSniffedMap({});
     setSniffIssues({});
     setSniffing('');
+    setSyncingFeedKey('');
+    setCheckingFeedStatus(false);
     setJustSaved(null);
     setDrawer(null);
     setTarget('');
@@ -2546,26 +3473,34 @@ export const RadarPage: React.FC = () => {
     const existingLinks = it.links?.length ? it.links : importedLinks
       .filter(uri => typeof uri === 'string' && /^(magnet:|ed2k:)/i.test(uri)).map(uri => ({ uri }));
     const resources: PoolLink[] = sniffedMap[it.canonical_key]?.length ? sniffedMap[it.canonical_key] : existingLinks;
-    const sniffButton = !untitledClue && (
-      <GlassCapsule size="sm" disabled={!!sniffing || transport.isDemoMode()} onClick={() => void handleSniff(it.canonical_key)}>
+    const isFoldedComp = it.state === 'folded_compilation';
+    const targetEdition = effectiveMinEdition(it, preferEdition);
+    const cardResInfo = resolveCardResourceInfo(
+      it,
+      resources,
+      targetEdition,
+      Boolean(sniffedEmptyKeys[it.canonical_key]),
+    );
+    const sniffButton = !untitledClue && !isFoldedComp && (
+      <GlassCapsule size="sm" disabled={!!sniffing || transport.isDemoMode()} onClick={() => void handleCardSniff(it)}>
         <Magnet className="size-3.5" />
-        {sniffing === it.canonical_key ? '嗅探中…' : swipe ? '嗅探磁力' : '磁力'}
+        {sniffing === it.canonical_key ? '搜源中…' : swipe ? '立即搜源' : '搜源'}
       </GlassCapsule>
     );
-    const canCardSniff = !swipe && !historyOnly && !bossMode && canChoose && !untitledClue;
+    const canCardSniff = !swipe && !historyOnly && !bossMode && canChoose && !untitledClue && !isFoldedComp && cardResInfo.state !== 'upcoming';
     const cardSniffIconButton = canCardSniff && (
       <button
         type="button"
         disabled={!!sniffing || transport.isDemoMode()}
-        aria-label={sniffing === it.canonical_key ? '正在搜索磁力资源' : '搜索磁力资源'}
-        title={sniffing === it.canonical_key ? '正在搜索磁力资源…' : '搜索磁力资源'}
-        onClick={() => void handleSniff(it.canonical_key)}
+        aria-label={sniffing === it.canonical_key ? '正在全网搜源' : '重新全网搜源'}
+        title={sniffing === it.canonical_key ? '正在全网搜源…' : '全网搜索最新磁力/ED2K 资源'}
+        onClick={() => void handleCardSniff(it)}
         className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--stroke)] bg-[var(--bg-root)]/45 text-[var(--text-dim)] transition-colors hover:border-[var(--stroke-hi)] hover:text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-50"
       >
         {sniffing === it.canonical_key ? <RefreshCw className="size-3.5 animate-spin" /> : <Search className="size-3.5" />}
       </button>
     );
-    const hasCardResourceRow = !historyOnly && !bossMode && (resources.length > 0 || !!it.work?.resource_count);
+    const hasCardResourceRow = !historyOnly && !bossMode && !isFoldedComp;
     const canWaitTarget = !historyOnly && canEditWaitTarget(it);
     const targetSummary = formatWaitTarget(it.wait_target);
     const statusTags = getPoolStatusTags(it);
@@ -2663,12 +3598,76 @@ export const RadarPage: React.FC = () => {
             </div>
           )}
 
-          {!historyOnly && !bossMode && !resources.length && !!it.work?.resource_count && (
+          {isFoldedComp && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--gold)]/30 bg-[var(--gold)]/10 px-2.5 py-1.5 text-[11px] text-[var(--gold)]">
+              <span>已自动折叠：{it.work?.noise_reason || '合集 / 特典 / 重发版'}</span>
+            </div>
+          )}
+
+          {!historyOnly && !bossMode && !isFoldedComp && !resources.length && cardResInfo.state === 'ready' && !!it.work?.resource_count && (
             <div className="flex items-center justify-between gap-1.5">
               <GlassCapsule size="sm" disabled={!!sniffing} onClick={() => void openResources(it)}>
-                <Magnet className="size-3.5" />查看资源（{it.work.resource_count}）
+                <Magnet className="size-3.5" />
+                查看资源（{it.work.resource_count}{cardResInfo.crackedCount > 0 ? ` · 含${cardResInfo.crackedCount}破解` : ''}）
               </GlassCapsule>
               {cardSniffIconButton}
+            </div>
+          )}
+          {!historyOnly && !bossMode && !isFoldedComp && cardResInfo.state === 'edition_missing' && (
+            <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-[var(--gold)]/30 bg-[var(--gold)]/10 px-2.5 py-1.5 text-[11px] text-[var(--gold)]">
+              <span className="min-w-0 flex-1">
+                已有 {cardResInfo.totalCount} 条普通源 · 暂无{EDITION_LABELS[targetEdition]}
+              </span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {!resources.length && (
+                  <button
+                    type="button"
+                    disabled={!!sniffing}
+                    onClick={() => void openResources(it)}
+                    className="cursor-pointer rounded-full border border-[var(--gold)]/40 px-2 py-0.5 font-medium hover:bg-[var(--gold)]/15 disabled:opacity-50"
+                  >
+                    看普通源
+                  </button>
+                )}
+                {cardSniffIconButton}
+              </div>
+            </div>
+          )}
+          {!historyOnly && !bossMode && !isFoldedComp && !resources.length && cardResInfo.state === 'upcoming' && (
+            <div className="flex items-center justify-between gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)]/40 px-2.5 py-1.5 text-[11px] text-[var(--text-dim)]">
+              <span>待发行{releaseInfo.text ? `（${releaseInfo.text}）` : ''} · 发售后开放搜源</span>
+            </div>
+          )}
+          {!historyOnly && !bossMode && !isFoldedComp && !resources.length && cardResInfo.state === 'searched_empty' && (
+            <div className="flex items-center justify-between gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)]/40 px-2.5 py-1.5 text-[11px] text-[var(--text-dim)]">
+              <span>已嗅探 · 全网暂无可用源</span>
+              {canCardSniff && (
+                <button
+                  type="button"
+                  disabled={!!sniffing || transport.isDemoMode()}
+                  onClick={() => void handleCardSniff(it)}
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--stroke-hi)] px-2 py-0.5 text-[var(--text-primary)] hover:border-[var(--ink)] hover:text-[var(--ink)] disabled:opacity-50"
+                >
+                  {sniffing === it.canonical_key ? <RefreshCw className="size-3 animate-spin" /> : <Search className="size-3" />}
+                  {sniffing === it.canonical_key ? '搜源中…' : '重新搜源'}
+                </button>
+              )}
+            </div>
+          )}
+          {!historyOnly && !bossMode && !isFoldedComp && !resources.length && cardResInfo.state === 'unsearched' && (
+            <div className="flex items-center justify-between gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)]/40 px-2.5 py-1.5 text-[11px] text-[var(--text-dim)]">
+              <span>尚未嗅探资源</span>
+              {canCardSniff && (
+                <button
+                  type="button"
+                  disabled={!!sniffing || transport.isDemoMode()}
+                  onClick={() => void handleCardSniff(it)}
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--stroke-hi)] px-2 py-0.5 text-[var(--ink)] hover:border-[var(--ink)] hover:bg-[var(--soft)]/40 disabled:opacity-50"
+                >
+                  {sniffing === it.canonical_key ? <RefreshCw className="size-3 animate-spin" /> : <Search className="size-3" />}
+                  {sniffing === it.canonical_key ? '搜源中…' : '立即搜源'}
+                </button>
+              )}
             </div>
           )}
           {!historyOnly && !bossMode && resources.length > 0 && <div className="space-y-1 text-xs">
@@ -2697,57 +3696,177 @@ export const RadarPage: React.FC = () => {
               choices={choices.isError ? undefined : choices.data} loading={choices.isFetching}
               failed={choices.isError} retry={() => void choices.refetch()}
               item={it} links={resources} tools={destinations} busy={busy}
+              triggerLabel={quickDownloadActive ? '选目录 / 存链接' : '下载'}
               onChange={setHandingOff} refresh={refreshPoolAndRadar} />}
           </div>}
 
-          {historyOnly ? <p className="text-xs text-[var(--text-dim)]">原记录仅供核对，不会再次提交。</p>
-           : !canChoose ? null : swipe ? <div className="space-y-3">
-            <p className="text-center text-xs tracking-wide text-[var(--text-dim)]">Y 想看 · S 稍后决定 · N 跳过</p>
-            <div className="grid grid-cols-3 gap-2 whitespace-nowrap">
-              {it.state === 'wanted' ? (
-                <GlassCapsule size="lg" active disabled={busy} title="取消想看（保留档案，不影响已有下载）" onClick={() => void handleDecision(it, 'cancel')}>取消想看</GlassCapsule>
-              ) : (
-                <PrimaryCta size="lg" className="px-2!" disabled={busy} onClick={() => void handleDecision(it, 'want')}>♡ 想看</PrimaryCta>
-              )}
-              <GlassCapsule size="lg" disabled={busy} onClick={() => void handleDecision(it, 'defer')}>稍后决定</GlassCapsule>
-              <GlassCapsule size="lg" disabled={busy} onClick={() => void handleDecision(it, 'tombstone')}>跳过</GlassCapsule>
+          {quickPick?.itemId === it.id && (
+            <div
+              role="region"
+              aria-label="选择要下载的版本"
+              className="space-y-1.5 rounded-xl border border-[var(--ink)]/35 bg-[var(--soft)]/45 p-2.5 text-xs"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-[var(--ink)]">
+                  检测到 {quickPick.options.length} 个不同版本，点选即下{swipe ? `（可按 1-${Math.min(9, quickPick.options.length)}）` : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setQuickPick(null)}
+                  className="cursor-pointer text-[11px] text-[var(--text-dim)] hover:text-white"
+                >
+                  取消
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {quickPick.options.map((opt, idx) => (
+                  <button
+                    key={opt.link.uri}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleQuickWant(it, opt.link)}
+                    className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 ${
+                      idx === 0
+                        ? 'border-[var(--ink)] bg-[var(--ink)] text-[var(--bg-root)] hover:opacity-90'
+                        : 'border-[var(--stroke-hi)] bg-[var(--bg-root)]/70 text-[var(--text-primary)] hover:border-[var(--ink)]'
+                    }`}
+                  >
+                    {idx === 0 && <Sparkles className="size-3 shrink-0" />}
+                    <span>{opt.label}</span>
+                    <span className="text-[10px] opacity-75">
+                      · {opt.protocolLabel}{opt.link.size_text ? ` · ${opt.link.size_text}` : ''}
+                    </span>
+                  </button>
+                ))}
+              </div>
             </div>
-          </div> : <div className="flex flex-wrap items-center gap-1.5 whitespace-nowrap pt-0.5">
-            {it.state === 'wanted' ? (
-              <>
-                <GlassCapsule size="sm" active className="flex-1" disabled={busy} title="取消想看（保留档案，不影响已有下载）" onClick={() => void handleDecision(it, 'cancel')}>
-                  取消想看
-                </GlassCapsule>
-                <GlassCapsule size="sm" disabled={busy} onClick={() => void handleDecision(it, 'tombstone')}>跳过</GlassCapsule>
-              </>
-            ) : it.state === 'deferred' ? (
-              <>
-                <PrimaryCta size="sm" className="flex-1" disabled={busy} onClick={() => void handleDecision(it, 'want')}>
-                  ♡ 想看
-                </PrimaryCta>
-                <GlassCapsule size="sm" disabled={busy} onClick={() => void handleDecision(it, 'undo')}>移回待挑选</GlassCapsule>
-                <GlassCapsule size="sm" disabled={busy} onClick={() => void handleDecision(it, 'tombstone')}>跳过</GlassCapsule>
-              </>
+          )}
+
+          {(() => {
+            const isQuickBusy = quickBusyId === it.id;
+            const alreadyDelivered = Boolean(delivery && delivery.state !== 'failed');
+            const editionTag = targetEdition ? EDITION_LABELS[targetEdition] : '';
+            const willAutoDownload = quickDownloadActive && cardResInfo.state === 'ready' && !alreadyDelivered;
+            const wantCtaContent = isQuickBusy ? (
+              <><RefreshCw className="size-3.5 animate-spin" /> {cardResInfo.state === 'unsearched' ? '搜源中…' : '处理中…'}</>
+            ) : cardResInfo.state === 'edition_missing' ? (
+              <>♡ 等{editionTag || '破解源'}</>
+            ) : cardResInfo.state === 'upcoming' ? (
+              <>♡ {targetEdition ? `发售后盯${editionTag}` : '发售后盯源'}</>
+            ) : cardResInfo.state === 'searched_empty' ? (
+              <>♡ {targetEdition ? `盯${editionTag}` : '持续盯源'}</>
+            ) : cardResInfo.state === 'unsearched' ? (
+              quickDownloadActive
+                ? <><Search className="size-3.5" /> {targetEdition ? `搜源并要${editionTag}` : '搜源并下载'}</>
+                : <>♡ {targetEdition ? `盯${editionTag}` : '想看'}</>
+            ) : willAutoDownload ? (
+              <><Download className="size-3.5" /> {targetEdition ? `要 · 下${editionTag}` : '要 · 下载'}</>
             ) : (
-              <>
-                <PrimaryCta size="sm" className="flex-1" disabled={busy} onClick={() => void handleDecision(it, 'want')}>
-                  ♡ 想看
-                </PrimaryCta>
-                <GlassCapsule size="sm" disabled={busy} onClick={() => void handleDecision(it, 'defer')}>稍后决定</GlassCapsule>
-                <GlassCapsule size="sm" disabled={busy} onClick={() => void handleDecision(it, 'tombstone')}>跳过</GlassCapsule>
-              </>
-            )}
-          </div>}
+              <>♡ {targetEdition ? `想看(${editionTag})` : '想看'}</>
+            );
+            const wantCtaTitle = cardResInfo.state === 'edition_missing'
+              ? `当前仅有普通源，暂无${editionTag}；点击后只加入「等${editionTag}」跟踪，不会误下普通版`
+              : cardResInfo.state === 'upcoming'
+                ? '作品尚未发售，先加入盯源，发售后可自动复查'
+                : cardResInfo.state === 'searched_empty'
+                  ? '已全网嗅探暂未发现可用源，点击后加入盯源列表，后续可一键复查'
+                  : cardResInfo.state === 'unsearched' && quickDownloadActive
+                    ? `尚未搜过资源：点击后将先现场全网搜源，有${targetEdition ? editionTag : '源'}即下，无匹配源则自动转入盯源`
+                    : willAutoDownload
+                      ? `一键想要并按默认去向加入下载中心（${defaultRouteSummary.summary}，1 分钟内可撤回）`
+                      : '加入想看列表';
+            const rejectTitle = '不要这部片：移出列表并永久记住，以后订阅不再拉回（可在「跳过历史」找回）';
+
+            if (historyOnly) return <p className="text-xs text-[var(--text-dim)]">原记录仅供核对，不会再次提交。</p>;
+            if (isFoldedComp) {
+              return (
+                <div className="flex flex-wrap items-center gap-1.5 whitespace-nowrap pt-0.5">
+                  <PrimaryCta size="sm" className="flex-1" disabled={busy} title="认定这不是合集，移回待挑选列表" onClick={() => void handleDecision(it, 'promote')}>
+                    移回待挑选
+                  </PrimaryCta>
+                  <GlassCapsule size="sm" disabled={busy} title={rejectTitle} onClick={() => void handleDecision(it, 'tombstone')}>不要</GlassCapsule>
+                </div>
+              );
+            }
+            if (!canChoose) return null;
+            if (swipe) {
+              return (
+                <div className="space-y-3">
+                  <p className="text-center text-xs tracking-wide text-[var(--text-dim)]">
+                    {quickDownloadActive ? 'Y 要（自动进下载） · S 稍后 · N 不要（永不回流）' : 'Y 想看 · S 稍后 · N 不要（永不回流）'}
+                  </p>
+                  <div className="grid grid-cols-3 gap-2 whitespace-nowrap">
+                    {it.state === 'wanted' ? (
+                      <GlassCapsule size="lg" active disabled={busy} title="取消想看（保留档案，不影响已有下载）" onClick={() => void handleDecision(it, 'cancel')}>取消想看</GlassCapsule>
+                    ) : (
+                      <PrimaryCta size="lg" className="px-2!" disabled={busy} title={wantCtaTitle} onClick={() => void handleQuickWant(it)}>
+                        {wantCtaContent}
+                      </PrimaryCta>
+                    )}
+                    <GlassCapsule size="lg" disabled={busy} onClick={() => void handleDecision(it, 'defer')}>稍后</GlassCapsule>
+                    <GlassCapsule size="lg" disabled={busy} title={rejectTitle} onClick={() => void handleDecision(it, 'tombstone')}>不要</GlassCapsule>
+                  </div>
+                </div>
+              );
+            }
+            return (
+              <div className="flex flex-wrap items-center gap-1.5 whitespace-nowrap pt-0.5">
+                {it.state === 'wanted' ? (
+                  <>
+                    <GlassCapsule size="sm" active className="flex-1" disabled={busy} title="取消想看（保留档案，不影响已有下载）" onClick={() => void handleDecision(it, 'cancel')}>
+                      取消想看
+                    </GlassCapsule>
+                    <GlassCapsule size="sm" disabled={busy} title={rejectTitle} onClick={() => void handleDecision(it, 'tombstone')}>不要</GlassCapsule>
+                  </>
+                ) : it.state === 'deferred' ? (
+                  <>
+                    <PrimaryCta size="sm" className="flex-1" disabled={busy} title={wantCtaTitle} onClick={() => void handleQuickWant(it)}>
+                      {wantCtaContent}
+                    </PrimaryCta>
+                    <GlassCapsule size="sm" disabled={busy} onClick={() => void handleDecision(it, 'undo')}>移回待挑选</GlassCapsule>
+                    <GlassCapsule size="sm" disabled={busy} title={rejectTitle} onClick={() => void handleDecision(it, 'tombstone')}>不要</GlassCapsule>
+                  </>
+                ) : (
+                  <>
+                    <PrimaryCta size="sm" className="flex-1" disabled={busy} title={wantCtaTitle} onClick={() => void handleQuickWant(it)}>
+                      {wantCtaContent}
+                    </PrimaryCta>
+                    <GlassCapsule size="sm" disabled={busy} title={rejectTitle} onClick={() => void handleDecision(it, 'tombstone')}>不要</GlassCapsule>
+                    <GlassCapsule size="sm" dim disabled={busy} onClick={() => void handleDecision(it, 'defer')}>稍后</GlassCapsule>
+                  </>
+                )}
+              </div>
+            );
+          })()}
           {canWaitTarget && (
             <div className="border-t border-[var(--stroke)]/60 pt-2">
-              <button type="button" aria-expanded={targetOpen} disabled={busy || transport.isDemoMode()} onClick={() => toggleTargetEditor(it)}
-                className="flex w-full cursor-pointer items-center justify-between text-[11px] text-[var(--text-dim)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50">
-                <span className="py-1 text-xs">{targetSummary ? '修改等待条件' : '等特定版本'}</span>
-                <ChevronDown className={`size-3 transition-transform ${targetOpen ? 'rotate-180' : ''}`} />
-              </button>
+              <div className="flex items-center justify-between gap-2">
+                <button type="button" aria-expanded={targetOpen} disabled={busy || transport.isDemoMode()} onClick={() => toggleTargetEditor(it)}
+                  className="flex flex-1 cursor-pointer items-center justify-between text-[11px] text-[var(--text-dim)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50">
+                  <span className="py-1 text-xs">{targetSummary ? '修改等待条件' : '等特定版本'}</span>
+                  <ChevronDown className={`size-3 transition-transform ${targetOpen ? 'rotate-180' : ''}`} />
+                </button>
+                {!targetEdition && cardResInfo.totalCount > 0 && cardResInfo.crackedCount === 0 && !it.wait_target?.min_edition && (
+                  <button
+                    type="button"
+                    disabled={busy || poolError || transport.isDemoMode()}
+                    title="当前仅有普通源：一键加入「只等破解源」"
+                    onClick={() => void handleSaveTarget(it, { ...normalizeWaitTarget(it.wait_target), min_edition: 'cracked' })}
+                    className="shrink-0 cursor-pointer rounded-full border border-[var(--gold)]/35 bg-[var(--gold)]/10 px-2 py-0.5 text-[11px] font-medium text-[var(--gold)] hover:bg-[var(--gold)]/20 disabled:opacity-50"
+                  >
+                    只等破解源
+                  </button>
+                )}
+              </div>
               {targetOpen && (
                 <div className="mt-2 space-y-2 rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)]/55 p-2.5 text-xs">
                   <p className="leading-relaxed text-[var(--text-dim)]">先加入想看。片库扫描到同一份文件同时符合以下条件，才算等到。这里不会启动下载。</p>
+                  <div className="flex flex-wrap items-center gap-1" role="group" aria-label="版本要求">
+                    {MIN_EDITION_OPTIONS.map(([val, label]) => (
+                      <button type="button" key={val || 'any'} disabled={busy} aria-pressed={(targetDraft.min_edition || '') === val} onClick={() => setTargetDraft(d => ({ ...d, min_edition: val }))}
+                        className={`cursor-pointer rounded-full px-2 py-0.5 text-[11px] ${(targetDraft.min_edition || '') === val ? 'bg-[var(--soft)] font-medium text-[var(--ink)]' : 'bg-[var(--stroke)] text-[var(--text-dim)] hover:text-[var(--text-primary)]'}`}>{label}</button>
+                    ))}
+                  </div>
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[var(--text-primary)]">
                     <label className="inline-flex cursor-pointer items-center gap-1.5"><input type="checkbox" checked={targetDraft.require_local} disabled={busy} onChange={e => setTargetDraft(d => ({ ...d, require_local: e.target.checked }))} className="accent-[var(--accent)]" />须有本地副本</label>
                     <label className="inline-flex cursor-pointer items-center gap-1.5"><input type="checkbox" checked={targetDraft.subtitled} disabled={busy} onChange={e => setTargetDraft(d => ({ ...d, subtitled: e.target.checked }))} className="accent-[var(--accent)]" />有中文字幕</label>
@@ -2758,12 +3877,14 @@ export const RadarPage: React.FC = () => {
                         className={`cursor-pointer rounded-full px-2 py-0.5 text-[11px] ${targetDraft.min_resolution === val ? 'bg-[var(--soft)] font-medium text-[var(--ink)]' : 'bg-[var(--stroke)] text-[var(--text-dim)] hover:text-[var(--text-primary)]'}`}>{label}</button>
                     ))}
                   </div>
-                  <p className="leading-relaxed text-[var(--text-dim)]">{targetDraft.require_local
-                    ? '只有网盘挂载或 STRM 时会继续等，直到本地片库有符合条件的文件。'
-                    : '网盘挂载和 STRM 也可以。只想等文件存到家里，请勾选「须有本地副本」。'}</p>
+                  <p className="leading-relaxed text-[var(--text-dim)]">{targetDraft.min_edition
+                    ? `仅有普通源时不会满足条件，必须等到「${EDITION_LABELS[targetDraft.min_edition]}」入库。`
+                    : targetDraft.require_local
+                      ? '只有网盘在线片源时会继续等，直到本地硬盘已有符合条件的文件。'
+                      : '网盘在线片源也可以。只想等文件保存到家里本地硬盘，请勾选「须有本地副本」。'}</p>
                   {formatWaitTarget(targetDraft) && <p className="text-[var(--ink)]">等待 · {formatWaitTarget(targetDraft)}</p>}
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <PrimaryCta size="sm" disabled={busy || !(targetDraft.require_local || targetDraft.min_resolution > 0 || targetDraft.subtitled) || poolError || transport.isDemoMode()} onClick={() => void handleSaveTarget(it, targetDraft)}>
+                    <PrimaryCta size="sm" disabled={busy || !hasAnyWaitTargetRule(targetDraft) || poolError || transport.isDemoMode()} onClick={() => void handleSaveTarget(it, targetDraft)}>
                       {savingTargetId === it.id ? '提交中…' : isOwned || it.state === 'wanted' ? '保存等待条件' : '加入想看并等待'}
                     </PrimaryCta>
                     {Boolean(it.wait_target) && <GlassCapsule size="sm" disabled={busy || poolError || transport.isDemoMode()} onClick={() => void handleSaveTarget(it, null)}>恢复普通想看</GlassCapsule>}
@@ -2779,11 +3900,16 @@ export const RadarPage: React.FC = () => {
   };
 
   const conflictCount = typeof poolRes?.counts?.needs_review === 'number' ? poolRes.counts.needs_review : 0;
+  const foldedCount = typeof poolRes?.counts?.folded_compilation === 'number' ? poolRes.counts.folded_compilation : 0;
   const issuesCount = typeof poolSummary?.issues === 'number' ? poolSummary.issues : 0;
   const hasSourceIssues = !bossMode && !transport.isDemoMode() && (issuesCount > 0 || conflictCount > 0);
-  const visiblePoolFilters = (stateFilter === 'needs_review' || conflictCount > 0)
-    ? [POOL_FILTERS[0], { key: 'needs_review', label: '待核对' }, ...POOL_FILTERS.slice(1)]
-    : POOL_FILTERS;
+  const visiblePoolFilters = [
+    POOL_FILTERS[0],
+    ...(stateFilter === 'needs_review' || conflictCount > 0 ? [{ key: 'needs_review', label: '待核对' }] : []),
+    ...POOL_FILTERS.slice(1, -1),
+    ...(stateFilter === 'folded_compilation' || foldedCount > 0 ? [{ key: 'folded_compilation', label: '已折叠合集' }] : []),
+    POOL_FILTERS[POOL_FILTERS.length - 1],
+  ];
 
   return (
     <div className="min-w-0 space-y-3 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-6">
@@ -2811,12 +3937,14 @@ export const RadarPage: React.FC = () => {
               {hasSourceIssues && (
                 <GlassCapsule
                   size="sm"
-                  active={moreOpen || stateFilter === 'needs_review'}
-                  title="查看待核对来源线索或旧决定冲突"
+                  active={cluesOpen || stateFilter === 'needs_review'}
+                  aria-expanded={cluesOpen}
+                  title="展开或收起待核对来源线索（平时收起，不挤占挑片列表）"
                   onClick={() => {
-                    setMoreOpen(true);
-                    window.requestAnimationFrame(() => {
-                      workSourcesAnchorRef.current?.scrollIntoView({ block: 'nearest' });
+                    setCluesOpen(v => {
+                      const next = !v;
+                      if (next) setMoreOpen(false);
+                      return next;
                     });
                   }}
                 >
@@ -2832,13 +3960,19 @@ export const RadarPage: React.FC = () => {
               </GlassCapsule>
               <GlassCapsule
                 size="sm"
-                active={moreOpen || Boolean(channel || poolSearch)}
+                active={moreOpen || Boolean(poolSearch)}
                 aria-expanded={moreOpen}
-                onClick={() => setMoreOpen(v => !v)}
+                onClick={() => {
+                  setMoreOpen(v => {
+                    const next = !v;
+                    if (next) setCluesOpen(false);
+                    return next;
+                  });
+                }}
               >
                 <SlidersHorizontal className="size-3.5" />
                 <span>更多</span>
-                {(channel || poolSearch) && <span className="size-1.5 rounded-full bg-[var(--ink)]" aria-hidden="true" />}
+                {Boolean(poolSearch) && <span className="size-1.5 rounded-full bg-[var(--ink)]" aria-hidden="true" />}
               </GlassCapsule>
             </>
           ) : mode === 'tombstones' ? (
@@ -2856,25 +3990,60 @@ export const RadarPage: React.FC = () => {
                   <span className="rounded-full bg-[var(--stroke-hi)] px-1.5 text-[11px] tabular-nums">{pendingCount}</span>
                 )}
               </GlassCapsule>
-              <GlassCapsule size="sm" dim onClick={() => switchTab('tombstones')}>跳过历史</GlassCapsule>
               <GlassCapsule size="sm" active={drawer === 'subscribe'} aria-expanded={drawer === 'subscribe'} disabled={saving}
-                onClick={() => openDrawer('subscribe')}>
+                onClick={() => { setRadarMenuOpen(false); openDrawer('subscribe'); }}>
                 <Plus className="size-3.5" /> 追更
               </GlassCapsule>
-              <GlassCapsule size="sm" active={drawer === 'import'} aria-expanded={drawer === 'import'} disabled={saving}
-                onClick={() => openDrawer('import')}>
-                <Plus className="size-3.5" /> 粘贴番号
-              </GlassCapsule>
-              <GlassCapsule size="sm" dim disabled={syncing || transport.isDemoMode()}
-                title={effectiveActorId > 0 ? `仅深度检查当前选中的演员${selected ? `「${selected.actor_name}」` : ''}` : '深度检查全部追更订阅'}
-                onClick={() => void handleSync('full', effectiveActorId)}>
-                {effectiveActorId > 0 ? '深扫此演员' : '深扫全部'}
-              </GlassCapsule>
               <PrimaryCta size="sm" disabled={syncing || transport.isDemoMode()}
-                title={effectiveActorId > 0 ? `仅增量检查当前选中的演员${selected ? `「${selected.actor_name}」` : ''}` : '增量检查全部追更订阅'}
-                onClick={() => void handleSync('incremental', effectiveActorId)}>
-                <RefreshCw className={`size-3.5 ${syncing ? 'animate-spin' : ''}`} /> {effectiveActorId > 0 ? '仅更新此演员' : '增量更新全部'}
+                title={effectiveActorId > 0 ? `自动检查「${selected?.actor_name || '当前演员'}」的新作与缺漏` : '自动检查全部追更新作'}
+                onClick={() => {
+                  const autoMode = effectiveActorId > 0 && selected && !selected.last_sync ? 'full' : 'incremental';
+                  void handleSync(autoMode, effectiveActorId);
+                }}>
+                <RefreshCw className={`size-3.5 ${syncing ? 'animate-spin' : ''}`} /> {effectiveActorId > 0 ? '更新此演员' : '立即更新'}
               </PrimaryCta>
+              <div className="relative">
+                <GlassCapsule size="sm" dim active={radarMenuOpen} aria-expanded={radarMenuOpen}
+                  onClick={() => setRadarMenuOpen((v) => !v)}>
+                  <SlidersHorizontal className="size-3.5" /> 更多
+                </GlassCapsule>
+                {radarMenuOpen ? (
+                  <div className="absolute right-0 mt-1.5 w-48 rounded-2xl bg-[var(--bg-raised)]/95 backdrop-blur-xl border border-[var(--stroke-hi)] p-1.5 shadow-2xl z-40 space-y-1 text-xs">
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => { setRadarMenuOpen(false); openDrawer('import'); }}
+                      className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 cursor-pointer"
+                    >
+                      粘贴番号批量导入
+                    </button>
+                    <button
+                      type="button"
+                      disabled={syncing || transport.isDemoMode()}
+                      onClick={() => { setRadarMenuOpen(false); void handleSync('full', effectiveActorId); }}
+                      className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 cursor-pointer"
+                    >
+                      {effectiveActorId > 0 ? '强制全量重查此演员' : '强制全量重查全部'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setRadarMenuOpen(false); switchTab('tombstones'); }}
+                      className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 cursor-pointer"
+                    >
+                      查看跳过历史
+                    </button>
+                    {canOpenShelf ? (
+                      <button
+                        type="button"
+                        onClick={() => { setRadarMenuOpen(false); navigate('/radar/shelf'); }}
+                        className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 cursor-pointer"
+                      >
+                        关注与查缺资料
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
             </>
           )}
         </div>
@@ -2889,11 +4058,6 @@ export const RadarPage: React.FC = () => {
             )}
           </GlassCapsule>}
           {canOpenShelf && isAdmin && <SubscriptionReviewEntries sessionKey={authKey} />}
-          {canOpenShelf && (
-            <GlassCapsule size="sm" dim title="查看关注与查缺资料" onClick={() => navigate('/radar/shelf')}>
-              <BookOpen className="size-3.5" /> 关注查缺资料
-            </GlassCapsule>
-          )}
         </div>
       )}
 
@@ -2998,6 +4162,17 @@ export const RadarPage: React.FC = () => {
                 </button>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
+                {stateFilter === 'wanted' && !transport.isDemoMode() && !bossMode && (
+                  <GlassCapsule
+                    size="sm"
+                    disabled={recheckingWanted || busy}
+                    title="对已发售但暂缺匹配源的想看作品执行一次全网复查（每部 6 小时冷却）"
+                    onClick={() => void handleRecheckWanted()}
+                  >
+                    <RefreshCw className={`size-3.5 ${recheckingWanted ? 'animate-spin' : ''}`} />
+                    {recheckingWanted ? '复查中…' : '复查缺源想看'}
+                  </GlassCapsule>
+                )}
                 <GlassCapsule size="sm" active={batchActive} aria-pressed={batchActive} disabled={busy}
                   onClick={() => {
                     if (batchActive) exitBatch();
@@ -3016,6 +4191,298 @@ export const RadarPage: React.FC = () => {
               </div>
             </div>
           </div>
+
+          {/* 来源快切（自然换行不裁切，超多来源支持展开）+ 版本与一键下载控制条 */}
+          <div className="min-w-0 space-y-2">
+            {(() => {
+              const extraChannels = poolChannels.filter(
+                ch => channel === ch.channel || (typeof ch.pending_count === 'number' && ch.pending_count > 0),
+              );
+              const MAX_VISIBLE_FEEDS = 12;
+              const needFold = !showAllQuickFeeds && quickFeeds.length > MAX_VISIBLE_FEEDS;
+              const visibleFeeds = needFold
+                ? (() => {
+                    const base = quickFeeds.slice(0, MAX_VISIBLE_FEEDS);
+                    const extras: PoolIntakeFeed[] = [];
+                    if (channel && !base.some(f => f.key === channel)) {
+                      const activeFeed = quickFeeds.find(f => f.key === channel);
+                      if (activeFeed) extras.push(activeFeed);
+                    }
+                    if (
+                      focusedQuickFeed &&
+                      !base.some(f => f.key === focusedQuickFeed.key) &&
+                      !extras.some(f => f.key === focusedQuickFeed.key)
+                    ) {
+                      extras.push(focusedQuickFeed);
+                    }
+                    return extras.length ? [...base, ...extras] : base;
+                  })()
+                : quickFeeds;
+              const hiddenFeedCount = Math.max(0, quickFeeds.length - visibleFeeds.length);
+
+              return (
+                <div
+                  role="group"
+                  aria-label="快捷来源筛选"
+                  className="flex min-w-0 flex-wrap items-center gap-1.5 py-0.5 text-xs"
+                >
+                  <GlassCapsule size="sm" active={!channel} aria-pressed={!channel} className="shrink-0" onClick={() => selectChannel('')}>
+                    全部来源
+                  </GlassCapsule>
+                  {visibleFeeds.map((feed) => {
+                    const feedLabel = sanitizeSourceLabel(feed.label) || '订阅来源';
+                    const active = channel === feed.key;
+                    const badge = feed.review > 0 ? feed.review : feed.total > 0 ? feed.total : null;
+                    const health = normalizeSourceHealth(feed.sync?.health);
+                    const info = health ? describeSourceHealth(health) : null;
+                    const legacyErr = !health && Boolean(
+                      feed.sync?.last_error || feed.sync?.last_status === 'error' || feed.sync?.last_status === 'failed',
+                    );
+                    const legacyOkAt = !health ? (feed.sync?.last_ok_at || '') : '';
+                    const legacyStale = !health && feed.sync?.kind === 'plugin_job' && !legacyErr && Boolean(legacyOkAt) && isFeedLegacyStale(legacyOkAt, feed.sync?.sla_minutes);
+                    const historyCount = typeof feed.history_count === 'number' && feed.history_count > 0
+                      ? Math.trunc(feed.history_count)
+                      : 0;
+                    const suffixText = info
+                      ? (info.status !== 'ok' ? info.shortLabel : info.sourceOkRel)
+                      : legacyErr
+                        ? '异常'
+                        : legacyOkAt
+                          ? formatHealthRelativeTime(legacyOkAt)
+                          : '';
+                    const suffixTone = info
+                      ? (info.status === 'ok'
+                        ? 'text-[var(--text-dim)]'
+                        : info.tone === 'danger'
+                          ? 'text-[var(--danger)] font-medium'
+                          : info.tone === 'info'
+                            ? 'text-[var(--ink)] font-medium'
+                            : 'text-[var(--gold)] font-medium')
+                      : legacyErr
+                        ? 'text-[var(--danger)] font-medium'
+                        : legacyStale
+                          ? 'text-[var(--gold)]'
+                          : 'text-[var(--text-dim)]';
+                    const tipParts = info
+                      ? [
+                          feedLabel,
+                          info.statusLabel,
+                          info.sourceOkClock ? `来源更新：${info.sourceOkClock}` : '还没有获取到完整清单',
+                          info.summary,
+                          historyCount > 0 ? `往期补齐 ${historyCount} 部` : '',
+                          formatFeedScheduleLabel(feed.sync?.schedule_mode, feed.sync?.sla_minutes),
+                        ].filter(Boolean)
+                      : [
+                          feedLabel,
+                          legacyErr ? (sanitizeHealthText(feed.sync?.last_error) || '上次同步未完成') : '',
+                          legacyOkAt
+                            ? `上次同步成功：${formatHealthClock(legacyOkAt)}`
+                            : feed.sync?.last_sync_at
+                              ? `最近检查：${formatHealthClock(feed.sync.last_sync_at)}`
+                              : feed.last_seen
+                                ? `最近记录：${formatHealthClock(feed.last_seen)}`
+                                : '尚未同步',
+                          !legacyErr ? sanitizeHealthText(feed.sync?.last_summary) : '',
+                          historyCount > 0 ? `往期补齐 ${historyCount} 部` : '',
+                          formatFeedScheduleLabel(feed.sync?.schedule_mode, feed.sync?.sla_minutes),
+                        ].filter(Boolean);
+                    return (
+                      <GlassCapsule
+                        key={feed.key}
+                        size="sm"
+                        active={active}
+                        aria-pressed={active}
+                        title={tipParts.join(' · ')}
+                        className="shrink-0 max-w-full"
+                        onClick={() => {
+                          if (!active && feed.key && feedLabel) {
+                            setFeedLabels(prev => (prev[feed.key] === feedLabel ? prev : { ...prev, [feed.key]: feedLabel }));
+                          }
+                          selectChannel(active ? '' : feed.key);
+                        }}
+                      >
+                        <span className="max-w-44 truncate">{feedLabel}</span>
+                        {badge !== null && (
+                          <span className="rounded-full bg-[var(--stroke-hi)] px-1.5 text-[11px] tabular-nums">{badge}</span>
+                        )}
+                        {suffixText && (
+                          <span className={`text-[10px] ${suffixTone}`}>
+                            {suffixText}
+                          </span>
+                        )}
+                      </GlassCapsule>
+                    );
+                  })}
+                  {extraChannels.map(ch => (
+                    <GlassCapsule
+                      key={ch.channel}
+                      size="sm"
+                      active={channel === ch.channel}
+                      aria-pressed={channel === ch.channel}
+                      className="shrink-0 max-w-full"
+                      onClick={() => selectChannel(channel === ch.channel ? '' : ch.channel)}
+                    >
+                      <span className="max-w-36 truncate">{channelLabel(ch.channel, ch.name)}</span>
+                      {ch.pending_count != null && ch.pending_count > 0 && (
+                        <span className="rounded-full bg-[var(--stroke-hi)] px-1.5 text-[11px] tabular-nums">{ch.pending_count}</span>
+                      )}
+                    </GlassCapsule>
+                  ))}
+                  {hiddenFeedCount > 0 ? (
+                    <GlassCapsule size="sm" dim className="shrink-0" onClick={() => setShowAllQuickFeeds(true)}>
+                      展开其余 {hiddenFeedCount} 个来源
+                    </GlassCapsule>
+                  ) : showAllQuickFeeds && quickFeeds.length > MAX_VISIBLE_FEEDS ? (
+                    <GlassCapsule size="sm" dim className="shrink-0" onClick={() => setShowAllQuickFeeds(false)}>
+                      收起来源
+                    </GlassCapsule>
+                  ) : null}
+                </div>
+              );
+            })()}
+
+            {!bossMode && !transport.isDemoMode() && (
+              <div className="flex max-w-full flex-wrap items-center gap-2">
+                <div className="inline-flex max-w-full flex-wrap items-center gap-2 rounded-2xl sm:rounded-full border border-[var(--stroke)] bg-[var(--bg-root)]/45 px-2.5 py-1 text-xs">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={preferEdition === 'cracked'}
+                    title={preferEdition === 'cracked'
+                      ? '已开启只要破解版：有破解源才直接下载，仅有普通源时转为「等破解源」'
+                      : '点击切换为「只要破解版」，避免仅有普通源时误下普通版'}
+                    onClick={togglePreferEdition}
+                    className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 font-medium transition-colors ${
+                      preferEdition === 'cracked'
+                        ? 'bg-[var(--gold)]/20 text-[var(--gold)]'
+                        : 'text-[var(--text-dim)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <Sparkles className="size-3" />
+                    <span>{preferEdition === 'cracked' ? '只要破解版' : '版本：不限'}</span>
+                  </button>
+                  {canDownloadAccess && (
+                    <>
+                      <span className="hidden sm:inline-block h-3 w-px bg-[var(--stroke)]" aria-hidden="true" />
+                      {defaultRouteSummary.ready ? (
+                        <>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={quickDownloadPref}
+                            onClick={toggleQuickDownloadPref}
+                            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2 py-0.5 font-medium transition-colors ${
+                              quickDownloadPref
+                                ? 'bg-[var(--soft)] text-[var(--ink)]'
+                                : 'text-[var(--text-dim)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            <Zap className={`size-3.5 ${quickDownloadPref ? 'text-[var(--gold)]' : ''}`} />
+                            <span>{quickDownloadPref ? '点「要」自动进下载' : '仅标想看'}</span>
+                          </button>
+                          {quickDownloadPref && (
+                            <span className="max-w-56 truncate text-[11px] text-[var(--text-dim)]" title={defaultRouteSummary.summary}>
+                              {defaultRouteSummary.summary}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => navigate('/downloads?settings=1')}
+                            className="cursor-pointer text-[11px] text-[var(--ink)] hover:underline"
+                          >
+                            去向
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <span className="text-[11px] text-[var(--text-dim)]">未设默认下载服务（点「要」先加入想看）</span>
+                          <button
+                            type="button"
+                            onClick={() => navigate('/downloads?settings=1')}
+                            className="cursor-pointer text-[11px] text-[var(--ink)] hover:underline"
+                          >
+                            去连接
+                          </button>
+                        </>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {!bossMode && !transport.isDemoMode() && focusedQuickFeed?.sync && (
+            <FeedSyncStatus
+              feed={focusedQuickFeed}
+              otherIssueFeeds={otherQuickIssueFeeds}
+              onSelectFeed={(feedKey, label) => {
+                if (feedKey && label) {
+                  setFeedLabels(prev => (prev[feedKey] === label ? prev : { ...prev, [feedKey]: label }));
+                }
+                selectChannel(feedKey);
+              }}
+              onOpenUnresolved={() => {
+                setMoreOpen(false);
+                setCluesOpen(true);
+              }}
+              onCheckStatus={() => void handleCheckIntakeStatus()}
+              checkingStatus={checkingFeedStatus || fetchingPoolIntake}
+              onSyncNow={(f) => void handleSyncIntakeFeed(f)}
+              syncing={syncingFeedKey === focusedQuickFeed.key}
+              onToggleSchedule={(f) => void handleToggleFeedSchedule(f)}
+              scheduleBusy={Boolean(syncingFeedKey)}
+              resetKey={`${authKey}:${channel}`}
+            />
+          )}
+
+          {stateFilter === 'folded_compilation' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--gold)]/25 bg-[var(--gold)]/8 px-3 py-2 text-xs text-[var(--text-dim)]">
+              <span>这里集中收纳系统自动识别的合集、特典、重发版与多演员拼盘，不会打扰「待挑选」。若发现误折，点卡片「移回待挑选」即可恢复。</span>
+            </div>
+          )}
+
+          {/* 独立可折叠的「核对来源 / 待核对线索」面板：仅在点右上角「核对来源」时展开 */}
+          {cluesOpen && (
+            <div ref={workSourcesAnchorRef} className="glass-card space-y-2.5 p-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-[var(--text-primary)]">来源核对与待确认线索</span>
+                <button
+                  type="button"
+                  onClick={() => setCluesOpen(false)}
+                  className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-dim)] hover:text-[var(--ink)]"
+                >
+                  <span>收起</span>
+                  <X className="size-3.5" />
+                </button>
+              </div>
+              <WorkSources
+                open={cluesOpen && mode === 'pool'}
+                enabled={canOpenShelf && !bossMode}
+                authKey={authKey}
+                serverBase={transportCfg.serverBase}
+                selectedChannel={channel}
+                showFeeds={false}
+                showClues={true}
+                conflictCount={conflictCount}
+                issuesCount={issuesCount}
+                onSelectFeed={(feedKey, label) => {
+                  if (feedKey && label) {
+                    setFeedLabels(prev => (prev[feedKey] === label ? prev : { ...prev, [feedKey]: label }));
+                  }
+                  selectChannel(feedKey);
+                }}
+                onOpenConflicts={() => {
+                  selectStateFilter('needs_review');
+                  setCluesOpen(false);
+                }}
+                onConfirmed={() => {
+                  void refreshPoolAndRadar();
+                }}
+                pushToast={pushToast}
+              />
+            </div>
+          )}
 
           {(channel || poolSearch) && (
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -3104,13 +4571,15 @@ export const RadarPage: React.FC = () => {
               </GlassCapsule>}
             </div>
 
-            <div ref={workSourcesAnchorRef}>
+            <div>
               <WorkSources
                 open={moreOpen && mode === 'pool'}
                 enabled={canOpenShelf && !bossMode}
                 authKey={authKey}
                 serverBase={transportCfg.serverBase}
                 selectedChannel={channel}
+                showFeeds={true}
+                showClues={false}
                 conflictCount={conflictCount}
                 issuesCount={issuesCount}
                 onSelectFeed={(feedKey, label) => {
@@ -3446,8 +4915,12 @@ export const RadarPage: React.FC = () => {
                     </select>}
                   </>
                 )}
-                <PrimaryCta size="sm" disabled={busy || !selectedOnPage.length} onClick={() => void handleBatchDecide('want')}>
-                  {selectedBatchTool ? `加入想看并交给工具（${selectedOnPage.length} 部）` : '批量想看'}
+                <PrimaryCta size="sm" disabled={busy || !selectedOnPage.length} onClick={() => void handleBatchQuickWant()}>
+                  {selectedBatchTool
+                    ? `加入想看并交给工具（${selectedOnPage.length} 部）`
+                    : quickDownloadActive
+                      ? `批量要并下载（${selectedOnPage.length} 部）`
+                      : '批量想看'}
                 </PrimaryCta>
                 <GlassCapsule
                   size="sm"
@@ -3463,10 +4936,10 @@ export const RadarPage: React.FC = () => {
                     void handleBatchDecide('tombstone');
                   }}
                 >
-                  {confirmBatchIgnore ? `再点确认跳过 (${selectedOnPage.length})` : '批量跳过'}
+                  {confirmBatchIgnore ? `再点确认不要 (${selectedOnPage.length})` : '批量不要'}
                 </GlassCapsule>
                 <GlassCapsule size="sm" disabled={busy || !selectedOnPage.length} onClick={() => void handleBatchDecide('defer')}>
-                  批量稍后决定
+                  批量稍后
                 </GlassCapsule>
                 <GlassCapsule size="sm" disabled={busy} onClick={exitBatch}>取消</GlassCapsule>
               </div>
@@ -3516,6 +4989,25 @@ export const RadarPage: React.FC = () => {
                 .filter(Boolean),
             ));
             const previewChannelDisplay = previewSource === '其他来源' && mergedOrigins[0] ? mergedOrigins[0] : previewSource;
+            const previewEdition = effectiveMinEdition(previewPoolItem, preferEdition);
+            const previewInfo = resolveCardResourceInfo(
+              previewPoolItem,
+              resolveCardResources(previewPoolItem),
+              previewEdition,
+              Boolean(sniffedEmptyKeys[previewPoolItem.canonical_key]),
+            );
+            const previewEditionTag = previewEdition ? EDITION_LABELS[previewEdition] : '';
+            const previewWantLabel = previewInfo.state === 'edition_missing'
+              ? `♡ 等${previewEditionTag || '破解源'}`
+              : previewInfo.state === 'upcoming'
+                ? (previewEdition ? `♡ 发售后盯${previewEditionTag}` : '♡ 发售后盯源')
+                : previewInfo.state === 'searched_empty'
+                  ? (previewEdition ? `♡ 盯${previewEditionTag}` : '♡ 持续盯源')
+                  : previewInfo.state === 'unsearched'
+                    ? (quickDownloadActive ? (previewEdition ? `搜源并要${previewEditionTag}` : '搜源并下载') : '♡ 想看')
+                    : quickDownloadActive
+                      ? (previewEdition ? `要 · 下${previewEditionTag}` : '要 · 下载')
+                      : '♡ 想看';
             return (
               <PoolReviewDialog
                 item={previewPoolItem}
@@ -3528,6 +5020,21 @@ export const RadarPage: React.FC = () => {
                 busy={busy}
                 controller={poolReview}
                 onClose={closePoolPreview}
+                onWant={!historicalDecision(previewPoolItem) && previewPoolItem.state !== 'fulfilled' && previewPoolItem.state !== 'wanted' && previewPoolItem.state !== 'folded_compilation'
+                  ? () => {
+                      const targetItem = previewPoolItem;
+                      closePoolPreview();
+                      void handleQuickWant(targetItem);
+                    }
+                  : undefined}
+                wantLabel={previewWantLabel}
+                onReject={!historicalDecision(previewPoolItem) && previewPoolItem.state !== 'fulfilled'
+                  ? () => {
+                      const targetItem = previewPoolItem;
+                      closePoolPreview();
+                      void handleDecision(targetItem, 'tombstone');
+                    }
+                  : undefined}
                 onDefer={() => {
                   const targetItem = previewPoolItem;
                   closePoolPreview();
@@ -4079,7 +5586,7 @@ export const RadarPage: React.FC = () => {
                   </PrimaryCta>
                   <GlassCapsule size="lg" onClick={() => void copy(preview.number)}>复制番号</GlassCapsule>
                   <GlassCapsule size="lg" disabled={!!sniffing || transport.isDemoMode()} onClick={() => void handleSniff(preview.number)}>
-                    <Magnet className="size-4" /> {sniffing === preview.number ? '嗅探中…' : '嗅探磁力'}
+                    <Magnet className="size-4" /> {sniffing === preview.number ? '查找中…' : '查找资源'}
                   </GlassCapsule>
                   {canOpenPreviewShelf && (
                     <GlassCapsule
@@ -4098,7 +5605,7 @@ export const RadarPage: React.FC = () => {
                 {links && <div ref={results} className="space-y-2 text-xs" aria-live="polite">
                   {links.length > 0 ? <button className="text-[var(--ink)] cursor-pointer font-medium" onClick={() => copyAllLinks(links)}>
                     优选磁力/ED2K 链接 · 复制全部（{links.length}）
-                  </button> : <span className="text-[var(--text-dim)]">{sniffIssues[preview.number]?.length ? '其他来源暂未找到可用链接。' : '暂无可用磁力或 ED2K 链接（可点击上方「嗅探磁力」实时拉取）'}</span>}
+                  </button> : <span className="text-[var(--text-dim)]">{sniffIssues[preview.number]?.length ? '其他来源暂未找到可用链接。' : '暂无可用磁力或 ED2K 链接（可点击上方「查找资源」实时拉取）'}</span>}
                   {links.map((link, i) => (
                     <div key={i} className="flex flex-wrap gap-2 items-center rounded-xl bg-[var(--stroke)] px-2.5 py-2">
                       <div className="min-w-0 flex-1 space-y-1">

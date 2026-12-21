@@ -123,6 +123,8 @@ export interface BatchCopyActor {
 
 export interface BatchCopySource extends CopySource {
   filename: string;
+  library_key?: string;
+  marks?: string[];
 }
 
 export interface BatchCopyItem {
@@ -130,6 +132,7 @@ export interface BatchCopyItem {
   number: string;
   title: string;
   has_local: boolean;
+  has_target_local?: boolean;
   sources: BatchCopySource[];
 }
 

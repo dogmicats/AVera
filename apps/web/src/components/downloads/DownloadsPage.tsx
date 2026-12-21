@@ -28,7 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { LocalCopyManager } from '@/components/admin/LocalCopyManager';
-import { changeDownload, chooseTaskFolder, enableDownloadReceiver, listDownloads, TRANSFERS_CHANGED, transfersChanged } from '@/api/downloads';
+import { changeDownload, chooseTaskFolder, enableDownloadReceiver, listDownloads, remoteCancelDownload, TRANSFERS_CHANGED, transfersChanged } from '@/api/downloads';
 import type {
   BatchChoice,
   Destination,
@@ -39,13 +39,20 @@ import type {
   DownloadTab,
   DownloadTask,
   InstallableReceiver,
+  QueueAlert,
 } from '@/api/downloads';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 import { ArrivalLibrary } from './ArrivalLibrary';
 import { BatchDestination } from './BatchDestination';
 import { RoutePreferences } from './RoutePreferences';
 import { ProviderAccess } from './ProviderAccess';
-import { CompletedTransfers } from './CompletedTransfers';
+import { ArrivalLink, CompletedTransfers } from './CompletedTransfers';
+import {
+  QueueAlertPanel,
+  RemoteCancelDialog,
+  TaskObservationEvidence,
+  getRemoteCancelButtonLabel,
+} from './QueueEvidence';
 import { RetargetTasks } from './RetargetTasks';
 import { TaskFolderPicker } from './TaskFolderPicker';
 import { TransferIntent } from './TransferIntent';
@@ -68,6 +75,7 @@ const ACTION_ORDER: DownloadAction[] = [
   'resume',
   'check',
   'cancel',
+  'dismiss',
 ];
 
 const KNOWN_ACTIONS = new Set<DownloadAction>(ACTION_ORDER);
@@ -97,6 +105,10 @@ function dedupeTitleAndKey(
   );
   const leadingMatch = title.match(leadingPattern);
   if (leadingMatch && leadingMatch[1].trim()) {
+    // Keep a complete filename. Its suffix alone isn't a useful title.
+    if (/\.(?:mp4|mkv|m4v|avi|mov|ts|m2ts|webm|wmv|flv|mpg|mpeg|rmvb)$/i.test(title)) {
+      return { displayCode: null, displayTitle: title };
+    }
     return { displayCode: key, displayTitle: leadingMatch[1].trim() };
   }
 
@@ -144,7 +156,7 @@ function getStateMeta(state: DownloadState): {
     case 'sending':
       return { label: '提交中', tone: 'gold' };
     case 'submitted':
-      return { label: '已接收', tone: 'gold' };
+      return { label: '已提交 · 等待确认', tone: 'gold' };
     case 'running':
       return { label: '正在下载', tone: 'gold' };
     case 'downloaded':
@@ -154,8 +166,8 @@ function getStateMeta(state: DownloadState): {
     case 'needs_review':
       return {
         label: '回执未知',
-        actionHint: '回执未知，仅可核对状态，不会重新发送',
-        tone: 'danger',
+        actionHint: '暂未收到网盘确认，缺少回执不等于失败，不会自动重发',
+        tone: 'gold',
       };
     case 'failed':
       return { label: '失败', tone: 'danger' };
@@ -222,6 +234,14 @@ function getActionMeta(action: DownloadAction): {
         title: '取消待发任务（需二次确认，不删除媒体）',
         tone: 'danger',
       };
+    case 'dismiss':
+      return {
+        label: '停止跟踪',
+        busyLabel: '移出中',
+        toastSuccess: '已停止本应用跟踪（网盘可能继续，不保证释放空位，文件未改动）',
+        title: '仅停止本应用跟踪，网盘任务可能继续，不保证释放空位，不会删除文件（需二次确认）',
+        tone: 'danger',
+      };
   }
 }
 
@@ -239,6 +259,7 @@ function renderActionIcon(action: DownloadAction, spinning: boolean) {
     case 'check':
       return <RefreshCw className="h-3.5 w-3.5" />;
     case 'cancel':
+    case 'dismiss':
       return <Ban className="h-3.5 w-3.5" />;
   }
 }
@@ -256,6 +277,16 @@ function formatUpdatedAt(raw: string): string {
   if (Number.isNaN(parsed.getTime())) return trimmed;
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${parsed.getMonth() + 1}-${pad(parsed.getDate())} ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
+}
+
+function formatCheckedAt(ts?: number): string {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return '';
+  const parsed = new Date(ts * 1000);
+  if (Number.isNaN(parsed.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const nowYear = new Date().getFullYear();
+  const prefix = parsed.getFullYear() !== nowYear ? `${parsed.getFullYear()}-` : '';
+  return `${prefix}${parsed.getMonth() + 1}-${pad(parsed.getDate())} ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
 }
 
 function summarizeProviders(data: DownloadList): {
@@ -445,14 +476,19 @@ function CloudDownloads({
   const urlParams = new URLSearchParams(query);
   const urlTab = urlParams.get('tab');
   const wantsAddLink = urlParams.get('add') === '1';
-  const initial: DownloadTab = urlTab === 'review' ? 'review' : 'active';
+  const initial: DownloadTab = urlTab === 'completed' || urlTab === 'review' || urlTab === 'all' ? urlTab : 'active';
   const [tab, setTab] = useState<DownloadTab>(initial);
   const [loadedTab, setLoadedTab] = useState<DownloadTab>(initial);
+  const [activeQueue, setActiveQueue] = useState<string | null>(null);
+  const [loadedQueue, setLoadedQueue] = useState<string | null>(null);
+  const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
+  const clockOffset = useRef(0);
 
   useEffect(() => {
     if (urlTab === 'review') {
       setTab('review');
       setOffset(0);
+      setActiveQueue(null);
     }
   }, [urlTab]);
   const [offset, setOffset] = useState<number>(0);
@@ -464,7 +500,9 @@ function CloudDownloads({
     taskId: string;
     action: DownloadAction;
   } | null>(null);
-  const [cancelTarget, setCancelTarget] = useState<DownloadTask | null>(null);
+  const [remoteCancelBusyId, setRemoteCancelBusyId] = useState<string | null>(null);
+  const [cancelTarget, setCancelTarget] = useState<{ task: DownloadTask; action: 'cancel' | 'dismiss' } | null>(null);
+  const [remoteCancelTarget, setRemoteCancelTarget] = useState<DownloadTask | null>(null);
   const [folderTask, setFolderTask] = useState<DownloadTask | null>(null);
   const [retargetTasks, setRetargetTasks] = useState<DownloadTask[] | null>(null);
   const [recoverTask, setRecoverTask] = useState<DownloadTask | null>(null);
@@ -473,18 +511,21 @@ function CloudDownloads({
   const [arrivalOpenId, setArrivalOpenId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const shownSettings = useRef<string>('');
+  const anyBusy = busyAction !== null || remoteCancelBusyId !== null;
 
   const mountedRef = useRef(true);
   const listSeqRef = useRef(0);
   const actionLockRef = useRef(false);
   const tabRef = useRef<DownloadTab>(tab);
   const offsetRef = useRef<number>(offset);
+  const activeQueueRef = useRef<string | null>(activeQueue);
   const prevSessionKeyRef = useRef(sessionKey);
   const settingsSectionRef = useRef<HTMLElement | null>(null);
   const onShelfMetaRef = useRef(onShelfMeta);
   onShelfMetaRef.current = onShelfMeta;
   tabRef.current = tab;
   offsetRef.current = offset;
+  activeQueueRef.current = activeQueue;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -498,6 +539,8 @@ function CloudDownloads({
   useEffect(() => {
     if (isBossMode || !authUser) {
       setCancelTarget(null);
+      setRemoteCancelTarget(null);
+      setActiveQueue(null);
       setFolderTask(null);
       setRetargetTasks(null);
       setRecoverTask(null);
@@ -508,6 +551,8 @@ function CloudDownloads({
     if (prevSessionKeyRef.current !== sessionKey) {
       prevSessionKeyRef.current = sessionKey;
       setCancelTarget(null);
+      setRemoteCancelTarget(null);
+      setActiveQueue(null);
       setFolderTask(null);
       setRetargetTasks(null);
       setRecoverTask(null);
@@ -520,12 +565,13 @@ function CloudDownloads({
   useEffect(() => {
     setSelectedRetargetIds([]);
     setArrivalOpenId(null);
-  }, [tab, offset]);
+  }, [tab, offset, activeQueue]);
 
   useEffect(() => {
     const onVisibility = () => {
       if (document.hidden) {
         setCancelTarget(null);
+        setRemoteCancelTarget(null);
         setFolderTask(null);
         setRetargetTasks(null);
         setRecoverTask(null);
@@ -535,6 +581,7 @@ function CloudDownloads({
     };
     const onPageHide = () => {
       setCancelTarget(null);
+      setRemoteCancelTarget(null);
       setFolderTask(null);
       setRetargetTasks(null);
       setRecoverTask(null);
@@ -552,23 +599,34 @@ function CloudDownloads({
   useEffect(() => {
     if (!cancelTarget) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busyAction) {
+      if (event.key === 'Escape' && !anyBusy) {
         setCancelTarget(null);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [cancelTarget, busyAction]);
+  }, [cancelTarget, anyBusy]);
 
   const fetchList = useCallback(
     async (
       targetTab: DownloadTab,
       targetOffset: number,
-      options?: { allowRewind?: boolean; showToastOnError?: boolean; silent?: boolean },
+      options?: {
+        allowRewind?: boolean;
+        showToastOnError?: boolean;
+        silent?: boolean;
+        queue?: string | null;
+      },
     ) => {
       if (!authUser) return;
       const isSameSession = captureSession();
       const seq = ++listSeqRef.current;
+      const targetQueue =
+        targetTab === 'active'
+          ? options?.queue !== undefined
+            ? options.queue
+            : activeQueueRef.current
+          : null;
 
       if (!options?.silent) {
         setLoading(true);
@@ -576,7 +634,12 @@ function CloudDownloads({
       }
 
       try {
-        const res = await listDownloads(targetTab, targetOffset, PAGE_SIZE);
+        const res = await listDownloads(
+          targetTab,
+          targetOffset,
+          PAGE_SIZE,
+          targetQueue ?? undefined,
+        );
         if (!mountedRef.current || !isSameSession() || seq !== listSeqRef.current) return;
 
         if (
@@ -592,12 +655,21 @@ function CloudDownloads({
           }
         }
 
+        const now = Math.floor(Date.now() / 1000);
+        clockOffset.current = typeof res.server_time === 'number' ? res.server_time - now : 0;
+        setNowSec(now + clockOffset.current);
         setData({ ...res, session: sessionKey });
         onShelfMetaRef.current(res);
         setLoadedTab(targetTab);
+        setLoadedQueue(targetQueue);
         setLoadError(null);
       } catch {
         if (!mountedRef.current || !isSameSession() || seq !== listSeqRef.current) return;
+        if (targetQueue) {
+          setActiveQueue(null);
+          setOffset(0);
+          return;
+        }
         const msg = '获取下载列表失败，请稍后手动刷新。';
         setLoadError(msg);
         if (options?.showToastOnError) {
@@ -619,14 +691,67 @@ function CloudDownloads({
       setLoading(false);
       return;
     }
-    void fetchList(tab, offset, { allowRewind: true, showToastOnError: false });
-  }, [authUser, sessionKey, tab, offset, fetchList]);
+    void fetchList(tab, offset, {
+      allowRewind: true,
+      showToastOnError: false,
+      queue: tab === 'active' ? activeQueue : null,
+    });
+  }, [authUser, sessionKey, tab, offset, activeQueue, fetchList]);
+
+  const activeQueueAlerts = useMemo(() => {
+    if (isBossMode || tab !== 'active' || !Array.isArray(data?.queue_alerts)) return [];
+    const seen = new Map<string, QueueAlert>();
+    for (const alert of data.queue_alerts) {
+      const key = typeof alert.key === 'string' ? alert.key.trim() : '';
+      if (!key) continue;
+      if (
+        typeof alert.expires_at !== 'number' ||
+        !Number.isFinite(alert.expires_at) ||
+        alert.expires_at <= nowSec
+      ) {
+        continue;
+      }
+      const existing = seen.get(key);
+      if (!existing || alert.observed_at > existing.observed_at) {
+        seen.set(key, { ...alert, key });
+      }
+    }
+    return Array.from(seen.values());
+  }, [data?.queue_alerts, isBossMode, tab, nowSec]);
+
+  useEffect(() => {
+    if (activeQueueAlerts.length === 0) return;
+    const earliest = Math.min(...activeQueueAlerts.map((a) => a.expires_at));
+    const delayMs = Math.max(
+      250,
+      Math.min(2_147_000_000, (earliest - Date.now() / 1000 - clockOffset.current) * 1000 + 250),
+    );
+    const timer = window.setTimeout(() => {
+      setNowSec(Math.floor(Date.now() / 1000) + clockOffset.current);
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [activeQueueAlerts]);
+
+  useEffect(() => {
+    if (!activeQueue) return;
+    if (tab !== 'active' || isBossMode || !authUser) {
+      setActiveQueue(null);
+      return;
+    }
+    if (data && loadedTab === 'active' && !loading) {
+      const stillValid = activeQueueAlerts.some((a) => a.key === activeQueue);
+      if (!stillValid) {
+        setActiveQueue(null);
+        setOffset(0);
+      }
+    }
+  }, [activeQueue, activeQueueAlerts, authUser, data, isBossMode, loadedTab, loading, tab]);
 
   // Refresh the host's queue, never a provider or a login ticket. Leave
   // confirmations, background tabs and account selection undisturbed.
   useEffect(() => {
-    if (!authUser || !data || loading || isBossMode || cancelTarget || folderTask || retargetTasks || recoverTask || batchEditing || arrivalOpenId || busyAction ||
-        settingsOpen || tab !== loadedTab || (!data.dispatch_enabled && !data.edition_dispatch?.length && !data.selection)) return;
+    if (!authUser || !data || loading || isBossMode || cancelTarget || remoteCancelTarget || folderTask || retargetTasks || recoverTask || batchEditing || arrivalOpenId || anyBusy ||
+        settingsOpen || tab !== loadedTab || (tab === 'active' ? activeQueue !== loadedQueue : loadedQueue !== null) || (!data.dispatch_enabled && !data.edition_dispatch?.length && !data.selection)) return;
     const active = data.items.some(t => !t.paused && !t.migration_hold &&
       ['queued', 'sending', 'submitted', 'running', 'downloaded'].includes(t.state) &&
       (data.dispatch_enabled || !!t.target_mark || !!data.selection));
@@ -650,8 +775,8 @@ function CloudDownloads({
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [authUser, data, tab, loadedTab, loading, loadError, isBossMode, busyAction, cancelTarget,
-      folderTask, retargetTasks, recoverTask, batchEditing, arrivalOpenId, settingsOpen, fetchList]);
+  }, [authUser, data, tab, loadedTab, activeQueue, loadedQueue, loading, loadError, isBossMode, anyBusy, cancelTarget,
+      remoteCancelTarget, folderTask, retargetTasks, recoverTask, batchEditing, arrivalOpenId, settingsOpen, fetchList]);
 
   const handleManualRefresh = useCallback(() => {
     if (!authUser || actionLockRef.current) return;
@@ -672,18 +797,23 @@ function CloudDownloads({
 
   useEffect(() => {
     const reload = () => {
-      if (!document.hidden && !isBossMode && !cancelTarget && !actionLockRef.current) {
+      if (!document.hidden && !isBossMode && !cancelTarget && !remoteCancelTarget && !actionLockRef.current) {
         void fetchList(tabRef.current, offsetRef.current, { silent: true });
       }
     };
     window.addEventListener(TRANSFERS_CHANGED, reload);
     return () => window.removeEventListener(TRANSFERS_CHANGED, reload);
-  }, [fetchList, cancelTarget, isBossMode]);
+  }, [fetchList, cancelTarget, remoteCancelTarget, isBossMode]);
 
   const handleSelectTab = useCallback(
     (nextTab: DownloadTab) => {
       if (actionLockRef.current) return;
       if (nextTab === tabRef.current) {
+        if (activeQueueRef.current !== null) {
+          setActiveQueue(null);
+          setOffset(0);
+          return;
+        }
         if (offsetRef.current !== 0) {
           setOffset(0);
         } else {
@@ -691,11 +821,25 @@ function CloudDownloads({
         }
         return;
       }
+      setActiveQueue(null);
       setTab(nextTab);
       setOffset(0);
     },
     [fetchList],
   );
+
+  const handleSelectQueue = useCallback((queueKey: string) => {
+    if (actionLockRef.current) return;
+    setTab('active');
+    setActiveQueue(queueKey);
+    setOffset(0);
+  }, []);
+
+  const handleClearQueue = useCallback(() => {
+    if (actionLockRef.current) return;
+    setActiveQueue(null);
+    setOffset(0);
+  }, []);
 
   const handleProviderUpdated = useCallback((updated: DownloadProvider) => {
     setData((prev) => {
@@ -793,16 +937,24 @@ function CloudDownloads({
             ),
           };
         });
-        if (action === 'cancel') {
+        if (action === 'cancel' || action === 'dismiss') {
           setCancelTarget(null);
         }
 
         const meta = getActionMeta(action);
         const toastMsg =
           action === 'check' && updated.state === 'completed' && updated.receipt_uncertain === true
-            ? '片库已有 · 网盘回执未知，未重发'
-            : meta.toastSuccess;
-        pushToast(toastMsg, action === 'cancel' ? 'info' : 'accent');
+            ? updated.remote_outcome === 'failed'
+              ? '目标版本已入库 · 网盘回报失败，未重发'
+              : updated.remote_outcome === 'downloaded'
+                ? '目标版本已入库，网盘也已确认下载完成'
+                : '目标版本已入库 · 网盘回执未确认，未重发'
+            : action === 'check' && updated.state === 'needs_review'
+              ? updated.auto_check === true
+                ? '暂未确认入库，新文件入库后会自动核对，未重发'
+                : '暂未确认入库，未重发'
+              : meta.toastSuccess;
+        pushToast(toastMsg, action === 'cancel' || action === 'dismiss' ? 'info' : 'accent');
       } catch {
         if (!mountedRef.current || !isSameSession()) return;
         pushToast('操作未完成，请刷新列表核对最新状态', 'danger');
@@ -826,13 +978,85 @@ function CloudDownloads({
   const handleTaskActionClick = useCallback(
     (task: DownloadTask, action: DownloadAction) => {
       if (actionLockRef.current) return;
-      if (action === 'cancel') {
-        setCancelTarget(task);
+      if (action === 'cancel' || action === 'dismiss') {
+        setCancelTarget({ task, action });
         return;
       }
       void executeTaskAction(task, action);
     },
     [executeTaskAction],
+  );
+
+  const executeRemoteCancel = useCallback(
+    async (task: DownloadTask) => {
+      if (
+        !authUser ||
+        isBossMode ||
+        transportCfg.mode === 'demo' ||
+        !data?.can_download ||
+        actionLockRef.current
+      ) {
+        return;
+      }
+      const cap = task.remote_cancel;
+      if (
+        !cap ||
+        (cap.scope !== 'intermediate' && cap.scope !== 'cloud') ||
+        typeof cap.confirmation !== 'string' ||
+        !cap.confirmation.trim()
+      ) {
+        return;
+      }
+
+      const isSameSession = captureSession();
+      listSeqRef.current += 1;
+      actionLockRef.current = true;
+      setRemoteCancelBusyId(task.task_id);
+
+      try {
+        const updated = await remoteCancelDownload(task, cap.confirmation);
+        if (!mountedRef.current || !isSameSession()) return;
+        transfersChanged();
+
+        setData((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            items: prev.items.map((item) =>
+              item.task_id === updated.task_id ? updated : item,
+            ),
+          };
+        });
+        setRemoteCancelTarget(null);
+
+        const toastMsg =
+          updated.cancel_status === 'confirmed'
+            ? '远端已确认取消（未删除文件，不保证立即释放空位）'
+            : updated.cancel_status === 'pending'
+              ? '已提交远端取消请求，当前仅可核对状态，不保证已释放空位'
+              : updated.cancel_status === 'unknown'
+                ? '远端取消结果暂不明确，请稍后核对状态'
+                : '已提交远端取消请求，请核对最新状态';
+        pushToast(toastMsg, 'info');
+      } catch {
+        if (!mountedRef.current || !isSameSession()) return;
+        setRemoteCancelTarget(null);
+        pushToast('暂时无法确认取消结果，请核对原任务。', 'danger');
+      } finally {
+        actionLockRef.current = false;
+        if (mountedRef.current) {
+          setRemoteCancelBusyId(null);
+        }
+      }
+
+      if (mountedRef.current && isSameSession()) {
+        await fetchList(tabRef.current, offsetRef.current, {
+          allowRewind: true,
+          showToastOnError: false,
+        });
+      }
+    },
+    [authUser, isBossMode, transportCfg.mode, data?.can_download, captureSession, pushToast, fetchList],
   );
 
   const handleChooseTaskFolder = useCallback(
@@ -923,6 +1147,8 @@ function CloudDownloads({
       if (
         (t.state === 'completed' && t.receipt_uncertain === true) ||
         (t.state === 'needs_review' && t.can_recover === true) ||
+        t.cancel_status === 'pending' ||
+        t.cancel_status === 'unknown' ||
         !t.can_retarget ||
         !id ||
         seen.has(id)
@@ -1033,7 +1259,7 @@ function CloudDownloads({
               {canDownload && !isLinksView && !showOnboarding && (
                 <button
                   type="button"
-                  disabled={loading || busyAction !== null}
+                  disabled={loading || anyBusy}
                   onClick={handleManualRefresh}
                   className="inline-flex min-h-[38px] flex-1 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-4 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 sm:flex-initial sm:text-sm focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
                 >
@@ -1114,7 +1340,7 @@ function CloudDownloads({
                 </div>
                 <button
                   type="button"
-                  disabled={loading || busyAction !== null}
+                  disabled={loading || anyBusy}
                   onClick={handleManualRefresh}
                   className="inline-flex min-h-[32px] shrink-0 items-center justify-center gap-1 rounded-lg border px-3 py-1 text-xs font-medium disabled:opacity-50"
                   style={{
@@ -1132,34 +1358,45 @@ function CloudDownloads({
             {/* Concise status notices */}
             {!isLinksView && !showOnboarding && (!data.dispatch_enabled || hasMigrationHold || isBossMode) && (
               <div className="space-y-1.5">
-                {!data.dispatch_enabled && (
-                  <div
-                    role="note"
-                    className="flex items-start gap-2 rounded-xl border border-[var(--stroke)] bg-[var(--card)] px-3.5 py-2 text-xs text-[var(--text-dim)]"
-                  >
-                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--gold)]" />
-                    <span className="min-w-0 leading-relaxed">
-                      {data.edition_dispatch?.some((e) => e.delayed)
-                        ? '版本来源暂无法核实，已暂停送出，恢复后自动核对；其余任务不自动发送。'
-                        : data.selection && data.edition_dispatch?.length
-                          ? '仅发送本人确认任务与已授权版本更新，手动确认 1 分钟内可撤回，原片保留。'
-                          : data.selection
-                            ? '仅发送本人逐条确认的任务（1 分钟内可撤回），其余不自动发送。'
-                            : data.edition_dispatch?.length
-                              ? '仅核验已授权版本更新（保留原片），其余任务不自动发送。'
-                              : '自动发送未开启，新选择仅在队列中保留。'}
-                      {providerSummary?.needsSetup && (
-                        <button
-                          type="button"
-                          className="ml-1.5 font-medium text-[var(--gold)] underline underline-offset-2"
-                          onClick={handleOpenSettingsPanel}
-                        >
-                          连接账号并选定目录
-                        </button>
-                      )}
-                    </span>
-                  </div>
-                )}
+                {!data.dispatch_enabled && (() => {
+                  const delayedMarks = (data.edition_dispatch ?? [])
+                    .filter((e) => e.delayed)
+                    .map((e) => e.target_mark)
+                    .filter(Boolean);
+                  const hasDelayedEdition = Boolean(data.edition_dispatch?.some((e) => e.delayed));
+                  const delayedLabel = delayedMarks.length > 0 ? `「${delayedMarks.join(' / ')}」自动洗版来源` : '版本来源';
+                  const noticeText = hasDelayedEdition
+                    ? data.selection
+                      ? `本人确认的订阅/手动下载仍正常送出（1 分钟内可撤回）；仅${delayedLabel}暂无法核实，已暂停该洗版送出，恢复后自动核对。`
+                      : `${delayedLabel}暂无法核实，已暂停洗版送出，恢复后自动核对；其余未授权任务不自动发送。`
+                    : data.selection && data.edition_dispatch?.length
+                      ? '仅发送本人确认任务与已授权版本更新，手动确认 1 分钟内可撤回，原片保留。'
+                      : data.selection
+                        ? '仅发送本人逐条确认的任务（1 分钟内可撤回），其余不自动发送。'
+                        : data.edition_dispatch?.length
+                          ? '仅核验已授权版本更新（保留原片），其余任务不自动发送。'
+                          : '自动发送未开启，新选择仅在队列中保留。';
+                  return (
+                    <div
+                      role="note"
+                      className="flex items-start gap-2 rounded-xl border border-[var(--stroke)] bg-[var(--card)] px-3.5 py-2 text-xs text-[var(--text-dim)]"
+                    >
+                      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--gold)]" />
+                      <span className="min-w-0 leading-relaxed">
+                        {noticeText}
+                        {providerSummary?.needsSetup && (
+                          <button
+                            type="button"
+                            className="ml-1.5 font-medium text-[var(--gold)] underline underline-offset-2"
+                            onClick={handleOpenSettingsPanel}
+                          >
+                            连接账号并选定目录
+                          </button>
+                        )}
+                      </span>
+                    </div>
+                  );
+                })()}
 
                 {hasMigrationHold && (
                   <div
@@ -1300,7 +1537,7 @@ function CloudDownloads({
                       <ProviderAccess
                         providers={data.providers}
                         onProviderUpdated={handleProviderUpdated}
-                        disabled={busyAction !== null || enablingId !== null}
+                        disabled={anyBusy || enablingId !== null}
                         focusProviderId={focusProvider?.id ?? null}
                         focusToken={focusProvider?.token ?? 0}
                       />
@@ -1371,7 +1608,7 @@ function CloudDownloads({
                             </div>
                             <button
                               type="button"
-                              disabled={busyAction !== null || enablingId !== null}
+                              disabled={anyBusy || enablingId !== null}
                               onClick={() => setConfirmEnable(item)}
                               className="inline-flex min-h-[34px] shrink-0 items-center justify-center rounded-lg border px-3.5 py-1.5 text-xs font-medium text-[var(--gold)] disabled:opacity-50"
                               style={{ borderColor: 'color-mix(in srgb, var(--gold) 45%, transparent)', backgroundColor: 'color-mix(in srgb, var(--gold) 12%, transparent)' }}
@@ -1438,7 +1675,7 @@ function CloudDownloads({
               data.batch_choices.length > 0 && (
                 <BatchDestination
                   choices={data.batch_choices}
-                  disabled={busyAction !== null || enablingId !== null}
+                  disabled={anyBusy || enablingId !== null}
                   onUpdated={handleBatchChoiceUpdated}
                   onRefresh={handleSilentRefresh}
                   onOpenChange={setBatchEditing}
@@ -1478,7 +1715,7 @@ function CloudDownloads({
                       type="button"
                       role="tab"
                       aria-selected={selected}
-                      disabled={busyAction !== null}
+                      disabled={anyBusy}
                       onClick={() => handleSelectTab(item.key)}
                       className="flex min-h-[40px] items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 sm:min-w-[116px] sm:text-sm focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
                       style={
@@ -1523,7 +1760,7 @@ function CloudDownloads({
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      disabled={busyAction !== null}
+                      disabled={anyBusy}
                       onClick={() => {
                         const pageIds = pageRetargetableTasks.map((t) => t.task_id);
                         const allSelected =
@@ -1551,7 +1788,7 @@ function CloudDownloads({
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        disabled={busyAction !== null}
+                        disabled={anyBusy}
                         onClick={() => setSelectedRetargetIds([])}
                         className="min-h-[30px] rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-1 text-xs text-[var(--text-dim)] hover:text-[var(--text-primary)] disabled:opacity-50"
                       >
@@ -1559,7 +1796,7 @@ function CloudDownloads({
                       </button>
                       <button
                         type="button"
-                        disabled={busyAction !== null}
+                        disabled={anyBusy}
                         onClick={() => setRetargetTasks(selectedRetargetTasks)}
                         className="inline-flex min-h-[30px] items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3 py-1 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50"
                       >
@@ -1571,19 +1808,45 @@ function CloudDownloads({
                 </div>
               )}
 
+              {!isBossMode && tab === 'active' && (
+                <QueueAlertPanel
+                  alerts={activeQueueAlerts}
+                  activeQueueKey={activeQueue}
+                  filteredTotal={data.total}
+                  disabled={loading || anyBusy}
+                  resolveProviderName={(providerId) =>
+                    formatTaskProviderLabel(providerId, providerMap.get(providerId))
+                  }
+                  onSelectQueue={handleSelectQueue}
+                  onClearQueue={handleClearQueue}
+                />
+              )}
+
               {/* Empty state */}
               {data.items.length === 0 ? (
-                <div className="rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-4 py-10 text-center space-y-1.5">
+                <div className="rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-4 py-10 text-center space-y-2">
                   <Download className="mx-auto h-5 w-5 text-[var(--text-dim)]" />
                   <p className="text-sm font-medium text-[var(--ink)]">
-                    {tab === 'active'
-                      ? '暂无进行中或等待中的任务'
-                      : tab === 'review'
-                        ? '暂无待核实任务'
-                        : tab === 'completed'
-                          ? '暂无已入库任务'
-                          : '暂无下载记录'}
+                    {activeQueue
+                      ? '该队列当前无本人受影响任务'
+                      : tab === 'active'
+                        ? '暂无进行中或等待中的任务'
+                        : tab === 'review'
+                          ? '暂无待核实任务'
+                          : tab === 'completed'
+                            ? '暂无已入库任务'
+                            : '暂无下载记录'}
                   </p>
+                  {activeQueue && (
+                    <button
+                      type="button"
+                      disabled={loading || anyBusy}
+                      onClick={handleClearQueue}
+                      className="inline-flex min-h-[34px] items-center justify-center rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-3.5 py-1.5 text-xs font-medium text-[var(--ink)] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
+                    >
+                      返回全部任务
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -1596,12 +1859,49 @@ function CloudDownloads({
                       task.state === 'completed' && task.receipt_uncertain === true;
                     const isAwaitingVersionCheck =
                       !isReceiptUncertain && task.awaiting_version_check === true;
+                    const hasMatchedTarget =
+                      typeof task.matched_item_id === 'number' &&
+                      Number.isInteger(task.matched_item_id) &&
+                      task.matched_item_id > 0 &&
+                      typeof task.matched_source_id === 'number' &&
+                      Number.isInteger(task.matched_source_id) &&
+                      task.matched_source_id > 0;
+                    const isCancelLocked =
+                      !isReceiptUncertain &&
+                      !isAwaitingVersionCheck &&
+                      (task.cancel_status === 'pending' || task.cancel_status === 'unknown');
+                    const isObservationActiveState =
+                      task.state === 'queued' ||
+                      task.state === 'sending' ||
+                      task.state === 'submitted' ||
+                      task.state === 'running';
                     const stateMeta: ReturnType<typeof getStateMeta> = isReceiptUncertain
-                      ? { label: '片库已有 · 网盘回执未知', tone: 'gold' }
+                      ? hasMatchedTarget
+                        ? { label: '目标版本已入库', tone: 'ink' }
+                        : { label: '曾核实入库', tone: 'neutral' }
                       : isAwaitingVersionCheck
                         ? { label: '等待版本核对', tone: 'gold' }
-                        : getStateMeta(task.state);
-                    const progressPct = isReceiptUncertain || isAwaitingVersionCheck ? null : normalizeProgress(task.progress);
+                        : task.cancel_status === 'pending'
+                          ? { label: '远端取消处理中', tone: 'gold' }
+                          : task.cancel_status === 'unknown'
+                            ? { label: '远端取消结果未知', tone: 'danger' }
+                            : task.cancel_status === 'confirmed'
+                              ? { label: '远端已取消', tone: 'neutral' }
+                              : isObservationActiveState && task.observation?.status === 'stalled'
+                                ? { label: '长时间无进展', tone: 'gold' }
+                                : isObservationActiveState && task.observation?.status === 'unknown'
+                                  ? { label: '暂时无法核实', tone: 'neutral' }
+                                  : isObservationActiveState && task.observation?.status === 'waiting'
+                                    ? { label: '等待空位', tone: 'neutral' }
+                                    : getStateMeta(task.state);
+                    const rawProgressPct =
+                      isReceiptUncertain || isAwaitingVersionCheck
+                        ? null
+                        : normalizeProgress(task.progress);
+                    const progressPct =
+                      task.observation?.status === 'unknown' && rawProgressPct === 0
+                        ? null
+                        : rawProgressPct;
                     const provider = providerMap.get(task.provider);
                     const providerLabel = formatTaskProviderLabel(task.provider, provider);
                     const normalizedProviderId = task.provider.trim().toLowerCase();
@@ -1618,13 +1918,21 @@ function CloudDownloads({
                       new Set(task.sources.map((s) => s.trim()).filter(Boolean)),
                     );
                     const allowedActions: DownloadAction[] = isReceiptUncertain
-                      ? []
-                      : ACTION_ORDER.filter(
-                          (act) => KNOWN_ACTIONS.has(act) && task.actions.includes(act),
-                        );
+                      ? task.actions.includes('check')
+                        ? ['check']
+                        : []
+                      : isCancelLocked
+                        ? task.actions.includes('check')
+                          ? ['check']
+                          : []
+                        : ACTION_ORDER.filter(
+                            (act) => KNOWN_ACTIONS.has(act) && task.actions.includes(act),
+                          );
                     const updatedLabel = formatUpdatedAt(task.updated_at);
+                    const checkedAtLabel = isBossMode ? '' : formatCheckedAt(task.inventory_checked_at);
                     const isTaskBusy = busyAction?.taskId === task.task_id;
-                    const anyActionBusy = busyAction !== null;
+                    const isRemoteCancelRunning = remoteCancelBusyId === task.task_id;
+                    const anyActionBusy = anyBusy;
                     const needsProviderSetup =
                       !isReceiptUncertain &&
                       !isProviderUnavailable &&
@@ -1652,39 +1960,62 @@ function CloudDownloads({
                         (isAwaitingVersionCheck
                           ? '暂时无法确认这份资源的版本，等来源刷新后再次核对。尚未提交'
                           : '');
-                    const matchLibraryText = isBossMode ? '' : (task.match_library?.trim() ?? '');
-                    const checkHintText =
-                      isBossMode || isReceiptUncertain
-                        ? ''
-                        : task.check_hint?.trim() ||
-                          (isDownloaded && !isIndexedWaiting && allowedActions.includes('check')
-                            ? '核对只复查已有索引，不重下，不触发扫描'
-                            : '');
-                    const canOpenMatchedFile =
+                    const showAutoCheckNote =
                       !isBossMode &&
-                      task.state === 'completed' &&
-                      typeof task.matched_item_id === 'number' &&
-                      Number.isInteger(task.matched_item_id) &&
-                      task.matched_item_id > 0 &&
-                      typeof task.matched_source_id === 'number' &&
-                      Number.isInteger(task.matched_source_id) &&
-                      task.matched_source_id > 0;
+                      task.state === 'needs_review' &&
+                      task.auto_check === true &&
+                      !reasonText.includes('新文件入库后会自动核对') &&
+                      !task.check_hint?.includes('新文件入库后会自动核对');
+                    const showUnavailableTargetNote =
+                      !isBossMode && isReceiptUncertain && !hasMatchedTarget && !reasonText;
+                    const matchLibraryText = isBossMode ? '' : (task.match_library?.trim() ?? '');
+                    const checkHintText = isBossMode
+                      ? ''
+                      : task.check_hint?.trim() ||
+                        (!isReceiptUncertain &&
+                        isDownloaded &&
+                        !isIndexedWaiting &&
+                        allowedActions.includes('check')
+                          ? '核对只复查已有索引，不重下，不触发扫描'
+                          : '');
+                    const canOpenMatchedFile =
+                      !isBossMode && task.state === 'completed' && hasMatchedTarget;
 
                     const showRetargetCheckbox = retargetEnabled && pageRetargetableTasks.length > 0;
                     const isRetargetChecked = selectedRetargetIds.includes(task.task_id);
                     const canRecoverTask =
                       !isBossMode &&
                       !isReceiptUncertain &&
+                      !isCancelLocked &&
                       canDownload &&
                       task.state === 'needs_review' &&
                       task.can_recover === true;
                     const canRetargetTask =
-                      !isReceiptUncertain && !canRecoverTask && retargetEnabled && Boolean(task.can_retarget);
+                      !isReceiptUncertain &&
+                      !isCancelLocked &&
+                      !canRecoverTask &&
+                      retargetEnabled &&
+                      Boolean(task.can_retarget);
                     const canChooseFolder =
                       !isReceiptUncertain &&
+                      !isCancelLocked &&
                       Boolean(task.can_choose_folder) &&
                       !isBossMode &&
                       Boolean(task.provider.trim());
+                    const canRemoteCancel =
+                      !isBossMode &&
+                      !isDemoMode &&
+                      !isReceiptUncertain &&
+                      !isAwaitingVersionCheck &&
+                      canDownload &&
+                      !task.cancel_status &&
+                      Boolean(
+                        task.remote_cancel &&
+                          (task.remote_cancel.scope === 'intermediate' ||
+                            task.remote_cancel.scope === 'cloud') &&
+                          typeof task.remote_cancel.confirmation === 'string' &&
+                          task.remote_cancel.confirmation.trim().length > 0,
+                      );
 
                     return (
                       <article
@@ -1761,10 +2092,11 @@ function CloudDownloads({
                                           }
                                 }
                               >
-                                {task.state === 'completed' && !isReceiptUncertain && (
-                                  <CheckCircle2 className="h-3 w-3 shrink-0 text-[var(--gold)]" />
-                                )}
-                                {isReceiptUncertain && (
+                                {task.state === 'completed' &&
+                                  (!isReceiptUncertain || hasMatchedTarget) && (
+                                    <CheckCircle2 className="h-3 w-3 shrink-0 text-[var(--gold)]" />
+                                  )}
+                                {isReceiptUncertain && !hasMatchedTarget && (
                                   <Info className="h-3 w-3 shrink-0" />
                                 )}
                                 {isAwaitingVersionCheck && (
@@ -1775,6 +2107,48 @@ function CloudDownloads({
                                 )}
                                 <span>{stateMeta.label}</span>
                               </span>
+
+                              {isReceiptUncertain && (
+                                <span
+                                  className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium"
+                                  style={
+                                    task.remote_outcome
+                                      ? {
+                                          color: 'var(--text-primary)',
+                                          borderColor: 'var(--stroke)',
+                                          backgroundColor: 'var(--card)',
+                                        }
+                                      : {
+                                          color: 'var(--gold)',
+                                          borderColor:
+                                            'color-mix(in srgb, var(--gold) 42%, transparent)',
+                                          backgroundColor:
+                                            'color-mix(in srgb, var(--gold) 12%, transparent)',
+                                        }
+                                  }
+                                >
+                                  <Info className="h-3 w-3 shrink-0" />
+                                  <span>
+                                    {task.remote_outcome === 'failed'
+                                      ? '网盘回报失败'
+                                      : task.remote_outcome === 'downloaded'
+                                        ? '网盘已确认下载完成'
+                                        : '网盘回执未确认'}
+                                  </span>
+                                </span>
+                              )}
+
+                              {!isReceiptUncertain &&
+                                !isAwaitingVersionCheck &&
+                                task.remote_outcome && (
+                                  <span className="inline-flex items-center gap-1 rounded-full border border-[var(--stroke)] bg-[var(--card)] px-2 py-0.5 text-xs text-[var(--text-dim)]">
+                                    <span>
+                                      {task.remote_outcome === 'failed'
+                                        ? '网盘回报失败'
+                                        : '网盘已确认下载完成'}
+                                    </span>
+                                  </span>
+                                )}
 
                               {task.paused && (
                                 <span className="inline-flex items-center gap-1 rounded-full border border-[var(--stroke)] bg-[var(--card)] px-2 py-0.5 text-xs text-[var(--text-dim)]">
@@ -1835,7 +2209,15 @@ function CloudDownloads({
                                 {isDownloaded ? '云盘进度' : '进度'}
                               </span>
                               <span className="font-medium text-[var(--text-primary)]">
-                                {progressPct !== null ? `${progressPct}%` : '同步中'}
+                                {progressPct !== null
+                                  ? `${progressPct}%`
+                                  : task.observation?.status === 'unknown'
+                                    ? '暂时无法核实'
+                                    : task.observation?.status === 'stalled'
+                                      ? '暂无进度'
+                                      : task.observation?.status === 'waiting'
+                                        ? '等待空位'
+                                        : '同步中'}
                               </span>
                             </div>
                             {progressPct !== null && (
@@ -1860,9 +2242,12 @@ function CloudDownloads({
 
                         {/* Prominent target service -> folder & concise explanation */}
                         {task.intent && !isBossMode ? (
-                          <TransferIntent value={task.intent} booked />
+                          <TransferIntent value={task.intent} booked historical={isReceiptUncertain} />
                         ) : !task.intent && !isBossMode ? (
                           <div className="flex flex-wrap items-baseline gap-1 text-xs font-medium text-[var(--ink)] break-words">
+                            {isReceiptUncertain && (
+                              <span className="font-normal text-[var(--text-dim)]">提交时去向：</span>
+                            )}
                             <span>{providerLabel}</span>
                             {task.destination_key && (
                               <>
@@ -1880,17 +2265,24 @@ function CloudDownloads({
                         ) : null}
 
                         {/* Compact metadata */}
-                        {(matchLibraryText || (!task.intent && uniqueSources.length > 0) || updatedLabel) && (
+                        {(matchLibraryText ||
+                          checkedAtLabel ||
+                          (!task.intent && uniqueSources.length > 0) ||
+                          updatedLabel) && (
                           <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-[var(--text-dim)]">
                             {matchLibraryText && (
                               <span>关联片库：{matchLibraryText}</span>
+                            )}
+
+                            {checkedAtLabel && (
+                              <span className="tabular-nums">核实于 {checkedAtLabel}</span>
                             )}
 
                             {!task.intent && uniqueSources.length > 0 && (
                               <span>来源：{isBossMode ? '已隐藏' : uniqueSources.join('、')}</span>
                             )}
 
-                            {updatedLabel && (
+                            {updatedLabel && !checkedAtLabel && (
                               <span className="inline-flex items-center gap-1">
                                 <Clock className="h-3 w-3" />
                                 <span>{updatedLabel}</span>
@@ -1901,6 +2293,8 @@ function CloudDownloads({
 
                         {/* Actionable hint / reason only when needed */}
                         {(reasonText ||
+                          showAutoCheckNote ||
+                          showUnavailableTargetNote ||
                           stateMeta.actionHint ||
                           isProviderUnavailable ||
                           isIndexedWaiting ||
@@ -1910,8 +2304,7 @@ function CloudDownloads({
                             className="flex flex-col gap-1.5 rounded-lg border px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between"
                             style={
                               isProviderUnavailable ||
-                              (!isAwaitingVersionCheck &&
-                                (task.state === 'failed' || task.state === 'needs_review'))
+                              (!isAwaitingVersionCheck && task.state === 'failed')
                                 ? {
                                     borderColor:
                                       'color-mix(in srgb, var(--danger) 35%, transparent)',
@@ -1919,7 +2312,10 @@ function CloudDownloads({
                                       'color-mix(in srgb, var(--danger) 8%, transparent)',
                                     color: 'var(--text-primary)',
                                   }
-                                : isDownloaded || isReceiptUncertain || isAwaitingVersionCheck
+                                : isDownloaded ||
+                                    isReceiptUncertain ||
+                                    isAwaitingVersionCheck ||
+                                    task.state === 'needs_review'
                                   ? {
                                       borderColor:
                                         'color-mix(in srgb, var(--gold) 35%, transparent)',
@@ -1941,8 +2337,18 @@ function CloudDownloads({
                                 </p>
                               )}
                               {reasonText && <p className="break-words leading-relaxed">{reasonText}</p>}
-                              {!reasonText && stateMeta.actionHint && (
+                              {showUnavailableTargetNote && (
+                                <p className="break-words leading-relaxed">
+                                  当前无可直达的可用文件，请以片库当前权限与在线状态为准。
+                                </p>
+                              )}
+                              {!reasonText && !showUnavailableTargetNote && stateMeta.actionHint && (
                                 <p>{stateMeta.actionHint}</p>
+                              )}
+                              {showAutoCheckNote && (
+                                <p className="text-[11px] text-[var(--text-dim)]">
+                                  新文件入库后会自动核对。
+                                </p>
                               )}
                               {isAdmin && isIndexedWaiting && !isBossMode && (
                                 <p className="text-[11px] text-[var(--text-dim)]">
@@ -1986,6 +2392,14 @@ function CloudDownloads({
                           </div>
                         )}
 
+                        {!isBossMode && !isReceiptUncertain && !isAwaitingVersionCheck && (
+                          <TaskObservationEvidence
+                            observation={task.observation}
+                            cancelStatus={task.cancel_status}
+                            hasServerReason={Boolean(reasonText)}
+                          />
+                        )}
+
                         {canPairArrival && (
                           <ArrivalLibrary
                             taskId={task.task_id}
@@ -2002,26 +2416,10 @@ function CloudDownloads({
                         {/* Backend-allowed actions only */}
                         {(allowedActions.length > 0 ||
                           canOpenMatchedFile ||
-                          canRecoverTask ||
                           canRetargetTask ||
-                          canChooseFolder) && (
+                          canChooseFolder ||
+                          canRemoteCancel) && (
                           <div className="flex flex-wrap items-center gap-2 border-t border-[var(--stroke)] pt-2.5">
-                            {canRecoverTask && (
-                              <button
-                                type="button"
-                                disabled={anyActionBusy}
-                                onClick={() => setRecoverTask(task)}
-                                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium text-[var(--gold)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
-                                style={{
-                                  borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
-                                  backgroundColor:
-                                    'color-mix(in srgb, var(--gold) 10%, transparent)',
-                                }}
-                              >
-                                <ArrowRightLeft className="h-3.5 w-3.5" />
-                                <span>修改任务</span>
-                              </button>
-                            )}
                             {canRetargetTask && (
                               <button
                                 type="button"
@@ -2055,7 +2453,9 @@ function CloudDownloads({
                               </button>
                             )}
                             {canOpenMatchedFile && (
-                              <Link
+                              <ArrivalLink
+                                task={task}
+                                refreshList={() => void fetchList(tab, offset)}
                                 to={`/item/${task.matched_item_id}?tab=files&via=downloads&arrival=${task.matched_source_id}`}
                                 className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium text-[var(--gold)] focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
                                 style={{
@@ -2065,8 +2465,8 @@ function CloudDownloads({
                                 }}
                               >
                                 <HardDrive className="h-3.5 w-3.5" />
-                                <span>{isReceiptUncertain ? '查看片库文件' : '查看文件 / 存到本地'}</span>
-                              </Link>
+                                <span>{isReceiptUncertain ? '查看此版本' : '查看文件 / 存到本地'}</span>
+                              </ArrivalLink>
                             )}
                             {allowedActions.map((action) => {
                               const meta = getActionMeta(action);
@@ -2120,7 +2520,62 @@ function CloudDownloads({
                                 </button>
                               );
                             })}
+                            {canRemoteCancel && task.remote_cancel && (
+                              <button
+                                type="button"
+                                disabled={anyActionBusy}
+                                title={
+                                  task.remote_cancel.scope === 'intermediate'
+                                    ? '仅请求取消中间服务上的单笔任务（需单独确认，不删除文件）'
+                                    : '仅请求取消网盘上的单笔任务（需单独确认，不删除文件）'
+                                }
+                                onClick={() => {
+                                  if (!actionLockRef.current) setRemoteCancelTarget(task);
+                                }}
+                                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
+                                style={{
+                                  color: 'var(--danger)',
+                                  borderColor:
+                                    'color-mix(in srgb, var(--danger) 42%, transparent)',
+                                  backgroundColor:
+                                    'color-mix(in srgb, var(--danger) 10%, transparent)',
+                                }}
+                              >
+                                {isRemoteCancelRunning ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Ban className="h-3.5 w-3.5" />
+                                )}
+                                <span>
+                                  {isRemoteCancelRunning
+                                    ? '请求中'
+                                    : getRemoteCancelButtonLabel(task.remote_cancel.scope)}
+                                </span>
+                              </button>
+                            )}
                           </div>
+                        )}
+
+                        {canRecoverTask && (
+                          <details className="rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-3 py-2 text-xs text-[var(--text-dim)]">
+                            <summary className="cursor-pointer select-none font-medium text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2">
+                              更多操作（确认原任务未送达时）
+                            </summary>
+                            <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                              <p className="min-w-0 leading-relaxed break-words">
+                                缺少回执不等于失败；若你已核实网盘未收到该任务，可调整去向后再处理。
+                              </p>
+                              <button
+                                type="button"
+                                disabled={anyActionBusy}
+                                onClick={() => setRecoverTask(task)}
+                                className="inline-flex min-h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
+                              >
+                                <ArrowRightLeft className="h-3.5 w-3.5" />
+                                <span>修改任务</span>
+                              </button>
+                            </div>
+                          </details>
                         )}
                       </article>
                     );
@@ -2138,7 +2593,7 @@ function CloudDownloads({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    disabled={loading || busyAction !== null || offset <= 0}
+                    disabled={loading || anyBusy || offset <= 0}
                     onClick={() => setOffset((prev) => Math.max(0, prev - PAGE_SIZE))}
                     className="inline-flex min-h-[36px] flex-1 items-center justify-center gap-1 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45 sm:flex-initial focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
                   >
@@ -2148,7 +2603,7 @@ function CloudDownloads({
                   <button
                     type="button"
                     disabled={
-                      loading || busyAction !== null || offset + PAGE_SIZE >= totalItems
+                      loading || anyBusy || offset + PAGE_SIZE >= totalItems
                     }
                     onClick={() => setOffset((prev) => prev + PAGE_SIZE)}
                     className="inline-flex min-h-[36px] flex-1 items-center justify-center gap-1 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45 sm:flex-initial focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
@@ -2208,7 +2663,7 @@ function CloudDownloads({
           requireConfirm
           confirmLabel="下一步"
           confirmNotice="仅安排这一笔任务，不会修改默认保存目录；确认后仍受额度、空间与暂停等原条件限制。"
-          busy={busyAction !== null}
+          busy={anyBusy}
           onSelect={handleChooseTaskFolder}
           onClose={() => setFolderTask(null)}
         />
@@ -2220,7 +2675,7 @@ function CloudDownloads({
           <div
             aria-hidden="true"
             onClick={() => {
-              if (!busyAction) setCancelTarget(null);
+              if (!anyBusy) setCancelTarget(null);
             }}
             className="fixed inset-0 bg-[var(--bg-root)] opacity-80"
           />
@@ -2229,7 +2684,7 @@ function CloudDownloads({
             open
             aria-modal="true"
             aria-labelledby="downloads-cancel-dialog-title"
-            className="relative z-10 m-0 w-full max-w-md rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-5 text-[var(--text-primary)] shadow-2xl space-y-4"
+            className="relative z-10 m-0 max-h-[calc(100vh-1.5rem)] w-full max-w-md overflow-y-auto rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-4 text-[var(--text-primary)] shadow-2xl space-y-4 sm:p-5"
           >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-start gap-2.5 min-w-0">
@@ -2239,18 +2694,22 @@ function CloudDownloads({
                     id="downloads-cancel-dialog-title"
                     className="text-base font-semibold text-[var(--ink)]"
                   >
-                    确认取消该待发任务？
+                    {cancelTarget.action === 'dismiss'
+                      ? '确认停止跟踪该任务？'
+                      : '确认取消该待发任务？'}
                   </h3>
                   <p className="text-xs text-[var(--text-dim)] leading-relaxed break-words">
                     {(() => {
                       const info = dedupeTitleAndKey(
-                        cancelTarget.title,
-                        cancelTarget.canonical_key,
+                        cancelTarget.task.title,
+                        cancelTarget.task.canonical_key,
                       );
                       const label = info.displayCode
                         ? `${info.displayCode} · ${info.displayTitle}`
                         : info.displayTitle;
-                      return `取消「${label}」后将不再提交，且不会删除任何已有本地或云端媒体文件。`;
+                      return cancelTarget.action === 'dismiss'
+                        ? `只从 AVera 队列移出「${label}」，不删除文件。网盘可能继续下载，不一定腾出空位。`
+                        : `取消「${label}」后将不再提交，且不会删除任何已有本地或云端媒体文件。`;
                     })()}
                   </p>
                 </div>
@@ -2258,10 +2717,10 @@ function CloudDownloads({
 
               <button
                 type="button"
-                disabled={busyAction !== null}
+                disabled={anyBusy}
                 aria-label="关闭确认弹窗"
                 onClick={() => setCancelTarget(null)}
-                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--stroke)] bg-[var(--soft)] text-[var(--text-dim)] disabled:opacity-50"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--stroke)] bg-[var(--soft)] text-[var(--text-dim)] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -2270,33 +2729,62 @@ function CloudDownloads({
             <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
               <button
                 type="button"
-                disabled={busyAction !== null}
+                disabled={anyBusy}
                 onClick={() => setCancelTarget(null)}
-                className="inline-flex min-h-[38px] items-center justify-center rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-4 py-2 text-xs font-medium text-[var(--text-primary)] disabled:opacity-50"
+                className="inline-flex min-h-[38px] items-center justify-center rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-4 py-2 text-xs font-medium text-[var(--text-primary)] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
               >
-                暂不取消
+                {cancelTarget.action === 'dismiss' ? '继续跟踪' : '暂不取消'}
               </button>
               <button
                 type="button"
-                disabled={busyAction !== null}
-                onClick={() => void executeTaskAction(cancelTarget, 'cancel')}
-                className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                disabled={anyBusy}
+                onClick={() => void executeTaskAction(cancelTarget.task, cancelTarget.action)}
+                className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border px-4 py-2 text-xs font-semibold disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
                 style={{
                   color: 'var(--danger)',
                   borderColor: 'var(--danger)',
                   backgroundColor: 'color-mix(in srgb, var(--danger) 14%, transparent)',
                 }}
               >
-                {busyAction?.taskId === cancelTarget.task_id &&
-                  busyAction.action === 'cancel' && (
+                {busyAction?.taskId === cancelTarget.task.task_id &&
+                  busyAction.action === cancelTarget.action && (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   )}
-                <span>确认取消待发</span>
+                <span>{cancelTarget.action === 'dismiss' ? '确认停止跟踪' : '确认取消待发'}</span>
               </button>
             </div>
           </dialog>
         </div>
       )}
+
+      {/* Standalone per-task remote cancel confirmation dialog */}
+      {remoteCancelTarget &&
+        remoteCancelTarget.remote_cancel &&
+        !isBossMode &&
+        transportCfg.mode !== 'demo' &&
+        canDownload && (
+          <RemoteCancelDialog
+            scope={remoteCancelTarget.remote_cancel.scope}
+            taskLabel={(() => {
+              const info = dedupeTitleAndKey(
+                remoteCancelTarget.title,
+                remoteCancelTarget.canonical_key,
+              );
+              return info.displayCode
+                ? `${info.displayCode} · ${info.displayTitle}`
+                : info.displayTitle;
+            })()}
+            providerLabel={formatTaskProviderLabel(
+              remoteCancelTarget.provider,
+              providerMap.get(remoteCancelTarget.provider),
+            )}
+            busy={remoteCancelBusyId === remoteCancelTarget.task_id}
+            onConfirm={() => void executeRemoteCancel(remoteCancelTarget)}
+            onClose={() => {
+              if (!anyBusy) setRemoteCancelTarget(null);
+            }}
+          />
+        )}
     </div>
   );
 }

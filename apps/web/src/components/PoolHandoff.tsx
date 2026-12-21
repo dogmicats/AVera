@@ -44,10 +44,10 @@ export function describeResource(link: Candidate) {
   return ed ? 'ED2K' : '磁力链接';
 }
 
-export function PoolHandoff({ item, links, tools, choices, busy, loading, failed, retry, onChange, refresh }: {
+export function PoolHandoff({ item, links, tools, choices, busy, loading, failed, retry, onChange, refresh, triggerLabel }: {
   choices?: DownloadChoices; loading: boolean; failed: boolean; retry: () => void;
   item: PoolItem; links: Candidate[]; tools: ReceivingTool[]; busy: boolean;
-  onChange: (sending: boolean) => void; refresh: () => Promise<unknown>;
+  onChange: (sending: boolean) => void; refresh: () => Promise<unknown>; triggerLabel?: string;
 }) {
   const { authUser, transportCfg, pushToast, captureSession, bossMode } = useApp();
   const navigate = useNavigate();
@@ -355,7 +355,7 @@ export function PoolHandoff({ item, links, tools, choices, busy, loading, failed
       onClick={() => {
         setOpen(!open);
         choose(links.length === 1 ? links[0].uri : '');
-      }}>{open ? '收起下载方式' : '下载'}</button>
+      }}>{open ? '收起下载方式' : (triggerLabel || '下载')}</button>
     {open && <div ref={form} className="scroll-mt-24 scroll-mb-28 space-y-2 text-xs rounded-xl bg-[var(--bg-root)]/50 p-2.5" data-download-form="">
       {changed && <div role="alert" className="text-[var(--gold)]">
         下载设置已变化，请核对新的服务和目录。

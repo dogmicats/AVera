@@ -4,7 +4,9 @@ import type {
   ActorItem,
   AiConfigData,
   AnalyzedFilmItem,
+  AnnotationFileGroup,
   AnnotationItem,
+  AnnotationsBundle,
   BrowseResult,
   CalendarDay,
   ChaptersPayload,
@@ -92,10 +94,11 @@ export interface HeroPoolFilter {
   pmin_score?: number;
 }
 
-export async function fetchHome(fresh = false, pool?: HeroPoolFilter): Promise<HomeData> {
+export async function fetchHome(fresh = false, pool?: HeroPoolFilter, dailyBatch = 0): Promise<HomeData> {
   if (demo()) return DEMO_HOME;
   const sp = new URLSearchParams();
   if (fresh) sp.set('fresh', '1');
+  if (dailyBatch > 0) sp.set('daily_batch', String(dailyBatch));
   if (pool?.plib?.length) sp.set('plib', pool.plib.join(','));
   if (pool?.pstate) sp.set('pstate', pool.pstate);
   if (pool?.pyear_from) sp.set('pyear_from', String(pool.pyear_from));
@@ -518,16 +521,72 @@ export async function createCompatCastLink(
   return res.data;
 }
 
-export async function fetchAnnotations(id: number, fileKey = ''): Promise<AnnotationItem[]> {
+function normalizeAnnotation(raw: Record<string, unknown>, fallbackMetaId = 0): AnnotationItem {
+  const rawMs = typeof raw.t_ms === 'number' ? raw.t_ms : Number(raw.t_ms);
+  const rawSec = typeof raw.time_sec === 'number' ? raw.time_sec : Number(raw.time_sec);
+  const tMs = Number.isFinite(rawMs) ? rawMs : Number.isFinite(rawSec) ? Math.round(rawSec * 1000) : 0;
+  const timeSec = Number.isFinite(rawSec) ? rawSec : Math.round((tMs / 1000) * 1000) / 1000;
+  const text = String(raw.text ?? raw.body ?? '');
+  const fk = String(raw.file_key ?? '');
+  const rawStatus = String(raw.version_status ?? '');
+  const versionStatus: AnnotationItem['version_status'] =
+    rawStatus === 'matched' || rawStatus === 'unassigned' || rawStatus === 'unmatched'
+      ? rawStatus
+      : fk
+        ? 'matched'
+        : 'unassigned';
+  return {
+    id: Number(raw.id || 0),
+    metadata_id: Number(raw.metadata_id || raw.item_id || fallbackMetaId || 0),
+    canonical_key: raw.canonical_key ? String(raw.canonical_key) : undefined,
+    file_key: fk,
+    legacy_file_key: raw.legacy_file_key ? String(raw.legacy_file_key) : '',
+    file_label: raw.file_label ? String(raw.file_label) : fk || '历史未分版本',
+    version_status: versionStatus,
+    t_ms: tMs,
+    time_sec: timeSec,
+    body: text,
+    text,
+    created_at: raw.created_at ? String(raw.created_at) : undefined,
+    number: raw.number ? String(raw.number) : undefined,
+    title: raw.title ? String(raw.title) : undefined,
+  };
+}
+
+export async function fetchAnnotationsBundle(
+  id: number,
+  fileKey = '',
+  signal?: AbortSignal,
+): Promise<AnnotationsBundle> {
   if (demo()) {
-    return [
-      { id: 1, metadata_id: id, time_sec: 920, text: '暖灯咖啡馆对手戏光线极佳', created_at: '2026-12-01' },
-      { id: 2, metadata_id: id, time_sec: 2280, text: '转折点神台词', created_at: '2026-12-02' },
+    const items: AnnotationItem[] = [
+      { id: 1, metadata_id: id, file_key: fileKey || 'f1', file_label: '版本 1', version_status: 'matched', t_ms: 920000, time_sec: 920, body: '暖灯咖啡馆对手戏光线极佳', text: '暖灯咖啡馆对手戏光线极佳', created_at: '2026-12-01' },
+      { id: 2, metadata_id: id, file_key: fileKey || 'f1', file_label: '版本 1', version_status: 'matched', t_ms: 2280000, time_sec: 2280, body: '转折点神台词', text: '转折点神台词', created_at: '2026-12-02' },
     ];
+    return { items, unassigned_items: [], files: [], requested_file_key: fileKey };
   }
   const qs = fileKey ? `?file=${encodeURIComponent(fileKey)}` : '';
-  const res = await transport.request<{ items?: AnnotationItem[] }>(`/api/user/annotations/${id}${qs}`);
-  return Array.isArray(res.items) ? res.items : [];
+  const res = await transport.request<{
+    items?: Record<string, unknown>[];
+    unassigned_items?: Record<string, unknown>[];
+    files?: AnnotationFileGroup[];
+    requested_file_key?: string;
+  }>(`/api/user/annotations/${id}${qs}`, signal ? { signal } : undefined);
+  return {
+    items: Array.isArray(res.items) ? res.items.map((r) => normalizeAnnotation(r, id)) : [],
+    unassigned_items: Array.isArray(res.unassigned_items) ? res.unassigned_items.map((r) => normalizeAnnotation(r, id)) : [],
+    files: Array.isArray(res.files) ? res.files : [],
+    requested_file_key: typeof res.requested_file_key === 'string' ? res.requested_file_key : fileKey,
+  };
+}
+
+export async function fetchAnnotations(
+  id: number,
+  fileKey = '',
+  signal?: AbortSignal,
+): Promise<AnnotationItem[]> {
+  const bundle = await fetchAnnotationsBundle(id, fileKey, signal);
+  return bundle.items;
 }
 
 export async function createAnnotation(
@@ -535,12 +594,35 @@ export async function createAnnotation(
   timeSec: number,
   text: string,
   fileKey = '',
-): Promise<void> {
+): Promise<AnnotationItem | void> {
   if (demo()) return;
-  await transport.request(`/api/user/annotations/${metadataId}`, {
+  const cleanSec = Math.max(0, Number(timeSec) || 0);
+  const cleanMs = Math.round(cleanSec * 1000);
+  const res = await transport.request<Record<string, unknown>>(`/api/user/annotations/${metadataId}`, {
     method: 'POST',
-    body: JSON.stringify({ time_sec: Math.floor(timeSec), text, file_key: fileKey }),
+    body: JSON.stringify({
+      body: text,
+      text,
+      t: cleanSec,
+      time_sec: cleanSec,
+      t_ms: cleanMs,
+      file_key: fileKey,
+    }),
   });
+  return res && res.id ? normalizeAnnotation(res, metadataId) : undefined;
+}
+
+export async function assignAnnotationVersion(
+  metadataId: number,
+  annId: number,
+  fileKey: string,
+): Promise<AnnotationItem | void> {
+  if (demo()) return;
+  const res = await transport.request<Record<string, unknown>>(`/api/user/annotations/${metadataId}/${annId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ file_key: fileKey }),
+  });
+  return res && res.id ? normalizeAnnotation(res, metadataId) : undefined;
 }
 
 export async function deleteAnnotation(metadataId: number, annId: number): Promise<void> {
@@ -608,6 +690,8 @@ export interface ChaptersBackfillEstimate {
   est_cny: number;
   active_plot_tags: number;
   candidate_plot_tags: number;
+  excluded_unowned?: number;
+  no_sub_cooldown?: number;
   policy?: { warm_mode: 'on_demand' | 'new_only' | 'backfill'; offpeak_only: boolean };
 }
 
@@ -654,8 +738,8 @@ export async function fetchChaptersBackfillStatus(): Promise<ChaptersBackfillSta
 export async function saveChaptersPolicy(payload: {
   warm_mode?: 'on_demand' | 'new_only' | 'backfill';
   offpeak_only?: boolean;
-}): Promise<{ ok?: boolean; warm_mode: 'on_demand' | 'new_only' | 'backfill'; offpeak_only: boolean }> {
-  if (demo()) return { ok: true, warm_mode: payload.warm_mode || 'on_demand', offpeak_only: Boolean(payload.offpeak_only) };
+}): Promise<{ ok?: boolean; warm_mode: 'on_demand' | 'new_only' | 'backfill'; offpeak_only: boolean; triggered?: boolean }> {
+  if (demo()) return { ok: true, warm_mode: payload.warm_mode || 'on_demand', offpeak_only: Boolean(payload.offpeak_only), triggered: false };
   return transport.request('/api/user/chapters/policy', {
     method: 'POST',
     body: JSON.stringify(payload),

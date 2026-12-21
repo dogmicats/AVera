@@ -112,6 +112,41 @@ export function fetchUnassignedItemsV1(contentType = 'cn_selfie', q = '', limit 
   return transport.request<Page<MediaItem>>(`/api/v1/creators/unassigned?${sp}`);
 }
 
+export interface UnassignedFolderV1 {
+  library_key: string;
+  library_name: string;
+  folder: string;
+  item_count: number;
+  sample_titles: string[];
+  item_ids: number[];
+}
+
+export function fetchUnassignedFoldersV1(contentType = 'cn_selfie') {
+  const sp = new URLSearchParams({ content_type: contentType });
+  return transport.request<{ ok: boolean; folders: UnassignedFolderV1[]; total: number }>(
+    `/api/v1/creators/unassigned-folders?${sp}`,
+  );
+}
+
+export function claimFolderToCreatorV1(payload: {
+  library_key: string;
+  folder: string;
+  creator_id?: number;
+  creator_name?: string;
+  content_type?: string;
+  remember?: boolean;
+}) {
+  return postV1<{
+    ok: boolean;
+    creator_id: number;
+    creator_name: string;
+    library_key: string;
+    folder: string;
+    claimed: number;
+    remembered: boolean;
+  }>('creators/claim-folder', { content_type: 'cn_selfie', remember: true, ...payload });
+}
+
 export function claimItemToCreatorV1(creatorId: number, itemId: number) {
   return postV1(`creators/${creatorId}/claim-item`, { item_id: itemId });
 }
@@ -468,8 +503,12 @@ export async function previewEmbyViewsV1(payload: {
   });
 }
 
-export async function scanV1Library(libraryKey: string): Promise<Record<string, unknown>> {
-  return transport.request(`/api/v1/libraries/${encodeURIComponent(libraryKey)}/scan`, {
+export async function scanV1Library(
+  libraryKey: string,
+  opts?: { asyncMode?: boolean },
+): Promise<Record<string, unknown>> {
+  const qs = opts?.asyncMode ? '?async_mode=1' : '';
+  return transport.request(`/api/v1/libraries/${encodeURIComponent(libraryKey)}/scan${qs}`, {
     method: 'POST',
     body: '{}',
     timeoutMs: 120000,
@@ -840,6 +879,37 @@ export async function resolveTriageCluster(payload: {
 }
 
 // --- 4. Caretaker Autonomous Steward (Digest + Jobs + SLA Watchdog + Incidents + Actor Merge) ---
+export type SourceSyncHealthStatus =
+  | 'ok'
+  | 'verification_required'
+  | 'expiring'
+  | 'stale'
+  | 'offline'
+  | 'rate_limited'
+  | 'partial'
+  | 'restoring'
+  | 'blocked'
+  | 'cache_only';
+
+export interface SourceSyncHealth {
+  status: SourceSyncHealthStatus;
+  message?: string | null;
+  next_step?: string | null;
+  source_ok_at?: string | null;
+  observed_at?: string | null;
+  imported_at?: string | null;
+  next_at?: string | null;
+  retry_at?: string | null;
+  new_count?: number | null;
+  repaired_count?: number | null;
+  unchanged_count?: number | null;
+  held_link_count?: number | null;
+  folded_count?: number | null;
+  unresolved?: number | null;
+  visible_count?: number | null;
+  has_snapshot?: boolean | null;
+}
+
 export interface CaretakerJob {
   category?: string;
   state?: string;
@@ -857,6 +927,7 @@ export interface CaretakerJob {
   last_summary?: string;
   last_error?: string;
   fix_hint?: string;
+  health?: SourceSyncHealth;
 }
 
 export interface CaretakerIncident {
@@ -983,6 +1054,40 @@ export async function recomputeItemMetadata(canonicalKey: string): Promise<Recor
     body: '{}',
     timeoutMs: 30000,
   });
+}
+
+export interface RemoveItemSourceResult {
+  ok: boolean;
+  mode: 'record_only' | 'recycle_file';
+  removed: boolean;
+  source_id: number;
+  item_id: number;
+  canonical_key?: string;
+  original_path?: string;
+  recycled_path?: string;
+  recycle_id?: number;
+  remaining_sources?: number;
+  file_untouched?: boolean;
+  read_only_blocked?: boolean;
+  mount_unavailable?: boolean;
+  error_code?: string;
+  reason_human?: string;
+  action_hint?: string;
+}
+
+export async function removeItemSourceV1(
+  itemId: number,
+  sourceId: number,
+  payload: { mode: 'record_only' | 'recycle_file'; confirmed: boolean },
+): Promise<RemoveItemSourceResult> {
+  return transport.request<RemoveItemSourceResult>(
+    `/api/v1/items/${itemId}/sources/${sourceId}/remove`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: 30000,
+    },
+  );
 }
 
 export async function fetchTriageInbox(status = 'open'): Promise<{ items: TriageInboxItem[]; total: number }> {
@@ -1431,10 +1536,13 @@ export async function rollbackOrganizerBatch(batchId: string): Promise<Record<st
 }
 
 // --- 8. Multi-Channel Subscription Pool + Swipe Decision + Tombstones + Magnet/ED2K Sniffer ---
+export type WaitTargetEdition = '' | 'cracked' | 'ltx' | 'uncensored';
+
 export interface WaitTarget {
   require_local: boolean;
   min_resolution: 0 | 720 | 1080 | 2160;
   subtitled: boolean;
+  min_edition?: WaitTargetEdition;
 }
 
 export function setPoolTarget(itemId: number, target: WaitTarget | null) {
@@ -1442,6 +1550,93 @@ export function setPoolTarget(itemId: number, target: WaitTarget | null) {
     '/api/v1/pool/items/' + itemId + '/target',
     { method: 'PUT', body: JSON.stringify({ target }) },
   );
+}
+
+export interface PoolSniffResult {
+  ok: boolean;
+  item_id: number;
+  canonical_key: string;
+  items: Array<{
+    uri: string;
+    kind?: string;
+    protocol?: string;
+    score?: number;
+    quality_score?: number;
+    label?: string;
+    title?: string;
+    size_text?: string;
+    badges?: string[];
+    marks?: string[];
+    version_key?: string;
+    version_label?: string;
+  }>;
+  available_marks?: string[];
+  cracked_resource_count?: number;
+  matching_resource_count?: number;
+  resource_state?: 'ready' | 'edition_missing' | 'upcoming' | 'searched_empty' | 'unsearched';
+  sniffed_at?: string;
+  skipped_unreleased?: boolean;
+  failed_sources?: SniffSource[];
+}
+
+export function sniffPoolItem(itemId: number): Promise<PoolSniffResult> {
+  return transport.request<PoolSniffResult>(`/api/v1/pool/items/${itemId}/sniff`, {
+    method: 'POST',
+    body: '{}',
+    timeoutMs: 35000,
+  });
+}
+
+export interface WantedRecheckResult {
+  ok: boolean;
+  checked: number;
+  newly_matched: number;
+  still_waiting: number;
+  skipped_cooldown: number;
+  results?: Array<{
+    item_id: number;
+    canonical_key: string;
+    found: number;
+    matching_count: number;
+    resource_state: string;
+  }>;
+}
+
+export function recheckWantedPool(limit = 6): Promise<WantedRecheckResult> {
+  return transport.request<WantedRecheckResult>('/api/v1/pool/wanted/recheck', {
+    method: 'POST',
+    body: JSON.stringify({ limit }),
+    timeoutMs: 60000,
+  });
+}
+
+export interface PoolIntakeSyncResult {
+  ok: boolean;
+  kind: 'plugin_job' | 'actor_radar';
+  job_id?: string;
+  actor_name?: string;
+  summary?: string;
+  error?: string;
+  last_sync_at?: string;
+  last_ok_at?: string;
+  schedule_mode?: string;
+  sla_minutes?: number;
+  state?: string;
+  health?: SourceSyncHealth;
+}
+
+export function syncPoolIntakeFeed(payload: {
+  job_id?: string;
+  actor_name?: string;
+  schedule_mode?: 'immediate' | 'night_only' | 'manual';
+  sla_minutes?: number;
+  run_now?: boolean;
+}): Promise<PoolIntakeSyncResult> {
+  return transport.request<PoolIntakeSyncResult>('/api/v1/pool/intake/sync', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 90000,
+  });
 }
 
 export interface PoolItem {
@@ -1482,6 +1677,7 @@ export async function fetchPoolItems(params: {
   limit?: number;
   offset?: number;
   search?: string;
+  actor_id?: number;
 } = {}): Promise<{ items: PoolItem[]; total: number; counts: Record<string, number>;
   legacy_sources?: { matched: number; unconfirmed: number }; has_more: boolean }> {
   const sp = new URLSearchParams();
@@ -1490,6 +1686,7 @@ export async function fetchPoolItems(params: {
   if (params.offset) sp.set('offset', String(params.offset));
   if (params.state) sp.set('state', params.state);
   if (params.limit) sp.set('limit', String(params.limit));
+  if (params.actor_id && params.actor_id > 0) sp.set('actor_id', String(params.actor_id));
   return transport.request(`/api/v1/pool/items?${sp.toString()}`);
 }
 
@@ -1625,8 +1822,18 @@ export interface SniffLinkItem {
 
 export type SniffSource = 'javdb' | 'javbus' | 'sukebei';
 
+export interface SniffSourceStatus {
+  source?: string;
+  status?: number;
+  found?: number;
+  error?: string;
+  empty?: boolean;
+  matched?: boolean;
+}
+
 export async function sniffLinksForItem(canonicalKey: string, active = false, source?: SniffSource): Promise<{
   failed_sources?: SniffSource[];
+  sources_checked?: SniffSourceStatus[];
   links?: SniffLinkItem[];
   items?: SniffLinkItem[];
   top_resources?: SniffLinkItem[];

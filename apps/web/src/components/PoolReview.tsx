@@ -3,7 +3,7 @@ import { ChevronDown, ExternalLink, RefreshCw, Sparkles } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { ReviewArtwork, reviewArtworkUrl } from '@/components/MemoryImage';
 import { GalleryDialog } from '@/components/overlays/GalleryDialog';
-import { GlassCapsule } from '@/components/ui/GlassKit';
+import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 
 export type PoolReviewStatus =
   | 'ready'
@@ -25,6 +25,13 @@ export interface PoolWorkStatus {
   new_marks: string[];
   resource_count: number;
   origin_count: number;
+  available_marks?: string[];
+  cracked_resource_count?: number;
+  matching_resource_count?: number;
+  resource_state?: 'ready' | 'edition_missing' | 'upcoming' | 'searched_empty' | 'unsearched';
+  sniffed_at?: string;
+  sniff_status?: string;
+  noise_reason?: string;
   stage?: string;
   first_seen?: string | null;
   revision: string;
@@ -82,11 +89,11 @@ export type PoolItemsResponseWithReview<T> = T extends undefined
   : T & { review_settings?: PoolReviewSettings | null };
 
 const VISIBLE_BATCH_LIMIT = 20;
-const VISIBLE_DEBOUNCE_MS = 260;
-const VISIBLE_NEXT_BATCH_MS = 600;
+const VISIBLE_DEBOUNCE_MS = 120;
+const VISIBLE_NEXT_BATCH_MS = 300;
 const VISIBLE_FAIL_COOLDOWN_MS = 15_000;
 const VISIBLE_FAIL_COOLDOWN_MAX_MS = 60_000;
-const REVIEW_POLL_INTERVAL_MS = 4500;
+const REVIEW_POLL_INTERVAL_MS = 1800;
 const REVIEW_POLL_FAIL_COOLDOWN_MS = 20_000;
 const REVIEW_POLL_MAX_ROUNDS = 40;
 const INITIAL_PREVIEW_STILLS = 8;
@@ -125,6 +132,7 @@ const WORK_STAGE_LABELS: Record<string, string> = {
   uncertain: '状态待确认',
   ignored: '已跳过',
   tombstoned: '已跳过',
+  folded_compilation: '已折叠合集',
 };
 
 function formatWorkStageLabel(raw?: string | null): string {
@@ -282,7 +290,7 @@ export function isPoolReviewAutoCandidate(
   if (!isPoolReviewPendingState(item.state)) return false;
   const rev = item.review;
   if (!rev || rev.can_check !== true || rev.auto !== true) return false;
-  return rev.status === 'partial' || rev.status === 'missing' || rev.status === 'error' || rev.status === 'miss';
+  return rev.status !== 'queued' && rev.status !== 'checking' && rev.status !== 'unmatched';
 }
 
 export function hasActivePoolReview(
@@ -782,13 +790,9 @@ export function usePoolReviewController(options: UsePoolReviewOptions): PoolRevi
 
   const onClickAutoToggle = useCallback(() => {
     if (!canManageAuto || !canReview || togglingAuto) return;
-    if (autoEnabled) {
-      setConfirmEnableOpen(false);
-      void sendToggleAuto('disable');
-    } else {
-      setConfirmItemId(null);
-      setConfirmEnableOpen((v) => !v);
-    }
+    setConfirmEnableOpen(false);
+    setConfirmItemId(null);
+    void sendToggleAuto(autoEnabled ? 'disable' : 'enable');
   }, [canManageAuto, canReview, togglingAuto, autoEnabled, sendToggleAuto]);
 
   const confirmEnableAuto = useCallback(async () => {
@@ -837,12 +841,11 @@ export function usePoolReviewController(options: UsePoolReviewOptions): PoolRevi
   const requestManualCheck = useCallback((id: number) => {
     if (!canReview || inFlightManualRef.current.has(id)) return;
     if (!liveRef.current.itemsById.get(id)?.review?.can_check) return;
-    if (acknowledged) void executeManualCheck(id);
-    else {
-      setConfirmEnableOpen(false);
-      setConfirmItemId((cur) => (cur === id ? null : id));
-    }
-  }, [canReview, acknowledged, executeManualCheck]);
+    setConfirmEnableOpen(false);
+    setConfirmItemId(null);
+    setAckedAuthKey(liveRef.current.authKey);
+    void executeManualCheck(id);
+  }, [canReview, executeManualCheck]);
 
   const confirmManualCheck = useCallback(async (id: number) => {
     setAckedAuthKey(liveRef.current.authKey);
@@ -881,18 +884,17 @@ export const PoolReviewAutoToggle: React.FC<{ controller: PoolReviewController; 
 };
 
 export const PoolReviewEnableConfirmBanner: React.FC<{ controller: PoolReviewController }> = ({ controller }) => {
-  if (!controller.canManageAuto || !controller.confirmEnableOpen || controller.autoEnabled) return null;
+  if (!controller.canManageAuto || controller.autoEnabled) return null;
   return (
-    <div role="region" aria-label="确认开启自动补资料"
+    <div role="region" aria-label="开启自动按番号补资料"
       className="glass-card flex flex-wrap items-center justify-between gap-2.5 border-[var(--stroke-hi)] px-3.5 py-2.5 text-xs">
-      <p className="min-w-0 flex-1 leading-relaxed text-[var(--text-dim)]">
-        浏览到资料不足的作品时，仅用番号向已启用的资料源查询，补充本人档案的空缺。不会改动你的选择或发起下载。
+      <p className="min-w-0 grow basis-64 leading-relaxed text-[var(--text-dim)]">
+        自动补资料已关闭。开启后，浏览时会按番号联网查找封面和简介，保留你的选择，不会发起下载。
       </p>
       <div className="flex shrink-0 items-center gap-1.5">
         <GlassCapsule size="sm" active disabled={controller.togglingAuto} onClick={() => void controller.confirmEnableAuto()}>
-          {controller.togglingAuto ? '开启中…' : '确认开启'}
+          {controller.togglingAuto ? '开启中…' : '一键开启自动补资料'}
         </GlassCapsule>
-        <GlassCapsule size="sm" disabled={controller.togglingAuto} onClick={controller.cancelConfirmEnable}>取消</GlassCapsule>
       </div>
     </div>
   );
@@ -955,7 +957,7 @@ export const PoolReviewCover: React.FC<{
         key={coverSig}
         url={safePath}
         alt={number}
-        loading={swipe ? 'eager' : 'lazy'}
+        loading="eager"
         onUnavailable={() => setFailedSig(coverSig)}
         className="absolute inset-0 h-full w-full object-cover object-[50%_20%]"
       />
@@ -1233,12 +1235,15 @@ export const PoolReviewDialog: React.FC<{
   busy: boolean;
   controller: PoolReviewController;
   onClose: () => void;
+  onWant?: () => void;
+  wantLabel?: string;
+  onReject?: () => void;
   onDefer?: () => void;
   onOpenArchive?: (itemId: number, hasFiles: boolean) => void;
   onOpenLightbox?: (images: Array<{ url: string; title?: string }>, index: number) => void;
 }> = ({
   item, authKey, number, channelDisplay, allOrigins, clueNotes = [],
-  demoMode, busy, controller, onClose, onDefer, onOpenArchive, onOpenLightbox,
+  demoMode, busy, controller, onClose, onWant, wantLabel, onReject, onDefer, onOpenArchive, onOpenLightbox,
 }) => {
   const [failedCoverSig, setFailedCoverSig] = useState('');
   const [failedStillSigs, setFailedStillSigs] = useState<Record<string, true>>({});
@@ -1563,6 +1568,21 @@ export const PoolReviewDialog: React.FC<{
         )}
 
         <div className="flex flex-wrap items-center gap-2 pt-1">
+          {onWant && (
+            <PrimaryCta size="sm" disabled={busy} onClick={onWant}>
+              {wantLabel || '要 · 下载'}
+            </PrimaryCta>
+          )}
+          {onReject && (
+            <GlassCapsule size="sm" disabled={busy} onClick={onReject}>
+              不要
+            </GlassCapsule>
+          )}
+          {canDefer && (
+            <GlassCapsule size="sm" disabled={busy} onClick={onDefer}>
+              稍后
+            </GlassCapsule>
+          )}
           {showManualBtn && (
             <GlassCapsule size="sm" active disabled={busy} onClick={() => controller.requestManualCheck(item.id)}>
               <RefreshCw className="size-3.5" /> {manualBtnLabel}
@@ -1571,11 +1591,6 @@ export const PoolReviewDialog: React.FC<{
           {canOpenArchive && (
             <GlassCapsule size="sm" onClick={() => { onClose(); onOpenArchive?.(archiveItemId, archiveHasFiles); }}>
               <ExternalLink className="size-3.5" /> {archiveHasFiles ? '影片详情' : '作品详情'}
-            </GlassCapsule>
-          )}
-          {canDefer && (
-            <GlassCapsule size="sm" disabled={busy} onClick={onDefer}>
-              稍后决定
             </GlassCapsule>
           )}
           <GlassCapsule size="sm" className="ml-auto" onClick={onClose}>关闭</GlassCapsule>
