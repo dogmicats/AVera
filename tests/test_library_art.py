@@ -439,11 +439,19 @@ def test_home_daily_banners_and_rows_keep_personal_titles_off_mount(api, monkeyp
     with ctx.db.user_db() as c:
         c.execute("INSERT INTO meta_override(user_id,canonical_key,fields_json,updated_at) VALUES(1,?,?,'now')",
                   (keys[2], json.dumps(dict(title="旅途随笔", number="C-083"))))
+    # The daily shelf picks one representative per creator. Exercise each
+    # title in that position without bypassing grouping or touching the mount.
+    order = list(keys)
     monkeypatch.setattr(ctx.search_curate, "build_daily_recommendations",
-                        lambda **kw: [dict(canonical_key=key, reason_text='已收录') for key in keys])
+                        lambda **kw: [dict(canonical_key=key, reason_text='已收录') for key in order])
     attempts = _prevent_remote_reads(monkeypatch)
-    home = client.get("/api/user/home").json()
-    for page in (home["daily"], home["banners"], client.get("/api/user/banners").json()["items"]):
+    daily = []
+    for key in keys:
+        order[:] = [key, *(k for k in keys if k != key)]
+        home = client.get("/api/user/home?fresh=1").json()
+        assert [row["canonical_key"] for row in home["daily"]] == [key]
+        daily.extend(home["daily"])
+    for page in (daily, home["banners"], client.get("/api/user/banners").json()["items"]):
         by_key = {item["canonical_key"]: item for item in page}
         assert [by_key[key]["title"] for key in keys] == ["作品 09", names[1], "旅途随笔"]
         assert by_key[keys[0]]["number"] == "" and by_key[keys[2]]["number"] == "C-083"

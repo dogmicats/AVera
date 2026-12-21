@@ -3,6 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-21 16:57:13 香港 · 日常候选核收 · 首页作品归属
+
+> 影响前序版本：仅修验收样本，首页同一创作者仍只展示一张代表卡。
+
+原用例把同一创作者的三部作品当成三张并列推荐。按三种推荐顺序刷新，逐一核对锁定标题、个人标题、封面与远端零访问。配套字幕、迁移、剧照、演员墙与个人评价按影响范围复核。
+
 ## 开发中 · 2026-12-21 16:48:16 香港 · 下载中心 · 原单核对与分组
 
 > 影响前序版本：下载中心和追更提醒把原合计分成需确认、自动核对、失败。旧记录按原绑定复核，原回执与去重保留。
