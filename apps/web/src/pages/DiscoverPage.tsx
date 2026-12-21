@@ -33,6 +33,16 @@ import {
   SwipeDiscoveryPanel,
   VirtualFacetsPanel,
 } from '@/components/discover/DiscoverParityPanels';
+import { ObiBookCard, normalizeShelfBook } from '@/components/discover/StoryBookshelf';
+import { getArtworkAccountScope } from '@/components/media/CardArtwork';
+import { readAllStoryProgress } from '@/utils/storyProgress';
+import {
+  PlotSortCapsulesBar,
+  PlotTagDetailHero,
+  capturePlotCardOrigin,
+  nextPlotSeed,
+  type PlotHeroOrigin,
+} from '@/components/discover/PlotTagHeroMorph';
 import { transport } from '@/adapters/transport';
 import { formatMs } from '@/adapters/player';
 import {
@@ -42,6 +52,7 @@ import {
   fetchHighlightPicks,
   fetchPlotTagMedia,
   fetchPlotTagsPage,
+  type PlotTagSort,
   fetchSimilarStills,
   fetchStillsGacha,
   fetchVisualChannels,
@@ -49,7 +60,12 @@ import {
   toggleFavorite,
   toggleLikeStill,
 } from '@/api/client';
-import { fetchAnalyzedFilmsV1, fetchVirtualFacets } from '@/api/averaV1';
+import {
+  fetchAnalyzedFilmsV1,
+  fetchCreatorDiscoverV1,
+  fetchVirtualFacets,
+  type CreatorDiscoverProfile,
+} from '@/api/averaV1';
 import { useExperienceCapabilities } from '@/api/firstRun';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { useApp } from '@/state/appStore';
@@ -66,7 +82,7 @@ import { CreatorDiscoverView } from '@/components/media/CreatorDiscoverView';
 import { ShortDramaView } from '@/components/media/ShortDramaView';
 import { VisualExplorer } from '@/components/gallery/VisualExplorer';
 import type { Photo as GalleryPhoto } from '@/components/gallery/gallery';
-import type { MediaItem, StillItem } from '@/types/amane';
+import type { MediaItem, PlotTagItem, StillItem } from '@/types/amane';
 
 type DiscoverView =
   | 'hub'
@@ -83,14 +99,14 @@ type DiscoverView =
 
 const VIEW_TITLES: Record<Exclude<DiscoverView, 'hub'>, string> = {
   plot: '剧情桥段',
-  analyzed: '已拆解影片',
+  analyzed: '故事书架',
   gallery: '视觉画廊',
-  gacha: '沉浸剧照抽卡',
-  clips: '高光片段墙',
+  gacha: '剧照抽卡墙',
+  clips: '高光瞬间',
   prefix: '番号前缀字典',
   swipe: '划卡盲盒',
   self_facet: '自建虚拟分类',
-  creators: '热门网黄榜',
+  creators: '热门创作者',
   dramas: '热门短剧',
 };
 
@@ -135,14 +151,34 @@ export const DiscoverPage: React.FC = () => {
   const [browseDrama, setBrowseDrama] = useState(false);
   const [view, setView] = useState<DiscoverView>(() => resolveView(searchParams.get('tab') || searchParams.get('view')));
   const activePlotTagId = Number(searchParams.get('tag') || 0);
+  const activePinMid = Number(searchParams.get('pin') || 0);
+  const activePinChapter = Number(searchParams.get('chidx') || 0);
   const activeChannelId = Number(searchParams.get('ch') || 0);
   const classicGallery = searchParams.get('classic') === '1';
-  const setActivePlotTagId = (id: number) => {
+  const [plotHeroOrigin, setPlotHeroOrigin] = useState<PlotHeroOrigin | null>(null);
+  const setActivePlotTagId = (id: number, pinMid = 0, pinChapter = 0) => {
     const next = new URLSearchParams(searchParams);
-    if (id > 0) next.set('tag', String(id));
-    else next.delete('tag');
+    if (id > 0) {
+      next.set('tag', String(id));
+      if (pinMid > 0) next.set('pin', String(pinMid));
+      else next.delete('pin');
+      if (pinChapter > 0) next.set('chidx', String(pinChapter));
+      else next.delete('chidx');
+    } else {
+      next.delete('tag');
+      next.delete('pin');
+      next.delete('chidx');
+      setPlotHeroOrigin(null);
+    }
     if (next.get('tab') !== 'plot' && id > 0) next.set('tab', 'plot');
     setSearchParams(next);
+  };
+  const openPlotTag = (tag: PlotTagItem, el?: HTMLElement | null) => {
+    const origin = capturePlotCardOrigin(el ?? null, tag);
+    setPlotHeroOrigin(origin);
+    setView('plot');
+    setActivePlotTagId(tag.id, origin.pinMid, origin.pinChapter);
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   };
   const setActiveChannelId = (id: number) => {
     const next = new URLSearchParams(searchParams);
@@ -161,6 +197,19 @@ export const DiscoverPage: React.FC = () => {
     urls.find((url): url is string => Boolean(url && !failedArt.has(url)));
 
   const [miniSwipeIdx, setMiniSwipeIdx] = useState(0);
+  const [hubSwipeAnim, setHubSwipeAnim] = useState<'left' | 'right' | 'up' | null>(null);
+  const [hubStoryOffset, setHubStoryOffset] = useState(0);
+  const [hubPlotMode, setHubPlotMode] = useState<'discover' | 'hidden'>('discover');
+
+  const triggerHubSwipe = (dir: 'left' | 'right' | 'up', after?: () => void) => {
+    if (hubSwipeAnim) return;
+    setHubSwipeAnim(dir);
+    window.setTimeout(() => {
+      after?.();
+      setMiniSwipeIdx((i) => i + 1);
+      setHubSwipeAnim(null);
+    }, 180);
+  };
 
   const chapter1Ref = useRef<HTMLElement | null>(null);
   const chapter2Ref = useRef<HTMLElement | null>(null);
@@ -234,6 +283,44 @@ export const DiscoverPage: React.FC = () => {
   const [showAllChannels, setShowAllChannels] = useState(false);
   const [plotQ, setPlotQ] = useState(searchParams.get('plotq') || '');
   const [plotSearch, setPlotSearch] = useState(plotQ);
+  const [plotSort, setPlotSort] = useState<PlotTagSort>(() => {
+    try {
+      const saved = window.sessionStorage.getItem('avera:plot:sort');
+      if (saved === 'discover' || saved === 'fresh' || saved === 'hidden' || saved === 'random' || saved === 'popular') {
+        return saved;
+      }
+    } catch { /* ignore */ }
+    return 'discover';
+  });
+  const [plotSeed, setPlotSeed] = useState<number>(() => {
+    try {
+      const saved = Number(window.sessionStorage.getItem('avera:plot:seed') || 0);
+      if (Number.isFinite(saved) && saved > 0) return saved;
+    } catch { /* ignore */ }
+    return nextPlotSeed(0);
+  });
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem('avera:plot:sort', plotSort);
+      window.sessionStorage.setItem('avera:plot:seed', String(plotSeed));
+    } catch { /* ignore */ }
+  }, [plotSort, plotSeed]);
+  const handleSelectPlotSort = (next: PlotTagSort) => {
+    if (next === plotSort && (next === 'discover' || next === 'hidden' || next === 'random')) {
+      setPlotSeed((s) => nextPlotSeed(s));
+      return;
+    }
+    setPlotSort(next);
+    if (next === 'discover' || next === 'hidden' || next === 'random') {
+      setPlotSeed((s) => (s > 0 ? s : nextPlotSeed(0)));
+    }
+  };
+  const handleShufflePlotTags = () => {
+    if (plotSort === 'popular' || plotSort === 'fresh') {
+      setPlotSort('discover');
+    }
+    setPlotSeed((s) => nextPlotSeed(s));
+  };
   useEffect(() => {
     const t = window.setTimeout(() => setPlotSearch(plotQ.trim()), 250);
     return () => window.clearTimeout(t);
@@ -298,21 +385,47 @@ export const DiscoverPage: React.FC = () => {
   });
 
   const viewer = authUser?.id ?? authUser?.user_id;
+  const effectivePlotSort: PlotTagSort = view === 'plot' ? plotSort : hubPlotMode;
   const tagsQuery = useInfiniteQuery({
-    queryKey: ['plot-tags-paged', viewer, view === 'plot' ? plotSearch : ''],
+    queryKey: ['plot-tags-paged', viewer, view === 'plot' ? plotSearch : '', effectivePlotSort, plotSeed],
     initialPageParam: 0,
-    queryFn: ({ pageParam }) => fetchPlotTagsPage(view === 'plot' ? plotSearch : '', { offset: pageParam, limit: 120 }),
+    queryFn: ({ pageParam }) =>
+      fetchPlotTagsPage(view === 'plot' ? plotSearch : '', {
+        offset: pageParam,
+        limit: 120,
+        sort: effectivePlotSort,
+        seed: plotSeed,
+      }),
     getNextPageParam: p => p.has_more && p.items.length ? p.offset + p.items.length : undefined,
+    placeholderData: (prev) => prev,
     enabled: view === 'hub' || view === 'plot',
   });
   const plotTags = useMemo(() => tagsQuery.data?.pages.flatMap(p => p.items) ?? [], [tagsQuery.data]);
   const filmsQuery = useInfiniteQuery({
-    queryKey: ['plot-tag-media-paged', viewer, activePlotTagId],
+    queryKey: ['plot-tag-media-paged', viewer, activePlotTagId, activePinMid, activePinChapter],
     initialPageParam: 1,
-    queryFn: ({ pageParam }) => fetchPlotTagMedia(activePlotTagId, pageParam),
+    queryFn: ({ pageParam }) =>
+      fetchPlotTagMedia(activePlotTagId, pageParam, {
+        pinMid: activePinMid,
+        pinChapter: activePinChapter,
+      }),
     getNextPageParam: (p, pages) => p.items.length && pages.length * 40 < p.total ? pages.length + 1 : undefined,
     enabled: view === 'plot' && activePlotTagId > 0,
   });
+  const routePlotHero = (loc.state as { plotHero?: PlotHeroOrigin } | null)?.plotHero ?? null;
+  const activeHeroOrigin = useMemo<PlotHeroOrigin | null>(() => {
+    if (plotHeroOrigin && plotHeroOrigin.tagId === activePlotTagId) return plotHeroOrigin;
+    if (routePlotHero && routePlotHero.tagId === activePlotTagId) return routePlotHero;
+    return null;
+  }, [plotHeroOrigin, routePlotHero, activePlotTagId]);
+  const closePlotTag = () => {
+    if (activeHeroOrigin?.fromPath) {
+      setPlotHeroOrigin(null);
+      navigate(activeHeroOrigin.fromPath);
+      return;
+    }
+    setActivePlotTagId(0);
+  };
   const plotReturn = useRef('');
   React.useLayoutEffect(() => {
     if (view !== 'plot' || !session) return;
@@ -350,25 +463,158 @@ export const DiscoverPage: React.FC = () => {
 
   const { data: storyBooksRes } = useQuery({
     queryKey: ['discover-story-bookshelf', authUser?.id ?? authUser?.user_id],
-    queryFn: () => fetchAnalyzedFilmsV1({ story_only: true, limit: 12 }),
+    queryFn: () => fetchAnalyzedFilmsV1({ story_only: true, limit: 24, include_counts: true }),
     enabled: view === 'hub' && !transport.isDemoMode(),
     staleTime: 60_000,
   });
+
+  const { data: hubDramasLibRes } = useQuery({
+    queryKey: ['discover-hub-dramas-library', authUser?.id ?? authUser?.user_id],
+    queryFn: () =>
+      transport.request<{
+        items?: Array<{
+          key: string;
+          title: string;
+          following?: boolean;
+          total?: number;
+          available?: number;
+          poster_url?: string;
+        }>;
+      }>('/api/v1/short-dramas/library'),
+    enabled: view === 'hub' && !transport.isDemoMode(),
+    staleTime: 120_000,
+    retry: false,
+  });
+
+  const { data: hubDramasRes } = useQuery({
+    queryKey: ['discover-hub-dramas', authUser?.id ?? authUser?.user_id],
+    queryFn: () =>
+      transport.request<{
+        items?: Array<{
+          key: string;
+          title: string;
+          following?: boolean;
+          episode_count?: number;
+          poster_url?: string;
+          library?: { owned_count?: number };
+        }>;
+      }>('/api/v1/short-dramas'),
+    enabled: view === 'hub' && !transport.isDemoMode(),
+    staleTime: 120_000,
+    retry: false,
+  });
+
+  const { data: hubCreatorsRes } = useQuery({
+    queryKey: ['discover-hub-creators', authUser?.id ?? authUser?.user_id],
+    queryFn: () => fetchCreatorDiscoverV1({ limit: 48, offset: 0 }),
+    enabled: view === 'hub' && !transport.isDemoMode(),
+    staleTime: 120_000,
+    retry: false,
+  });
+
+  const hubDramas = useMemo(() => {
+    type DramaCard = {
+      key: string;
+      title: string;
+      following: boolean;
+      poster_url: string;
+      owned_count: number;
+      episode_count: number;
+      isLocal: boolean;
+    };
+    const out: DramaCard[] = [];
+    const seen = new Set<string>();
+    const pushDrama = (d: DramaCard) => {
+      const k = d.title.trim().toLowerCase() || d.key;
+      if (!k || seen.has(k)) return;
+      seen.add(k);
+      out.push(d);
+    };
+    for (const it of Array.isArray(hubDramasLibRes?.items) ? hubDramasLibRes.items : []) {
+      pushDrama({
+        key: String(it.key || ''),
+        title: String(it.title || '').trim() || '未命名短剧',
+        following: it.following === true,
+        poster_url: String(it.poster_url || '').trim(),
+        owned_count: Number(it.available || 0),
+        episode_count: Number(it.total || it.available || 0),
+        isLocal: true,
+      });
+    }
+    for (const it of Array.isArray(hubDramasRes?.items) ? hubDramasRes.items : []) {
+      pushDrama({
+        key: String(it.key || ''),
+        title: String(it.title || '').trim() || '未命名短剧',
+        following: it.following === true,
+        poster_url: String(it.poster_url || '').trim(),
+        owned_count: Number(it.library?.owned_count || 0),
+        episode_count: Number(it.episode_count || 0),
+        isLocal: false,
+      });
+    }
+    out.sort((a, b) => {
+      const sa = (a.poster_url ? 8 : 0) + (a.following ? 4 : 0) + (a.owned_count > 0 ? 2 : 0);
+      const sb = (b.poster_url ? 8 : 0) + (b.following ? 4 : 0) + (b.owned_count > 0 ? 2 : 0);
+      return sb - sa;
+    });
+    return out.slice(0, 4);
+  }, [hubDramasLibRes, hubDramasRes]);
+
+  // 严禁回退到通用演员表（避免男优与动画厂牌混入「热门创作者」）
+  const hubCreators = useMemo(() => {
+    type CreatorCard = {
+      key: string;
+      name: string;
+      sub: string;
+      pic: string;
+      actorId: number;
+    };
+    const withPhoto: CreatorCard[] = [];
+    const withoutPhoto: CreatorCard[] = [];
+    const seen = new Set<string>();
+
+    for (const c of (Array.isArray(hubCreatorsRes?.items) ? hubCreatorsRes.items : []) as CreatorDiscoverProfile[]) {
+      const name = String(c.display_name || c.canonical_name || '').trim();
+      const norm = name.toLowerCase();
+      if (!name || seen.has(norm)) continue;
+      seen.add(norm);
+      const pic = firstArt(c.avatar_url, c.preview_images?.[0]) || '';
+      const card: CreatorCard = {
+        key: `disc-${c.canonical_key}`,
+        name,
+        sub: c.style_tags?.[0] || c.platform || (c.owned_count > 0 ? `已收 ${c.owned_count} 部` : ''),
+        pic,
+        actorId: c.creator_id && c.creator_id > 0 ? c.creator_id : 0,
+      };
+      if (pic) withPhoto.push(card);
+      else withoutPhoto.push(card);
+    }
+
+    // 优先展示有实景照片的真实创作者；若不足 4 位则仅补真实创作者（绝不混普通演员）
+    if (withPhoto.length >= 3) {
+      return withPhoto.slice(0, 6);
+    }
+    return [...withPhoto, ...withoutPhoto].slice(0, 4);
+  }, [hubCreatorsRes, failedArt]);
+
+  const storyProgressMap = useMemo(
+    () => readAllStoryProgress(getArtworkAccountScope(authUser)),
+    [authUser],
+  );
   const storyBooks = useMemo(() => {
     const raw = Array.isArray(storyBooksRes?.items) ? storyBooksRes.items : [];
-    return raw
-      .map((it) => ({
-        id: Number(it.id || it.metadata_id || 0),
-        number: String(it.number || '').trim(),
-        title: String(it.title || it.number || '').trim(),
-        poster: String(it.poster || '').trim(),
-        fanart: String(it.fanart || '').trim(),
-        chapterCount: Number(it.chapter_count || 0),
-        storyTitle: String(it.story_title || '').trim(),
-      }))
+    const normalized = raw
+      .map((it) => normalizeShelfBook(it, true))
       .filter((b) => b.id > 0);
-  }, [storyBooksRes]);
-  const storyTotal = Number(storyBooksRes?.total || storyBooks.length || 0);
+    // 默认把最近翻阅过的书自然提到前面
+    return normalized.sort((a, b) => {
+      const pa = storyProgressMap[a.id]?.updatedAt ?? 0;
+      const pb = storyProgressMap[b.id]?.updatedAt ?? 0;
+      if (pa !== pb) return pb - pa;
+      return (b.storyUpdatedAt || b.updatedAt).localeCompare(a.storyUpdatedAt || a.updatedAt);
+    });
+  }, [storyBooksRes, storyProgressMap]);
+  const storyTotal = Number(storyBooksRes?.story_total ?? storyBooksRes?.total ?? storyBooks.length ?? 0);
 
   const catalogPool: MediaItem[] = useMemo(() => {
     const items = randomBrowse?.items ?? [];
@@ -506,221 +752,262 @@ export const DiscoverPage: React.FC = () => {
       />
 
       {/* ===================================================================
-       * Layer 0：发现 · 选片实验室（三章叙事引导 · 零首页Hero重复 · 全卡片视觉化）
+       * Layer 0：发现 · 影院画报式内容漫游（零胶囊堆砌 · 零宣传空卡 · 纯内容说话）
        * =================================================================== */}
       {view === 'hub' ? (
-        <div className="space-y-10" data-testid="discover-editorial-hub">
-          {/* 顶部叙事引导头：一句话点明「想怎么选片，就怎么选片」 */}
-          <header className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pt-1">
-            <div className="space-y-1.5">
-              <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-[var(--ink)] uppercase">
-                <Compass className="w-3.5 h-3.5" /> 随心选片方式
-              </div>
-              <h1 className="text-2xl md:text-3xl font-bold text-white tracking-tight">
-                今晚，你想怎么挑片？
-              </h1>
-              <p className="text-xs md:text-[13px] text-[var(--text-dim)] max-w-2xl leading-relaxed">
-                不靠翻页硬找——你可以凭第一眼画面心动、像翻牌一样盲选、按视觉主题与剧情台词入戏，或者按厂牌与标签交叉挖宝。
+        <div className="space-y-11" data-testid="discover-editorial-hub">
+          {/* 极简页头：只留「发现」与一句轻引导，把首屏黄金空间完全交给画面 */}
+          <header className="flex flex-wrap items-baseline justify-between gap-2 pt-1">
+            <div className="flex flex-wrap items-baseline gap-3">
+              <h1 className="text-2xl md:text-[28px] font-bold text-white tracking-tight">发现</h1>
+              <p className="text-xs text-[var(--text-dim)]">
+                凭画面、台词、故事与热榜，随手逛片库
               </p>
             </div>
-
-            {/* 三章轻引导索引（帮用户一眼看懂全页脉络，点哪滚哪，绝非功能堆砌栏） */}
-            <nav className="flex flex-wrap items-center gap-1.5 shrink-0" aria-label="选片方式导览">
-              <button
-                type="button"
-                onClick={() => scrollToRef(chapter1Ref)}
-                className="px-3 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/[0.11] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-              >
-                <span className="font-mono text-[10px] text-[var(--ink)]">01</span> 看图挑片
-              </button>
-              <button
-                type="button"
-                onClick={() => scrollToRef(chapter2Ref)}
-                className="px-3 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/[0.11] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-              >
-                <span className="font-mono text-[10px] text-[var(--ink)]">02</span> 沉浸选片
-              </button>
-              <button
-                type="button"
-                onClick={() => scrollToRef(chapter3Ref)}
-                className="px-3 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/[0.11] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-              >
-                <span className="font-mono text-[10px] text-[var(--ink)]">03</span> 热榜追更
-              </button>
-            </nav>
           </header>
 
           {/* ===============================================================
-           * Chapter 01 · 凭第一眼画面与直觉（双核实时互动区 · 零重复首页 Hero）
-           * 左 7 列：6 格纯画面「剧照抽卡墙」实时可点可换
-           * 右 5 列：可直接在当前页翻牌的「划卡盲盒」立体叠卡
+           * 区块 1 · 首屏双核互动舞台（左右严格等高 · 不对称剧照拼版 + 全出血翻牌盲盒）
            * =============================================================== */}
-          <section ref={chapter1Ref} className="grid grid-cols-1 lg:grid-cols-12 gap-5 scroll-mt-24">
-            {/* 左 7 列：沉浸剧照抽卡 · 实时 6 格纯图联系表 */}
-            <div className="lg:col-span-7 rounded-3xl glass-card edge-light p-4 md:p-5 flex flex-col justify-between gap-4 shadow-[0_24px_60px_rgba(0,0,0,0.48)]">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-base font-bold text-white flex items-center gap-1.5">
-                    <ImageIcon className="w-4 h-4 text-[var(--ink)]" /> 凭第一眼画面挑片
-                  </h2>
-                  <p className="text-[11px] text-[var(--text-dim)] mt-0.5">
-                    隐藏番号与标题，只看剧照氛围——点中心动画面直接进详情
-                  </p>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <GlassCapsule size="sm" onClick={() => void refreshStills()}>
-                    <RefreshCw className={`w-3.5 h-3.5 ${gachaLoading ? 'animate-spin' : ''}`} /> 换一墙
-                  </GlassCapsule>
-                  <PrimaryCta
-                    size="sm"
+          <section ref={chapter1Ref} className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch scroll-mt-24">
+            {/* 左 8 列：凭画面心动（左 1 大主剧照 + 右 2x2 紧凑剧照，零文字遮脸、零黑洞留白） */}
+            <div className="lg:col-span-8 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-3">
+                <h2 className="text-base font-bold text-white tracking-tight">凭画面心动</h2>
+                <div className="flex items-center gap-4 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => void refreshStills()}
+                    className="inline-flex items-center gap-1.5 text-[var(--text-dim)] hover:text-white cursor-pointer transition-colors"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${gachaLoading ? 'animate-spin' : ''}`} />
+                    换一墙
+                  </button>
+                  <button
+                    type="button"
                     data-testid="discover-portal-gacha"
                     onClick={() => switchView('gacha')}
+                    className="inline-flex items-center gap-0.5 text-[var(--ink)] hover:underline cursor-pointer"
                   >
-                    全屏抽卡墙 <ArrowUpRight className="w-3.5 h-3.5" />
-                  </PrimaryCta>
+                    剧照墙 <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               </div>
 
-              {/* 3x2 实时纯图剧照格 */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 flex-1">
-                {!gachaLoading && !contactSheetStills.some(Boolean) && (gachaError || failedArt.size > 0) ? (
-                  <button type="button" className="col-span-full py-8 text-sm text-[var(--ink)] cursor-pointer"
-                    onClick={() => void refreshStills()}>
-                    这批图片暂时打不开，点这里换一墙
+              {!gachaLoading && !contactSheetStills.some(Boolean) && (gachaError || failedArt.size > 0) ? (
+                <div className="h-[310px] sm:h-[340px] lg:h-[364px] rounded-2xl border border-white/[0.08] bg-white/[0.02] flex items-center justify-center">
+                  <button
+                    type="button"
+                    className="text-sm text-[var(--ink)] hover:underline cursor-pointer"
+                    onClick={() => void refreshStills()}
+                  >
+                    这批画面暂时打不开，点这里换一墙
                   </button>
-                ) : Array.from({ length: 6 }).map((_, idx) => {
-                  const s = contactSheetStills[idx];
-                  if (!s) {
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 sm:h-[344px] lg:h-[364px] overflow-hidden">
+                  {/* 主视觉大剧照（占左半幅全高，absolute 绝对锁定高度，杜绝撑爆网格溢出） */}
+                  {(() => {
+                    const heroStill = contactSheetStills[0];
+                    if (!heroStill) {
+                      return (
+                        <div
+                          onClick={() => switchView('gacha')}
+                          className="sm:col-span-6 aspect-[16/10] sm:aspect-auto sm:h-full min-h-0 rounded-2xl border border-white/[0.06] cursor-pointer"
+                          style={{ background: 'linear-gradient(135deg, rgba(var(--accent-rgb), 0.16), rgba(18,15,24,0.94))' }}
+                        />
+                      );
+                    }
                     return (
                       <div
-                        key={idx}
-                        onClick={() => switchView('gacha')}
-                        className="aspect-[16/11] rounded-2xl border border-white/[0.06] cursor-pointer"
-                        style={{
-                          background: `linear-gradient(135deg, rgba(var(--accent-rgb), ${0.12 + (idx % 3) * 0.05}), rgba(18,15,24,0.92))`,
-                        }}
-                      />
-                    );
-                  }
-                  return (
-                    <div
-                      key={`${s.url}-${idx}`}
-                      onClick={() => s.metadata_id && navigate(`/item/${s.metadata_id}`)}
-                      className="group relative aspect-[16/11] rounded-2xl overflow-hidden bg-[#1D1B24] cursor-pointer border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.65)] transition-all"
-                    >
-                      <img
-                        src={transport.resolveMediaUrl(s.url)}
-                        onError={() => rejectArt(s.url)}
-                        alt=""
-                        loading="lazy"
-                        className="w-full h-full object-cover group-hover:scale-[1.06] transition-transform duration-500"
-                      />
-                      <div className="absolute top-2 right-2 flex gap-1 opacity-0 max-md:opacity-100 group-hover:opacity-100 transition-opacity">
-                        <button
-                          type="button"
-                          title="找类似画面"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void openFindSimilar(s);
-                          }}
-                          className="w-7 h-7 rounded-full bg-black/65 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
-                        >
-                          <Search className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          title="收藏剧照"
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            const curLiked = likedStillsMap[s.url] ?? Boolean(s.liked);
-                            const nextLiked = !curLiked;
-                            setLikedStillsMap((prev) => ({ ...prev, [s.url]: nextLiked }));
-                            try {
-                              await toggleLikeStill(s.url, s.metadata_id, nextLiked);
-                              pushToast(nextLiked ? '已收藏这张剧照 ♥' : '已取消剧照收藏', 'accent');
-                            } catch {
-                              setLikedStillsMap((prev) => ({ ...prev, [s.url]: curLiked }));
-                              pushToast('剧照收藏更新失败', 'danger');
-                            }
-                          }}
-                          className="w-7 h-7 rounded-full bg-black/65 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
-                        >
-                          <Heart className={`w-3.5 h-3.5 ${(likedStillsMap[s.url] ?? Boolean(s.liked)) ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
-                        </button>
+                        key={`lead-${heroStill.url}`}
+                        onClick={() => heroStill.metadata_id && navigate(`/item/${heroStill.metadata_id}`)}
+                        className="group relative sm:col-span-6 aspect-[16/10] sm:aspect-auto sm:h-full min-h-0 rounded-2xl overflow-hidden bg-[#191620] cursor-pointer border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] transition-all"
+                      >
+                        <img
+                          src={transport.resolveMediaUrl(heroStill.url)}
+                          onError={() => rejectArt(heroStill.url)}
+                          alt=""
+                          className="absolute inset-0 w-full h-full object-cover object-[50%_20%] group-hover:scale-[1.04] transition-transform duration-500"
+                        />
+                        <div className="absolute top-2.5 right-2.5 z-10 flex gap-1.5 opacity-0 max-md:opacity-100 group-hover:opacity-100 transition-opacity">
+                          <button
+                            type="button"
+                            title="找类似画面"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void openFindSimilar(heroStill);
+                            }}
+                            className="w-8 h-8 rounded-full bg-black/60 backdrop-blur-md text-white border border-white/20 flex items-center justify-center hover:bg-black/80 cursor-pointer"
+                          >
+                            <Search className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            title="收藏剧照"
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              const curLiked = likedStillsMap[heroStill.url] ?? Boolean(heroStill.liked);
+                              const nextLiked = !curLiked;
+                              setLikedStillsMap((prev) => ({ ...prev, [heroStill.url]: nextLiked }));
+                              try {
+                                await toggleLikeStill(heroStill.url, heroStill.metadata_id, nextLiked);
+                                pushToast(nextLiked ? '已收藏这张剧照 ♥' : '已取消剧照收藏', 'accent');
+                              } catch {
+                                setLikedStillsMap((prev) => ({ ...prev, [heroStill.url]: curLiked }));
+                                pushToast('剧照收藏更新失败', 'danger');
+                              }
+                            }}
+                            className="w-8 h-8 rounded-full bg-black/60 backdrop-blur-md text-white border border-white/20 flex items-center justify-center hover:bg-black/80 cursor-pointer"
+                          >
+                            <Heart className={`w-3.5 h-3.5 ${(likedStillsMap[heroStill.url] ?? Boolean(heroStill.liked)) ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })()}
+
+                  {/* 右半幅 2x2 剧照网格（min-h-0 + absolute inset-0 绝对锁高，零溢出零黑洞） */}
+                  <div className="sm:col-span-6 grid grid-cols-2 grid-rows-2 gap-2.5 sm:h-full min-h-0 overflow-hidden">
+                    {[1, 2, 3, 4].map((idx) => {
+                      const s = contactSheetStills[idx];
+                      if (!s) {
+                        return (
+                          <div
+                            key={idx}
+                            onClick={() => switchView('gacha')}
+                            className="aspect-[16/10] sm:aspect-auto sm:h-full min-h-0 rounded-2xl border border-white/[0.06] cursor-pointer"
+                            style={{
+                              background: `linear-gradient(135deg, rgba(var(--accent-rgb), ${0.1 + (idx % 3) * 0.04}), rgba(18,15,24,0.92))`,
+                            }}
+                          />
+                        );
+                      }
+                      return (
+                        <div
+                          key={`${s.url}-${idx}`}
+                          onClick={() => s.metadata_id && navigate(`/item/${s.metadata_id}`)}
+                          className="group relative aspect-[16/10] sm:aspect-auto sm:h-full min-h-0 rounded-2xl overflow-hidden bg-[#191620] cursor-pointer border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] transition-all"
+                        >
+                          <img
+                            src={transport.resolveMediaUrl(s.url)}
+                            onError={() => rejectArt(s.url)}
+                            alt=""
+                            loading="lazy"
+                            className="absolute inset-0 w-full h-full object-cover object-[50%_20%] group-hover:scale-[1.06] transition-transform duration-500"
+                          />
+                          <div className="absolute top-2 right-2 z-10 flex gap-1 opacity-0 max-md:opacity-100 group-hover:opacity-100 transition-opacity">
+                            <button
+                              type="button"
+                              title="找类似画面"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void openFindSimilar(s);
+                              }}
+                              className="w-7 h-7 rounded-full bg-black/60 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
+                            >
+                              <Search className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              title="收藏剧照"
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                const curLiked = likedStillsMap[s.url] ?? Boolean(s.liked);
+                                const nextLiked = !curLiked;
+                                setLikedStillsMap((prev) => ({ ...prev, [s.url]: nextLiked }));
+                                try {
+                                  await toggleLikeStill(s.url, s.metadata_id, nextLiked);
+                                  pushToast(nextLiked ? '已收藏这张剧照 ♥' : '已取消剧照收藏', 'accent');
+                                } catch {
+                                  setLikedStillsMap((prev) => ({ ...prev, [s.url]: curLiked }));
+                                  pushToast('剧照收藏更新失败', 'danger');
+                                }
+                              }}
+                              className="w-7 h-7 rounded-full bg-black/60 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
+                            >
+                              <Heart className={`w-3 h-3 ${(likedStillsMap[s.url] ?? Boolean(s.liked)) ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
-            {/* 右 5 列：实时可玩的「划卡盲盒」立体叠卡区 */}
-            <div className="lg:col-span-5 rounded-3xl glass-card edge-light p-4 md:p-5 flex flex-col justify-between gap-3.5 shadow-[0_24px_60px_rgba(0,0,0,0.48)] relative overflow-hidden">
-              <div
-                className="absolute -top-16 -right-16 w-56 h-56 rounded-full blur-3xl opacity-25 pointer-events-none"
-                style={{ backgroundColor: swipeCard?.palette?.dominant || 'var(--accent)' }}
-              />
-
-              <div className="relative z-10 flex items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-base font-bold text-white flex items-center gap-1.5">
-                    <Flame className="w-4 h-4 text-[var(--ink)]" /> 划卡盲盒
-                  </h2>
-                  <p className="text-[11px] text-[var(--text-dim)] mt-0.5">
-                    拿不定主意？直接在这里随手翻牌决定
-                  </p>
-                </div>
-                <GlassCapsule
-                  size="sm"
+            {/* 右 4 列：划卡盲盒（全出血立体翻牌 + 真实滑出微动效 + 极简圆形动作钮） */}
+            <div className="lg:col-span-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-base font-bold text-white tracking-tight">划卡盲盒</h2>
+                <button
+                  type="button"
                   data-testid="discover-portal-swipe"
                   onClick={() => switchView('swipe')}
+                  className="inline-flex items-center gap-0.5 text-xs text-[var(--ink)] hover:underline cursor-pointer"
                 >
-                  全屏盲盒 <ArrowUpRight className="w-3.5 h-3.5" />
-                </GlassCapsule>
+                  全屏盲盒 <ChevronRight className="w-3.5 h-3.5" />
+                </button>
               </div>
 
               {swipeCard ? (
-                <div className="relative z-10 flex-1 flex flex-col justify-between gap-3 pt-2">
-                  {/* 立体叠卡主视觉 */}
-                  <div className="relative flex-1 min-h-[205px]">
-                    {nextSwipeCard && nextSwipeCard.id !== swipeCard.id ? (
-                      <div className="absolute inset-x-4 -top-2.5 bottom-3 rounded-2xl overflow-hidden border border-white/10 bg-[#171320] scale-[0.95] opacity-60 pointer-events-none">
-                        {nextSwipeArt ? (
-                          <img
-                            src={transport.resolveMediaUrl(nextSwipeArt)}
-                            onError={() => rejectArt(nextSwipeArt)}
-                            alt=""
-                            className="w-full h-full object-cover blur-[2px] opacity-45"
-                          />
-                        ) : null}
-                      </div>
-                    ) : null}
-
+                <div className="relative h-[320px] sm:h-[344px] lg:h-[364px]">
+                  {/* 底层下一张卡（微微探头，切卡时顺滑顶上） */}
+                  {nextSwipeCard && nextSwipeCard.id !== swipeCard.id ? (
                     <div
-                      onClick={() => navigate(`/item/${swipeCard.id}`)}
-                      className="relative h-full min-h-[205px] rounded-2xl overflow-hidden border border-[var(--stroke-hi)] bg-[#14111B] cursor-pointer group shadow-2xl"
+                      className={`absolute inset-x-3 -top-2 bottom-2.5 rounded-2xl overflow-hidden border border-white/[0.09] bg-[#16131E] pointer-events-none transition-all duration-200 ${
+                        hubSwipeAnim ? 'scale-[0.99] opacity-85 -translate-y-0.5' : 'scale-[0.95] opacity-55'
+                      }`}
                     >
-                      {swipeArt ? (
+                      {nextSwipeArt ? (
                         <img
-                          key={swipeCard.id}
-                          src={transport.resolveMediaUrl(swipeArt)}
-                          onError={() => rejectArt(swipeArt)}
-                          alt={swipeCard.title}
-                          className="w-full h-full object-cover group-hover:scale-[1.04] transition-transform duration-500"
+                          src={transport.resolveMediaUrl(nextSwipeArt)}
+                          onError={() => rejectArt(nextSwipeArt)}
+                          alt=""
+                          className="w-full h-full object-cover object-[50%_18%] blur-[1.5px] opacity-60"
                         />
-                      ) : (
-                        <div className="w-full h-full flex items-center justify-center text-2xl font-bold font-mono text-white/25">
-                          {swipeCard.number}
-                        </div>
-                      )}
-                      <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F]/95 via-[#0B0B0F]/30 to-transparent" />
-                      <div className="absolute top-2.5 left-2.5">
-                        <MarkBadges marks={swipeCard.marks} hasChapters={swipeCard.has_chapters} size="xs" />
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {/* 当前全出血翻牌卡 */}
+                  <div
+                    onClick={() => navigate(`/item/${swipeCard.id}`)}
+                    className={`relative h-full rounded-2xl overflow-hidden border border-white/[0.14] hover:border-[rgba(var(--ink-rgb),0.55)] bg-[#14111B] cursor-pointer group shadow-[0_20px_50px_rgba(0,0,0,0.55)] transition-all duration-200 ease-out ${
+                      hubSwipeAnim === 'left'
+                        ? '-translate-x-10 -rotate-3 opacity-0'
+                        : hubSwipeAnim === 'right'
+                          ? 'translate-x-10 rotate-3 opacity-0'
+                          : hubSwipeAnim === 'up'
+                            ? '-translate-y-6 scale-95 opacity-0'
+                            : 'translate-x-0 rotate-0 opacity-100'
+                    }`}
+                  >
+                    {swipeArt ? (
+                      <img
+                        key={swipeCard.id}
+                        src={transport.resolveMediaUrl(swipeArt)}
+                        onError={() => rejectArt(swipeArt)}
+                        alt={swipeCard.title}
+                        className="absolute inset-0 w-full h-full object-cover object-[50%_18%] group-hover:scale-[1.03] transition-transform duration-500"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center text-2xl font-bold font-mono text-white/25">
+                        {swipeCard.number}
                       </div>
-                      <div className="absolute bottom-3 inset-x-3.5 space-y-1">
+                    )}
+                    <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/95 via-black/35 to-transparent" />
+                    <div className="absolute top-3 left-3">
+                      <MarkBadges marks={swipeCard.marks} hasChapters={swipeCard.has_chapters} size="xs" />
+                    </div>
+
+                    {/* 底部片名与 3 枚极简圆形操作钮 */}
+                    <div className="absolute bottom-3.5 inset-x-4 space-y-3">
+                      <div className="space-y-0.5">
                         <div className="flex items-center justify-between gap-2 text-[11px]">
                           <span className="font-mono font-bold text-[var(--ink)]">{swipeCard.number}</span>
-                          <span className="text-white/65 truncate">
+                          <span className="text-white/70 truncate">
                             {(swipeCard.actors || []).slice(0, 2).join(' · ')}
                           </span>
                         </div>
@@ -728,45 +1015,60 @@ export const DiscoverPage: React.FC = () => {
                           {swipeCard.title}
                         </div>
                       </div>
-                    </div>
-                  </div>
 
-                  {/* 原地即时翻牌动作条 */}
-                  <div className="grid grid-cols-3 gap-2">
-                    <button
-                      type="button"
-                      data-testid="discover-mini-swipe-skip"
-                      onClick={() => setMiniSwipeIdx((i) => i + 1)}
-                      className="h-9 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-                    >
-                      <SkipForward className="w-3.5 h-3.5" /> 换一张
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!tonight.available}
-                      onClick={() => {
-                        if (tonight.add(swipeCard.id)) setMiniSwipeIdx((i) => i + 1);
-                      }}
-                      className="h-9 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-                    >
-                      <TonightIcon className="size-3.5 text-[var(--ink)]" /> 今晚候选
-                    </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await toggleFavorite(swipeCard.id, true);
-                        pushToast(`${swipeCard.number} 已收藏 ♥`, 'accent');
-                        setMiniSwipeIdx((i) => i + 1);
-                      }}
-                      className="h-9 rounded-full cta-gem text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Heart className="w-3.5 h-3.5 fill-current" /> 收藏
-                    </button>
+                      <div className="flex items-center justify-center gap-4 pt-0.5">
+                        <button
+                          type="button"
+                          title="跳过 · 换一张"
+                          aria-label="换一张"
+                          data-testid="discover-mini-swipe-skip"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            triggerHubSwipe('left');
+                          }}
+                          className="w-10 h-10 rounded-full bg-black/55 hover:bg-white/15 backdrop-blur-md border border-white/20 text-white/90 flex items-center justify-center cursor-pointer transition-all hover:scale-105 active:scale-95"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          title="加入今晚候选"
+                          aria-label="今晚候选"
+                          disabled={!tonight.available}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            triggerHubSwipe('up', () => {
+                              tonight.add(swipeCard.id);
+                            });
+                          }}
+                          className="w-10 h-10 rounded-full bg-black/55 hover:bg-white/15 backdrop-blur-md border border-white/20 text-[var(--ink)] disabled:opacity-40 flex items-center justify-center cursor-pointer transition-all hover:scale-105 active:scale-95"
+                        >
+                          <TonightIcon className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          title="收藏这部作品"
+                          aria-label="收藏"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const target = swipeCard;
+                            triggerHubSwipe('right', () => {
+                              void toggleFavorite(target.id, true).then(() => {
+                                pushToast(`${target.number} 已收藏 ♥`, 'accent');
+                              });
+                            });
+                          }}
+                          className="w-11 h-11 rounded-full bg-[var(--accent)] hover:brightness-110 text-[var(--on-accent)] shadow-lg flex items-center justify-center cursor-pointer transition-all hover:scale-105 active:scale-95"
+                        >
+                          <Heart className="w-4 h-4 fill-current" />
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 </div>
               ) : (
-                <div className="flex-1 flex flex-col items-center justify-center text-center py-10 space-y-2">
-                  <Flame className="w-7 h-7 text-[var(--ink)] opacity-60" />
+                <div className="h-[320px] sm:h-[344px] lg:h-[364px] rounded-2xl border border-white/[0.08] bg-white/[0.02] flex flex-col items-center justify-center text-center p-6 space-y-2">
+                  <Flame className="w-6 h-6 text-[var(--ink)] opacity-60" />
                   <div className="text-xs text-[var(--text-dim)]">接入影片后即可在这里随手翻牌盲选</div>
                 </div>
               )}
@@ -774,559 +1076,583 @@ export const DiscoverPage: React.FC = () => {
           </section>
 
           {/* ===============================================================
-           * Chapter 02 · 凭氛围、台词与高光入戏（全视觉大图三联卡 + 按需展开精选带）
+           * 区块 2 · 剧情桥段（不再叠宣传大卡，直接让随机封面 + 台词做主角）
            * =============================================================== */}
-          <section ref={chapter2Ref} className="space-y-5 scroll-mt-24">
-            <div className="flex flex-wrap items-end justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[10px] font-mono font-bold">
-                    02
-                  </span>
-                  <h2 className="text-lg font-bold text-white">换个维度入戏</h2>
-                </div>
-                <p className="text-xs text-[var(--text-dim)] mt-0.5">
-                  按题材场景逛剧照、顺着桥段台词入戏，或直接空降收藏过的高光瞬间
-                </p>
+          <section ref={chapter2Ref} className="space-y-4 scroll-mt-24" data-testid="discover-portal-plot">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-baseline gap-5">
+                <h2 className="text-base font-bold text-white tracking-tight">剧情桥段</h2>
+                {plotTags.length > 0 ? (
+                  <div className="flex items-center gap-3.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (hubPlotMode === 'discover') handleShufflePlotTags();
+                        else {
+                          setHubPlotMode('discover');
+                          setPlotSort('discover');
+                        }
+                      }}
+                      className={`cursor-pointer transition-colors ${
+                        hubPlotMode === 'discover' ? 'text-white font-semibold' : 'text-[var(--text-dim)] hover:text-white/85'
+                      }`}
+                    >
+                      惊喜发现
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (hubPlotMode === 'hidden') handleShufflePlotTags();
+                        else {
+                          setHubPlotMode('hidden');
+                          setPlotSort('hidden');
+                        }
+                      }}
+                      className={`cursor-pointer transition-colors ${
+                        hubPlotMode === 'hidden' ? 'text-white font-semibold' : 'text-[var(--text-dim)] hover:text-white/85'
+                      }`}
+                    >
+                      小众宝藏
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="flex items-center gap-4 text-xs">
+                {plotTags.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={handleShufflePlotTags}
+                    className="inline-flex items-center gap-1 text-[var(--text-dim)] hover:text-white cursor-pointer transition-colors"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${tagsQuery.isFetching ? 'animate-spin' : ''}`} />
+                    换一批
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => switchView('plot')}
+                  className="inline-flex items-center gap-0.5 text-[var(--ink)] hover:underline cursor-pointer"
+                >
+                  {plotTags.length > 0
+                    ? `全部 ${tagsQuery.data?.pages[0]?.total ?? plotTags.length} 个`
+                    : plotModelMissing
+                      ? '去配置 AI 模型'
+                      : '查看剧情桥段'}
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              {/* 卡片 A：视觉画廊（光影氛围） */}
-              <div
-                data-testid="discover-portal-gallery"
-                onClick={() => switchView('gallery')}
-                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[248px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
-              >
-                {/* 2x2 氛围双色剧照背景 */}
-                <div className="absolute inset-0 grid grid-cols-2 gap-0.5 opacity-60">
-                  {[0, 1].map((i) => {
-                    const art = firstArt(
-                      ...(visualChannels[i]?.covers || []), visualChannels[i]?.cover, contactSheetStills[i + 2]?.url,
-                    );
-                    return art ? (
-                      <img
-                        key={i}
-                        src={transport.resolveMediaUrl(art)}
-                        onError={() => rejectArt(art)}
-                        alt=""
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
-                      />
-                    ) : (
-                      <div
-                        key={i}
-                        className="w-full h-full"
-                        style={{
-                          background:
-                            i === 0
-                              ? 'linear-gradient(135deg, rgba(217,83,130,0.34), #130F1A)'
-                              : 'linear-gradient(135deg, rgba(126,98,232,0.34), #130F1A)',
-                        }}
-                      />
-                    );
-                  })}
-                </div>
-                <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/62 to-[#0B0B0F]/25" />
-
-                <div className="relative z-10 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    {(visualChannels.length > 0
-                      ? visualChannels.slice(0, 4).map((c) => c.color_hint || '#D95382')
-                      : ['#D95382', '#D4913B', '#7E62E8', '#2BA89C']
-                    ).map((color, i) => (
-                      <span
-                        key={`${color}-${i}`}
-                        className="w-3 h-3 rounded-full border border-white/35 shadow"
-                        style={{ backgroundColor: color }}
-                      />
-                    ))}
+            {plotTags.length > 0 ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                {plotTags.slice(0, 4).map((tag) => (
+                  <div
+                    key={tag.id}
+                    onClick={(e) => openPlotTag(tag, e.currentTarget)}
+                    className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all bg-[var(--card)]"
+                  >
+                    <SceneArt
+                      sources={collectPlotTagArt(tag)}
+                      alt={tag.name}
+                      label={tag.name}
+                      hint={tag.category}
+                      variant="plot"
+                      imgClassName="object-[50%_20%] group-hover:scale-105 transition-transform duration-500 motion-reduce:transform-none"
+                    />
+                    <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/92 via-black/35 to-transparent" />
+                    <div className="absolute bottom-3 inset-x-3.5 space-y-0.5">
+                      <div className="flex items-center justify-between gap-2 text-sm">
+                        <span className="font-bold text-white truncate"># {tag.name}</span>
+                        <span className="text-xs text-[var(--ink)] tabular-nums shrink-0">{tag.count || 0} 部</span>
+                      </div>
+                      {tag.hook_quote ? (
+                        <p className="text-[11px] text-[var(--gold)] line-clamp-1">{tag.hook_quote}</p>
+                      ) : null}
+                    </div>
                   </div>
-                  <span className="px-2.5 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[11px] text-white/85 border border-white/10">
-                    {visualChannels.length > 0 ? `${visualChannels.length} 个主题频道` : '支持自定义频道'}
+                ))}
+              </div>
+            ) : (
+              <div
+                onClick={() => (plotModelMissing && canConfigureAi ? navigate('/admin?tab=ai') : switchView('plot'))}
+                className="rounded-2xl border border-white/[0.08] bg-white/[0.02] px-5 py-6 flex items-center justify-between gap-4 cursor-pointer hover:border-[rgba(var(--ink-rgb),0.45)] transition-colors"
+              >
+                <div className="space-y-0.5">
+                  <div className="text-sm font-semibold text-white">
+                    {plotModelMissing ? '配置 AI 模型后开启剧情桥段' : '还没有沉淀剧情桥段'}
+                  </div>
+                  <p className="text-xs text-[var(--text-dim)]">
+                    在影片详情页拆解章节后，这里会自动生长出带封面剧照和台词金句的桥段入口
+                  </p>
+                </div>
+                <ChevronRight className="w-4 h-4 text-[var(--ink)] shrink-0" />
+              </div>
+            )}
+          </section>
+
+          {/* ===============================================================
+           * 区块 3 · 视觉画廊特色大卡 + 暗金书腰故事书架 + 高光瞬间
+           * =============================================================== */}
+          <section className="space-y-10">
+            {/* 3A · 视觉画廊：不规则杂志感氛围拼图大卡（与首页海报行彻底拉开差距） */}
+            <div
+              data-testid="discover-portal-gallery"
+              className="rounded-2xl border border-white/[0.08] bg-gradient-to-br from-[#191322]/90 via-[#13101B]/95 to-[#100D16] p-5 space-y-4"
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-baseline gap-2.5">
+                  <h2 className="text-base font-bold text-white tracking-tight">视觉画廊</h2>
+                  <span className="text-xs text-[var(--text-faint)]">
+                    按光影、氛围与构图逛片库
+                    {visualChannels.length > 0 ? ` · ${visualChannels.length} 个主题` : ''}
                   </span>
                 </div>
-
-                <div className="relative z-10 space-y-2.5">
-                  <div>
-                    <h3 className="text-lg font-bold text-white flex items-center gap-2 pill-shadow-text">
-                      <Layers className="w-4 h-4 text-[var(--ink)]" /> 视觉画廊
-                    </h3>
-                    <p className="text-xs text-white/70 mt-0.5">
-                      按场景、穿搭造型与画面状态逛剧照，也支持一句话自建专属频道
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {(visualChannels.length > 0
-                      ? visualChannels.slice(0, 3).map((ch) => ({ id: ch.id, name: ch.name }))
-                      : [{ id: 0, name: '新建频道' }]
-                    ).map((item, idx) => (
-                      <span
-                        key={`${item.name}-${idx}`}
-                        onClick={(e) => {
-                          if (item.id > 0) {
-                            e.stopPropagation();
-                            switchView('gallery', { ch: String(item.id) });
-                          }
-                        }}
-                        className="px-2.5 py-1 rounded-full bg-white/[0.10] hover:bg-white/[0.20] backdrop-blur-md text-[11px] text-white border border-white/15 transition-colors"
-                      >
-                        {item.name}
-                      </span>
-                    ))}
-                  </div>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => switchView('gallery')}
+                  className="inline-flex items-center gap-0.5 text-xs text-[var(--ink)] hover:underline cursor-pointer"
+                >
+                  进入画廊 <ChevronRight className="w-3.5 h-3.5" />
+                </button>
               </div>
 
-              {/* 卡片 B：剧情桥段与视觉轻小说 */}
-              <div
-                data-testid="discover-portal-plot"
-                onClick={() => switchView(plotTags.length > 0 ? 'plot' : plotModelMissing ? 'plot' : 'analyzed')}
-                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[248px] bg-[var(--card)] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
-              >
-                <SceneArt
-                  fill
-                  sources={plotPortalSources}
-                  variant="portal"
-                  readyOpacityClass="opacity-55"
-                  imgClassName="object-[50%_20%] group-hover:scale-105 transition-transform duration-700 motion-reduce:transform-none"
-                />
-                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/90 via-black/60 to-black/20" />
-
-                <div className="relative z-10 flex items-center justify-between gap-2 flex-nowrap">
-                  <span
-                    className="px-2.5 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[11px] text-[var(--gold)] border inline-flex items-center gap-1 whitespace-nowrap shrink-0"
-                    style={{ borderColor: 'color-mix(in srgb, var(--gold) 28%, transparent)' }}
-                  >
-                    <Sparkles className="w-3 h-3 shrink-0" />
-                    {plotTags.length > 0
-                      ? `${tagsQuery.data?.pages[0]?.total ?? plotTags.length} 个剧情桥段`
-                      : plotModelMissing
-                        ? 'AI 拆解 · 未配置'
-                        : '剧情章节 · 轻小说'}
-                  </span>
-                  {plotModelMissing ? (
-                    canConfigureAi ? (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          navigate('/admin?tab=ai');
-                        }}
-                        className="px-2.5 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] text-white/90 cursor-pointer whitespace-nowrap shrink-0"
+              {visualChannels.length > 0 ? (
+                <div
+                  className={`grid grid-cols-1 gap-3 overflow-hidden ${
+                    visualChannels.length === 1
+                      ? 'lg:grid-cols-1 lg:h-[220px]'
+                      : 'lg:grid-cols-12 lg:h-[268px]'
+                  }`}
+                >
+                  {/* 左主氛围大图 */}
+                  {(() => {
+                    const leadCh = visualChannels[0];
+                    const leadArt = firstArt(...(leadCh.covers || []), leadCh.cover, contactSheetStills[1]?.url);
+                    return (
+                      <div
+                        onClick={() => switchView('gallery', { ch: String(leadCh.id) })}
+                        className={`group relative aspect-[16/10] lg:aspect-auto lg:h-full min-h-0 rounded-xl overflow-hidden border border-white/[0.09] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer bg-[#16131E] transition-all ${
+                          visualChannels.length === 1 ? '' : 'lg:col-span-5'
+                        }`}
                       >
-                        配置 AI 模型 →
-                      </button>
-                    ) : null
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        switchView('analyzed');
-                      }}
-                      className="px-2.5 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] text-white/90 cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      已拆解影片 →
-                    </button>
-                  )}
-                </div>
+                        {leadArt ? (
+                          <img
+                            src={transport.resolveMediaUrl(leadArt)}
+                            onError={() => rejectArt(leadArt)}
+                            alt={leadCh.name}
+                            loading="lazy"
+                            className="absolute inset-0 w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-500"
+                          />
+                        ) : (
+                          <div
+                            className="absolute inset-0"
+                            style={{
+                              background: `linear-gradient(135deg, ${leadCh.color_hint || 'rgba(var(--accent-rgb),0.36)'}55, #14111B)`,
+                            }}
+                          />
+                        )}
+                        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/90 via-black/25 to-transparent" />
+                        <div className="absolute bottom-3.5 inset-x-4 flex items-baseline justify-between gap-2">
+                          <span className="text-base font-bold text-white truncate pill-shadow-text">
+                            {leadCh.name}
+                          </span>
+                          {leadCh.count ? (
+                            <span className="text-xs text-[var(--ink)] tabular-nums shrink-0">{leadCh.count} 帧</span>
+                          ) : null}
+                        </div>
+                      </div>
+                    );
+                  })()}
 
-                <div className="relative z-10 space-y-2.5">
-                  {plotTags[0]?.hook_quote ? (
-                    <div className="pl-2.5 border-l-2 border-[var(--gold)] text-xs text-[var(--gold)] italic line-clamp-1">
-                      {plotTags[0].hook_quote}
+                  {/* 右 7 列：氛围主题拼格（根据频道数量自适应 1~4 格） */}
+                  {visualChannels.length > 1 ? (
+                    <div
+                      className={`lg:col-span-7 grid gap-3 lg:h-full min-h-0 overflow-hidden ${
+                        visualChannels.length === 2
+                          ? 'grid-cols-1 grid-rows-1'
+                          : visualChannels.length === 3
+                            ? 'grid-cols-2 grid-rows-1'
+                            : 'grid-cols-2 grid-rows-2'
+                      }`}
+                    >
+                      {visualChannels.slice(1, 5).map((ch, idx) => {
+                        const art = firstArt(...(ch.covers || []), ch.cover, contactSheetStills[(idx + 2) % 6]?.url);
+                        return (
+                          <div
+                            key={ch.id}
+                            onClick={() => switchView('gallery', { ch: String(ch.id) })}
+                            className="group relative aspect-[16/10] lg:aspect-auto lg:h-full min-h-0 rounded-xl overflow-hidden border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all bg-[#16131E]"
+                          >
+                            {art ? (
+                              <img
+                                src={transport.resolveMediaUrl(art)}
+                                onError={() => rejectArt(art)}
+                                alt={ch.name}
+                                loading="lazy"
+                                className="absolute inset-0 w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-500"
+                              />
+                            ) : (
+                              <div
+                                className="absolute inset-0"
+                                style={{
+                                  background: `linear-gradient(135deg, ${ch.color_hint || 'rgba(var(--accent-rgb),0.32)'}55, #14111B)`,
+                                }}
+                              />
+                            )}
+                            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/88 via-black/25 to-transparent" />
+                            <div className="absolute bottom-2.5 inset-x-3 flex items-center justify-between gap-2">
+                              <span className="text-xs sm:text-[13px] font-semibold text-white truncate pill-shadow-text">
+                                {ch.name}
+                              </span>
+                              {ch.count ? (
+                                <span className="text-[10px] text-white/65 tabular-nums shrink-0">{ch.count}</span>
+                              ) : null}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   ) : null}
-                  <div>
-                    <h3 className="text-lg font-bold text-white flex items-center gap-2 pill-shadow-text">
-                      <BookOpen className="w-4 h-4 text-[var(--ink)]" /> 顺着桥段与台词入戏
-                    </h3>
-                    <p className="text-xs text-white/70 mt-0.5">
-                      {plotModelMissing
-                        ? canConfigureAi
-                          ? '在管理后台配置 AI 模型后，可按桥段跳秒直达关键一幕并阅读视觉轻小说'
-                          : '需管理员在后台配置 AI 模型后启用剧情桥段与视觉轻小说'
-                        : '按剧情桥段跳秒直达关键一幕，或用视觉轻小说模式先读故事再看正片'}
-                    </p>
-                  </div>
-                  <div className="flex items-center justify-between text-[11px] text-[var(--ink)] font-medium">
-                    <span>
-                      {plotTags.length > 0
-                        ? '进入全部桥段与台词墙'
-                        : plotModelMissing
-                          ? canConfigureAi
-                            ? '前往配置 AI 模型后启用'
-                            : '当前尚未配置 AI 模型'
-                          : '在影片详情页拆解章节后自动生成'}
-                    </span>
-                    <ArrowUpRight className="w-4 h-4 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
-                  </div>
-                </div>
-              </div>
-
-              {/* 卡片 C：优先展示已有内容（有高光展示高光墙，无高光且有已写故事展示故事书架） */}
-              {clipPicks.length === 0 && storyBooks.length > 0 ? (
-                <div
-                  data-testid="discover-portal-stories"
-                  onClick={() => navigate(`/story/${storyBooks[0].id}`)}
-                  className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[248px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
-                >
-                  {firstArt(storyBooks[0]?.fanart, storyBooks[0]?.poster) ? (
-                    <img
-                      src={transport.resolveMediaUrl(firstArt(storyBooks[0]?.fanart, storyBooks[0]?.poster) || '')}
-                      alt={storyBooks[0].title}
-                      className="absolute inset-0 w-full h-full object-cover opacity-55 group-hover:scale-105 transition-transform duration-700"
-                    />
-                  ) : (
-                    <div
-                      className="absolute inset-0"
-                      style={{
-                        background:
-                          'radial-gradient(circle at 75% 25%, rgba(212,145,59,0.28), transparent 60%), #14111B',
-                      }}
-                    />
-                  )}
-                  <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/65 to-[#0B0B0F]/25" />
-
-                  <div className="relative z-10 flex items-center justify-between gap-2">
-                    <span className="px-2.5 py-0.5 rounded-full bg-amber-500/85 text-slate-950 text-[11px] font-bold tabular-nums inline-flex items-center gap-1 shadow">
-                      <BookOpen className="w-3 h-3 shrink-0" /> 已有 {storyTotal} 部可读
-                    </span>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        switchView('analyzed');
-                      }}
-                      className="px-2.5 py-0.5 rounded-full bg-black/55 hover:bg-black/75 backdrop-blur-md text-[11px] text-white/90 border border-white/15 cursor-pointer"
-                    >
-                      查看全部 →
-                    </button>
-                  </div>
-
-                  <div className="relative z-10 space-y-2.5">
-                    <div>
-                      <h3 className="text-lg font-bold text-white flex items-center gap-2 pill-shadow-text">
-                        <BookOpen className="w-4 h-4 text-[var(--gold)]" /> 故事书架
-                      </h3>
-                      <p className="text-xs text-white/75 mt-0.5">
-                        已为你写好的图文轻小说，不用等待生成，点开就能边读故事边跳正片
-                      </p>
-                    </div>
-                    <div className="flex items-center justify-between text-[11px] text-[var(--gold)] font-medium">
-                      <span className="truncate pr-2">
-                        立即翻开 · {storyBooks[0].number || storyBooks[0].title}
-                      </span>
-                      <ArrowUpRight className="w-4 h-4 shrink-0 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
-                    </div>
-                  </div>
                 </div>
               ) : (
                 <div
-                  data-testid="discover-portal-clips"
-                  onClick={() => switchView('clips')}
-                  className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[248px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
+                  onClick={() => switchView('gallery')}
+                  className="rounded-xl border border-white/[0.06] bg-white/[0.015] px-5 py-5 flex items-center justify-between gap-4 cursor-pointer hover:border-[rgba(var(--ink-rgb),0.45)] transition-colors"
                 >
-                  {clipArt ? (
-                    <img
-                      src={transport.resolveMediaUrl(clipArt)}
-                      onError={() => rejectArt(clipArt)}
-                      alt=""
-                      className="absolute inset-0 w-full h-full object-cover opacity-55 group-hover:scale-105 transition-transform duration-700"
-                    />
-                  ) : (
-                    <div
-                      className="absolute inset-0"
-                      style={{
-                        background:
-                          'radial-gradient(circle at 75% 25%, rgba(var(--accent-rgb),0.32), transparent 60%), #14111B',
-                      }}
-                    />
-                  )}
-                  <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/65 to-[#0B0B0F]/25" />
-
-                  <div className="relative z-10 flex items-center justify-between gap-2">
-                    <span className="px-2.5 py-0.5 rounded-full bg-[var(--accent)] text-[var(--on-accent)] text-[11px] font-bold tabular-nums inline-flex items-center gap-1 shadow">
-                      <Play className="w-3 h-3 fill-current" />
-                      {clipPicks[0] ? formatMs(clipPicks[0].ms) : '秒级空降'}
-                    </span>
-                    <span className="px-2.5 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[11px] text-white/85 border border-white/10">
-                      {clipPicks.length > 0 ? `${clipPicks.length} 段高光` : '播放按 S 收藏'}
-                    </span>
+                  <div className="text-xs text-[var(--text-dim)]">
+                    按场景、穿搭与画面光影逛剧照，也可以一句话自建专属主题频道
                   </div>
-
-                  <div className="relative z-10 space-y-2.5">
-                    <div>
-                      <h3 className="text-lg font-bold text-white flex items-center gap-2 pill-shadow-text">
-                        <Clapperboard className="w-4 h-4 text-[var(--ink)]" /> 空降高光片段墙
-                      </h3>
-                      <p className="text-xs text-white/70 mt-0.5">
-                        把平时截下的名场面汇成专属跳秒画廊，点一下直接落到最精彩的秒数
-                      </p>
-                    </div>
-                    <div className="flex items-center justify-between text-[11px] text-[var(--ink)] font-medium">
-                      <span>{clipPicks[0]?.number ? `最近收藏 · ${clipPicks[0].number}` : '随时随地一键直达高潮'}</span>
-                      <ArrowUpRight className="w-4 h-4 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
-                    </div>
-                  </div>
+                  <span className="text-xs text-[var(--ink)] shrink-0">打开视觉画廊 →</span>
                 </div>
               )}
             </div>
 
-            {/* 故事书架直读带（已有已生成故事时直接摆上书架，点开即读，零额外模型开销） */}
+            {/* 3B · 故事书架：4 列大间距暗金书腰精装画廊（与完整书房视觉完全统一） */}
             {storyBooks.length > 0 ? (
-              <div className="space-y-2.5 pt-1" data-testid="discover-story-bookshelf">
-                <div className="flex items-center justify-between text-xs text-[var(--text-dim)]">
-                  <span className="inline-flex items-center gap-1.5 text-white/90 font-medium">
-                    <BookOpen className="w-3.5 h-3.5 text-[var(--gold)]" />
-                    故事书架 · 已写好 {storyTotal} 部（点开即读）
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => switchView('analyzed')}
-                    className="text-[var(--ink)] hover:underline cursor-pointer inline-flex items-center gap-0.5"
-                  >
-                    全部已拆解 <ChevronRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-                  {storyBooks.slice(0, 6).map((book) => {
-                    const cover = firstArt(book.fanart, book.poster);
-                    return (
-                      <div
-                        key={book.id}
-                        onClick={() => navigate(`/story/${book.id}`)}
-                        className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-amber-400/55 cursor-pointer transition-all bg-[var(--card)]"
+              <div className="space-y-5" data-testid="discover-story-bookshelf">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-baseline gap-2.5">
+                    <h2 className="text-base font-bold text-white tracking-tight">故事书架</h2>
+                    <span className="text-xs text-[var(--text-faint)] tabular-nums">
+                      已成书 {storyTotal} 卷 · 暗金腰封精装
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-4 text-xs">
+                    {storyBooks.length > 4 ? (
+                      <button
+                        type="button"
+                        onClick={() => setHubStoryOffset((o) => (o + 4) % storyBooks.length)}
+                        className="inline-flex items-center gap-1 text-[var(--text-dim)] hover:text-white cursor-pointer transition-colors"
                       >
-                        {cover ? (
-                          <img
-                            src={transport.resolveMediaUrl(cover)}
-                            onError={() => rejectArt(cover)}
-                            alt={book.title}
-                            loading="lazy"
-                            className="w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-500"
-                          />
-                        ) : (
-                          <div className="w-full h-full bg-gradient-to-br from-amber-500/20 to-[#14111B]" />
-                        )}
-                        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/92 via-black/40 to-transparent" />
-                        <div className="absolute top-2 left-2">
-                          <span className="px-2 py-0.5 rounded-full bg-black/65 text-[10px] font-semibold text-amber-200 border border-amber-400/30">
-                            故事可读
-                          </span>
-                        </div>
-                        <div className="absolute bottom-2 inset-x-2.5 space-y-0.5">
-                          <div className="text-xs font-bold text-white line-clamp-1">
-                            {book.storyTitle || book.title}
-                          </div>
-                          <div className="text-[10px] text-white/65 font-mono truncate">
-                            {book.number}{book.chapterCount > 0 ? ` · ${book.chapterCount} 幕` : ''}
-                          </div>
-                        </div>
-                      </div>
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        换一排
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => switchView('analyzed')}
+                      className="inline-flex items-center gap-0.5 text-[var(--ink)] hover:underline cursor-pointer"
+                    >
+                      进入书架 <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-x-7 sm:gap-x-9 gap-y-8">
+                  {Array.from({ length: Math.min(4, storyBooks.length) }).map((_, i) => {
+                    const book = storyBooks[(hubStoryOffset + i) % storyBooks.length];
+                    const prog = storyProgressMap[book.id];
+                    return (
+                      <ObiBookCard
+                        key={`${book.canonicalKey}-${i}`}
+                        book={book}
+                        progress={prog}
+                        failedCovers={failedArt}
+                        onCoverError={rejectArt}
+                        onOpenStory={(b) => {
+                          const chQuery = prog && prog.chapterIdx > 0 ? `?ch=${prog.chapterIdx + 1}` : '';
+                          navigate(`/story/${b.id}${chQuery}`);
+                        }}
+                        onOpenDetail={(b) => navigate(`/item/${b.id}`)}
+                        compact
+                      />
                     );
                   })}
                 </div>
               </div>
             ) : null}
 
-            {/* 热门剧情桥段快捷入口（带真实 16:9 剧照封面与台词金句） */}
-            {plotTags.length > 0 ? (
-              <div className="space-y-2.5 pt-1">
-                <div className="flex items-center justify-between text-xs text-[var(--text-dim)]">
-                  <span>热门剧情桥段</span>
+            {/* 3C · 高光瞬间（仅在已有收藏高光时自然出现，点一下直接跳秒播放） */}
+            {clipPicks.length > 0 ? (
+              <div className="space-y-3.5" data-testid="discover-portal-clips">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-baseline gap-2.5">
+                    <h2 className="text-base font-bold text-white tracking-tight">高光瞬间</h2>
+                    <span className="text-xs text-[var(--text-faint)] tabular-nums">{clipPicks.length} 段收藏</span>
+                  </div>
                   <button
                     type="button"
-                    onClick={() => switchView('plot')}
-                    className="text-[var(--ink)] hover:underline cursor-pointer inline-flex items-center gap-0.5"
+                    onClick={() => switchView('clips')}
+                    className="inline-flex items-center gap-0.5 text-xs text-[var(--ink)] hover:underline cursor-pointer"
                   >
-                    全部桥段 <ChevronRight className="w-3.5 h-3.5" />
+                    全部高光 <ChevronRight className="w-3.5 h-3.5" />
                   </button>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-                  {plotTags.slice(0, 4).map((tag) => (
-                    <div
-                      key={tag.id}
-                      onClick={() => {
-                        switchView('plot', { tag: String(tag.id) });
-                      }}
-                      className="group relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all bg-[var(--card)]"
-                    >
-                      <SceneArt
-                        sources={collectPlotTagArt(tag)}
-                        alt={tag.name}
-                        label={tag.name}
-                        hint={tag.category}
-                        variant="plot"
-                        imgClassName="object-[50%_20%] group-hover:scale-105 transition-transform duration-500 motion-reduce:transform-none"
-                      />
-                      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/92 via-black/35 to-transparent" />
-                      <div className="absolute bottom-2.5 inset-x-3 space-y-0.5">
-                        <div className="flex items-center justify-between gap-2 text-xs">
-                          <span className="font-bold text-white truncate"># {tag.name}</span>
-                          <span className="text-[var(--ink)] tabular-nums shrink-0">{tag.count || 0} 部</span>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
+                  {clipPicks.slice(0, 4).map((c, idx) => {
+                    const clipThumb = firstArt(c.url);
+                    return (
+                      <div
+                        key={`${c.metadata_id}-${c.ms}-${idx}`}
+                        onClick={() => {
+                          if (!c.metadata_id) return;
+                          if (!c.file_key || c.version_status === 'offline') {
+                            navigate(`/item/${c.metadata_id}`);
+                            return;
+                          }
+                          void replay(c.metadata_id, 'pick', 0, c.file_key, c.ms ?? c.t * 1000);
+                        }}
+                        className="group relative aspect-video rounded-2xl overflow-hidden border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer bg-[#16131E]"
+                      >
+                        {clipThumb ? (
+                          <img
+                            src={transport.resolveMediaUrl(clipThumb)}
+                            onError={() => rejectArt(clipThumb)}
+                            alt=""
+                            loading="lazy"
+                            className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                          />
+                        ) : (
+                          <div className="absolute inset-0 bg-gradient-to-br from-[rgba(var(--accent-rgb),0.22)] via-[#1A1524] to-[#110E18] flex items-center justify-center">
+                            <span className="w-10 h-10 rounded-full bg-white/[0.08] border border-white/15 flex items-center justify-center text-white/75 group-hover:scale-110 transition-transform">
+                              <Play className="w-4 h-4 fill-current ml-0.5" />
+                            </span>
+                          </div>
+                        )}
+                        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/88 via-transparent to-transparent" />
+                        <div className="absolute bottom-2 inset-x-2.5 flex items-center justify-between gap-2 text-[11px]">
+                          <span className="inline-flex items-center gap-1 font-mono font-bold text-[var(--ink)] tabular-nums">
+                            <Play className="w-3 h-3 fill-current" />
+                            {formatMs(c.ms)}
+                          </span>
+                          <span className="font-mono text-white/85 truncate">{c.number}</span>
                         </div>
-                        {tag.hook_quote ? (
-                          <p className="text-[11px] text-[var(--gold)] line-clamp-1">{tag.hook_quote}</p>
-                        ) : null}
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             ) : null}
           </section>
 
           {/* ===============================================================
-           * Chapter 03 · 实时热榜与追更（以剧为核心：短剧 · 以人为核心：创作者）
-           * 辅助工具收敛到页脚轻入口条，聚焦而不删功能
+           * 区块 4 · 热门短剧 & 热门创作者（真实内容双栏橱窗，彻底消灭空紫盒子）
            * =============================================================== */}
-          <section ref={chapter3Ref} className="space-y-5 scroll-mt-24" data-testid="discover-tools-dock">
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[10px] font-mono font-bold">
-                  03
-                </span>
-                <h2 className="text-lg font-bold text-white">热榜发现与追更</h2>
-              </div>
-              <p className="text-xs text-[var(--text-dim)] mt-0.5">
-                以「剧」追更新短剧、以「人」发掘热门创作者——看中就能一键搜源、追更入库
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* 主推卡 1：热门短剧（以剧为核心：续播、缺集、一键搜片源） */}
+          <section ref={chapter3Ref} className="space-y-6 scroll-mt-24" data-testid="discover-tools-dock">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              {/* 左栏：热门短剧真实橱窗 */}
               <div
                 data-testid="discover-portal-dramas"
-                role="button"
-                tabIndex={0}
-                onClick={() => switchView('dramas')}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    switchView('dramas');
-                  }
-                }}
-                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)] min-h-[212px] bg-[var(--card)] flex flex-col justify-between gap-4 p-5 cursor-pointer transition-all shadow-xl"
+                className="rounded-2xl border border-white/[0.08] bg-white/[0.02] p-5 flex flex-col justify-between gap-4"
               >
-                <div
-                  className="absolute inset-0 opacity-80 pointer-events-none"
-                  style={{
-                    background:
-                      'radial-gradient(circle at 22% 18%, rgba(var(--accent-rgb), 0.28), transparent 56%), radial-gradient(circle at 82% 84%, rgba(var(--ink-rgb), 0.18), transparent 56%)',
-                  }}
-                />
-                <div className="relative z-10 flex items-start justify-between gap-2">
-                  <span className="px-2.5 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] border border-[var(--stroke)] text-[11px] font-semibold inline-flex items-center gap-1 min-w-0">
-                    <Flame className="w-3 h-3 shrink-0" />
-                    <span className="truncate">以剧追更 · 搜片源与续播</span>
-                  </span>
-                  <span className="w-8 h-8 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white/80 group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors shrink-0">
-                    <ArrowUpRight className="w-4 h-4" />
-                  </span>
+                <div className="flex items-center justify-between gap-3">
+                  <h2 className="text-base font-bold text-white tracking-tight">热门短剧</h2>
+                  <div className="flex items-center gap-4 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => navigate('/library/dramas')}
+                      className="text-[var(--text-dim)] hover:text-white cursor-pointer transition-colors"
+                    >
+                      我的短剧
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => switchView('dramas')}
+                      className="inline-flex items-center gap-0.5 text-[var(--ink)] hover:underline cursor-pointer"
+                    >
+                      全部短剧 <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
 
-                <div className="relative z-10 space-y-2.5">
-                  <div>
-                    <h3 className="text-base font-bold text-white flex items-center gap-1.5">
-                      <Clapperboard className="w-4 h-4 text-[var(--ink)] shrink-0" /> 热门短剧
-                    </h3>
-                    <p className="text-xs text-[var(--text-dim)] mt-0.5 leading-relaxed">
-                      顶部直达在追短剧续播，下方浏览热门新剧、核对本地缺集，看中直接一键搜片源下载
-                    </p>
+                {hubDramas.length > 0 ? (
+                  <div className="grid grid-cols-2 gap-3">
+                    {hubDramas.map((d) => {
+                      const dramaArt = firstArt(d.poster_url);
+                      return (
+                        <div
+                          key={`${d.isLocal ? 'loc' : 'hot'}-${d.key}`}
+                          onClick={() =>
+                            d.isLocal && d.key
+                              ? navigate(`/library/dramas/${encodeURIComponent(d.key)}`)
+                              : switchView('dramas')
+                          }
+                          className="group relative aspect-[16/10] rounded-xl overflow-hidden border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer bg-[#171320] transition-all"
+                        >
+                          {dramaArt ? (
+                            <img
+                              src={transport.resolveMediaUrl(dramaArt)}
+                              onError={() => rejectArt(dramaArt)}
+                              alt={d.title}
+                              loading="lazy"
+                              className="absolute inset-0 w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-500"
+                            />
+                          ) : (
+                            <div className="absolute inset-0 bg-gradient-to-br from-[rgba(var(--accent-rgb),0.22)] via-[#1A1525] to-[#120F1A]" />
+                          )}
+                          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/92 via-black/35 to-transparent" />
+                          <div className="absolute bottom-2.5 inset-x-3 space-y-0.5">
+                            <div className="text-xs font-bold text-white line-clamp-1 pill-shadow-text">{d.title}</div>
+                            <div className="text-[10px] text-white/65 tabular-nums flex items-center gap-2">
+                              {d.following ? <span className="text-[var(--ink)]">在追</span> : null}
+                              {d.owned_count > 0 ? (
+                                <span>已收 {d.owned_count} 集</span>
+                              ) : d.episode_count > 0 ? (
+                                <span>共 {d.episode_count} 集</span>
+                              ) : null}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    <button type="button" className="rounded-full px-3 py-1 text-xs bg-[var(--soft)] text-[var(--ink)] cursor-pointer"
-                      onClick={e => { e.stopPropagation(); navigate('/library/dramas'); }}
-                      onKeyDown={e => e.stopPropagation()}>我的短剧 · 接着看</button>
-                    {['实时新剧', '一键搜片源', '缺集提醒'].map((lbl) => (
-                      <span
-                        key={lbl}
-                        className="px-2.5 py-0.5 rounded-full bg-white/[0.08] text-[11px] text-white/90 border border-[var(--stroke)]"
-                      >
-                        {lbl}
-                      </span>
-                    ))}
+                ) : (
+                  <div
+                    onClick={() => switchView('dramas')}
+                    className="flex-1 min-h-[140px] rounded-xl border border-white/[0.06] bg-white/[0.015] p-5 flex items-center justify-between gap-4 cursor-pointer hover:border-[rgba(var(--ink-rgb),0.45)] transition-colors"
+                  >
+                    <div className="space-y-1">
+                      <div className="text-sm font-semibold text-white">逛实时热门短剧、核对本地缺集</div>
+                      <p className="text-xs text-[var(--text-dim)]">支持一键搜片源下载与续播管理</p>
+                    </div>
+                    <ChevronRight className="w-4 h-4 text-[var(--ink)] shrink-0" />
                   </div>
-                </div>
+                )}
               </div>
 
-              {/* 主推卡 2：热门创作者实时榜（以人为核心：全网实时热度、追更与一键搜源） */}
-              <div
-                onClick={() => switchView('creators')}
-                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[212px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
-              >
-                <div
-                  className="absolute inset-0 opacity-80 pointer-events-none"
-                  style={{
-                    background:
-                      'radial-gradient(circle at 20% 20%, rgba(236,72,153,0.28), transparent 55%), radial-gradient(circle at 85% 80%, rgba(139,92,246,0.28), transparent 55%)',
-                  }}
-                />
-                <div className="relative z-10 flex items-start justify-between gap-2">
-                  <span className="px-2.5 py-0.5 rounded-full bg-rose-500/25 text-rose-200 border border-rose-400/35 text-[11px] font-semibold inline-flex items-center gap-1">
-                    <Flame className="w-3 h-3 shrink-0" /> 以人追更 · 全网实时热度
-                  </span>
-                  <span className="w-8 h-8 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white/80 group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors shrink-0">
-                    <ArrowUpRight className="w-4 h-4" />
-                  </span>
+              {/* 右栏：热门创作者真实橱窗 */}
+              <div className="rounded-2xl border border-white/[0.08] bg-white/[0.02] p-5 flex flex-col justify-between gap-4">
+                <div className="flex items-center justify-between gap-3">
+                  <h2 className="text-base font-bold text-white tracking-tight">热门创作者</h2>
+                  <button
+                    type="button"
+                    onClick={() => switchView('creators')}
+                    className="inline-flex items-center gap-0.5 text-xs text-[var(--ink)] hover:underline cursor-pointer"
+                  >
+                    全部榜单 <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
                 </div>
 
-                <div className="relative z-10 space-y-2.5">
-                  <div>
-                    <h3 className="text-base font-bold text-white flex items-center gap-1.5">
-                      <Compass className="w-4 h-4 text-[var(--ink)]" /> 热门网黄榜
-                    </h3>
-                    <p className="text-xs text-white/65 mt-0.5">
-                      按全网近期活跃度发现高热创作者，支持一键搜资源下载、追更提醒与直达本地作品
-                    </p>
+                {hubCreators.length > 0 ? (
+                  <div
+                    className={`grid gap-3 ${
+                      hubCreators.length <= 2
+                        ? 'grid-cols-2'
+                        : hubCreators.length === 4
+                          ? 'grid-cols-2'
+                          : 'grid-cols-2 sm:grid-cols-3'
+                    }`}
+                  >
+                    {hubCreators.map((c) => {
+                      const pic = firstArt(c.pic);
+                      return (
+                        <div
+                          key={c.key}
+                          onClick={() =>
+                            c.actorId > 0
+                              ? navigate(`/actors/${c.actorId}`)
+                              : switchView('creators')
+                          }
+                          className="group relative aspect-[4/3] rounded-xl overflow-hidden border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer bg-[#171320] transition-all"
+                        >
+                          {pic ? (
+                            <img
+                              src={transport.resolveMediaUrl(pic)}
+                              onError={() => rejectArt(pic)}
+                              alt={c.name}
+                              loading="lazy"
+                              className="absolute inset-0 w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
+                            />
+                          ) : (
+                            <div className="absolute inset-0 bg-gradient-to-br from-rose-500/20 via-[#1B1528] to-[#120F1A] flex items-center justify-center">
+                              <span className="text-xl font-bold text-white/25">
+                                {c.name.slice(0, 1)}
+                              </span>
+                            </div>
+                          )}
+                          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/92 via-black/30 to-transparent" />
+                          <div className="absolute bottom-2 inset-x-2.5 space-y-0.5">
+                            <div className="text-xs font-bold text-white truncate pill-shadow-text">
+                              {c.name}
+                            </div>
+                            <div className="text-[10px] text-white/65 truncate">{c.sub}</div>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {['OnlyFans', 'Fansly', '国产自拍', '推特热门'].map((lbl) => (
-                      <span
-                        key={lbl}
-                        className="px-2.5 py-0.5 rounded-full bg-white/[0.10] text-[11px] text-white/90 border border-white/15"
-                      >
-                        {lbl}
-                      </span>
-                    ))}
+                ) : (
+                  <div
+                    onClick={() => switchView('creators')}
+                    className="flex-1 min-h-[140px] rounded-xl border border-white/[0.06] bg-white/[0.015] p-5 flex items-center justify-between gap-4 cursor-pointer hover:border-[rgba(var(--ink-rgb),0.45)] transition-colors"
+                  >
+                    <div className="space-y-1">
+                      <div className="text-sm font-semibold text-white">发掘近期高热创作者</div>
+                      <p className="text-xs text-[var(--text-dim)]">支持一键搜源、追更提醒与直达本地作品</p>
+                    </div>
+                    <ChevronRight className="w-4 h-4 text-[var(--ink)] shrink-0" />
                   </div>
-                </div>
+                )}
               </div>
             </div>
 
-            {/* 辅助片库工具与专题（安静收纳在底部，不抢焦点、不删入口） */}
-            <div className="rounded-2xl glass-bar edge-light-subtle px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-              <span className="text-xs text-[var(--text-dim)] font-medium">更多片库工具与专题</span>
-              <div className="flex flex-wrap items-center gap-2">
-                <GlassCapsule size="sm" onClick={() => switchView('prefix')}>
-                  <Hash className="w-3.5 h-3.5 text-[var(--ink)]" />
+            {/* 页底极简细分割线轻链接（零胶囊底座、不重复摆「已拆解影片」） */}
+            <footer className="border-t border-white/[0.07] pt-5 flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-dim)]">
+              <span>更多片库索引</span>
+              <div className="flex flex-wrap items-center gap-5">
+                <button
+                  type="button"
+                  onClick={() => switchView('prefix')}
+                  className="hover:text-white cursor-pointer transition-colors"
+                >
                   番号前缀字典
                   {topPrefixes.length > 0 ? (
-                    <span className="text-[10px] opacity-65 font-mono">
+                    <span className="ml-1.5 text-[10px] text-[var(--text-faint)] font-mono">
                       {topPrefixes.slice(0, 2).map((p) => p.prefix).join('/')}
                     </span>
                   ) : null}
-                </GlassCapsule>
-                <GlassCapsule size="sm" onClick={() => switchView('self_facet')}>
-                  <FolderPlus className="w-3.5 h-3.5 text-[var(--ink)]" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchView('self_facet')}
+                  className="hover:text-white cursor-pointer transition-colors"
+                >
                   自建虚拟分类
                   {virtualFacets.length > 0 ? (
-                    <span className="text-[10px] opacity-65 tabular-nums">({virtualFacets.length})</span>
+                    <span className="ml-1 text-[10px] text-[var(--text-faint)] tabular-nums">({virtualFacets.length})</span>
                   ) : null}
-                </GlassCapsule>
-                <GlassCapsule size="sm" onClick={() => switchView('analyzed')}>
-                  <BookOpen className="w-3.5 h-3.5 text-[var(--gold)]" />
-                  已拆解影片
-                </GlassCapsule>
+                </button>
+                {storyBooks.length === 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => switchView('analyzed')}
+                    className="hover:text-white cursor-pointer transition-colors"
+                  >
+                    故事书架
+                  </button>
+                ) : null}
                 {clipPicks.length === 0 ? (
-                  <GlassCapsule size="sm" onClick={() => switchView('clips')}>
-                    <Play className="w-3.5 h-3.5 text-[var(--ink)]" />
-                    高光片段墙
-                  </GlassCapsule>
+                  <button
+                    type="button"
+                    onClick={() => switchView('clips')}
+                    className="hover:text-white cursor-pointer transition-colors"
+                  >
+                    高光瞬间
+                  </button>
                 ) : null}
               </div>
-            </div>
+            </footer>
           </section>
         </div>
       ) : (
@@ -1379,98 +1705,199 @@ export const DiscoverPage: React.FC = () => {
                 </>
               ) : null}
               {view === 'plot' || view === 'analyzed' ? (
-                <div className="flex items-center gap-1.5 p-1 rounded-full glass-bar edge-light-subtle edge-light">
-                  <GlassCapsule
-                    size="sm"
-                    active={view === 'plot'}
-                    onClick={() => {
-                      switchView('plot');
-                    }}
+                <div className="flex items-center gap-5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => switchView('plot')}
+                    className={`relative pb-1 cursor-pointer transition-colors ${
+                      view === 'plot' ? 'text-white font-semibold' : 'text-[var(--text-dim)] hover:text-white/90'
+                    }`}
                   >
-                    <Sparkles className="w-3.5 h-3.5" /> 剧情桥段
-                  </GlassCapsule>
-                  <GlassCapsule
-                    size="sm"
-                    active={view === 'analyzed'}
+                    剧情桥段
+                    {view === 'plot' ? <span className="absolute inset-x-0 -bottom-0.5 h-[2px] rounded-full bg-[var(--ink)]" /> : null}
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => switchView('analyzed')}
+                    className={`relative pb-1 cursor-pointer transition-colors ${
+                      view === 'analyzed' ? 'text-white font-semibold' : 'text-[var(--text-dim)] hover:text-white/90'
+                    }`}
                   >
-                    <BookOpen className="w-3.5 h-3.5" /> 已拆解影片
-                  </GlassCapsule>
+                    故事书架
+                    {view === 'analyzed' ? <span className="absolute inset-x-0 -bottom-0.5 h-[2px] rounded-full bg-[var(--gold)]" /> : null}
+                  </button>
                 </div>
               ) : null}
             </div>
           </div>
 
           {/* Sub 1: AI 剧情桥段 */}
-          {view === 'plot' && !activePlotTagId && <input aria-label="搜索桥段" value={plotQ}
-            onChange={e => setPlotQ(e.target.value)} placeholder="搜索全部桥段"
-            className="w-full rounded-xl bg-[var(--card)] border border-[var(--stroke)] px-4 py-2" />}
-          {view === 'plot' ? (
-            activePlotTagId && !plotTagDetail ? (
-              filmsQuery.isError ? <GlassCapsule onClick={() => void filmsQuery.refetch()}>影片读取失败，重试</GlassCapsule> : '正在读取影片…'
-            ) : activePlotTagId > 0 && plotTagDetail ? (
-              <div className="space-y-6">
-                <div className="flex items-center gap-3">
-                  <GlassCapsule size="sm" onClick={() => setActivePlotTagId(0)}>
-                    ← 全部桥段
-                  </GlassCapsule>
-                  <h2 className="text-lg font-bold text-white"># {plotTagDetail.tag.name}</h2>
-                  <span className="text-xs text-[var(--ink)]">{plotTagDetail.total} 部影片</span>
-                </div>
-
-                {plotTagDetail.scenes && plotTagDetail.scenes.length > 0 ? (
-                  <section>
-                    <SectionHeader title="直达桥段片段" />
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                      {plotTagDetail.scenes.map((sc, i) => (
-                        <div
-                          key={`${sc.metadata_id}-${sc.chapter_idx}-${i}`}
-                          onClick={() => void jumpChapter(sc.metadata_id, sc.start_ms)}
-                          className="glass-card overflow-hidden cursor-pointer group"
-                        >
-                          <div className="relative aspect-video bg-[var(--card)]">
-                            <SceneArt
-                              sources={[sc.thumb, sc.fanart]}
-                              alt={sc.chapter_title}
-                              label={sc.chapter_title}
-                              hint={sc.number}
-                              variant="scene"
-                              imgClassName="group-hover:scale-105 transition-transform duration-500 motion-reduce:transform-none"
-                            />
-                            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-transparent" />
-                            <span className="absolute bottom-2.5 left-3 px-2 py-0.5 rounded bg-[var(--accent)] text-[var(--on-accent)] text-[11px] font-bold tabular-nums">
-                              {formatMs(sc.start_ms)}
-                            </span>
-                            <span className="absolute bottom-2.5 right-3 text-xs font-bold text-white pill-shadow-text">
-                              {sc.number}
-                            </span>
-                          </div>
-                          <div className="p-3.5 space-y-1">
-                            <div className="text-sm font-semibold text-white line-clamp-1">{sc.chapter_title}</div>
-                            {sc.quote_text ? <p className="text-xs text-[var(--gold)] line-clamp-1">{sc.quote_text}</p> : null}
-                            <p className="text-[11px] text-[var(--text-dim)] line-clamp-1">{sc.title}</p>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </section>
+          {view === 'plot' && !activePlotTagId ? (
+            <div className="space-y-3">
+              <div className="relative">
+                <Search className="w-4 h-4 text-[var(--text-faint)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  aria-label="搜索桥段"
+                  value={plotQ}
+                  onChange={e => setPlotQ(e.target.value)}
+                  placeholder="搜索全部桥段…"
+                  className="w-full rounded-xl bg-[var(--card)] border border-[var(--stroke)] pl-10 pr-8 py-2 text-sm text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)]"
+                />
+                {plotQ ? (
+                  <button
+                    type="button"
+                    aria-label="清空桥段搜索"
+                    onClick={() => setPlotQ('')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-faint)] hover:text-white cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
                 ) : null}
-
-                <section>
-                  <SectionHeader title="关联影片" />
-                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-4">
-                    {plotTagDetail.items.map((m) => (
-                      <PosterCard key={m.id} item={m} list={plotTagDetail.items} />
-                    ))}
-                  </div>
-                  {filmsQuery.hasNextPage && <GlassCapsule disabled={filmsQuery.isFetchingNextPage} onClick={() => void filmsQuery.fetchNextPage()}>
-                    {filmsQuery.isError ? '加载失败，重试' : '加载更多影片'} · {plotTagDetail.items.length}/{plotTagDetail.total}
-                  </GlassCapsule>}
-                </section>
               </div>
-            ) : tagsQuery.isLoading ? '正在读取桥段…' : tagsQuery.isError && !plotTags.length ?
-              <GlassCapsule onClick={() => void tagsQuery.refetch()}>读取失败，重试</GlassCapsule> : plotSearch && !plotTags.length ?
-              <GlassCapsule onClick={() => setPlotQ('')}>没有找到相关桥段，清空搜索</GlassCapsule> : plotTags.length === 0 ? (
+
+              {!plotSearch ? (
+                <PlotSortCapsulesBar
+                  sort={plotSort}
+                  onSelectSort={handleSelectPlotSort}
+                  onShuffle={handleShufflePlotTags}
+                  fetching={tagsQuery.isFetching}
+                  canRandomOpen={plotTags.length > 1}
+                  onRandomOpen={() => {
+                    const pick = plotTags[Math.floor(Math.random() * plotTags.length)];
+                    if (pick) openPlotTag(pick);
+                  }}
+                />
+              ) : null}
+            </div>
+          ) : null}
+          {view === 'plot' ? (
+            activePlotTagId > 0 ? (() => {
+              const matchedTag = plotTags.find((t) => t.id === activePlotTagId);
+              const heroName = plotTagDetail?.tag?.name || activeHeroOrigin?.name || matchedTag?.name || '剧情桥段';
+              const heroCount = plotTagDetail?.total ?? activeHeroOrigin?.count ?? matchedTag?.count ?? 0;
+              const heroQuote =
+                activeHeroOrigin?.hookQuote ||
+                plotTagDetail?.scenes?.[0]?.quote_text ||
+                matchedTag?.hook_quote ||
+                '';
+              const heroCovers =
+                activeHeroOrigin?.covers?.length
+                  ? activeHeroOrigin.covers
+                  : matchedTag
+                    ? collectPlotTagArt(matchedTag)
+                    : [plotTagDetail?.scenes?.[0]?.thumb, plotTagDetail?.scenes?.[0]?.fanart].filter(
+                        (u): u is string => Boolean(u),
+                      );
+              const spotlightScene = plotTagDetail?.scenes?.[0];
+
+              return (
+                <div className="space-y-6">
+                  <PlotTagDetailHero
+                    key={`hero-${activePlotTagId}`}
+                    tagId={activePlotTagId}
+                    name={heroName}
+                    count={heroCount}
+                    hookQuote={heroQuote}
+                    covers={heroCovers}
+                    origin={activeHeroOrigin}
+                    spotlightScene={spotlightScene}
+                    backLabel={activeHeroOrigin?.fromLabel || '全部桥段'}
+                    onBack={closePlotTag}
+                    onJumpSpotlight={(sc) => void jumpChapter(sc.metadata_id, sc.start_ms)}
+                  />
+
+                  <div key={`body-${activePlotTagId}`} className="space-y-6 plot-hero-rise">
+                    {!plotTagDetail ? (
+                      filmsQuery.isError ? (
+                        <GlassCapsule onClick={() => void filmsQuery.refetch()}>影片读取失败，重试</GlassCapsule>
+                      ) : (
+                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                          {Array.from({ length: 3 }).map((_, idx) => (
+                            <div key={idx} className="glass-card overflow-hidden">
+                              <div className="aspect-video glass-shimmer" />
+                              <div className="p-3.5 space-y-2">
+                                <div className="h-4 w-2/3 rounded glass-shimmer" />
+                                <div className="h-3 w-full rounded glass-shimmer" />
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )
+                    ) : (
+                      <>
+                        {plotTagDetail.scenes && plotTagDetail.scenes.length > 0 ? (
+                          <section>
+                            <SectionHeader title="直达桥段片段" />
+                            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                              {plotTagDetail.scenes.map((sc, i) => {
+                                const isPinnedScene = Boolean(
+                                  sc.is_pinned || (i === 0 && activePinMid > 0 && sc.metadata_id === activePinMid),
+                                );
+                                return (
+                                  <div
+                                    key={`${sc.metadata_id}-${sc.chapter_idx}-${i}`}
+                                    onClick={() => void jumpChapter(sc.metadata_id, sc.start_ms)}
+                                    className={`glass-card overflow-hidden cursor-pointer group transition-all ${
+                                      isPinnedScene ? 'ring-1 ring-[rgba(var(--ink-rgb),0.55)] border-[rgba(var(--ink-rgb),0.45)]' : ''
+                                    }`}
+                                  >
+                                    <div className="relative aspect-video bg-[var(--card)]">
+                                      <SceneArt
+                                        sources={[sc.thumb, sc.fanart]}
+                                        alt={sc.chapter_title}
+                                        label={sc.chapter_title}
+                                        hint={sc.number}
+                                        variant="scene"
+                                        imgClassName="group-hover:scale-105 transition-transform duration-500 motion-reduce:transform-none"
+                                      />
+                                      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-transparent" />
+                                      {isPinnedScene ? (
+                                        <span className="absolute top-2.5 left-3 px-2.5 py-0.5 rounded-full bg-black/65 backdrop-blur-md border border-[rgba(var(--ink-rgb),0.5)] text-[10px] font-semibold text-[var(--gold)] inline-flex items-center gap-1">
+                                          <Sparkles className="w-3 h-3" /> 封面同款桥段
+                                        </span>
+                                      ) : null}
+                                      <span className="absolute bottom-2.5 left-3 px-2 py-0.5 rounded bg-[var(--accent)] text-[var(--on-accent)] text-[11px] font-bold tabular-nums">
+                                        {formatMs(sc.start_ms)}
+                                      </span>
+                                      <span className="absolute bottom-2.5 right-3 text-xs font-bold text-white pill-shadow-text">
+                                        {sc.number}
+                                      </span>
+                                    </div>
+                                    <div className="p-3.5 space-y-1">
+                                      <div className="text-sm font-semibold text-white line-clamp-1">{sc.chapter_title}</div>
+                                      {sc.quote_text ? <p className="text-xs text-[var(--gold)] line-clamp-1">{sc.quote_text}</p> : null}
+                                      <p className="text-[11px] text-[var(--text-dim)] line-clamp-1">{sc.title}</p>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </section>
+                        ) : null}
+
+                        <section>
+                          <SectionHeader title="关联影片" />
+                          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-4">
+                            {plotTagDetail.items.map((m) => (
+                              <PosterCard key={m.id} item={m} list={plotTagDetail.items} />
+                            ))}
+                          </div>
+                          {filmsQuery.hasNextPage && <GlassCapsule disabled={filmsQuery.isFetchingNextPage} onClick={() => void filmsQuery.fetchNextPage()}>
+                            {filmsQuery.isError ? '加载失败，重试' : '加载更多影片'} · {plotTagDetail.items.length}/{plotTagDetail.total}
+                          </GlassCapsule>}
+                        </section>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })() : tagsQuery.isLoading ? (
+              <div className="py-10 text-center text-sm text-[var(--text-dim)]">正在读取桥段…</div>
+            ) : tagsQuery.isError && !plotTags.length ? (
+              <GlassCapsule onClick={() => void tagsQuery.refetch()}>读取失败，重试</GlassCapsule>
+            ) : plotSearch && !plotTags.length ? (
+              <GlassCapsule onClick={() => setPlotQ('')}>没有找到相关桥段，清空搜索</GlassCapsule>
+            ) : plotTags.length === 0 ? (
               <EmptyGlassState
                 icon={<Sparkles className="w-6 h-6" />}
                 title={plotModelMissing ? '尚未配置 AI 剧情拆解模型' : '还没有生成剧情桥段'}
@@ -1500,7 +1927,7 @@ export const DiscoverPage: React.FC = () => {
                 {plotTags.map((tag) => (
                   <div
                     key={tag.id}
-                    onClick={() => setActivePlotTagId(tag.id)}
+                    onClick={(e) => openPlotTag(tag, e.currentTarget)}
                     className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all bg-[var(--card)]"
                   >
                     <SceneArt

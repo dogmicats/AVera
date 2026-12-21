@@ -2911,25 +2911,52 @@ export async function fetchActorStillsV1(actorId: number, limit = 24): Promise<A
   return Array.isArray(res.items) ? res.items : [];
 }
 
+export interface AnalyzedFilmsRespV1 {
+  items: Array<Record<string, unknown>>;
+  total: number;
+  type_counts?: Record<string, number>;
+  story_total?: number;
+  unwritten_total?: number;
+  mood_counts?: {
+    dialogue: number;
+    long: number;
+    recent: number;
+    favorite: number;
+  };
+}
+
 export async function fetchAnalyzedFilmsV1(params: {
   limit?: number;
   offset?: number;
   q?: string;
   story_only?: boolean;
+  exclude_story?: boolean;
   content_type?: string;
-} = {}): Promise<{ items: Array<Record<string, unknown>>; total: number; type_counts?: Record<string, number> }> {
+  sort?: 'recent' | 'chapters' | 'random' | 'dialogue';
+  mood?: '' | 'dialogue' | 'long' | 'recent' | 'favorite';
+  seed?: number;
+  include_counts?: boolean;
+} = {}): Promise<AnalyzedFilmsRespV1> {
   const sp = new URLSearchParams();
   sp.set('limit', String(params.limit ?? 40));
   sp.set('offset', String(params.offset ?? 0));
   if (params.q?.trim()) sp.set('q', params.q.trim());
   if (params.story_only) sp.set('story_only', '1');
+  if (params.exclude_story) sp.set('exclude_story', '1');
   if (params.content_type) sp.set('content_type', params.content_type);
-  const res = await transport.request<{ items?: Array<Record<string, unknown>>; total?: number; type_counts?: Record<string, number> }>(
+  if (params.sort && params.sort !== 'recent') sp.set('sort', params.sort);
+  if (params.mood) sp.set('mood', params.mood);
+  if (params.seed && params.seed > 0) sp.set('seed', String(params.seed));
+  if (params.include_counts) sp.set('include_counts', '1');
+  const res = await transport.request<Partial<AnalyzedFilmsRespV1>>(
     `/api/v1/ai/analyzed?${sp.toString()}`,
   );
   return {
     type_counts: res.type_counts,
     items: Array.isArray(res.items) ? res.items : [],
     total: Number(res.total ?? (res.items?.length || 0)),
+    story_total: typeof res.story_total === 'number' ? res.story_total : undefined,
+    unwritten_total: typeof res.unwritten_total === 'number' ? res.unwritten_total : undefined,
+    mood_counts: res.mood_counts,
   };
 }

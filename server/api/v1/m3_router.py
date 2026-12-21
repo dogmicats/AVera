@@ -374,12 +374,19 @@ def mount_ai_routes(router: APIRouter, *, compat: bool = False) -> None:
         content_type: str = "",
         q: str = "",
         story_only: bool = False,
+        exclude_story: bool = False,
+        sort: str = "recent",
+        mood: str = "",
+        seed: int = Query(default=0, ge=0),
+        include_counts: bool = False,
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.subtitles.list_analyzed_films(
             limit=limit, offset=offset, content_type=content_type, sign_fn=ctx.sign_media_urls,
-            q=q, story_only=story_only,
+            q=q, story_only=story_only, exclude_story=exclude_story,
+            sort=sort, mood=mood, seed=seed,
+            user_id=principal.user_id, include_counts=include_counts,
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
             hidden_ids=ctx.smart_groups.get_hidden_item_ids(scope="catalog", user_id=principal.user_id),
         )

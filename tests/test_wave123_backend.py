@@ -175,11 +175,19 @@ def test_categories_and_analyzed_visibility(client):
                        [(ct,) for ct in types])
         db.execute("INSERT INTO media_chapters(canonical_key,subtitle_sha256,updated_at) VALUES('anime','old','a')")
         db.execute("UPDATE media_chapters SET summary='A Winter Tale' WHERE canonical_key IN ('western','clip')")
-        db.execute("INSERT INTO story_scripts(canonical_key,updated_at) VALUES('anime','t'),('clip','t')")
+        # Both visible and restricted works need readable chapters to exercise the access filter.
+        db.executemany(
+            "INSERT INTO story_scripts(canonical_key,style,pages_json,updated_at) VALUES(?,'ultimate',?,'t')",
+            [(ck, json.dumps([{"narration": "An opening scene."}])) for ck in ("anime", "clip")],
+        )
+        db.execute("INSERT INTO story_scripts(canonical_key,style,pages_json,updated_at) VALUES('western','ultimate','[]','t')")
     analyzed = "/api/v1/ai/analyzed"
     assert client.get(analyzed, params={"q": "wINter"}, headers=headers).json()["type_counts"] == {"western": 1}
     stories = client.get(analyzed, params={"story_only": 1}, headers=headers).json()
     assert stories["total"] == 1 and [i["canonical_key"] for i in stories["items"]] == ["anime"]
+    drafts = client.get(analyzed, params={"exclude_story": 1, "include_counts": 1}, headers=headers).json()
+    assert drafts["story_total"] == 1 and drafts["unwritten_total"] == 5
+    assert {item["canonical_key"] for item in drafts["items"]} == set(types) - {"anime", "clip"}
     cfg = client.get("/api/user/config", headers=headers).json()
     assert "/private" not in json.dumps(cfg) and "root_path" not in json.dumps(cfg)
     assert [(l["disambiguator"], l["is_cloud_mount"]) for l in cfg["libraries"]] == [("本地", False), ("网盘", True)]

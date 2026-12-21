@@ -131,6 +131,90 @@ def novel_styles_by_key(conn, keys: list[str]) -> dict[str, list[str]]:
     return result
 
 
+def _novel_meta_by_key(conn, keys: list[str]) -> dict[str, dict[str, Any]]:
+    """Extract literary book title, epigraph, styles, and newest update time for written stories."""
+    if not keys:
+        return {}
+    ph = ",".join("?" for _ in keys)
+    result: dict[str, dict[str, Any]] = {}
+    for key, style, raw, upd in conn.execute(
+        f"SELECT canonical_key, style, pages_json, updated_at FROM story_scripts "
+        f"WHERE canonical_key IN ({ph}) ORDER BY updated_at DESC",
+        tuple(keys),
+    ):
+        norm_style = story_shelf.OLD_NAMES.get(style, style)
+        if norm_style not in story_shelf.STYLES:
+            continue
+        pages = story_shelf.decode(raw)
+        if not pages:
+            continue
+        entry = result.setdefault(
+            str(key),
+            {
+                "styles": [],
+                "story_title": "",
+                "story_epigraph": "",
+                "story_updated_at": str(upd or ""),
+                "_pref_rank": 99,
+            },
+        )
+        if norm_style not in entry["styles"]:
+            entry["styles"].append(norm_style)
+        if str(upd or "") > str(entry["story_updated_at"] or ""):
+            entry["story_updated_at"] = str(upd or "")
+        rank = 0 if norm_style == "ultimate" else (1 if norm_style == "default" else 2)
+        p0 = pages[0] if isinstance(pages[0], dict) else {}
+        cand_title = str(p0.get("_story_title") or "").strip()
+        cand_epi = str(p0.get("_epigraph") or p0.get("epigraph") or "").strip()
+        if not cand_epi:
+            # Soft fallback to first concise quote or opening prose sentence
+            for pg in pages[:3]:
+                if not isinstance(pg, dict):
+                    continue
+                q_raw = _clean_story_quote(str(pg.get("quote") or ""))
+                if 6 <= len(q_raw) <= 44:
+                    cand_epi = q_raw
+                    break
+        if rank < entry["_pref_rank"] or (not entry["story_title"] and cand_title):
+            if cand_title:
+                entry["story_title"] = cand_title
+                entry["_pref_rank"] = rank
+            if cand_epi and (rank <= entry["_pref_rank"] or not entry["story_epigraph"]):
+                entry["story_epigraph"] = cand_epi
+        elif not entry["story_epigraph"] and cand_epi:
+            entry["story_epigraph"] = cand_epi
+    for v in result.values():
+        v.pop("_pref_rank", None)
+    return result
+
+
+def _extract_chapter_hook_quote(chapters: list[dict[str, Any]], summary: str = "") -> str:
+    """Pick one punchy, natural dialogue line or dramatic hook from analyzed chapters."""
+    best = ""
+    fallback = ""
+    for ch in chapters:
+        if not isinstance(ch, dict):
+            continue
+        q = _clean_story_quote(str(ch.get("quote") or ch.get("quote_text") or ""))
+        if 8 <= len(q) <= 42:
+            return q
+        if q and not best and len(q) >= 5:
+            best = q[:44]
+        if not fallback:
+            s = _clean_story_quote(str(ch.get("summary") or ch.get("detail") or ""))
+            if 8 <= len(s) <= 48:
+                fallback = s
+    if best:
+        return best
+    if fallback:
+        return fallback
+    if summary:
+        first_clause = re.split(r"[。！？!?；;\n]", str(summary).strip())[0].strip()
+        if len(first_clause) >= 6:
+            return first_clause[:44]
+    return ""
+
+
 def _normalize_story_style(raw: str) -> tuple[str, str]:
     """Return (storage_style, prompt_style_key). Preserves legacy 'cinematic' cache compatibility."""
     st = (raw or "ultimate").strip().lower()
@@ -5497,7 +5581,9 @@ class SubtitlePlotService:
 
     def list_analyzed_films(
         self, *, limit: int = 30, offset: int = 0, sign_fn: Any = None, content_type: str = "",
-        q: str = "", story_only: bool = False,
+        q: str = "", story_only: bool = False, exclude_story: bool = False,
+        sort: str = "recent", mood: str = "", seed: int = 0,
+        user_id: int = 0, include_counts: bool = False,
         allowed_library_keys: set[str] | None = None, hidden_ids: set[int] | None = None,
     ) -> dict[str, Any]:
         """Count visible films before category filtering. Hydrate only the requested page."""
@@ -5505,6 +5591,13 @@ class SubtitlePlotService:
         off = max(0, int(offset or 0))
         selected = content_type_filter(content_type)
         needle = q.strip().casefold()
+        sort_key = (sort or "recent").strip().lower()
+        if sort_key not in ("recent", "chapters", "random", "dialogue"):
+            sort_key = "recent"
+        mood_key = (mood or "").strip().lower()
+        if mood_key not in ("", "dialogue", "long", "recent", "favorite"):
+            mood_key = ""
+        seed_int = int(seed or 0)
         with self.db.catalog_db() as cconn:
             categories = dict(visible_categories(cconn, allowed_library_keys, hidden_ids))
             matching_keys = {
@@ -5513,50 +5606,159 @@ class SubtitlePlotService:
             } if needle else set()
         counts: dict[str, int] = {}
         total = 0
+        story_total = 0
+        unwritten_total = 0
+        mood_counts: dict[str, int] = {"dialogue": 0, "long": 0, "recent": 0, "favorite": 0}
         rows = []
-        story_cks = set()
+        story_meta_map: dict[str, dict[str, Any]] = {}
+        fav_cks: set[str] = set()
         mpt_by_ck: dict[str, list[str]] = {}
         with self.db.user_db() as uconn:
-            seen = set()
-            ids = []
-            sql = "SELECT id, canonical_key, " + ("summary" if needle else "NULL") + " FROM media_chapters WHERE status='ok'"
-            if story_only:
-                sql += " AND canonical_key IN (SELECT canonical_key FROM story_scripts)"
-            for rid, ck, summary in uconn.execute(sql + " ORDER BY updated_at DESC, id DESC"):
-                if ck in seen or ck not in categories:
+            if user_id and (include_counts or mood_key == "favorite" or exclude_story or story_only):
+                fav_cks = {
+                    str(r[0]) for r in uconn.execute(
+                        "SELECT canonical_key FROM favorites WHERE user_id = ?", (int(user_id),)
+                    )
+                }
+            # Collect valid story canonical keys + their newest update timestamp
+            story_upd_by_ck: dict[str, str] = {}
+            story_title_match_cks: set[str] = set()
+            for sk, s_style, s_raw, s_upd in uconn.execute(
+                "SELECT canonical_key, style, pages_json, updated_at FROM story_scripts ORDER BY updated_at DESC"
+            ):
+                norm_st = story_shelf.OLD_NAMES.get(s_style, s_style)
+                if norm_st not in story_shelf.STYLES:
                     continue
-                seen.add(ck)
-                if needle and ck not in matching_keys and needle not in ck.casefold() and needle not in (summary or "").casefold():
+                pages = story_shelf.decode(s_raw)
+                if not pages:
                     continue
-                ct = categories.get(ck, "")
+                sck = str(sk)
+                if sck not in story_upd_by_ck or str(s_upd or "") > story_upd_by_ck[sck]:
+                    story_upd_by_ck[sck] = str(s_upd or "")
+                if needle and isinstance(pages[0], dict):
+                    stitle = str(pages[0].get("_story_title") or "").casefold()
+                    if needle in stitle:
+                        story_title_match_cks.add(sck)
+            valid_story_cks = set(story_upd_by_ck.keys())
+
+            # Query media_chapters with lightweight SQL chapter metrics (JSON1 fallback safe)
+            try:
+                base_rows = uconn.execute(
+                    "SELECT id, canonical_key, "
+                    + ("summary" if needle else "NULL")
+                    + ", updated_at, "
+                    "COALESCE(json_array_length(chapters_json), 0) AS ch_len, "
+                    "CASE WHEN (chapters_json LIKE '%\"quote\":%' OR chapters_json LIKE '%\"quote_text\":%') "
+                    "AND length(chapters_json) >= 600 THEN 1 ELSE 0 END AS rich_q, "
+                    "length(chapters_json) AS raw_len "
+                    "FROM media_chapters WHERE status='ok' ORDER BY updated_at DESC, id DESC"
+                ).fetchall()
+            except Exception:
+                raw_rows = uconn.execute(
+                    "SELECT id, canonical_key, "
+                    + ("summary" if needle else "NULL")
+                    + ", updated_at, 0 AS ch_len, 0 AS rich_q, length(chapters_json) AS raw_len "
+                    "FROM media_chapters WHERE status='ok' ORDER BY updated_at DESC, id DESC"
+                ).fetchall()
+                base_rows = raw_rows
+
+            recent_cutoff = ""
+            if include_counts or mood_key == "recent":
+                try:
+                    recent_cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+                except Exception:
+                    recent_cutoff = ""
+
+            seen: set[str] = set()
+            candidates: list[tuple[int, str, str, int, int, int]] = []
+            for rid, ck, summary, upd, ch_len, rich_q, raw_len in base_rows:
+                ck_s = str(ck)
+                if ck_s in seen or ck_s not in categories:
+                    continue
+                seen.add(ck_s)
+                has_st = ck_s in valid_story_cks
+                if has_st:
+                    story_total += 1
+                else:
+                    unwritten_total += 1
+                    if include_counts:
+                        if rich_q:
+                            mood_counts["dialogue"] += 1
+                        if int(ch_len or 0) >= 10:
+                            mood_counts["long"] += 1
+                        if recent_cutoff and str(upd or "") >= recent_cutoff:
+                            mood_counts["recent"] += 1
+                        if ck_s in fav_cks:
+                            mood_counts["favorite"] += 1
+
+                if story_only and not has_st:
+                    continue
+                if exclude_story and has_st:
+                    continue
+                if mood_key == "dialogue" and not rich_q:
+                    continue
+                if mood_key == "long" and int(ch_len or 0) < 10:
+                    continue
+                if mood_key == "favorite" and ck_s not in fav_cks:
+                    continue
+                if needle and (
+                    ck_s not in matching_keys
+                    and ck_s not in story_title_match_cks
+                    and needle not in ck_s.casefold()
+                    and needle not in (summary or "").casefold()
+                ):
+                    continue
+                ct = categories.get(ck_s, "")
                 if ct:
                     counts[ct] = counts.get(ct, 0) + 1
                 if selected and ct not in selected:
                     continue
-                if off <= total < off + lim:
-                    ids.append(rid)
-                total += 1
+                eff_upd = story_upd_by_ck.get(ck_s, str(upd or "")) if story_only else str(upd or "")
+                candidates.append((int(rid), ck_s, eff_upd, int(ch_len or 0), int(rich_q or 0), int(raw_len or 0)))
+
+            if include_counts and mood_counts["recent"] == 0 and unwritten_total > 0:
+                mood_counts["recent"] = min(60, unwritten_total)
+
+            if sort_key == "chapters":
+                candidates.sort(key=lambda x: (-x[3], -x[5], x[2] == "", x[0]))
+            elif sort_key == "dialogue":
+                candidates.sort(key=lambda x: (-x[4], -x[5], -x[3]))
+            elif sort_key == "random":
+                s_tag = str(seed_int or 1)
+                candidates.sort(key=lambda x: hashlib.md5(f"{s_tag}:{x[1]}".encode("utf-8")).hexdigest())
+            elif story_only:
+                # For bookshelf, default 'recent' orders by story creation/update timestamp
+                candidates.sort(key=lambda x: (x[2], x[0]), reverse=True)
+
+            total = len(candidates)
+            page_cands = candidates[off : off + lim]
+            ids = [c[0] for c in page_cands]
+            order_pos = {c[0]: idx for idx, c in enumerate(page_cands)}
+
             if counts.get("cn"):
                 counts["cn"] += counts.get("cn_studio", 0)
             if ids:
                 ph = ",".join("?" * len(ids))
-                rows = uconn.execute(
-                    f"SELECT canonical_key, chapters_json, summary, updated_at FROM media_chapters WHERE id IN ({ph}) "
-                    "ORDER BY updated_at DESC, id DESC", ids,
+                fetched = uconn.execute(
+                    f"SELECT id, canonical_key, chapters_json, summary, updated_at FROM media_chapters WHERE id IN ({ph})",
+                    ids,
                 ).fetchall()
-                keys = [r["canonical_key"] for r in rows]
-                story_cks = set(novel_styles_by_key(uconn, keys))
+                rows = sorted(fetched, key=lambda r: order_pos.get(int(r["id"]), 999999))
+                keys = [str(r["canonical_key"]) for r in rows]
+                story_meta_map = _novel_meta_by_key(uconn, keys)
                 for ck, name in uconn.execute(
-                    f"SELECT canonical_key, tag_name FROM media_plot_tags WHERE canonical_key IN ({ph}) AND tag_name!=''", keys
+                    f"SELECT canonical_key, tag_name FROM media_plot_tags WHERE canonical_key IN ({ph}) AND tag_name!=''",
+                    keys,
                 ):
-                    mpt_by_ck.setdefault(ck, []).append(name)
+                    mpt_by_ck.setdefault(str(ck), []).append(str(name))
         cks = [str(r["canonical_key"]) for r in rows]
         meta_map: dict[str, dict[str, Any]] = {}
         if cks:
             with self.db.catalog_db() as cconn:
                 ph = ",".join("?" * len(cks))
                 for cr in cconn.execute(
-                    f"SELECT id, canonical_key, number, title, actors_json, poster_path FROM catalog_items WHERE canonical_key IN ({ph})",
+                    f"SELECT id, canonical_key, number, title, actors_json, poster_path, fanart_path "
+                    f"FROM catalog_items WHERE canonical_key IN ({ph})",
                     tuple(cks),
                 ).fetchall():
                     meta_map[str(cr["canonical_key"])] = dict(cr)
@@ -5566,6 +5768,15 @@ class SubtitlePlotService:
             m = meta_map.get(ck) or {}
             iid = int(m.get("id") or 0)
             chapters = json.loads(r["chapters_json"] or "[]")
+            smeta = story_meta_map.get(ck)
+            has_st = bool(smeta)
+            signed = sign_fn(iid) if (callable(sign_fn) and iid) else {}
+            st_title = ""
+            if smeta:
+                st_title = str(smeta.get("story_title") or "").strip()
+                if not st_title:
+                    st_title = _fallback_story_title(m, str(r["summary"] or ""), chapters)
+            hook_quote = _extract_chapter_hook_quote(chapters, str(r["summary"] or ""))
             items.append({
                 "id": iid,
                 "canonical_key": ck,
@@ -5575,12 +5786,31 @@ class SubtitlePlotService:
                 "actors": json.loads(m.get("actors_json") or "[]")[:3],
                 "chapter_count": len(chapters),
                 "summary": r["summary"] or "",
+                "hook_quote": hook_quote,
                 "plot_tags": mpt_by_ck.get(ck, []),
-                "has_story": ck in story_cks,
-                "poster": sign_fn(iid).get("thumb_md", "") if (callable(sign_fn) and iid and m.get("poster_path")) else "",
+                "has_story": has_st,
+                "story_title": st_title,
+                "story_epigraph": str((smeta or {}).get("story_epigraph") or ""),
+                "story_styles": list((smeta or {}).get("styles") or []),
+                "story_updated_at": str((smeta or {}).get("story_updated_at") or ""),
+                "is_favorite": ck in fav_cks,
+                "poster": signed.get("thumb_md", "") if (iid and m.get("poster_path")) else "",
+                "fanart": signed.get("fanart", "") if (iid and m.get("fanart_path")) else "",
                 "updated_at": str(r["updated_at"]),
             })
-        return {"ok": True, "items": items, "total": total, "type_counts": counts, "limit": lim, "offset": off}
+        out: dict[str, Any] = {
+            "ok": True,
+            "items": items,
+            "total": total,
+            "type_counts": counts,
+            "limit": lim,
+            "offset": off,
+        }
+        if include_counts:
+            out["story_total"] = story_total
+            out["unwritten_total"] = unwritten_total
+            out["mood_counts"] = mood_counts
+        return out
 
     def get_chapters_policy(self) -> dict[str, Any]:
         default = {"warm_mode": "on_demand", "offpeak_only": False}

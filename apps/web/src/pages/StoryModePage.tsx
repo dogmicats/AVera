@@ -3,25 +3,34 @@ import { useLocation, useNavigate, useNavigationType, useParams, useSearchParams
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
-  ChevronDown,
+  BookOpen,
   ChevronLeft,
   ChevronRight,
-  Download,
   Film,
   List,
+  MoreHorizontal,
   Pause,
   Play,
   RefreshCw,
-  X,
 } from 'lucide-react';
 import { transport, TransportError } from '@/adapters/transport';
 import { formatMs } from '@/adapters/player';
 import { exportStoryText, fetchItemDetail, fetchStoryScript, swapStoryDrafts, switchChapterVoice } from '@/api/client';
 import { getArtworkAccountScope } from '@/components/media/CardArtwork';
 import { STORY_STYLE_OPTIONS, ChapterVoicePicker } from '@/components/StoryReadings';
+import { ReaderMoreMenu, ReaderSettingsPopover, ReaderTocDrawer } from '@/components/StoryReaderChrome';
 import { invalidateExperienceCapabilities, useExperienceCapabilities } from '@/api/firstRun';
 import { useApp } from '@/state/appStore';
-import { AmbientBackdrop, EmptyGlassState, GlassCapsule, GlassIconButton, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
+import { AmbientBackdrop, EmptyGlassState, GlassCapsule, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
+import {
+  LINE_HEIGHT_VALUES,
+  READER_THEMES,
+  loadReaderPrefs,
+  saveReaderPrefs,
+  toChineseChapterNum,
+  type ReaderPrefs,
+} from '@/utils/readerPrefs';
+import { saveStoryProgress } from '@/utils/storyProgress';
 import type { StoryPage, StoryScriptResp, VoiceChoice } from '@/types/amane';
 
 const PREF_STORY_STYLE = 'avera.story.preferred_style';
@@ -465,24 +474,33 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     });
   };
   const [curIdx, setCurIdx] = useState(0);
-  const [styleMenuOpen, setStyleMenuOpen] = useState(false);
-  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [readerPrefs, setReaderPrefs] = useState<ReaderPrefs>(() => loadReaderPrefs());
+  const updateReaderPrefs = useCallback((patch: Partial<ReaderPrefs>) => {
+    setReaderPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveReaderPrefs(next);
+      return next;
+    });
+  }, []);
+  const readerTheme = READER_THEMES[readerPrefs.theme];
+  const [aaOpen, setAaOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [tocOpen, setTocOpen] = useState(false);
   const [confirmRegen, setConfirmRegen] = useState(false);
 
-  const styleMenuRef = useRef<HTMLDivElement | null>(null);
+  const aaMenuRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [headerEl, readingHeader] = useState<HTMLElement | null>(null);
-  const [readingTop, setReadingTop] = useState(96);
+  const [readingTop, setReadingTop] = useState(84);
   useLayoutEffect(() => {
     if (!headerEl) return;
-    const measure = () => setReadingTop(headerEl.offsetHeight + 14);
+    const measure = () => setReadingTop(headerEl.offsetHeight + 16);
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(headerEl);
     return () => observer.disconnect();
   }, [headerEl]);
-  const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const exportingRef = useRef(false);
   const exportSeqRef = useRef(0);
   const exportScopeRef = useRef('');
@@ -657,7 +675,8 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     activeSwitch.current = controller;
     setSwitching(page.voice.position);
     setConfirmRegen(false);
-    setExportMenuOpen(false);
+    setAaOpen(false);
+    setMoreOpen(false);
     try {
       const fresh = await switchChapterVoice(metaId, story, page.voice, target, write, controller.signal);
       if (controller.signal.aborted) return;
@@ -716,6 +735,35 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   const popHandledKeyRef = useRef('');
   const restoringRef = useRef(false);
   const jumpedReceipt = useRef('');
+  const queryChJumpedRef = useRef('');
+  useEffect(() => {
+    const chParam = Number(new URLSearchParams(location.search).get('ch') || 0);
+    if (!readerShown || resumeJob || !chParam || chParam <= 1 || chParam > pages.length) return;
+    const jumpKey = `${metaId}:${chParam}`;
+    if (queryChJumpedRef.current === jumpKey) return;
+    queryChJumpedRef.current = jumpKey;
+    restoringRef.current = true;
+    let f2 = 0;
+    const frame = requestAnimationFrame(() => {
+      setCurIdx(chParam - 1);
+      if (isBookMode) document.getElementById(`story-ch-${chParam - 1}`)?.scrollIntoView({ block: 'start' });
+      f2 = requestAnimationFrame(() => { restoringRef.current = false; });
+    });
+    return () => { cancelAnimationFrame(frame); cancelAnimationFrame(f2); restoringRef.current = false; };
+  }, [readerShown, resumeJob, pages.length, location.search, metaId, isBookMode]);
+  useEffect(() => {
+    if (!readerShown || metaId <= 0 || pages.length === 0 || isStreamingDraft) return;
+    saveStoryProgress(account, {
+      id: metaId,
+      chapterIdx: curIdx,
+      totalChapters: pages.length,
+      storyTitle: displayStory?.story_title || undefined,
+      epigraph: displayStory?.epigraph || undefined,
+      number: detail?.number || undefined,
+      title: detail?.title || undefined,
+      poster: detail?.poster || detail?.fanart || undefined,
+    });
+  }, [readerShown, metaId, pages.length, isStreamingDraft, account, curIdx, displayStory?.story_title, displayStory?.epigraph, detail?.number, detail?.title, detail?.poster, detail?.fanart]);
   useEffect(() => {
     const position = story?.resume_chapter ?? 0;
     if (!readerShown || !resumeJob || !position || position > pages.length || jumpedReceipt.current === resumeJob) return;
@@ -772,20 +820,20 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     return () => io.disconnect();
   }, [readerShown, isBookMode, pages]);
 
-  // 点击空白处自动收起文风与导出菜单
+  // 点击空白处自动收起 Aa 排版面板与更多菜单
   useEffect(() => {
-    if (!styleMenuOpen && !exportMenuOpen) return;
+    if (!aaOpen && !moreOpen) return;
     const onDown = (ev: PointerEvent) => {
-      if (styleMenuOpen && styleMenuRef.current && !styleMenuRef.current.contains(ev.target as Node)) {
-        setStyleMenuOpen(false);
+      if (aaOpen && aaMenuRef.current && !aaMenuRef.current.contains(ev.target as Node)) {
+        setAaOpen(false);
       }
-      if (exportMenuOpen && exportMenuRef.current && !exportMenuRef.current.contains(ev.target as Node)) {
-        setExportMenuOpen(false);
+      if (moreOpen && moreMenuRef.current && !moreMenuRef.current.contains(ev.target as Node)) {
+        setMoreOpen(false);
       }
     };
     document.addEventListener('pointerdown', onDown, true);
     return () => document.removeEventListener('pointerdown', onDown, true);
-  }, [styleMenuOpen, exportMenuOpen]);
+  }, [aaOpen, moreOpen]);
 
   // 切文风或筛选重置到第一幕
   useEffect(() => {
@@ -859,7 +907,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     setPlotOnly(false);
     setAutoPreferCached(false);
     setStyle(next);
-    setStyleMenuOpen(false);
+    setMoreOpen(false);
     try {
       localStorage.setItem(PREF_STORY_STYLE, next);
     } catch {
@@ -950,7 +998,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     exportSeqRef.current += 1;
     exportingRef.current = false;
     setIsExporting(false);
-    setExportMenuOpen(false);
+    setMoreOpen(false);
     return () => {
       exportSeqRef.current += 1;
       exportingRef.current = false;
@@ -978,7 +1026,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
 
     exportingRef.current = true;
     setIsExporting(true);
-    setExportMenuOpen(false);
+    setMoreOpen(false);
 
     const ext = fmt;
     const mime =
@@ -1065,7 +1113,24 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     STORY_STYLE_OPTIONS.find((s) => s.id === effectiveStyle) ||
     STORY_STYLE_OPTIONS[0];
   const activePage = pages[Math.min(curIdx, Math.max(0, pages.length - 1))];
-  const fallbackImg = detail?.fanart || detail?.poster || '';
+  const [failedHeroSrcs, setFailedHeroSrcs] = useState<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    setFailedHeroSrcs(new Set());
+  }, [metaId, detail?.fanart, detail?.poster]);
+  const firstChapterFrame = useMemo(() => {
+    for (const pg of pages) {
+      const f = pageFrames(pg)[0];
+      if (f) return f;
+    }
+    return '';
+  }, [pages]);
+  const fallbackImg = useMemo(() => {
+    for (const cand of [detail?.fanart, detail?.poster, firstChapterFrame]) {
+      const u = (cand || '').trim();
+      if (u && !failedHeroSrcs.has(u)) return u;
+    }
+    return '';
+  }, [detail?.fanart, detail?.poster, firstChapterFrame, failedHeroSrcs]);
   const showStoryActions = canGenerateStory || hasCachedForRead || pages.length > 0;
   if (capPending) {
     return (
@@ -1103,14 +1168,39 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     );
   }
 
-  return (
-    <div className="min-h-screen relative pb-20">
-      <AmbientBackdrop dominant={detail?.palette?.dominant} secondary={detail?.palette?.secondary} />
+  const estMinutes = Math.max(1, Math.round(totalWords / 480));
+  const readPct = pages.length > 0 ? Math.round(((curIdx + 1) / pages.length) * 100) : 0;
+  const colMaxWidth = readerPrefs.width === 'wide' ? 'max-w-[820px]' : 'max-w-[680px]';
+  const proseFontCls = readerPrefs.font === 'serif' ? 'reader-prose-serif' : 'reader-prose-sans';
+  const proseIndentCls = readerPrefs.indent ? 'reader-indent' : '';
+  const proseStyle: React.CSSProperties = {
+    fontSize: `${readerPrefs.fontSize}px`,
+    lineHeight: LINE_HEIGHT_VALUES[readerPrefs.lineHeight],
+    color: readerTheme.bodyColor,
+  };
+  const plateShadowCls = readerTheme.isLight ? 'reader-plate-light' : 'reader-plate';
 
-      {/* 顶部进度条 + 标题 + 文风菜单（1:1 对齐 StoryModePage.ets） */}
-      <header ref={readingHeader} className="sticky top-0 z-30 glass-bar bg-[var(--bg-root)]/95 backdrop-blur-xl border-b border-[var(--stroke)]">
+  return (
+    <div
+      className="min-h-screen w-full overflow-x-clip relative pb-24 transition-colors duration-300"
+      style={{ backgroundColor: readerTheme.pageBg, color: readerTheme.bodyColor }}
+      data-testid="story-reader-surface"
+    >
+      {!readerTheme.isLight ? (
+        <AmbientBackdrop dominant={detail?.palette?.dominant} secondary={detail?.palette?.secondary} />
+      ) : null}
+
+      {/* 顶部极简书房栏：纤细章节进度线 + 返回与书名 + 目录 / Aa / 更多 ⋯（告别胶囊堆砌） */}
+      <header
+        ref={readingHeader}
+        className="sticky top-0 z-30 backdrop-blur-xl transition-colors duration-300"
+        style={{
+          backgroundColor: readerTheme.headerBg,
+          borderBottom: `1px solid ${readerTheme.border}`,
+        }}
+      >
         {pages.length > 0 ? (
-          <div className="flex gap-1 px-4 pt-1.5">
+          <div className="flex gap-[3px] px-3 sm:px-6 pt-1">
             {pages.map((pg, i) => (
               <button
                 key={pg.idx}
@@ -1119,13 +1209,13 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                 title={`第 ${i + 1} 章：${pg.title}`}
                 aria-label={`跳到第 ${i + 1} 章：${pg.title}`}
                 style={{ flexGrow: chapterWeight(pg), flexBasis: 0 }}
-                className="min-w-[8px] py-2 cursor-pointer group touch-manipulation"
+                className="min-w-[6px] py-1.5 cursor-pointer group touch-manipulation"
               >
                 <div
-                  className="rounded-full transition-all"
+                  className="rounded-full transition-all duration-300"
                   style={{
-                    height: i === curIdx ? 3.5 : 2.5,
-                    backgroundColor: i <= curIdx ? 'var(--accent)' : 'rgba(255,255,255,0.2)',
+                    height: i === curIdx ? 3 : 2,
+                    backgroundColor: i <= curIdx ? readerTheme.accentColor : readerTheme.border,
                   }}
                 />
               </button>
@@ -1133,155 +1223,165 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
           </div>
         ) : null}
 
-        <div className="px-4 md:px-8 py-2.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="max-w-5xl mx-auto px-4 sm:px-7 py-2 flex items-center justify-between gap-3">
+          {/* 左侧：返回 + 衬线书名 + 章节进度 */}
           <div className="flex items-center gap-3 min-w-0">
-            <GlassIconButton round onClick={() => navigate(-1)} title="返回">
+            <button
+              type="button"
+              onClick={() => navigate(-1)}
+              title="返回"
+              aria-label="返回"
+              className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+              style={{ backgroundColor: readerTheme.surfaceBg, color: readerTheme.titleColor }}
+            >
               <ArrowLeft className="w-4 h-4" />
-            </GlassIconButton>
+            </button>
             <div className="min-w-0 text-left">
-              <div className="text-sm font-bold text-white truncate">
+              <div
+                className="book-serif text-[14px] sm:text-[15px] font-semibold truncate leading-tight"
+                style={{ color: readerTheme.titleColor }}
+              >
                 {displayTitle}
               </div>
-              <div className="text-[11px] text-white/65 tabular-nums">
-                {pages.length === 0
-                  ? (detail?.number || '视觉小说')
-                  : isBookMode
-                    ? isStreamingDraft && liveCounts.total > pages.length
-                      ? `第 ${curIdx + 1}/${liveCounts.total} 章（已写 ${pages.length} 章）${detail?.number ? ` · ${detail.number}` : ''}`
-                      : `第 ${curIdx + 1}/${Math.max(1, pages.length)} 章${detail?.number ? ` · ${detail.number}` : ''}`
-                    : `${detail?.number ? `${detail.number} · ` : ''}${plotOnly ? `仅剧情 ${pages.length} 幕` : `${pages.length} 幕`}`}
+              <div
+                className="text-[11px] tabular-nums flex items-center gap-1.5 truncate mt-0.5"
+                style={{ color: readerTheme.mutedColor }}
+              >
+                {pages.length === 0 ? (
+                  <span>{detail?.number || '视觉小说'}</span>
+                ) : isBookMode ? (
+                  <>
+                    <span>
+                      {isStreamingDraft && liveCounts.total > pages.length
+                        ? `第 ${curIdx + 1}/${liveCounts.total} 章（已写 ${pages.length} 章）`
+                        : `第 ${curIdx + 1}/${Math.max(1, pages.length)} 章 · ${readPct}%`}
+                    </span>
+                    <span className="hidden sm:inline opacity-65">· {activeStyleMeta.shortLabel}</span>
+                  </>
+                ) : (
+                  <span>
+                    {`${detail?.number ? `${detail.number} · ` : ''}${plotOnly ? `仅剧情 ${pages.length} 幕` : `${pages.length} 幕`}`}
+                  </span>
+                )}
               </div>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
-            {/* 文风选择器（无生成能力时仅限已缓存风格，避免误触发生成） */}
-            {showStoryActions && visibleStyleOptions.length > 0 ? (
-              visibleStyleOptions.length > 1 ? (
-                <div ref={styleMenuRef} className="relative">
-                  <GlassCapsule size="sm" active={styleMenuOpen} disabled={switching > 0} edgeLight onClick={() => setStyleMenuOpen((v) => !v)}>
-                    {activeStyleMeta.shortLabel} <ChevronDown className="w-3.5 h-3.5" />
-                  </GlassCapsule>
-                  {styleMenuOpen ? (
-                    <div className="fixed lg:absolute inset-x-3 lg:inset-x-auto lg:right-0 mt-2 lg:w-80 rounded-2xl bg-[var(--bg-root)] backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-2 shadow-2xl z-50 space-y-1 max-h-[65dvh] overflow-y-auto">
-                      {visibleStyleOptions.map((opt) => {
-                        const active = opt.id === effectiveStyle;
-                        const cached = cachedStyles.includes(opt.id);
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() => pickStyle(opt.id)}
-                            className={[
-                              'w-full px-3 py-2.5 rounded-xl text-left transition-colors cursor-pointer flex items-start justify-between gap-2',
-                              active ? 'bg-[rgba(var(--accent-rgb),0.22)] border border-[rgba(var(--ink-rgb),0.45)]' : 'hover:bg-white/[0.06]',
-                            ].join(' ')}
-                          >
-                            <div className="min-w-0">
-                              <div className="text-xs font-semibold text-white flex items-center gap-1.5">
-                                {opt.label}
-                                {cached ? <span className="text-[10px] text-emerald-300">已保存</span> : null}
-                              </div>
-                              <div className="text-[10px] text-[var(--text-dim)] mt-0.5">{opt.desc}</div>
-                            </div>
-                            {!cached && !active && <span className="shrink-0 text-xs text-[var(--ink)]">写这一版</span>}
-                          </button>
-                        );
-                      })}
-                      {canGenerateStory && visibleStyleOptions.some((opt) => !cachedStyles.includes(opt.id)) && (
-                        <p className="text-xs text-[var(--text-dim)] px-3 py-2 leading-5">
-                          写新版本会使用模型额度。长篇分段续写，用量较多。速览更快。已有版本继续保留。
-                        </p>
-                      )}
-                    </div>
-                  ) : null}
-                </div>
-              ) : (
-                <span className="px-2.5 py-1 rounded-full text-xs bg-white/[0.06] border border-[var(--stroke)] text-white/85">
-                  {activeStyleMeta.shortLabel}
-                </span>
-              )
+          {/* 右侧：克制 3 入口（目录 · Aa 排版 · 更多 ⋯） */}
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+            {pages.length > 0 && !isBookMode ? (
+              <button
+                type="button"
+                onClick={() => setPlotOnly((v) => !v)}
+                className="px-2.5 py-1.5 rounded-lg text-xs cursor-pointer transition-colors"
+                style={{
+                  backgroundColor: plotOnly ? readerTheme.surfaceHover : 'transparent',
+                  color: plotOnly ? readerTheme.accentColor : readerTheme.mutedColor,
+                }}
+              >
+                {plotOnly ? '全部幕' : '只看剧情'}
+              </button>
             ) : null}
 
             {pages.length > 0 ? (
-              !isBookMode ? (
-                <GlassCapsule size="sm" active={plotOnly} onClick={() => setPlotOnly((v) => !v)}>
-                  只看剧情幕
-                </GlassCapsule>
-              ) : (
-                <GlassCapsule size="sm" onClick={() => setTocOpen(true)}>
-                  <List className="w-3.5 h-3.5" /> 目录
-                </GlassCapsule>
-              )
-            ) : null}
-
-            {pages.length > 0 && hasStoryClips && !isStreamingDraft ? (
-              <GlassCapsule
-                size="sm"
-                active={clipsEnabled}
-                onClick={toggleClips}
-                title="单屏仅播放当前焦点动图（播两轮后定格），其余静帧可点「动一下」随时唤醒"
+              <button
+                type="button"
+                onClick={() => {
+                  setAaOpen(false);
+                  setMoreOpen(false);
+                  setTocOpen(true);
+                }}
+                title="章节目录"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-colors"
+                style={{ color: readerTheme.titleColor }}
               >
-                <Film className="w-3.5 h-3.5" /> {clipsEnabled ? '动图开' : '动图关'}
-              </GlassCapsule>
+                <List className="w-4 h-4" />
+                <span className="hidden sm:inline">目录</span>
+              </button>
             ) : null}
 
-            {(story?.previous_revision || previous) && (
-              <GlassCapsule size="sm" disabled={isFetching} active={previous} onClick={() => {
-                setAutoPreferCached(false);
-                setResumeJob('');
-                setPrevious((value) => !value);
-                setPlotOnly(false);
-              }}>
-                {previous ? '回到当前稿' : '读上一稿'}
-              </GlassCapsule>
-            )}
+            {/* Aa 阅读排版开关 */}
+            <div ref={aaMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreOpen(false);
+                  setAaOpen((v) => !v);
+                }}
+                title="字体与纸张设置"
+                aria-label="字体与纸张设置"
+                data-testid="reader-aa-btn"
+                className="px-2.5 py-1.5 rounded-lg book-serif text-[14px] font-semibold cursor-pointer transition-colors"
+                style={{
+                  backgroundColor: aaOpen ? readerTheme.surfaceHover : 'transparent',
+                  color: aaOpen ? readerTheme.accentColor : readerTheme.titleColor,
+                }}
+              >
+                Aa
+              </button>
+              {aaOpen ? (
+                <ReaderSettingsPopover
+                  prefs={readerPrefs}
+                  theme={readerTheme}
+                  hasClips={hasStoryClips && !isStreamingDraft}
+                  clipsEnabled={clipsEnabled}
+                  isBookMode={isBookMode}
+                  onChange={updateReaderPrefs}
+                  onToggleClips={toggleClips}
+                  onClose={() => setAaOpen(false)}
+                />
+              ) : null}
+            </div>
 
-            {canGenerateStory && !previous ? (
-              <GlassCapsule size="sm" active={confirmRegen} onClick={handleRegenClick} disabled={isFetching}>
-                <RefreshCw className={`w-3.5 h-3.5 ${regenerate.isPending ? 'animate-spin' : ''}`} />
-                {confirmRegen ? '再点确认重写' : '重写'}
-              </GlassCapsule>
-            ) : null}
-
-            {pages.length > 0 && !isStreamingDraft ? (
-              <div ref={exportMenuRef} className="relative">
-                <GlassCapsule
-                  size="sm"
-                  active={exportMenuOpen}
-                  disabled={switching > 0 || isExporting}
+            {/* 书房更多 ⋯（文风 / 对比上一稿 / 重写 / 导出 / 原片） */}
+            {showStoryActions ? (
+              <div ref={moreMenuRef} className="relative">
+                <button
+                  type="button"
                   onClick={() => {
-                    if (!isExporting) setExportMenuOpen((v) => !v);
+                    setAaOpen(false);
+                    setMoreOpen((v) => !v);
+                  }}
+                  title="文风、导出与更多"
+                  aria-label="文风、导出与更多"
+                  data-testid="reader-more-btn"
+                  className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer transition-colors"
+                  style={{
+                    backgroundColor: moreOpen ? readerTheme.surfaceHover : 'transparent',
+                    color: moreOpen ? readerTheme.accentColor : readerTheme.titleColor,
                   }}
                 >
-                  {isExporting ? (
-                    <>
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" /> 导出中…
-                    </>
-                  ) : (
-                    <>
-                      <Download className="w-3.5 h-3.5 shrink-0" /> 导出
-                    </>
-                  )}
-                </GlassCapsule>
-                {exportMenuOpen && !isExporting ? (
-                  <div className="fixed sm:absolute inset-x-3 sm:inset-x-auto sm:right-0 ml-auto sm:ml-0 max-w-xs sm:max-w-none mt-2 sm:w-52 rounded-2xl bg-[var(--bg-raised)] backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-1.5 shadow-2xl z-50 space-y-1">
-                    {([
-                      { fmt: 'html', label: '图文离线网页 (.html)' },
-                      { fmt: 'md', label: 'Markdown (.md)' },
-                      { fmt: 'txt', label: '纯文本 (.txt)' },
-                    ] as const).map((o) => (
-                      <button
-                        key={o.fmt}
-                        type="button"
-                        disabled={isExporting}
-                        onClick={() => void handleExport(o.fmt)}
-                        className="w-full px-3 py-2.5 rounded-xl text-left text-xs text-white/90 hover:bg-white/[0.08] cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
-                      >
-                        {o.label}
-                      </button>
-                    ))}
-                  </div>
+                  <MoreHorizontal className="w-4 h-4" />
+                </button>
+                {moreOpen ? (
+                  <ReaderMoreMenu
+                    theme={readerTheme}
+                    visibleStyleOptions={visibleStyleOptions}
+                    effectiveStyle={effectiveStyle}
+                    cachedStyles={cachedStyles}
+                    canGenerateStory={canGenerateStory}
+                    hasPrevious={Boolean(story?.previous_revision || previous)}
+                    previous={previous}
+                    confirmRegen={confirmRegen}
+                    isFetching={isFetching}
+                    isExporting={isExporting}
+                    canExport={pages.length > 0 && !isStreamingDraft}
+                    switching={switching}
+                    metaId={metaId}
+                    onPickStyle={pickStyle}
+                    onTogglePrevious={() => {
+                      setAutoPreferCached(false);
+                      setResumeJob('');
+                      setPrevious((value) => !value);
+                      setPlotOnly(false);
+                    }}
+                    onRegenClick={handleRegenClick}
+                    onExport={(fmt) => void handleExport(fmt)}
+                    onOpenDetail={() => navigate(`/item/${metaId}`)}
+                    onOpenPlay={() => navigate(`/play/${metaId}`)}
+                    onOpenBookshelf={() => navigate('/discover?tab=analyzed')}
+                    onClose={() => setMoreOpen(false)}
+                  />
                 ) : null}
               </div>
             ) : null}
@@ -1290,10 +1390,13 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
       </header>
 
       {regenerate.isPending && (
-        <div role="status" className="relative z-10 mx-auto max-w-3xl px-5 pt-5">
-          <div className="rounded-2xl border border-[rgba(var(--ink-rgb),0.28)] bg-white/[0.05] px-4 py-3 text-xs text-white/80 flex flex-wrap items-center justify-between gap-2.5">
+        <div role="status" className={`relative z-10 mx-auto ${colMaxWidth} px-5 pt-5`}>
+          <div
+            className="rounded-2xl px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2.5"
+            style={{ backgroundColor: readerTheme.surfaceBg, border: `1px solid ${readerTheme.border}`, color: readerTheme.bodyColor }}
+          >
             <span className="inline-flex items-center gap-2">
-              <RefreshCw className="w-3.5 h-3.5 text-[var(--ink)] animate-spin shrink-0" />
+              <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" style={{ color: readerTheme.accentColor }} />
               {progress ? `${progress} 可离开，稍后从「写作记录」回来。` : '正在提交写作请求…'}
             </span>
             {liveDraft && liveDraft.pages.length > 0 ? (
@@ -1306,9 +1409,12 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
       )}
 
       {isStreamingDraft && !regenerate.isPending && (
-        <div role="status" className="relative z-10 mx-auto max-w-3xl px-5 pt-5">
-          <div className="rounded-2xl border border-[rgba(var(--ink-rgb),0.28)] bg-white/[0.05] px-4 py-3 text-xs text-white/80 flex items-center gap-2.5">
-            <RefreshCw className="w-3.5 h-3.5 text-[var(--ink)] animate-spin shrink-0" />
+        <div role="status" className={`relative z-10 mx-auto ${colMaxWidth} px-5 pt-5`}>
+          <div
+            className="rounded-2xl px-4 py-3 text-xs flex items-center gap-2.5"
+            style={{ backgroundColor: readerTheme.surfaceBg, border: `1px solid ${readerTheme.border}`, color: readerTheme.bodyColor }}
+          >
+            <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" style={{ color: readerTheme.accentColor }} />
             <span>
               {liveCounts.total > 0 && liveCounts.written >= liveCounts.total
                 ? '全书初稿已就绪，正在做最终润色，完成后自动更新…'
@@ -1319,8 +1425,11 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
       )}
 
       {previous && story?.previous && (
-        <div className="relative z-10 mx-auto max-w-3xl px-5 pt-5">
-          <div className="rounded-2xl bg-[var(--card-hi)] p-4 flex flex-wrap gap-3 items-center justify-between text-sm">
+        <div className={`relative z-10 mx-auto ${colMaxWidth} px-5 pt-5`}>
+          <div
+            className="rounded-2xl p-4 flex flex-wrap gap-3 items-center justify-between text-sm"
+            style={{ backgroundColor: readerTheme.surfaceBg, border: `1px solid ${readerTheme.border}`, color: readerTheme.titleColor }}
+          >
             <span>{confirmSwap ? '片库会优先打开这一稿。另一稿仍可阅读。' : '正在读上一稿，当前稿仍然保留。'}</span>
             {story.can_swap && (
               <GlassCapsule size="sm" active={confirmSwap} disabled={swap.isPending}
@@ -1332,7 +1441,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
         </div>
       )}
       {!isStreamingDraft && story && (story.novelized === false || story.warning) && (
-        <div className="relative z-10 max-w-3xl mx-auto px-5 pt-5">
+        <div className={`relative z-10 ${colMaxWidth} mx-auto px-5 pt-5`}>
           <aside role="alert" className="rounded-2xl border border-amber-400/30 bg-amber-400/10 text-amber-200 p-4 space-y-3 text-sm">
             <p>
               {story.warning ||
@@ -1356,11 +1465,13 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
         </div>
       )}
       {!isBookMode && cacheBadge && (
-        <div className="relative z-10 max-w-3xl mx-auto px-5 pt-4 text-xs text-white/65">约 {totalWords} 字 {cacheBadge}</div>
+        <div className={`relative z-10 ${colMaxWidth} mx-auto px-5 pt-4 text-xs`} style={{ color: readerTheme.mutedColor }}>
+          约 {totalWords.toLocaleString()} 字 {cacheBadge}
+        </div>
       )}
       {/* 正文内容 */}
       {metaId > 0 && !capReady ? (
-        <div className="relative z-10 max-w-3xl mx-auto px-5 pt-10 space-y-6">
+        <div className={`relative z-10 ${colMaxWidth} mx-auto px-5 pt-10 space-y-6`}>
           <SkeletonBlock className="h-64 rounded-3xl" />
           <SkeletonBlock className="h-44 rounded-3xl" />
         </div>
@@ -1399,9 +1510,12 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
           />
         </div>
       ) : isLoading && !isStreamingDraft ? (
-        <div className="relative z-10 max-w-3xl mx-auto px-5 pt-10 space-y-6">
-          <div className="rounded-2xl border border-white/10 bg-white/[0.04] px-5 py-4 text-xs text-white/75 flex items-center gap-3">
-            <RefreshCw className="w-4 h-4 text-[var(--ink)] animate-spin shrink-0" />
+        <div className={`relative z-10 ${colMaxWidth} mx-auto px-5 pt-10 space-y-6`}>
+          <div
+            className="rounded-2xl px-5 py-4 text-xs flex items-center gap-3"
+            style={{ backgroundColor: readerTheme.surfaceBg, border: `1px solid ${readerTheme.border}`, color: readerTheme.bodyColor }}
+          >
+            <RefreshCw className="w-4 h-4 animate-spin shrink-0" style={{ color: readerTheme.accentColor }} />
             <span>
               {progress ? `${progress} 可关闭页面，稍后从「写作记录」找回。` : !canGenerateStory
                 ? '正在加载已缓存的视觉小说…'
@@ -1441,254 +1555,405 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
           />
         </div>
       ) : isBookMode ? (
-        /* 按连续章节阅读交织叙事和新写的单一视角。 */
-        <div className="relative z-10 max-w-3xl mx-auto px-5 pt-8 space-y-10">
-          {/* 卷首扉页 */}
-          <section className="space-y-4 pb-6 border-b border-white/12">
+        /* === 模式 A：精装书卷沉浸连续阅读（与暗金书腰书架浑然一体） === */
+        <main className={`relative z-10 ${colMaxWidth} mx-auto px-5 sm:px-7 pt-8 sm:pt-12 space-y-14 sm:space-y-16`}>
+          {/* 精装卷首扉页 */}
+          <section
+            className="text-center space-y-6 pb-12"
+            style={{ borderBottom: `1px solid ${readerTheme.border}` }}
+          >
             {fallbackImg ? (
-              <div className="relative aspect-video rounded-2xl overflow-hidden bg-white/10 shadow-2xl">
-                <img src={transport.resolveMediaUrl(fallbackImg)} alt={displayTitle} className="w-full h-full object-cover" />
-                <div
-                  className="absolute inset-x-0 bottom-0 h-[58%]"
-                  style={{ background: 'linear-gradient(180deg, rgba(11,11,16,0) 0%, rgba(11,11,16,0.82) 100%)' }}
+              <div
+                className={`relative aspect-[16/9] sm:aspect-[16/9] rounded-2xl overflow-hidden ${plateShadowCls}`}
+                style={{ border: `1px solid ${readerTheme.border}` }}
+              >
+                <img
+                  src={transport.resolveMediaUrl(fallbackImg)}
+                  onError={() =>
+                    setFailedHeroSrcs((prev) => (prev.has(fallbackImg) ? prev : new Set(prev).add(fallbackImg)))
+                  }
+                  alt={displayTitle}
+                  className="w-full h-full object-cover object-[50%_20%]"
                 />
-                <div className="absolute bottom-3.5 left-4 flex items-center gap-2">
-                  <span className="px-2 py-0.5 rounded-lg text-[10px] font-bold tracking-wider text-[var(--ink)] bg-[#101018]/70 border border-[rgba(var(--ink-rgb),0.45)]">
-                    {displayStory?.novelized === false ? '原始章节' : activeStyleMeta.label}
-                  </span>
-                  {detail?.number ? <span className="text-[11px] text-white/80 tabular-nums">{detail.number}</span> : null}
-                </div>
+                <div
+                  className="pointer-events-none absolute inset-0"
+                  style={{
+                    background: readerTheme.isLight
+                      ? 'linear-gradient(180deg, rgba(0,0,0,0) 70%, rgba(25,18,12,0.18) 100%)'
+                      : 'linear-gradient(180deg, rgba(11,9,15,0) 65%, rgba(11,9,15,0.45) 100%)',
+                  }}
+                />
               </div>
             ) : null}
 
-            <h1 className="text-2xl md:text-3xl font-bold text-[#F7F3EB] leading-snug">{displayTitle}</h1>
+            <div className="space-y-4 pt-2">
+              {/* 极淡文风与原片落款 */}
+              <div
+                className="text-[11px] tracking-[0.16em] flex items-center justify-center gap-2 flex-wrap"
+                style={{ color: readerTheme.goldColor }}
+              >
+                <span>{displayStory?.novelized === false ? '原始章节' : activeStyleMeta.label}</span>
+                {detail?.number ? (
+                  <>
+                    <span style={{ color: readerTheme.faintColor }}>·</span>
+                    <span className="font-mono tracking-[0.06em]" style={{ color: readerTheme.mutedColor }}>
+                      原片 {detail.number}
+                    </span>
+                  </>
+                ) : null}
+              </div>
 
-            <div className="flex items-center justify-between gap-2 text-xs text-[#A8A298] tabular-nums">
-              <span className="flex flex-wrap items-center gap-2">
-                {isStreamingDraft && liveCounts.total > pages.length
-                  ? `已写 ${pages.length} / ${liveCounts.total} 章`
-                  : `共 ${pages.length} 章`} · 约 {totalWords} 字 {cacheBadge}
-              </span>
+              {/* 衬线大书名 */}
+              <h1
+                className="book-serif text-2xl sm:text-[34px] font-semibold leading-[1.35] tracking-[0.02em] px-2"
+                style={{ color: readerTheme.titleColor }}
+              >
+                《{displayTitle}》
+              </h1>
+
+              {/* 暗金细分割短线 */}
+              <div
+                className="w-12 h-[1px] mx-auto"
+                style={{ backgroundColor: readerTheme.goldColor, opacity: 0.55 }}
+              />
+
+              {/* 卷首题记 */}
+              {displayStory?.epigraph ? (
+                <p
+                  className="book-serif italic text-[14.5px] sm:text-[15.5px] leading-[1.85] max-w-lg mx-auto px-2"
+                  style={{ color: readerTheme.mutedColor }}
+                >
+                  “{displayStory.epigraph}”
+                </p>
+              ) : null}
+
+              {/* 字数、时长与原片静默入口 */}
+              <div
+                className="pt-1 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-[11.5px] tabular-nums"
+                style={{ color: readerTheme.faintColor }}
+              >
+                <span>
+                  {isStreamingDraft && liveCounts.total > pages.length
+                    ? `已写 ${pages.length} / ${liveCounts.total} 章`
+                    : `共 ${pages.length} 章`}
+                </span>
+                <span>约 {totalWords.toLocaleString()} 字</span>
+                <span>预计 {estMinutes} 分钟</span>
+                {metaId > 0 ? (
+                  <>
+                    <span>·</span>
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/item/${metaId}`)}
+                      className="cursor-pointer hover:underline"
+                      style={{ color: readerTheme.mutedColor }}
+                    >
+                      查看原片
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/play/${metaId}`)}
+                      className="cursor-pointer hover:underline"
+                      style={{ color: readerTheme.accentColor }}
+                    >
+                      跳转正片
+                    </button>
+                  </>
+                ) : null}
+              </div>
             </div>
-
-            {displayStory?.epigraph ? (
-              <div className="flex items-stretch gap-3 p-3.5 rounded-xl bg-white/[0.06]">
-                <div className="w-[2.5px] rounded-full bg-[var(--ink)]/75 shrink-0" />
-                <p className="text-[13.5px] italic text-[#D8D1C5] leading-relaxed">{displayStory.epigraph}</p>
-              </div>
-            ) : null}
           </section>
 
           {/* 完整章节正文流 */}
           {pages.map((pg, idx) => {
             const frames = pageFrames(pg);
             const paras = narrationLines(pg.narration);
-            const mobileBeats = interleaveFramesAndParagraphs(frames, paras);
+            const interleavedBeats = interleaveFramesAndParagraphs(frames, paras);
             const pov = povBadge(pg.pov);
             const quote = pg.inline_dialogue ? '' : cleanQuote(pg.quote);
+            const useInterleavedDesktop = readerPrefs.layout === 'interleaved';
+
             return (
-              <article id={`story-ch-${idx}`} key={pg.idx} className="space-y-4" style={{ scrollMarginTop: readingTop }}>
-                <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                  <span className="font-bold tracking-wider text-[var(--ink)] tabular-nums">
-                    第 {fmtSceneNum(idx + 1)} 章
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => navigate(`/play/${metaId}?t=${Math.floor(pg.start_ms / 1000)}`)}
-                    title={`从第 ${idx + 1} 章 ${formatMs(pg.start_ms)} 开始播放`}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.07] hover:bg-[var(--accent)] hover:text-[var(--on-accent)] text-[#D5CFC4] tabular-nums transition-colors cursor-pointer touch-manipulation"
+              <article
+                id={`story-ch-${idx}`}
+                key={pg.idx}
+                className="space-y-6"
+                style={{ scrollMarginTop: readingTop }}
+              >
+                {/* 典雅章首：中文序章 + 衬线章标题 + 静默时间戳与视角切换 */}
+                <header className="space-y-2.5 pt-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <span
+                      className="book-serif text-xs tracking-[0.2em]"
+                      style={{ color: readerTheme.goldColor }}
+                    >
+                      第 {toChineseChapterNum(idx + 1)} 章
+                    </span>
+                    <div className="flex items-center gap-3 text-[11.5px]">
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/play/${metaId}?t=${Math.floor(pg.start_ms / 1000)}`)}
+                        title={`从第 ${idx + 1} 章 ${formatMs(pg.start_ms)} 开始播放`}
+                        className="inline-flex items-center gap-1 tabular-nums cursor-pointer transition-opacity opacity-70 hover:opacity-100 touch-manipulation"
+                        style={{ color: readerTheme.mutedColor }}
+                      >
+                        <Play className="w-2.5 h-2.5 fill-current" style={{ color: readerTheme.accentColor }} />
+                        <span>{formatMs(pg.start_ms)}</span>
+                      </button>
+                      {voicePicker(pg) ?? (pov ? (
+                        <span className="text-[11px]" style={{ color: readerTheme.faintColor }}>
+                          {pov.text}
+                        </span>
+                      ) : null)}
+                      {pg.kind === 'nsfw' && !pg.inline_dialogue ? (
+                        <span className="text-[11px] font-medium" style={{ color: readerTheme.accentColor }}>
+                          · 高潮
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <h2
+                    className={`${proseFontCls} text-xl sm:text-[25px] font-semibold leading-[1.4] tracking-[0.015em]`}
+                    style={{ color: readerTheme.titleColor }}
                   >
-                    <Play className="w-2.5 h-2.5 fill-current" />
-                    {formatMs(pg.start_ms)}
-                  </button>
-                  {voicePicker(pg) ?? (pov ? (
-                    <span className={`px-2 py-0.5 rounded-md text-[10px] font-medium ${pov.cls}`}>{pov.text}</span>
-                  ) : null)}
-                  {pg.kind === 'nsfw' && !pg.inline_dialogue ? (
-                    <span className="px-1.5 py-0.5 rounded-md text-[10px] text-[#FFD1E3] bg-[#FF4F8B]/20">高潮</span>
-                  ) : null}
-                </div>
+                    {pg.title}
+                  </h2>
+                </header>
 
-                <h2 className="text-xl font-bold text-[#FAF6EE] leading-snug">{pg.title}</h2>
-
-                {/* 手机端：一图 + 一文交错排版，避免下滑只剩大段纯文字 */}
-                <div className="md:hidden space-y-4">
-                  {mobileBeats.map((beat, bIdx) => {
+                {/* 手机端（始终图文交错）与桌面端图文交错模式：统一沉浸书页节奏 */}
+                <div className={`${useInterleavedDesktop ? '' : 'md:hidden'} space-y-6`}>
+                  {interleavedBeats.map((beat, bIdx) => {
                     const fIdx = beat.frameIdx ?? bIdx;
                     const ms = beat.frameUrl ? parseFrameMs(beat.frameUrl, pg.start_ms) : pg.start_ms;
                     return (
-                    <div key={`${pg.idx}-mbeat-${bIdx}`} className="space-y-3">
-                      {beat.frameUrl ? (
-                        <StoryHeroFrame
-                          frameKey={`mb-${pg.idx}-${fIdx}`}
-                          staticUrl={beat.frameUrl}
-                          clipUrl={frameClipOf(pg, fIdx)}
-                          autoPlay={fIdx === 0 && Boolean(pg.clip)}
-                          clipsEnabled={clipsEnabled}
-                          activeMotionKey={activeMotionKey}
-                          onClaimMotion={claimMotion}
-                          onReleaseMotion={releaseMotion}
-                          caption={fIdx === 0 ? quote : ''}
-                          compact={fIdx > 0}
-                          eager={idx === 0 && fIdx === 0}
-                          timestampMs={ms}
-                          className="rounded-xl border border-white/15"
-                          onOpenLightbox={() => openFrameLightbox(pg, fIdx)}
-                          onJumpPlay={() =>
-                            navigate(`/play/${metaId}?t=${Math.floor(ms / 1000)}`)
-                          }
-                        />
-                      ) : null}
-                      {beat.paragraphs.length > 0 ? (
-                        <div className="space-y-3">
-                          {beat.paragraphs.map((para, pi) => (
-                            <p key={pi} className="text-[15.5px] text-[#ECE7DF] leading-[1.9] tracking-[0.02em]">
-                              {para}
-                            </p>
-                          ))}
-                        </div>
-                      ) : null}
-                    </div>
+                      <div key={`${pg.idx}-beat-${bIdx}`} className="space-y-6">
+                        {beat.frameUrl ? (
+                          <StoryHeroFrame
+                            frameKey={`il-${pg.idx}-${fIdx}`}
+                            staticUrl={beat.frameUrl}
+                            clipUrl={frameClipOf(pg, fIdx)}
+                            autoPlay={fIdx === 0 && Boolean(pg.clip)}
+                            clipsEnabled={clipsEnabled}
+                            activeMotionKey={activeMotionKey}
+                            onClaimMotion={claimMotion}
+                            onReleaseMotion={releaseMotion}
+                            caption={fIdx === 0 ? quote : ''}
+                            compact={fIdx > 0}
+                            eager={idx === 0 && fIdx === 0}
+                            timestampMs={ms}
+                            className={`rounded-2xl ${plateShadowCls}`}
+                            onOpenLightbox={() => openFrameLightbox(pg, fIdx)}
+                            onJumpPlay={() =>
+                              navigate(`/play/${metaId}?t=${Math.floor(ms / 1000)}`)
+                            }
+                          />
+                        ) : null}
+                        {beat.paragraphs.length > 0 ? (
+                          <div className="space-y-4">
+                            {beat.paragraphs.map((para, pi) => (
+                              <p
+                                key={pi}
+                                className={`${proseFontCls} ${proseIndentCls} tracking-[0.025em]`}
+                                style={proseStyle}
+                              >
+                                {para}
+                              </p>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
                     );
                   })}
                 </div>
 
-                {/* 桌面端：主插画 + 两幅辅帧 + 正文书卷排版（全帧支持单屏独奏与一键唤醒） */}
-                <div className="hidden md:block space-y-4">
-                  {frames.length > 0 ? (
-                    <div className="space-y-2">
-                      <StoryHeroFrame
-                        frameKey={`dk-${pg.idx}-0`}
-                        staticUrl={frames[0]}
-                        clipUrl={frameClipOf(pg, 0)}
-                        autoPlay={Boolean(pg.clip)}
-                        clipsEnabled={clipsEnabled}
-                        activeMotionKey={activeMotionKey}
-                        onClaimMotion={claimMotion}
-                        onReleaseMotion={releaseMotion}
-                        caption={quote}
-                        eager={idx === 0}
-                        timestampMs={parseFrameMs(frames[0], pg.start_ms)}
-                        className="rounded-xl border border-white/15"
-                        onOpenLightbox={() => openFrameLightbox(pg, 0)}
-                        onJumpPlay={() =>
-                          navigate(`/play/${metaId}?t=${Math.floor(parseFrameMs(frames[0], pg.start_ms) / 1000)}`)
-                        }
-                      />
-                      {frames.length > 1 ? (
-                        <div className="grid grid-cols-2 gap-2">
-                          {frames.slice(1).map((subUrl, subIdx) => {
-                            const sMs = parseFrameMs(subUrl, pg.start_ms);
-                            return (
-                              <StoryHeroFrame
-                                key={`${pg.idx}-sub-${subIdx}`}
-                                frameKey={`dk-${pg.idx}-${subIdx + 1}`}
-                                staticUrl={subUrl}
-                                clipUrl={frameClipOf(pg, subIdx + 1)}
-                                autoPlay={false}
-                                clipsEnabled={clipsEnabled}
-                                activeMotionKey={activeMotionKey}
-                                onClaimMotion={claimMotion}
-                                onReleaseMotion={releaseMotion}
-                                compact
-                                eager={idx === 0}
-                                timestampMs={sMs}
-                                className="rounded-xl border border-white/15"
-                                onOpenLightbox={() => openFrameLightbox(pg, subIdx + 1)}
-                                onJumpPlay={() =>
-                                  navigate(`/play/${metaId}?t=${Math.floor(sMs / 1000)}`)
-                                }
-                              />
-                            );
-                          })}
-                        </div>
-                      ) : null}
+                {/* 桌面端可选：经典顶图画廊模式（通过 Aa 面板随时切换） */}
+                {!useInterleavedDesktop ? (
+                  <div className="hidden md:block space-y-6">
+                    {frames.length > 0 ? (
+                      <div className="space-y-2.5">
+                        <StoryHeroFrame
+                          frameKey={`dk-${pg.idx}-0`}
+                          staticUrl={frames[0]}
+                          clipUrl={frameClipOf(pg, 0)}
+                          autoPlay={Boolean(pg.clip)}
+                          clipsEnabled={clipsEnabled}
+                          activeMotionKey={activeMotionKey}
+                          onClaimMotion={claimMotion}
+                          onReleaseMotion={releaseMotion}
+                          caption={quote}
+                          eager={idx === 0}
+                          timestampMs={parseFrameMs(frames[0], pg.start_ms)}
+                          className={`rounded-2xl ${plateShadowCls}`}
+                          onOpenLightbox={() => openFrameLightbox(pg, 0)}
+                          onJumpPlay={() =>
+                            navigate(`/play/${metaId}?t=${Math.floor(parseFrameMs(frames[0], pg.start_ms) / 1000)}`)
+                          }
+                        />
+                        {frames.length > 1 ? (
+                          <div className="grid grid-cols-2 gap-2.5">
+                            {frames.slice(1).map((subUrl, subIdx) => {
+                              const sMs = parseFrameMs(subUrl, pg.start_ms);
+                              return (
+                                <StoryHeroFrame
+                                  key={`${pg.idx}-sub-${subIdx}`}
+                                  frameKey={`dk-${pg.idx}-${subIdx + 1}`}
+                                  staticUrl={subUrl}
+                                  clipUrl={frameClipOf(pg, subIdx + 1)}
+                                  autoPlay={false}
+                                  clipsEnabled={clipsEnabled}
+                                  activeMotionKey={activeMotionKey}
+                                  onClaimMotion={claimMotion}
+                                  onReleaseMotion={releaseMotion}
+                                  compact
+                                  eager={idx === 0}
+                                  timestampMs={sMs}
+                                  className={`rounded-2xl ${plateShadowCls}`}
+                                  onOpenLightbox={() => openFrameLightbox(pg, subIdx + 1)}
+                                  onJumpPlay={() =>
+                                    navigate(`/play/${metaId}?t=${Math.floor(sMs / 1000)}`)
+                                  }
+                                />
+                              );
+                            })}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    <div className="space-y-4 pt-1">
+                      {paras.map((para, pi) => (
+                        <p
+                          key={pi}
+                          className={`${proseFontCls} ${proseIndentCls} tracking-[0.025em]`}
+                          style={proseStyle}
+                        >
+                          {para}
+                        </p>
+                      ))}
                     </div>
-                  ) : null}
-
-                  {/* 暖象牙色自然段落 */}
-                  <div className="space-y-3.5 pt-1">
-                    {paras.map((para, pi) => (
-                      <p key={pi} className="text-[15.5px] text-[#ECE7DF] leading-[1.9] tracking-[0.02em]">
-                        {para}
-                      </p>
-                    ))}
-                  </div>
-                </div>
-
-                {/* 章末原声台词 */}
-                {quote ? (
-                  <div
-                    className={[
-                      'flex items-stretch gap-3 px-3.5 py-2.5 rounded-xl',
-                      pg.kind === 'nsfw' ? 'bg-[#FF4F8B]/12' : 'bg-white/[0.06]',
-                    ].join(' ')}
-                  >
-                    <div
-                      className="w-[2.5px] rounded-full shrink-0"
-                      style={{ backgroundColor: pg.kind === 'nsfw' ? '#FF6A9E' : 'var(--accent)' }}
-                    />
-                    <p className="text-[13.5px] italic text-[#F5EFE6] leading-relaxed">「{quote}」</p>
                   </div>
                 ) : null}
 
+                {/* 章末原声摘录（典雅暗金竖线引文块） */}
+                {quote ? (
+                  <blockquote
+                    className="flex items-stretch gap-3.5 px-4 py-3 rounded-xl"
+                    style={{ backgroundColor: readerTheme.quoteBg }}
+                  >
+                    <div
+                      className="w-[2px] rounded-full shrink-0"
+                      style={{ backgroundColor: pg.kind === 'nsfw' ? readerTheme.accentColor : readerTheme.goldColor }}
+                    />
+                    <p
+                      className="book-serif italic text-[14.5px] leading-relaxed"
+                      style={{ color: readerTheme.titleColor }}
+                    >
+                      「{quote}」
+                    </p>
+                  </blockquote>
+                ) : null}
+
+                {/* 章间优雅分隔符 */}
                 {idx < pages.length - 1 ? (
-                  <div className="text-center text-white/35 tracking-[0.6em] text-sm pt-4">···</div>
+                  <div
+                    className="flex items-center justify-center gap-4 pt-8 select-none"
+                    style={{ color: readerTheme.faintColor }}
+                  >
+                    <span className="w-10 h-[1px]" style={{ backgroundColor: readerTheme.border }} />
+                    <span className="text-[11px] tracking-[0.4em]">❖</span>
+                    <span className="w-10 h-[1px]" style={{ backgroundColor: readerTheme.border }} />
+                  </div>
                 ) : null}
               </article>
             );
           })}
 
-          {/* 书末收束 / 边写边读续写提示 */}
+          {/* 书末跋页 / 边写边读续写提示 */}
           {isStreamingDraft ? (
-            <div className="pt-4 pb-8">
-              <div className="rounded-2xl border border-white/10 bg-white/[0.04] px-5 py-4 text-center space-y-1.5">
-                <div className="inline-flex items-center justify-center gap-2 text-xs text-white/80">
-                  <RefreshCw className="w-3.5 h-3.5 text-[var(--ink)] animate-spin" />
+            <div className="pt-6 pb-10">
+              <div
+                className="rounded-2xl px-5 py-5 text-center space-y-1.5"
+                style={{ backgroundColor: readerTheme.surfaceBg, border: `1px solid ${readerTheme.border}` }}
+              >
+                <div className="inline-flex items-center justify-center gap-2 text-xs" style={{ color: readerTheme.titleColor }}>
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" style={{ color: readerTheme.accentColor }} />
                   {liveCounts.total > 0 && pages.length >= liveCounts.total
                     ? '全书已写完，正在进行最终润色与保存…'
                     : `正在续写第 ${pages.length + 1} 章${liveCounts.total > 0 ? `（共 ${liveCounts.total} 章）` : ''}…`}
                 </div>
-                <p className="text-[11px] text-white/45">无需刷新，后续章节写完会自动衔接在下方</p>
+                <p className="text-[11px]" style={{ color: readerTheme.faintColor }}>
+                  无需刷新，后续章节写完会自动衔接在下方
+                </p>
               </div>
             </div>
           ) : (
-            <div className="pt-6 pb-8 text-center space-y-4">
-              <div className="text-xs tracking-[0.35em] text-white/50">— 全 篇 终 —</div>
-              <PrimaryCta size="lg" onClick={() => navigate(`/play/${metaId}`)} className="w-full max-w-sm justify-center">
-                <Play className="w-4 h-4 fill-current" /> 进入正片
-              </PrimaryCta>
-            </div>
+            <footer
+              className="pt-12 pb-10 text-center space-y-6"
+              style={{ borderTop: `1px solid ${readerTheme.border}` }}
+            >
+              <div className="space-y-2">
+                <div
+                  className="book-serif text-xs tracking-[0.45em]"
+                  style={{ color: readerTheme.goldColor }}
+                >
+                  — 全 篇 终 —
+                </div>
+                <div className="text-xs tabular-nums" style={{ color: readerTheme.faintColor }}>
+                  《{displayTitle}》 · 共 {pages.length} 章 · 约 {totalWords.toLocaleString()} 字
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                {metaId > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/play/${metaId}`)}
+                    className="inline-flex items-center gap-2 px-6 py-2.5 rounded-full bg-[var(--accent)] hover:brightness-110 text-[var(--on-accent)] text-xs font-semibold cursor-pointer shadow-lg transition-all"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-current" /> 播放原片
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => navigate('/discover?tab=analyzed')}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full text-xs font-medium cursor-pointer transition-colors"
+                  style={{
+                    backgroundColor: readerTheme.surfaceBg,
+                    border: `1px solid ${readerTheme.border}`,
+                    color: readerTheme.titleColor,
+                  }}
+                >
+                  <BookOpen className="w-3.5 h-3.5" style={{ color: readerTheme.goldColor }} />
+                  返回故事书架
+                </button>
+              </div>
+
+              {metaId > 0 ? (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/item/${metaId}`)}
+                    className="text-xs cursor-pointer hover:underline"
+                    style={{ color: readerTheme.faintColor }}
+                  >
+                    查看原片详情 →
+                  </button>
+                </div>
+              ) : null}
+            </footer>
           )}
-        </div>
+        </main>
       ) : activePage ? (
-        /* === 模式 B：其余 5 种经典分幕文风（轻小说 / 女主 / 男主 / 速览 / 官能） === */
+        /* === 模式 B：其余 5 种经典分幕文风（同步适配 4 套纸张主题与 Aa 排版） === */
         (() => {
           const frames = pageFrames(activePage);
           const quote = activePage.inline_dialogue ? '' : cleanQuote(activePage.quote);
-          const narrationCls =
-            effectiveStyle === 'erotica'
-              ? 'text-[#FFEDF2] tracking-[0.02em]'
-              : effectiveStyle === 'diary_male'
-                ? 'text-[#EAF2FF] italic tracking-[0.025em]'
-                : isFirstPerson
-                  ? 'text-[#F7ECE6] italic tracking-[0.025em]'
-                  : 'text-[#ECE7DF]';
-          const quoteBarColor =
-            effectiveStyle === 'erotica'
-              ? '#FF5E99'
-              : effectiveStyle === 'diary_male'
-                ? '#8EC5FF'
-                : isFirstPerson
-                  ? '#F3B89A'
-                  : 'var(--accent)';
-          const boxBg = effectiveStyle === 'noir' ? '#09090D' : '#101018';
-
           const sceneParas = narrationLines(activePage.narration);
           const sceneMobileBeats = interleaveFramesAndParagraphs(frames, sceneParas);
           return (
-            <div className="relative z-10 max-w-4xl mx-auto px-4 sm:px-5 pt-5 sm:pt-6 space-y-5">
-              {/* 桌面端：3 帧电影分镜条横向并排（单屏独奏 + 任意帧一键唤醒） */}
+            <main className={`relative z-10 ${colMaxWidth} mx-auto px-4 sm:px-6 pt-6 sm:pt-8 space-y-6`}>
+              {/* 桌面端分镜条 */}
               {frames.length > 0 ? (
                 <div className={`hidden md:grid gap-3 ${frames.length === 1 ? 'grid-cols-1' : frames.length === 2 ? 'grid-cols-2' : 'grid-cols-3'}`}>
                   {frames.map((fUrl, fIdx) => {
@@ -1708,7 +1973,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                         compact={fIdx > 0}
                         eager
                         timestampMs={ms}
-                        className="rounded-2xl border border-[rgba(var(--ink-rgb),0.28)] shadow-xl"
+                        className={`rounded-2xl ${plateShadowCls}`}
                         onOpenLightbox={() => openFrameLightbox(activePage, fIdx)}
                         onJumpPlay={() => navigate(`/play/${metaId}?t=${Math.floor(ms / 1000)}`)}
                       />
@@ -1717,42 +1982,51 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                 </div>
               ) : null}
 
-              {/* 两段式暗色叙事框（手机端一图+一文交错，桌面端保持上方分镜条+下方叙事框） */}
+              {/* 书页分幕正文 */}
               <div
-                className="rounded-3xl p-4 sm:p-6 space-y-4 border border-[rgba(var(--ink-rgb),0.28)] shadow-2xl"
-                style={{ backgroundColor: boxBg }}
+                className="rounded-3xl p-5 sm:p-8 space-y-5 transition-colors"
+                style={{
+                  backgroundColor: readerTheme.surfaceBg,
+                  border: `1px solid ${readerTheme.border}`,
+                }}
               >
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold tracking-wider text-[var(--ink)] bg-[rgba(var(--accent-rgb),0.22)] tabular-nums">
-                    SCENE {fmtSceneNum(curIdx + 1)} / {fmtSceneNum(pages.length)}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => navigate(`/play/${metaId}?t=${Math.floor(activePage.start_ms / 1000)}`)}
-                    title={`从本幕 ${formatMs(activePage.start_ms)} 开始播放`}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/[0.08] hover:bg-[var(--accent)] hover:text-[var(--on-accent)] text-[11px] text-white/90 tabular-nums transition-colors cursor-pointer touch-manipulation"
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="book-serif tracking-[0.14em]" style={{ color: readerTheme.goldColor }}>
+                      第 {toChineseChapterNum(curIdx + 1)} 幕 · 共 {pages.length} 幕
+                    </span>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/play/${metaId}?t=${Math.floor(activePage.start_ms / 1000)}`)}
+                        title={`从本幕 ${formatMs(activePage.start_ms)} 开始播放`}
+                        className="inline-flex items-center gap-1 text-[11.5px] tabular-nums cursor-pointer opacity-75 hover:opacity-100 touch-manipulation"
+                        style={{ color: readerTheme.mutedColor }}
+                      >
+                        <Play className="w-2.5 h-2.5 fill-current" style={{ color: readerTheme.accentColor }} />
+                        {formatMs(activePage.start_ms)}
+                      </button>
+                      {voicePicker(activePage)}
+                    </div>
+                  </div>
+                  <h2
+                    className={`${proseFontCls} text-xl sm:text-2xl font-semibold leading-snug`}
+                    style={{ color: readerTheme.titleColor }}
                   >
-                    <Play className="w-2.5 h-2.5 fill-current" /> {formatMs(activePage.start_ms)}
-                  </button>
-                  {activePage.kind === 'nsfw' ? (
-                    <span className="px-2 py-0.5 rounded-md text-[10px] text-[#FFD1E3] bg-[#FF4F8B]/22">高潮</span>
-                  ) : activePage.spoiler ? (
-                    <span className="px-2 py-0.5 rounded-md text-[10px] text-[var(--gold)] bg-[#FFD06B]/16">终章</span>
-                  ) : null}
-                  <span className="font-semibold text-white">{activePage.title}</span>
-                  {voicePicker(activePage)}
+                    {activePage.title}
+                  </h2>
                   {activePage.context ? (
-                    <span className="text-[11px] text-white/55 ml-auto truncate">{activePage.context}</span>
+                    <div className="text-xs" style={{ color: readerTheme.faintColor }}>{activePage.context}</div>
                   ) : null}
                 </div>
 
-                {/* 手机端：一图 + 一文交错呈现（全帧支持单屏独奏与一键唤醒） */}
-                <div className="md:hidden space-y-4">
+                {/* 手机端：一图 + 一文交错呈现 */}
+                <div className="md:hidden space-y-5">
                   {sceneMobileBeats.map((beat, bIdx) => {
                     const fIdx = beat.frameIdx ?? bIdx;
                     const ms = beat.frameUrl ? parseFrameMs(beat.frameUrl, activePage.start_ms) : activePage.start_ms;
                     return (
-                      <div key={`${activePage.idx}-smbeat-${bIdx}`} className="space-y-3">
+                      <div key={`${activePage.idx}-smbeat-${bIdx}`} className="space-y-4">
                         {beat.frameUrl ? (
                           <StoryHeroFrame
                             frameKey={`sl-mb-${activePage.idx}-${fIdx}`}
@@ -1767,21 +2041,18 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                             compact={fIdx > 0}
                             eager={fIdx === 0}
                             timestampMs={ms}
-                            className="rounded-2xl border border-[rgba(var(--ink-rgb),0.28)] shadow-lg"
+                            className={`rounded-2xl ${plateShadowCls}`}
                             onOpenLightbox={() => openFrameLightbox(activePage, fIdx)}
                             onJumpPlay={() => navigate(`/play/${metaId}?t=${Math.floor(ms / 1000)}`)}
                           />
                         ) : null}
                         {beat.paragraphs.length > 0 ? (
-                          <div className={effectiveStyle === 'noir' ? 'space-y-2' : 'space-y-3'}>
+                          <div className="space-y-3.5">
                             {beat.paragraphs.map((ln, li) => (
                               <p
                                 key={li}
-                                className={
-                                  effectiveStyle === 'noir'
-                                    ? 'text-[15px] text-white/92 leading-7 tracking-[0.04em]'
-                                    : `text-[15px] leading-8 ${narrationCls}`
-                                }
+                                className={`${proseFontCls} ${effectiveStyle !== 'noir' ? proseIndentCls : ''} ${isFirstPerson ? 'italic' : ''}`}
+                                style={proseStyle}
                               >
                                 {ln}
                               </p>
@@ -1793,43 +2064,49 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                   })}
                 </div>
 
-                {/* 桌面端段 1：按文风差异化排版的叙事段落 */}
-                {effectiveStyle === 'noir' ? (
-                  <div className="hidden md:block space-y-2">
-                    {sceneParas.map((ln, li) => (
-                      <p key={li} className="text-[15px] text-white/92 leading-7 tracking-[0.04em]">
-                        {ln}
-                      </p>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="hidden md:block space-y-3">
-                    {sceneParas.map((ln, li) => (
-                      <p key={li} className={`text-[15px] leading-8 ${narrationCls}`}>
-                        {ln}
-                      </p>
-                    ))}
-                  </div>
-                )}
+                {/* 桌面端叙事段落 */}
+                <div className="hidden md:block space-y-4">
+                  {sceneParas.map((ln, li) => (
+                    <p
+                      key={li}
+                      className={`${proseFontCls} ${effectiveStyle !== 'noir' ? proseIndentCls : ''} ${isFirstPerson ? 'italic' : ''}`}
+                      style={proseStyle}
+                    >
+                      {ln}
+                    </p>
+                  ))}
+                </div>
 
-                {/* 段 2：点睛原声台词 */}
+                {/* 点睛原声台词 */}
                 {quote ? (
-                  <div
-                    className="flex items-stretch gap-3 px-3.5 py-2.5 rounded-xl"
-                    style={{
-                      backgroundColor: effectiveStyle === 'erotica' ? 'rgba(255,79,139,0.14)' : 'rgba(var(--accent-rgb),0.12)',
-                    }}
+                  <blockquote
+                    className="flex items-stretch gap-3.5 px-4 py-3 rounded-xl"
+                    style={{ backgroundColor: readerTheme.quoteBg }}
                   >
-                    <div className="w-[3px] rounded-full shrink-0" style={{ backgroundColor: quoteBarColor }} />
-                    <p className="text-[14px] font-medium text-white leading-relaxed">「{quote}」</p>
-                  </div>
+                    <div
+                      className="w-[2px] rounded-full shrink-0"
+                      style={{ backgroundColor: readerTheme.accentColor }}
+                    />
+                    <p className="book-serif italic text-[14.5px] leading-relaxed" style={{ color: readerTheme.titleColor }}>
+                      「{quote}」
+                    </p>
+                  </blockquote>
                 ) : null}
 
-                {/* 底部翻幕控制或末幕进入正片 */}
-                <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/10">
-                  <GlassCapsule size="sm" disabled={curIdx === 0} onClick={() => jumpToChapter(Math.max(0, curIdx - 1))}>
+                {/* 底部翻幕控制 */}
+                <div
+                  className="flex items-center justify-between gap-3 pt-4"
+                  style={{ borderTop: `1px solid ${readerTheme.border}` }}
+                >
+                  <button
+                    type="button"
+                    disabled={curIdx === 0}
+                    onClick={() => jumpToChapter(Math.max(0, curIdx - 1))}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-medium disabled:opacity-35 cursor-pointer transition-colors"
+                    style={{ backgroundColor: readerTheme.surfaceHover, color: readerTheme.titleColor }}
+                  >
                     <ChevronLeft className="w-4 h-4" /> 上一幕
-                  </GlassCapsule>
+                  </button>
                   {curIdx === pages.length - 1 ? (
                     <PrimaryCta size="md" onClick={() => navigate(`/play/${metaId}`)}>
                       <Play className="w-4 h-4 fill-current" /> 进入正片
@@ -1841,52 +2118,23 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                   )}
                 </div>
               </div>
-            </div>
+            </main>
           );
         })()
       ) : null}
 
-      {/* 章节目录抽屉 */}
-      {tocOpen ? (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
-          onClick={() => setTocOpen(false)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md max-h-[75vh] rounded-3xl glass-bar edge-light p-5 flex flex-col gap-3 shadow-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-white">章节目录（共 {pages.length} 章）</h3>
-              <button type="button" onClick={() => setTocOpen(false)} className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="overflow-y-auto space-y-1.5 pr-1">
-              {pages.map((pg, idx) => (
-                <button
-                  key={pg.idx}
-                  type="button"
-                  onClick={() => jumpToChapter(idx)}
-                  className={[
-                    'w-full px-3.5 py-2.5 rounded-xl text-left text-xs flex items-center justify-between gap-2 cursor-pointer transition-colors',
-                    idx === curIdx
-                      ? 'bg-[rgba(var(--accent-rgb),0.2)] border border-[rgba(var(--ink-rgb),0.5)] text-white'
-                      : 'bg-white/[0.04] hover:bg-white/[0.08] text-white/85',
-                  ].join(' ')}
-                >
-                  <span className="truncate">
-                    <span className="text-[var(--ink)] font-mono mr-2">{fmtSceneNum(idx + 1)}</span>
-                    {pg.title}
-                  </span>
-                  {povBadge(pg.pov) && <span className="text-xs text-[var(--text-dim)] ml-auto shrink-0">{povBadge(pg.pov)?.text}</span>}
-                  <span className="text-[10px] text-[var(--text-faint)] tabular-nums shrink-0">{formatMs(pg.start_ms)}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-      ) : null}
+      {/* 右侧滑出书房目录抽屉 */}
+      <ReaderTocDrawer
+        open={tocOpen}
+        theme={readerTheme}
+        title={displayTitle}
+        number={detail?.number}
+        pages={pages}
+        curIdx={curIdx}
+        povLabel={(p) => povBadge(p)?.text || ''}
+        onJump={jumpToChapter}
+        onClose={() => setTocOpen(false)}
+      />
     </div>
   );
 };

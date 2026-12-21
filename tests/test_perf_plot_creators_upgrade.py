@@ -459,3 +459,86 @@ def test_plot_tag_random_spotlight_and_pin_first_in_detail(client: TestClient):
     assert detail["scenes"][0]["chapter_idx"] == 2
     assert detail["scenes"][0]["is_pinned"] is True
     assert "今晚别回去了好吗 #10" in detail["scenes"][0]["quote_text"]
+
+
+def test_story_bookshelf_metadata_sorting_and_unwritten_moods(client: TestClient):
+    admin = login_admin(client)
+    ctx = client.app.state.ctx
+
+    with ctx.db.catalog_db() as cconn:
+        for i in range(1, 7):
+            ck = f"BK-{i:03d}"
+            cconn.execute(
+                "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+                "VALUES(?,?,?,'jav',?,?)",
+                (ck, ck, f"{ck} 原片标题 #{i}", f"2026-12-{i:02d}", f"2026-12-{i:02d}"),
+            )
+
+    with ctx.db.user_db() as uconn:
+        for i in range(1, 7):
+            ck = f"BK-{i:03d}"
+            n_ch = 12 if i in (2, 4, 5) else 5
+            chs = [
+                {
+                    "idx": c + 1,
+                    "title": f"第{c+1}幕",
+                    "quote": f"这是一句很有张力的测试台词 #{i}-{c+1}",
+                    "summary": "情绪张力拉满的一幕对手戏，适合改编成长篇视觉轻小说。",
+                }
+                for c in range(n_ch)
+            ]
+            uconn.execute(
+                "INSERT OR REPLACE INTO media_chapters(canonical_key, status, chapters_json, summary, updated_at) "
+                "VALUES(?, 'ok', ?, ?, ?)",
+                (ck, json.dumps(chs, ensure_ascii=False), f"梗概 #{i}", f"2026-12-{10 + i:02d}T10:00:00Z"),
+            )
+            if i <= 3:
+                pages = [
+                    {
+                        "idx": 1,
+                        "_story_title": f"午夜书名第{i}卷",
+                        "_epigraph": f"这是第{i}卷的题记",
+                        "title": "第一章",
+                        "narration": "雨声敲打着落地窗，灯光昏暖。",
+                    },
+                ]
+                uconn.execute(
+                    "INSERT OR REPLACE INTO story_scripts(canonical_key, style, pages_json, updated_at) "
+                    "VALUES(?, 'ultimate', ?, ?)",
+                    (ck, json.dumps(pages, ensure_ascii=False), f"2026-12-{15 + i:02d}T12:00:00Z"),
+                )
+        uconn.execute("INSERT OR IGNORE INTO favorites(user_id, canonical_key, created_at) VALUES(1, 'BK-005', '2026-12-18')")
+
+    # 1. Written bookshelf returns real story_title, story_epigraph, story_total, unwritten_total & mood_counts
+    res_written = client.get(
+        "/api/v1/ai/analyzed",
+        params={"story_only": "1", "include_counts": "1", "limit": 20},
+        headers=admin,
+    ).json()
+    assert res_written["ok"] is True
+    assert res_written["story_total"] == 3
+    assert res_written["unwritten_total"] == 3
+    assert res_written["mood_counts"]["long"] == 2
+    assert res_written["mood_counts"]["favorite"] == 1
+    assert res_written["mood_counts"]["dialogue"] >= 2
+    assert [it["story_title"] for it in res_written["items"]] == ["午夜书名第3卷", "午夜书名第2卷", "午夜书名第1卷"]
+    assert res_written["items"][0]["story_epigraph"] == "这是第3卷的题记"
+
+    # 2. Sort by chapters puts the 12-chapter book (BK-002) first
+    res_ch = client.get(
+        "/api/v1/ai/analyzed",
+        params={"story_only": "1", "sort": "chapters", "limit": 20},
+        headers=admin,
+    ).json()
+    assert res_ch["items"][0]["number"] == "BK-002"
+
+    # 3. Unwritten mood filter ('favorite') returns ONLY BK-005 with real hook_quote
+    res_fav = client.get(
+        "/api/v1/ai/analyzed",
+        params={"exclude_story": "1", "mood": "favorite", "limit": 20},
+        headers=admin,
+    ).json()
+    assert res_fav["total"] == 1
+    assert res_fav["items"][0]["number"] == "BK-005"
+    assert res_fav["items"][0]["has_story"] is False
+    assert "很有张力的测试台词 #5-1" in res_fav["items"][0]["hook_quote"]

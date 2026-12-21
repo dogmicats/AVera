@@ -321,3 +321,189 @@ body,
 .tonight-choice:has([data-samples]) > :first-child {
   width: 100%;
 }
+
+@keyframes averaPlotRiseIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.plot-hero-rise {
+  animation: averaPlotRiseIn 360ms cubic-bezier(0.22, 1, 0.36, 1) 70ms both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .plot-hero-rise {
+    animation: none;
+  }
+}
+
+/* Tactile Story Bookshelf (故事书架 — 日系精装暗金腰封画廊) */
+.book-serif {
+  font-family: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", Georgia, serif;
+}
+
+/* Editorial Story Reader Typography (图文轻小说沉浸阅读) */
+.reader-prose-serif {
+  font-family: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "FangSong", Georgia, serif;
+  font-feature-settings: "kern" 1, "liga" 1;
+  text-rendering: optimizeLegibility;
+}
+
+.reader-prose-sans {
+  font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  text-rendering: optimizeLegibility;
+}
+
+.reader-indent {
+  text-indent: 2em;
+}
+
+.reader-plate {
+  box-shadow:
+    0 18px 44px rgba(0, 0, 0, 0.36),
+    0 2px 10px rgba(0, 0, 0, 0.22);
+}
+
+.reader-plate-light {
+  box-shadow:
+    0 14px 36px rgba(42, 30, 18, 0.14),
+    0 2px 8px rgba(42, 30, 18, 0.08);
+}
+
+.book-volume {
+  position: relative;
+  border-radius: 3px 11px 11px 3px;
+  box-shadow:
+    -4px 16px 32px rgba(0, 0, 0, 0.62),
+    -1px 4px 10px rgba(0, 0, 0, 0.44),
+    2px 0 0 rgba(255, 242, 224, 0.13),
+    4px 2px 0 rgba(18, 15, 24, 0.94),
+    5px 2px 0 rgba(255, 242, 224, 0.08);
+  transition:
+    transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 240ms ease;
+}
+
+.book-volume:hover {
+  transform: translate3d(0, -8px, 0);
+  box-shadow:
+    -6px 26px 46px rgba(0, 0, 0, 0.78),
+    0 0 0 1px rgba(212, 145, 59, 0.24),
+    2px 0 0 rgba(255, 242, 224, 0.2),
+    4px 3px 0 rgba(18, 15, 24, 0.96),
+    5px 3px 0 rgba(255, 242, 224, 0.14);
+}
+
+.book-spine-sheen {
+  background: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0.58) 0%,
+    rgba(255, 255, 255, 0.22) 4%,
+    rgba(0, 0, 0, 0.32) 7.5%,
+    rgba(255, 255, 255, 0.07) 10.5%,
+    transparent 16%,
+    transparent 95%,
+    rgba(0, 0, 0, 0.26) 100%
+  );
+}
+
+/* Authentic Japanese Indie Publishing Obi-band (暗金纸质书腰 · 环绕封面下部，留出底部书封露出) */
+.book-obi {
+  position: absolute;
+  left: 0;
+  right: 0;
+  background:
+    linear-gradient(
+      90deg,
+      rgba(0, 0, 0, 0.50) 0%,
+      rgba(255, 234, 200, 0.14) 3.8%,
+      rgba(0, 0, 0, 0.30) 7.0%,
+      rgba(255, 244, 226, 0.04) 11%,
+      rgba(20, 15, 26, 0.0) 18%,
+      rgba(20, 15, 26, 0.0) 93%,
+      rgba(0, 0, 0, 0.32) 100%
+    ),
+    linear-gradient(
+      180deg,
+      rgba(26, 19, 32, 0.90) 0%,
+      rgba(16, 12, 22, 0.96) 52%,
+      rgba(12, 9, 17, 0.98) 100%
+    );
+  backdrop-filter: blur(12px) saturate(1.18);
+  border-top: 1px solid rgba(226, 176, 104, 0.56);
+  border-bottom: 1px solid rgba(226, 176, 104, 0.34);
+  box-shadow:
+    0 -12px 24px rgba(0, 0, 0, 0.52),
+    0 8px 18px rgba(0, 0, 0, 0.56),
+    inset 0 1px 0 rgba(255, 238, 210, 0.14),
+    inset 0 -1px 0 rgba(255, 220, 168, 0.08);
+}
+
+.book-obi::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 3px;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(226, 176, 104, 0.30) 10%,
+    rgba(226, 176, 104, 0.20) 90%,
+    transparent 100%
+  );
+  pointer-events: none;
+}
+
+.book-obi::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 3px;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(226, 176, 104, 0.18) 12%,
+    rgba(226, 176, 104, 0.12) 88%,
+    transparent 100%
+  );
+  pointer-events: none;
+}
+
+.book-volume:hover .book-obi {
+  border-top-color: rgba(240, 196, 128, 0.78);
+  border-bottom-color: rgba(240, 196, 128, 0.48);
+}
+
+.bookshelf-ledge {
+  position: relative;
+  height: 14px;
+  border-radius: 6px;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 232, 206, 0.14) 0%,
+    rgba(42, 34, 48, 0.92) 18%,
+    rgba(23, 18, 29, 0.96) 62%,
+    rgba(11, 9, 15, 0.98) 100%
+  );
+  border-top: 1px solid rgba(255, 235, 212, 0.16);
+  box-shadow:
+    0 12px 24px rgba(0, 0, 0, 0.52),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.65);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .book-volume:hover {
+    transform: none;
+  }
+}
