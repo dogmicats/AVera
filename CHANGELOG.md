@@ -3,6 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-21 16:39:35 香港 · 视觉小说 · 章节插画短动图
+
+> 影响前序版本：阅读页由少数主图自动播放扩展为分章精选、主辅帧可手动唤醒，动图关闭与减少动态效果保持优先。
+
+V1-story-clips-M，核入 Neon 原稿。单屏同时播放一幅，暂停再播不丢焦点。台词超界回落原图时间，缓存升版并限制数量与容量。隔离双宽实走唤醒、暂停、重播、定格、关闭，原稿未变。权限与旧时间数据回归通过，未以真实影片验效果。
+
 ## 开发中 · 2026-12-21 16:20:30 香港 · 追更页浏览与管理分开
 
 > 影响前序版本：演员、缺片与挑选回到首屏。名单和来源共用弹窗，作品目录单独打开，下载中心入口移至更多。

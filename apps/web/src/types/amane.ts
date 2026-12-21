@@ -545,6 +545,7 @@ export interface StoryPage {
   quote?: string;
   thumb?: string;
   frames?: string[];
+  frame_clips?: string[];
   clip?: string;
   clip_ms?: number;
 }

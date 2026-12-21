@@ -39,10 +39,10 @@ LIVE_COVER_MAX_BYTES = 220 * 1024 * 1024
 LIVE_HIGHLIGHT_VERSION = 1
 LIVE_HIGHLIGHT_MAX_FILES = 300
 LIVE_HIGHLIGHT_MAX_BYTES = 150 * 1024 * 1024
-STORY_CLIP_VERSION = 2
-STORY_CLIP_MAX_FILES = 180
-STORY_CLIP_MAX_BYTES = 96 * 1024 * 1024
-STORY_CLIP_DURATION_SEC = 2.4
+STORY_CLIP_VERSION = 3
+STORY_CLIP_MAX_FILES = 500
+STORY_CLIP_MAX_BYTES = 256 * 1024 * 1024
+STORY_CLIP_DURATION_SEC = 2.6
 _cache_lock = portrait_storage.LOCK
 _inflight_lock = threading.Lock()
 _inflight_keys: set[str] = set()
@@ -1517,15 +1517,34 @@ def get_story_clip_path(assets_dir: Path, item_id: int, ms: int, revision: str =
     return None
 
 
-def select_story_clip_positions(pages: list[dict[str, Any]], *, max_clips: int = 3) -> set[int]:
-    """Pick at most 2-3 well-spaced anchor chapters (0-based) for living story illustrations.
+def _story_clip_range(pg: dict[str, Any]) -> tuple[int, int, int]:
+    from server.media.story_art import chapter_range
 
-    Deterministic, zero-LLM, and guarantees adjacent chapters never both animate when len >= 4.
+    start, end = chapter_range(pg)
+    try:
+        quote = int(pg.get("quote_ms") or 0)
+    except (ValueError, TypeError, OverflowError):
+        quote = 0
+    return start, end, quote if start <= quote < end else 0
+
+
+def select_story_clip_positions(pages: list[dict[str, Any]], *, max_clips: int = 8) -> set[int]:
+    """Choose spaced chapter positions (0-based) for auto-playing living story illustrations.
+
+    Scales dynamically with chapter count (~half of chapters, capped by max_clips) while
+    guaranteeing adjacent chapters never both auto-animate when len >= 4.
     """
     n = len(pages)
     if n <= 0 or max_clips <= 0:
         return set()
-    budget = 1 if n <= 2 else (2 if n <= 5 else min(3, int(max_clips)))
+    if n <= 2:
+        budget = 1
+    elif n <= 4:
+        budget = min(2, int(max_clips))
+    elif n <= 6:
+        budget = min(3, int(max_clips))
+    else:
+        budget = min(int(max_clips), max(3, (n + 1) // 2))
     picked: list[int] = []
 
     def _can_pick(i: int) -> bool:
@@ -1535,47 +1554,73 @@ def select_story_clip_positions(pages: list[dict[str, Any]], *, max_clips: int =
             return False
         return True
 
-    def _score(i: int, *, prefer_climax: bool) -> tuple[int, int]:
+    def _score(i: int, *, prefer_climax: bool) -> tuple[int, int, int]:
         pg = pages[i]
         tone = str(pg.get("tone") or "").lower()
         kind = str(pg.get("kind") or "plot").lower()
-        dur = max(0, int(pg.get("end_ms") or 0) - int(pg.get("start_ms") or 0))
+        start, end, quote = _story_clip_range(pg)
+        dur = max(0, end - start)
+        has_quote = int(quote > 0)
         if prefer_climax:
-            tier = 3 if tone == "climax" else (2 if (kind == "nsfw" or tone == "escalation") else 1)
+            tier = 4 if tone == "climax" else (3 if (kind == "nsfw" or tone == "escalation") else 1)
         else:
             tier = 2 if kind == "plot" else 1
-        return (tier, min(dur, 900_000))
+        return (tier, has_quote, min(dur, 900_000))
 
     # 1. Opening atmosphere anchor (chapter 0, or 1 if 0 is very brief)
     first_cand = 0
     if n >= 3:
-        dur0 = max(0, int(pages[0].get("end_ms") or 0) - int(pages[0].get("start_ms") or 0))
+        start, end, _ = _story_clip_range(pages[0])
+        dur0 = max(0, end - start)
         if 0 < dur0 < 25_000:
             first_cand = 1
     picked.append(first_cand)
 
-    # 2. Mid-story escalation/climax anchor
-    if budget >= 2:
-        lo = max(1, n // 3)
-        hi = max(lo + 1, (2 * n + 2) // 3)
-        mid_cands = [i for i in range(lo, min(n, hi)) if _can_pick(i)]
-        if not mid_cands:
-            mid_cands = [i for i in range(1, n) if _can_pick(i)]
-        if mid_cands:
-            best_mid = max(mid_cands, key=lambda i: _score(i, prefer_climax=True))
-            picked.append(best_mid)
+    # 2. Lock high-intensity peaks (climax / nsfw / escalation) first so adjacent quiet chapters
+    #    can never steal their spacing slots.
+    if len(picked) < budget and n > 2:
+        peaks = [i for i in range(1, n) if _score(i, prefer_climax=True)[0] >= 3]
+        peaks.sort(key=lambda i: (_score(i, prefer_climax=True), i), reverse=True)
+        for i in peaks:
+            if len(picked) >= budget:
+                break
+            if _can_pick(i):
+                picked.append(i)
 
-    # 3. Late climax / emotional peak anchor
-    if budget >= 3:
-        lo = max(2, (2 * n) // 3)
-        late_cands = [i for i in range(lo, n) if _can_pick(i)]
-        if not late_cands:
-            late_cands = [i for i in range(n - 1, -1, -1) if _can_pick(i)]
-        if late_cands:
-            best_late = max(late_cands, key=lambda i: _score(i, prefer_climax=True))
-            picked.append(best_late)
+    # 3. Spread remaining slots evenly across narrative segments for balanced breathing pacing
+    remaining = budget - len(picked)
+    if remaining > 0 and n > 2:
+        start_idx = first_cand + 1
+        span = max(1, n - start_idx)
+        for seg in range(remaining):
+            lo = start_idx + (seg * span) // remaining
+            hi = start_idx + ((seg + 1) * span + remaining - 1) // remaining
+            seg_cands = [i for i in range(lo, min(n, max(lo + 1, hi))) if _can_pick(i)]
+            if seg_cands:
+                picked.append(max(seg_cands, key=lambda i: _score(i, prefer_climax=True)))
+
+        while len(picked) < budget:
+            rest = [i for i in range(1, n) if _can_pick(i)]
+            if not rest:
+                break
+            picked.append(max(rest, key=lambda i: _score(i, prefer_climax=True)))
 
     return set(picked[:budget])
+
+
+def pick_story_clip_ms(
+    pg: dict[str, Any],
+    times: tuple[int, ...] | list[int],
+    duration_sec: float = 0.0,
+) -> int:
+    """Prefer the chapter's dialogue/expression moment (quote_ms - 500ms) over a cold chapter start."""
+    start, end, quote = _story_clip_range(pg)
+    if quote > 0:
+        candidate = max(start, quote - 500)
+        limit = min(end, duration_sec * 1000) if duration_sec > 0 else end
+        if candidate + STORY_CLIP_DURATION_SEC * 1000 <= limit:
+            return candidate
+    return max(0, int(times[0])) if times else start
 
 
 def generate_story_clip(

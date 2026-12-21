@@ -600,13 +600,16 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         ) -> tuple[list[dict[str, Any]], str, str]:
             clip_positions: set[int] = set()
             clip_ver = 1
+            pick_clip_ms = None
             scope = _reading(ctx, principal, cid, ck)
             if attach_clips and raw_pages_in and scope.edition:
                 from server.media.live_portrait import (
                     STORY_CLIP_VERSION,
+                    pick_story_clip_ms,
                     select_story_clip_positions,
                 )
                 clip_ver = STORY_CLIP_VERSION
+                pick_clip_ms = pick_story_clip_ms
                 clip_positions = select_story_clip_positions(raw_pages_in)
             out_pages: list[dict[str, Any]] = []
             st_title = init_title
@@ -633,16 +636,27 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                     ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot={i}&t={ms}&{suffix}")
                     for i, ms in enumerate(times)
                 ]
-                if (pos - 1) in clip_positions and scope.edition and (
-                    not scope.edition.duration or times[0] < scope.edition.duration * 1000
-                ):
-                    pg["clip"] = ctx.public_image_url(
-                        f"/api/user/story/{cid}/clip/{p_idx}?t={times[0]}&v={clip_ver}&{scope.binding}"
-                    )
-                    pg["clip_ms"] = times[0]
+                if attach_clips and scope.edition and pick_clip_ms is not None:
+                    hero_clip_ms = pick_clip_ms(pg, times, float(scope.edition.duration or 0))
+                    clip_slots = [hero_clip_ms, *times[1:]]
+                    pg["frame_clips"] = [
+                        ctx.public_image_url(
+                            f"/api/user/story/{cid}/clip/{p_idx}?t={ms}&v={clip_ver}&{scope.binding}"
+                        )
+                        if (not scope.edition.duration or ms < scope.edition.duration * 1000)
+                        else ""
+                        for ms in clip_slots
+                    ]
+                    if (pos - 1) in clip_positions and pg["frame_clips"][0]:
+                        pg["clip"] = pg["frame_clips"][0]
+                        pg["clip_ms"] = hero_clip_ms
+                    else:
+                        pg.pop("clip", None)
+                        pg.pop("clip_ms", None)
                 else:
                     pg.pop("clip", None)
                     pg.pop("clip_ms", None)
+                    pg.pop("frame_clips", None)
                 out_pages.append(pg)
             return out_pages, st_title, st_epi
 

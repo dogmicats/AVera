@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useNavigationType, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -26,11 +26,19 @@ import type { StoryPage, StoryScriptResp, VoiceChoice } from '@/types/amane';
 
 const PREF_STORY_STYLE = 'avera.story.preferred_style';
 const PREF_STORY_CLIPS = 'avera.story.animated_clips';
+const STORY_CLIP_SETTLE_MS = 5400;
 
 interface StoryHeroFrameProps {
+  frameKey: string;
   staticUrl: string;
   clipUrl?: string;
+  autoPlay?: boolean;
   clipsEnabled: boolean;
+  activeMotionKey: string | null;
+  onClaimMotion: (key: string) => void;
+  onReleaseMotion: (key: string) => void;
+  caption?: string;
+  compact?: boolean;
   eager?: boolean;
   timestampMs: number;
   className?: string;
@@ -39,9 +47,16 @@ interface StoryHeroFrameProps {
 }
 
 const StoryHeroFrame: React.FC<StoryHeroFrameProps> = ({
+  frameKey,
   staticUrl,
   clipUrl,
+  autoPlay = false,
   clipsEnabled,
+  activeMotionKey,
+  onClaimMotion,
+  onReleaseMotion,
+  caption = '',
+  compact = false,
   eager = false,
   timestampMs,
   className = '',
@@ -53,34 +68,100 @@ const StoryHeroFrame: React.FC<StoryHeroFrameProps> = ({
   const [clipLoaded, setClipLoaded] = useState(false);
   const [clipFailed, setClipFailed] = useState(false);
   const [paused, setPaused] = useState(false);
+  const [settled, setSettled] = useState(false);
+  const [woken, setWoken] = useState(false);
+  const [playNonce, setPlayNonce] = useState(0);
 
   useEffect(() => {
     setClipLoaded(false);
     setClipFailed(false);
     setPaused(false);
-  }, [clipUrl]);
+    setSettled(false);
+    setWoken(false);
+    setPlayNonce(0);
+  }, [clipUrl, frameKey]);
 
+  // 居中阅读焦点独奏：仅自动精选帧进入阅读中心带时主动接管，滑离后释放并复位定格态
   useEffect(() => {
     if (!clipUrl || !clipsEnabled) {
       setInView(false);
+      onReleaseMotion(frameKey);
       return;
     }
     const el = boxRef.current;
     if (!el || typeof IntersectionObserver === 'undefined') {
       setInView(true);
+      return () => onReleaseMotion(frameKey);
       return;
     }
     const io = new IntersectionObserver(
       (entries) => {
-        setInView(Boolean(entries[0]?.isIntersecting));
+        const entry = entries[entries.length - 1];
+        const visible = entry.isIntersecting && entry.intersectionRatio >= (autoPlay ? 0.35 : 0.1);
+        setInView(visible);
+        if (!visible) {
+          setSettled(false);
+          setWoken(false);
+          onReleaseMotion(frameKey);
+        }
       },
-      { rootMargin: '80px 0px', threshold: 0.15 },
+      { rootMargin: autoPlay ? '-18% 0px -22% 0px' : '40px 0px', threshold: autoPlay ? 0.35 : 0.1 },
     );
     io.observe(el);
-    return () => io.disconnect();
-  }, [clipUrl, clipsEnabled]);
+    return () => {
+      io.disconnect();
+      onReleaseMotion(frameKey);
+    };
+  }, [clipUrl, clipsEnabled, autoPlay, frameKey, onReleaseMotion]);
 
-  const shouldMountClip = Boolean(clipUrl && clipsEnabled && inView && !clipFailed && !paused);
+  useEffect(() => {
+    if (clipsEnabled && autoPlay && inView && !paused && !clipFailed) onClaimMotion(frameKey);
+  }, [clipsEnabled, autoPlay, inView, paused, clipFailed, frameKey, onClaimMotion]);
+
+  const isStageOwner = activeMotionKey === frameKey;
+  const shouldMountClip = Boolean(
+    clipUrl &&
+      clipsEnabled &&
+      isStageOwner &&
+      inView &&
+      !clipFailed &&
+      !paused &&
+      !settled &&
+      (autoPlay || woken),
+  );
+
+  // 播放约两轮（5.4 秒）后优雅定格回高清静帧，不打扰读长段落；点重播随时再活
+  useEffect(() => {
+    if (!shouldMountClip) {
+      setClipLoaded(false);
+      return;
+    }
+    if (!clipLoaded) return;
+    const timer = window.setTimeout(() => {
+      setSettled(true);
+    }, STORY_CLIP_SETTLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [shouldMountClip, clipLoaded, playNonce]);
+
+  const isPlaying = shouldMountClip && clipLoaded;
+  const isWaking = shouldMountClip && !clipLoaded;
+  const cleanCaption = caption.trim();
+
+  const handleWakeOrToggle = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!clipUrl) return;
+    if (isPlaying || isWaking) {
+      setPaused(true);
+      onReleaseMotion(frameKey);
+      return;
+    }
+    setClipFailed(false);
+    setPaused(false);
+    setSettled(false);
+    setWoken(true);
+    setPlayNonce((n) => n + 1);
+    onClaimMotion(frameKey);
+  };
 
   return (
     <div
@@ -97,37 +178,68 @@ const StoryHeroFrame: React.FC<StoryHeroFrameProps> = ({
       />
       {shouldMountClip && clipUrl ? (
         <img
+          key={`${frameKey}-${playNonce}`}
           src={transport.resolveMediaUrl(clipUrl)}
           alt=""
           decoding="async"
           onLoad={() => setClipLoaded(true)}
-          onError={() => setClipFailed(true)}
+          onError={() => {
+            setClipFailed(true);
+            onReleaseMotion(frameKey);
+          }}
           className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${clipLoaded ? 'opacity-100' : 'opacity-0'}`}
         />
       ) : null}
+
+      {/* 动图播放时的视觉小说轻台词字幕 */}
+      {isPlaying && cleanCaption && !compact ? (
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-[var(--bg-root)]/90 via-[var(--bg-root)]/45 to-transparent pt-10 pb-11 px-4 transition-opacity duration-300">
+          <p className="text-center text-[13px] sm:text-[14px] text-[var(--text-primary)] drop-shadow-md leading-snug line-clamp-2">
+            「{cleanCaption}」
+          </p>
+        </div>
+      ) : null}
+
       <button
         type="button"
         onClick={(e) => {
           e.stopPropagation();
           onJumpPlay();
         }}
-        className="absolute bottom-2.5 left-2.5 px-2 py-1 rounded-lg bg-[#0B0B12]/80 text-[11px] text-white/90 inline-flex items-center gap-1 hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer transition-colors tabular-nums"
+        className={`absolute ${compact ? 'bottom-2 left-2 px-1.5 py-0.5 text-[10px] rounded-md' : 'bottom-2.5 left-2.5 px-2 py-1 text-[11px] rounded-lg'} bg-[var(--bg-root)]/80 text-white/90 inline-flex items-center gap-1 hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer transition-colors tabular-nums touch-manipulation`}
       >
         <Play className="w-2.5 h-2.5 fill-current" />
         {formatMs(timestampMs)}
       </button>
-      {clipUrl && clipsEnabled && !clipFailed && (clipLoaded || paused) ? (
+
+      {clipUrl && clipsEnabled && !clipFailed ? (
         <button
           type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            setPaused((v) => !v);
-          }}
-          title={paused ? '播放动图插画' : '暂停此动图'}
-          className="absolute bottom-2.5 right-2.5 px-2 py-1 rounded-lg bg-[#0B0B12]/78 border border-white/15 text-[10px] text-white/85 inline-flex items-center gap-1 hover:bg-[#0B0B12]/95 cursor-pointer transition-colors"
+          onClick={handleWakeOrToggle}
+          title={isPlaying ? '定格回静帧' : isWaking ? '正在生成短动图' : settled || paused ? '重播短动图' : '唤醒这一幕短动图'}
+          className={`absolute ${compact ? 'bottom-2 right-2 px-1.5 py-0.5 text-[10px] rounded-md' : 'bottom-2.5 right-2.5 px-2 py-1 text-[10.5px] rounded-lg'} bg-[var(--bg-root)]/78 border border-white/15 text-white/88 inline-flex items-center gap-1 hover:bg-[var(--bg-root)]/95 hover:border-[rgba(var(--ink-rgb),0.45)] cursor-pointer transition-colors touch-manipulation`}
         >
-          {paused ? <Play className="w-2.5 h-2.5 fill-current" /> : <Pause className="w-2.5 h-2.5" />}
-          {paused ? '静帧' : '动图'}
+          {isWaking ? (
+            <>
+              <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+              {compact ? '…' : '唤醒中'}
+            </>
+          ) : isPlaying ? (
+            <>
+              <Pause className="w-2.5 h-2.5 fill-current" />
+              动图
+            </>
+          ) : settled || paused ? (
+            <>
+              <Play className="w-2.5 h-2.5 fill-current" />
+              重播
+            </>
+          ) : (
+            <>
+              <Film className="w-2.5 h-2.5" />
+              {compact ? '动' : '动一下'}
+            </>
+          )}
         </button>
       ) : null}
     </div>
@@ -333,9 +445,17 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     }
     return true;
   });
+  const [activeMotionKey, setActiveMotionKey] = useState<string | null>(null);
+  const claimMotion = useCallback((key: string) => {
+    setActiveMotionKey((cur) => (cur === key ? cur : key));
+  }, []);
+  const releaseMotion = useCallback((key: string) => {
+    setActiveMotionKey((cur) => (cur === key ? null : cur));
+  }, []);
   const toggleClips = () => {
     setClipsEnabled((prev) => {
       const next = !prev;
+      if (!next) setActiveMotionKey(null);
       try {
         localStorage.setItem(PREF_STORY_CLIPS, next ? '1' : '0');
       } catch {
@@ -574,7 +694,17 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   ) : null;
 
   const allPages = displayStory?.pages ?? [];
-  const hasStoryClips = useMemo(() => allPages.some((p) => Boolean(p.clip)), [allPages]);
+  const hasStoryClips = useMemo(
+    () => allPages.some((p) => Boolean(p.clip) || Boolean(p.frame_clips?.some(Boolean))),
+    [allPages],
+  );
+  const frameClipOf = (pg: StoryPage, frameIdx: number): string | undefined => {
+    if (isStreamingDraft) return undefined;
+    const list = pg.frame_clips;
+    if (Array.isArray(list) && list[frameIdx]) return list[frameIdx];
+    if (frameIdx === 0 && pg.clip) return pg.clip;
+    return undefined;
+  };
   const pages = useMemo(() => {
     if (!plotOnly) return allPages;
     const filtered = allPages.filter((p) => p.kind === 'plot');
@@ -1090,7 +1220,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                 size="sm"
                 active={clipsEnabled}
                 onClick={toggleClips}
-                title="仅在少数关键章节显示短动图，离开视野自动暂停"
+                title="单屏仅播放当前焦点动图（播两轮后定格），其余静帧可点「动一下」随时唤醒"
               >
                 <Film className="w-3.5 h-3.5" /> {clipsEnabled ? '动图开' : '动图关'}
               </GlassCapsule>
@@ -1383,47 +1513,31 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
 
                 {/* 手机端：一图 + 一文交错排版，避免下滑只剩大段纯文字 */}
                 <div className="md:hidden space-y-4">
-                  {mobileBeats.map((beat, bIdx) => (
+                  {mobileBeats.map((beat, bIdx) => {
+                    const fIdx = beat.frameIdx ?? bIdx;
+                    const ms = beat.frameUrl ? parseFrameMs(beat.frameUrl, pg.start_ms) : pg.start_ms;
+                    return (
                     <div key={`${pg.idx}-mbeat-${bIdx}`} className="space-y-3">
                       {beat.frameUrl ? (
-                        beat.frameIdx === 0 ? (
-                          <StoryHeroFrame
-                            staticUrl={beat.frameUrl}
-                            clipUrl={isStreamingDraft ? undefined : pg.clip}
-                            clipsEnabled={clipsEnabled}
-                            eager={idx === 0}
-                            timestampMs={parseFrameMs(beat.frameUrl, pg.start_ms)}
-                            className="rounded-xl border border-white/15"
-                            onOpenLightbox={() => openFrameLightbox(pg, 0)}
-                            onJumpPlay={() =>
-                              navigate(`/play/${metaId}?t=${Math.floor(parseFrameMs(beat.frameUrl!, pg.start_ms) / 1000)}`)
-                            }
-                          />
-                        ) : (
-                          <div
-                            onClick={() => openFrameLightbox(pg, beat.frameIdx ?? bIdx)}
-                            className="relative aspect-video rounded-xl overflow-hidden border border-white/15 bg-white/10 cursor-zoom-in"
-                          >
-                            <img
-                              src={transport.resolveMediaUrl(beat.frameUrl)}
-                              alt=""
-                              loading={idx > 0 ? 'lazy' : 'eager'}
-                              decoding="async"
-                              className="w-full h-full object-cover"
-                            />
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                navigate(`/play/${metaId}?t=${Math.floor(parseFrameMs(beat.frameUrl!, pg.start_ms) / 1000)}`);
-                              }}
-                              className="absolute bottom-2 left-2 px-2 py-1 rounded-lg bg-[#0B0B12]/80 text-[11px] text-white/90 inline-flex items-center gap-1 hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer tabular-nums touch-manipulation"
-                            >
-                              <Play className="w-2.5 h-2.5 fill-current" />
-                              {formatMs(parseFrameMs(beat.frameUrl, pg.start_ms))}
-                            </button>
-                          </div>
-                        )
+                        <StoryHeroFrame
+                          frameKey={`mb-${pg.idx}-${fIdx}`}
+                          staticUrl={beat.frameUrl}
+                          clipUrl={frameClipOf(pg, fIdx)}
+                          autoPlay={fIdx === 0 && Boolean(pg.clip)}
+                          clipsEnabled={clipsEnabled}
+                          activeMotionKey={activeMotionKey}
+                          onClaimMotion={claimMotion}
+                          onReleaseMotion={releaseMotion}
+                          caption={fIdx === 0 ? quote : ''}
+                          compact={fIdx > 0}
+                          eager={idx === 0 && fIdx === 0}
+                          timestampMs={ms}
+                          className="rounded-xl border border-white/15"
+                          onOpenLightbox={() => openFrameLightbox(pg, fIdx)}
+                          onJumpPlay={() =>
+                            navigate(`/play/${metaId}?t=${Math.floor(ms / 1000)}`)
+                          }
+                        />
                       ) : null}
                       {beat.paragraphs.length > 0 ? (
                         <div className="space-y-3">
@@ -1435,17 +1549,24 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                         </div>
                       ) : null}
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
 
-                {/* 桌面端：保持原有主插画 + 两幅辅帧 + 正文书卷排版 */}
+                {/* 桌面端：主插画 + 两幅辅帧 + 正文书卷排版（全帧支持单屏独奏与一键唤醒） */}
                 <div className="hidden md:block space-y-4">
                   {frames.length > 0 ? (
                     <div className="space-y-2">
                       <StoryHeroFrame
+                        frameKey={`dk-${pg.idx}-0`}
                         staticUrl={frames[0]}
-                        clipUrl={isStreamingDraft ? undefined : pg.clip}
+                        clipUrl={frameClipOf(pg, 0)}
+                        autoPlay={Boolean(pg.clip)}
                         clipsEnabled={clipsEnabled}
+                        activeMotionKey={activeMotionKey}
+                        onClaimMotion={claimMotion}
+                        onReleaseMotion={releaseMotion}
+                        caption={quote}
                         eager={idx === 0}
                         timestampMs={parseFrameMs(frames[0], pg.start_ms)}
                         className="rounded-xl border border-white/15"
@@ -1456,31 +1577,30 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                       />
                       {frames.length > 1 ? (
                         <div className="grid grid-cols-2 gap-2">
-                          {frames.slice(1).map((subUrl, subIdx) => (
-                            <div
-                              key={`${pg.idx}-sub-${subIdx}`}
-                              onClick={() => openFrameLightbox(pg, subIdx + 1)}
-                              className="relative aspect-video rounded-xl overflow-hidden border border-white/15 bg-white/10 cursor-zoom-in"
-                            >
-                              <img
-                                src={transport.resolveMediaUrl(subUrl)}
-                                alt=""
-                                loading={idx > 0 ? 'lazy' : 'eager'}
-                                decoding="async"
-                                className="w-full h-full object-cover"
+                          {frames.slice(1).map((subUrl, subIdx) => {
+                            const sMs = parseFrameMs(subUrl, pg.start_ms);
+                            return (
+                              <StoryHeroFrame
+                                key={`${pg.idx}-sub-${subIdx}`}
+                                frameKey={`dk-${pg.idx}-${subIdx + 1}`}
+                                staticUrl={subUrl}
+                                clipUrl={frameClipOf(pg, subIdx + 1)}
+                                autoPlay={false}
+                                clipsEnabled={clipsEnabled}
+                                activeMotionKey={activeMotionKey}
+                                onClaimMotion={claimMotion}
+                                onReleaseMotion={releaseMotion}
+                                compact
+                                eager={idx === 0}
+                                timestampMs={sMs}
+                                className="rounded-xl border border-white/15"
+                                onOpenLightbox={() => openFrameLightbox(pg, subIdx + 1)}
+                                onJumpPlay={() =>
+                                  navigate(`/play/${metaId}?t=${Math.floor(sMs / 1000)}`)
+                                }
                               />
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  navigate(`/play/${metaId}?t=${Math.floor(parseFrameMs(subUrl, pg.start_ms) / 1000)}`);
-                                }}
-                                className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded-md bg-[#0B0B12]/80 text-[10px] text-white/90 hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer tabular-nums"
-                              >
-                                {formatMs(parseFrameMs(subUrl, pg.start_ms))}
-                              </button>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       ) : null}
                     </div>
@@ -1568,44 +1688,30 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
           const sceneMobileBeats = interleaveFramesAndParagraphs(frames, sceneParas);
           return (
             <div className="relative z-10 max-w-4xl mx-auto px-4 sm:px-5 pt-5 sm:pt-6 space-y-5">
-              {/* 桌面端：3 帧电影分镜条横向并排 */}
+              {/* 桌面端：3 帧电影分镜条横向并排（单屏独奏 + 任意帧一键唤醒） */}
               {frames.length > 0 ? (
                 <div className={`hidden md:grid gap-3 ${frames.length === 1 ? 'grid-cols-1' : frames.length === 2 ? 'grid-cols-2' : 'grid-cols-3'}`}>
                   {frames.map((fUrl, fIdx) => {
                     const ms = parseFrameMs(fUrl, activePage.start_ms);
-                    if (fIdx === 0 && activePage.clip) {
-                      return (
-                        <StoryHeroFrame
-                          key={`${activePage.idx}-fr-${fIdx}`}
-                          staticUrl={fUrl}
-                          clipUrl={isStreamingDraft ? undefined : activePage.clip}
-                          clipsEnabled={clipsEnabled}
-                          eager
-                          timestampMs={ms}
-                          className="rounded-2xl border border-[rgba(var(--ink-rgb),0.28)] shadow-xl"
-                          onOpenLightbox={() => openFrameLightbox(activePage, fIdx)}
-                          onJumpPlay={() => navigate(`/play/${metaId}?t=${Math.floor(ms / 1000)}`)}
-                        />
-                      );
-                    }
                     return (
-                      <div
+                      <StoryHeroFrame
                         key={`${activePage.idx}-fr-${fIdx}`}
-                        onClick={() => openFrameLightbox(activePage, fIdx)}
-                        className="relative aspect-video rounded-2xl overflow-hidden border border-[rgba(var(--ink-rgb),0.28)] bg-white/10 shadow-xl cursor-zoom-in group"
-                      >
-                        <img src={transport.resolveMediaUrl(fUrl)} alt="" className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform" />
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            navigate(`/play/${metaId}?t=${Math.floor(ms / 1000)}`);
-                          }}
-                          className="absolute bottom-2 left-2 px-2 py-0.5 rounded-lg bg-[#0B0B12]/80 text-[11px] text-white/90 inline-flex items-center gap-1 hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer tabular-nums"
-                        >
-                          <Play className="w-2.5 h-2.5 fill-current" /> {formatMs(ms)}
-                        </button>
-                      </div>
+                        frameKey={`sl-dk-${activePage.idx}-${fIdx}`}
+                        staticUrl={fUrl}
+                        clipUrl={frameClipOf(activePage, fIdx)}
+                        autoPlay={fIdx === 0 && Boolean(activePage.clip)}
+                        clipsEnabled={clipsEnabled}
+                        activeMotionKey={activeMotionKey}
+                        onClaimMotion={claimMotion}
+                        onReleaseMotion={releaseMotion}
+                        caption={fIdx === 0 ? quote : ''}
+                        compact={fIdx > 0}
+                        eager
+                        timestampMs={ms}
+                        className="rounded-2xl border border-[rgba(var(--ink-rgb),0.28)] shadow-xl"
+                        onOpenLightbox={() => openFrameLightbox(activePage, fIdx)}
+                        onJumpPlay={() => navigate(`/play/${metaId}?t=${Math.floor(ms / 1000)}`)}
+                      />
                     );
                   })}
                 </div>
@@ -1640,42 +1746,31 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                   ) : null}
                 </div>
 
-                {/* 手机端：一图 + 一文交错呈现 */}
+                {/* 手机端：一图 + 一文交错呈现（全帧支持单屏独奏与一键唤醒） */}
                 <div className="md:hidden space-y-4">
                   {sceneMobileBeats.map((beat, bIdx) => {
+                    const fIdx = beat.frameIdx ?? bIdx;
                     const ms = beat.frameUrl ? parseFrameMs(beat.frameUrl, activePage.start_ms) : activePage.start_ms;
                     return (
                       <div key={`${activePage.idx}-smbeat-${bIdx}`} className="space-y-3">
                         {beat.frameUrl ? (
-                          beat.frameIdx === 0 && activePage.clip ? (
-                            <StoryHeroFrame
-                              staticUrl={beat.frameUrl}
-                              clipUrl={isStreamingDraft ? undefined : activePage.clip}
-                              clipsEnabled={clipsEnabled}
-                              eager
-                              timestampMs={ms}
-                              className="rounded-2xl border border-[rgba(var(--ink-rgb),0.28)] shadow-lg"
-                              onOpenLightbox={() => openFrameLightbox(activePage, 0)}
-                              onJumpPlay={() => navigate(`/play/${metaId}?t=${Math.floor(ms / 1000)}`)}
-                            />
-                          ) : (
-                            <div
-                              onClick={() => openFrameLightbox(activePage, beat.frameIdx ?? bIdx)}
-                              className="relative aspect-video rounded-2xl overflow-hidden border border-[rgba(var(--ink-rgb),0.28)] bg-white/10 shadow-lg cursor-zoom-in"
-                            >
-                              <img src={transport.resolveMediaUrl(beat.frameUrl)} alt="" className="w-full h-full object-cover" />
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  navigate(`/play/${metaId}?t=${Math.floor(ms / 1000)}`);
-                                }}
-                                className="absolute bottom-2 left-2 px-2 py-1 rounded-lg bg-[#0B0B12]/80 text-[11px] text-white/90 inline-flex items-center gap-1 hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer tabular-nums touch-manipulation"
-                              >
-                                <Play className="w-2.5 h-2.5 fill-current" /> {formatMs(ms)}
-                              </button>
-                            </div>
-                          )
+                          <StoryHeroFrame
+                            frameKey={`sl-mb-${activePage.idx}-${fIdx}`}
+                            staticUrl={beat.frameUrl}
+                            clipUrl={frameClipOf(activePage, fIdx)}
+                            autoPlay={fIdx === 0 && Boolean(activePage.clip)}
+                            clipsEnabled={clipsEnabled}
+                            activeMotionKey={activeMotionKey}
+                            onClaimMotion={claimMotion}
+                            onReleaseMotion={releaseMotion}
+                            caption={fIdx === 0 ? quote : ''}
+                            compact={fIdx > 0}
+                            eager={fIdx === 0}
+                            timestampMs={ms}
+                            className="rounded-2xl border border-[rgba(var(--ink-rgb),0.28)] shadow-lg"
+                            onOpenLightbox={() => openFrameLightbox(activePage, fIdx)}
+                            onJumpPlay={() => navigate(`/play/${metaId}?t=${Math.floor(ms / 1000)}`)}
+                          />
                         ) : null}
                         {beat.paragraphs.length > 0 ? (
                           <div className={effectiveStyle === 'noir' ? 'space-y-2' : 'space-y-3'}>

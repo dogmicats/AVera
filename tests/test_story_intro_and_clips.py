@@ -12,6 +12,7 @@ from server.media.live_portrait import (
     STORY_CLIP_VERSION,
     _story_clip_dest,
     generate_story_clip,
+    pick_story_clip_ms,
     select_story_clip_positions,
 )
 
@@ -148,10 +149,22 @@ def test_select_story_clip_positions_bounded_and_spaced():
         for i in range(10)
     ]
     picked = sorted(select_story_clip_positions(pages_10))
-    assert 1 <= len(picked) <= 3
+    assert len(picked) == 5
     assert picked[0] == 0
     assert 4 in picked and 8 in picked
     assert all(picked[k + 1] - picked[k] >= 2 for k in range(len(picked) - 1))
+
+    pages_16 = [
+        {"idx": i + 1, "start_ms": i * 240_000, "end_ms": (i + 1) * 240_000,
+         "kind": "nsfw" if i in (6, 11, 14) else "plot",
+         "tone": "climax" if i in (11, 14) else ("escalation" if i == 6 else "atmosphere")}
+        for i in range(16)
+    ]
+    picked_16 = sorted(select_story_clip_positions(pages_16))
+    assert 6 <= len(picked_16) <= 8
+    assert picked_16[0] == 0
+    assert 14 in picked_16
+    assert all(picked_16[k + 1] - picked_16[k] >= 2 for k in range(len(picked_16) - 1))
 
     pages_4 = [{"idx": i + 1, "start_ms": i * 200_000, "end_ms": (i + 1) * 200_000, "kind": "plot"} for i in range(4)]
     picked_4 = sorted(select_story_clip_positions(pages_4))
@@ -160,6 +173,27 @@ def test_select_story_clip_positions_bounded_and_spaced():
 
     assert len(select_story_clip_positions(pages_4[:2])) == 1
     assert select_story_clip_positions([]) == set()
+
+
+def test_pick_story_clip_ms_prefers_quote_moment():
+    pg = {"start_ms": 60_000, "end_ms": 180_000, "quote_ms": 95_000}
+    assert pick_story_clip_ms(pg, (65_000, 110_000, 150_000), duration_sec=600) == 94_500
+    # Out-of-range quote_ms falls back cleanly to hero frame slot
+    bad_pg = {"start_ms": 60_000, "end_ms": 180_000, "quote_ms": 250_000}
+    assert pick_story_clip_ms(bad_pg, (65_000, 110_000, 150_000), duration_sec=600) == 65_000
+    # Missing quote_ms uses hero frame slot
+    no_q = {"start_ms": 60_000, "end_ms": 180_000}
+    assert pick_story_clip_ms(no_q, (65_000, 110_000, 150_000), duration_sec=600) == 65_000
+
+
+def test_story_clips_respect_bounds_and_bad_legacy_timestamps():
+    pg = {"start_ms": 60_000, "end_ms": 180_000}
+    for quote in (59_999, 179_000, "unknown", {}, float("inf")):
+        assert pick_story_clip_ms(dict(pg, quote_ms=quote), (65_000,)) == 65_000
+    assert pick_story_clip_ms(dict(pg, quote_ms=95_000), (65_000,), 97) == 65_000
+    pages = [dict(pg, quote_ms="old", start_ms="?", end_ms={})] * 4
+    assert len(select_story_clip_positions(pages, max_clips=1)) == 1
+    assert select_story_clip_positions(pages)
 
 
 def test_generate_story_clip_cache_and_guards(tmp_path: Path, monkeypatch):
