@@ -148,6 +148,7 @@ class LocalCopyService:
         self._stop = threading.Event()
         self._pausing: set[str] = set()
         self._cancelling: set[str] = set()
+        self._closing_reads: set[str] = set()
         self._sample_lock = threading.Lock()
         self._sample_key: tuple[str, int, int] | None = None
         self._samples: deque[tuple[float, int]] = deque(maxlen=90)
@@ -693,7 +694,12 @@ class LocalCopyService:
         if state == "cancelled" and linked:
             issue += " 外部任务可能仍在进行，已保留原回执。"
         paired = job.get("choice", "").startswith(mounted.CHOICE_PREFIX)
-        if not issue and state in ("checking", "indexing"):
+        # Older clients use checking for both the local write and verification.
+        # The manifest and generation change atomically at the real boundary.
+        writing = (state == "checking" and paired and linked and manifest.get("stage") == "transferring")
+        if writing:
+            issue = "正在写入本地。取消只阻止本地入库，外部任务可能仍在继续。"
+        elif not issue and state in ("checking", "indexing"):
             issue = "正在核验完整副本，此时不能取消。"
         # Preserve the legacy transport enum and retry contract. The outcome
         # distinguishes uncertain handoffs from a proven transfer failure.
@@ -707,7 +713,7 @@ class LocalCopyService:
             label = "本地文件待核对"
             out.update(outcome="local_check")
         return {**out, "status_text": label, "message": issue, "updated_at": job["updated_at"],
-                "can_cancel": bool(state in ("queued", "planned", "copying", "paused", "failed")
+                "can_cancel": bool((writing or state in ("queued", "planned", "copying", "paused", "failed"))
                                    and not verified and not job["local_source_id"] and job["identity"] != job["job_id"]),
                 "cancel_pending": job["failure"] == "cancel_cleanup",
                 "generation": job.get("generation", 1), "remote_active": paired or linked,
@@ -779,13 +785,14 @@ class LocalCopyService:
     def _held_sources(conn, source_ids):
         """One snapshot inside the caller's write transaction, including batch selections."""
         held = {}
-        for sid, identity, choice in conn.execute(
-            "SELECT source_id,identity,choice FROM local_copy_jobs WHERE state!='ready' "
+        for sid, identity, choice, closing in conn.execute(
+            "SELECT source_id,identity,choice,(state='cancelled' AND failure='cancel_cleanup') "
+            "FROM local_copy_jobs WHERE state!='ready' "
             "AND (state!='cancelled' OR identity!=job_id) "
             "AND source_id IN (SELECT value FROM json_each(?))",
             (json.dumps(list(source_ids)),),
         ):
-            held.setdefault(sid, []).append((identity, choice.startswith(mounted.CHOICE_PREFIX)))
+            held.setdefault(sid, []).append((identity, closing or choice.startswith(mounted.CHOICE_PREFIX)))
         return held
 
     def _enqueue(self, conn, job, src, target, identity, *, batch=False, held=None):
@@ -795,8 +802,8 @@ class LocalCopyService:
         # and restarts. Never replace it with a fresh remote submission.
         if held is None:
             held = self._held_sources(conn, (job["source_id"],))
-        if any(other != identity and (paired or choice.startswith(mounted.CHOICE_PREFIX))
-               for other, paired in held.get(job["source_id"], ())):
+        if any(other != identity and (reserved or choice.startswith(mounted.CHOICE_PREFIX))
+               for other, reserved in held.get(job["source_id"], ())):
             raise CopyIssue("busy")
         row = conn.execute("SELECT * FROM local_copy_jobs WHERE identity=?", (identity,)).fetchone()
         if row:
@@ -906,8 +913,8 @@ class LocalCopyService:
                 raise CopyIssue("changed")
             if not self._public(job)["can_cancel"]:
                 raise CopyIssue("busy")
-            running = job["state"] == "copying"
-            # The same conditional write as the writer's transition to checking.
+            # BEGIN IMMEDIATE serialises the phase check with the start of verification.
+            running = job["state"] in ("copying", "checking")
             # Once cancelled, neither that writer nor a stale retry can publish.
             updated = conn.execute(
                 "UPDATE local_copy_jobs SET generation=generation+1,state='cancelled',failure='cancel_cleanup',"
@@ -1037,9 +1044,21 @@ class LocalCopyService:
             self._thread = threading.Thread(target=self._drain, daemon=True, name="manual-local-copy")
             self._thread.start()
 
+    def _read_closed(self, job_id):
+        try:
+            self._finish_cancel(job_id)
+        finally:
+            with self._lock:
+                self._closing_reads.discard(job_id)
+                self._wake()
+
     def _drain(self):
         while not self._stop.is_set():
             with self._lock:
+                # Bound the number of outstanding kernel reads even across repeated cancellations.
+                if len(self._closing_reads) >= 2:
+                    self._thread = None
+                    return
                 with self.db.user_db() as conn:
                     conn.execute("BEGIN IMMEDIATE")
                     conn.execute(
@@ -1083,7 +1102,13 @@ class LocalCopyService:
                     cancelled = job["job_id"] in self._cancelling
                     self._cancelling.discard(job["job_id"])
                 if cancelled:
-                    self._finish_cancel(job["job_id"])
+                    pending = job.get("_read_close")
+                    if pending is None or pending.done():
+                        self._finish_cancel(job["job_id"])
+                    else:
+                        with self._lock:
+                            self._closing_reads.add(job["job_id"])
+                        pending.add_done_callback(lambda _, jid=job["job_id"]: self._read_closed(jid))
                 with self._sample_lock:
                     self._samples.clear()
                     self._sample_key = None
@@ -1264,6 +1289,18 @@ class LocalCopyService:
                     self._update(job, manifest_json=json.dumps({"prefix": prefix}),
                                  bytes_done=prefix["bytes"], bytes_total=prefix["size"])
 
+                def interruptible(chunks):
+                    def cancelled():
+                        with self._lock:
+                            return job["job_id"] in self._cancelling
+
+                    def defer(closed):
+                        job["_read_close"] = closed
+
+                    return files.cancellable_blocks(chunks, cancelled, defer)
+
+                reader = interruptible if not paired and not src["is_strm"] else None
+                check()
                 if paired:
                     job["_timing"] = TransferTiming()
                     self._update(job, manifest_json=json.dumps({"mounted_request": True}))
@@ -1295,12 +1332,13 @@ class LocalCopyService:
                         stage, clip, export, check, local_write if paired else progress, MAX_TRANSFER_BYTES,
                         source=source if not paired and not src["is_strm"] else None,
                         resume=resume, checkpoint=checkpoint if not paired and not src["is_strm"] else None,
+                        mount_reader=reader,
                     )
                 if paired:
                     job["_timing"].step("checking")
                 check(True)
                 if not paired:
-                    files.copy_companions(source, stage, record, check)
+                    files.copy_companions(source, stage, record, check, mount_reader=reader)
                 self._update(job, state="checking", bytes_done=record["bytes"], bytes_total=record["bytes"],
                              manifest_json=json.dumps(dict(_json(job["manifest_json"]), stage="checking")))
                 movie, prior = checked_folder(stage)

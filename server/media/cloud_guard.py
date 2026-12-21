@@ -38,7 +38,8 @@ def active_transfer_or_cast(db: DatabaseManager) -> bool:
     with db.user_db() as c:
         return bool(c.execute(
             "SELECT 1 WHERE EXISTS(SELECT 1 FROM local_copy_jobs WHERE state IN "
-            "('planned','queued','copying','checking','indexing','pausing')) "
+            "('planned','queued','copying','checking','indexing','pausing') "
+            "OR (state='cancelled' AND failure='cancel_cleanup')) "
             "OR EXISTS(SELECT 1 FROM download_tasks WHERE state IN "
             "('running','copying','sending','submitted','transferring','checking','indexing')) "
             "OR EXISTS(SELECT 1 FROM pool_deliveries WHERE state='sending') "

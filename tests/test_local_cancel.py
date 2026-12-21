@@ -109,3 +109,150 @@ def test_cancel_waiting_remote_keeps_identity_and_does_not_discard_receipt(api, 
     assert client.post(f"{BASE}/{job['job_id']}/discard").status_code == 409
     assert client.post(f"{BASE}/{job['job_id']}/retry").status_code == 409
     assert original.read_bytes() == sample and not list(target.iterdir())
+
+
+def test_cancelled_mount_releases_queue_before_late_read(api, tmp_path, sample, monkeypatch):
+    import time
+    client, ctx = api
+    original, target, first, first_id = prepare(api, tmp_path, sample)
+    next_source = original.parent / "DEMO-509.mp4"
+    next_source.write_bytes(sample)
+    ctx.local_provider.scan_library("from", original.parent, is_cloud_mount=True)
+    with ctx.db.catalog_db() as db:
+        second, second_id = db.execute(
+            "SELECT item_id,id FROM catalog_sources WHERE library_key='from' AND id!=?",
+            (first_id,),
+        ).fetchone()
+    assert second != first
+    a, b = select(client, first, first_id), select(client, second, second_id)
+    entered, release, closed, next_read = (threading.Event() for _ in range(4))
+    real_chunks = files._chunks
+    reads = []
+
+    def read_one(path):
+        if path == original:
+            reads.append(1)
+            try:
+                yield sample[:8192]
+                entered.set()
+                assert release.wait(12)
+                yield sample[8192:]
+            finally:
+                closed.set()
+        else:
+            if path == next_source:
+                next_read.set()
+            yield from real_chunks(path)
+
+    monkeypatch.setattr(files, "_chunks", read_one)
+    one = accept(client, a)
+    assert entered.wait(5)
+    try:
+        two = accept(client, b)
+        start = time.monotonic()
+        reply = cancel(client, one)
+        assert reply.is_success and reply.json()["cancel_pending"]
+        assert cancel(client, one).is_success
+        assert next_read.wait(2.5), "the cancelled mount is still blocking the only worker"
+        assert not closed.is_set()
+        assert time.monotonic() - start < 3.5
+        for _ in range(120):
+            with ctx.db.user_db() as db:
+                states = {r[0]: tuple(r[1:]) for r in db.execute(
+                    "SELECT job_id,state,failure FROM local_copy_jobs")}
+            if states[two["job_id"]][0] == "ready":
+                break
+            time.sleep(.025)
+        assert states[two["job_id"]][0] == "ready"
+        assert states[one["job_id"]] == ("cancelled", "cancel_cleanup")
+        assert not release.is_set() and not closed.is_set()
+        assert client.post(f"{BASE}/{one['job_id']}/retry").status_code == 409
+        assert client.post(BASE, json=a).status_code == 409
+        assert len(reads) == 1
+    finally:
+        release.set()
+        assert closed.wait(4)
+        finish(ctx, second)
+    for _ in range(80):
+        final = info(client, first)["jobs"][0]
+        if not final["cancel_pending"]:
+            break
+        time.sleep(.025)
+    assert final["state"] == "cancelled" and not final["cancel_pending"]
+    assert original.read_bytes() == next_source.read_bytes() == sample
+    results = list(target.rglob("*.mp4"))
+    assert len(results) == 1 and results[0].name.startswith("DEMO-509")
+    assert results[0].read_bytes() == sample
+    with ctx.db.catalog_db() as db:
+        assert [r[0] for r in db.execute("SELECT item_id FROM catalog_sources WHERE library_key='to'")] == [second]
+
+
+def test_stop_paired_local_write_keeps_receipt_and_blocks_replay(api, tmp_path, sample, monkeypatch):
+    from contextlib import contextmanager
+    from test_mounted_exports import PAIR, register
+    import hashlib
+
+    c, ctx = api
+    src, dest, iid, sid = prepare(api, tmp_path, sample)
+    original = src.read_bytes()
+    asked, writing, stopped, proceed = [], threading.Event(), threading.Event(), threading.Event()
+
+    @contextmanager
+    def stream(**args):
+        asked.append(args["job_id"])
+
+        def pieces():
+            try:
+                yield sample[:4096]
+                writing.set()
+                while not proceed.wait(.02):
+                    args["check"]()
+                yield sample[4096:]
+            finally:
+                stopped.set()
+
+        yield {"size_bytes": len(sample), "chunks": pieces(), "suffix": ".mp4",
+               "sha256": hashlib.sha256(sample).hexdigest(), "revision": args["revision"]}
+
+    register(ctx, stream)
+    assert c.put("/api/v1/libraries/from", json={"config": PAIR}).is_success
+    selection = select(c, iid, sid)
+    one = accept(c, selection)
+    try:
+        assert writing.wait(3)
+        current = info(c, 0)["queue"]["current"]
+        assert current["phase"] == "transferring" and current["remote_active"]
+        assert current["can_cancel"] and not current["can_pause"]
+        assert cancel(c, current).is_success
+        assert stopped.wait(1.5)
+    finally:
+        proceed.set()
+        result = finish(ctx, iid)
+    assert result["state"] == "cancelled" and result["remote_active"] and not result["cancel_pending"]
+    assert cancel(c, one).is_success
+    assert c.post(BASE, json=selection).status_code == 409
+    assert c.post(f"{BASE}/{one['job_id']}/retry").status_code == 409
+    ctx.local_copies.start()
+    assert c.post(BASE, json=selection).status_code == 409
+    assert asked == [one["job_id"]]
+    assert src.read_bytes() == original and not list(dest.iterdir())
+
+
+def test_cancel_cleanup_blocks_upgrade_and_media_reads(api, tmp_path):
+    from test_upgrade_activity import gate_for
+    from deploy.upgrade.activity import in_flight
+    from server.media.cloud_guard import active_transfer_or_cast
+
+    _, ctx = api
+    gate = gate_for(api, tmp_path)
+    with ctx.db.user_db() as db:
+        db.execute("INSERT INTO local_copy_jobs(job_id,identity,user_id,item_id,source_id,target_key,"
+                   "choice,label,title,target_name,state,failure,created_at,updated_at)"
+                   " VALUES('j','identity',1,2,3,'k','test','test','sample','test','cancelled',"
+                   "'cancel_cleanup','now','now')")
+    assert in_flight(gate.root)["transfer"] == 1
+    assert active_transfer_or_cast(ctx.db)
+    with ctx.db.user_db() as db:
+        db.execute("UPDATE local_copy_jobs SET failure='cancelled',identity=job_id")
+    assert not in_flight(gate.root)["transfer"]
+    assert not active_transfer_or_cast(ctx.db)

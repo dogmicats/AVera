@@ -9,12 +9,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import stat
 import subprocess
+import threading
 import time
-from contextlib import contextmanager
+from concurrent.futures import Future
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -126,6 +129,70 @@ def _chunks(path: Path) -> Iterator[bytes]:
         yield from _stream_blocks(handle)
 
 
+def cancellable_blocks(chunks, cancelled: Callable, defer: Callable):
+    """Pull one mount block at a time. The reader owns no destination or database.
+
+    A kernel read already in flight can outlive cancellation. Keep the source
+    reserved until it closes, discard its result and never request another block.
+    """
+    pull = threading.Event()
+    stop = threading.Event()
+    reply = queue.Queue(maxsize=1)
+    end = object()
+    closed = Future()
+
+    def run():
+        try:
+            with closing(chunks):
+                while True:
+                    pull.wait()
+                    pull.clear()
+                    if stop.is_set() or cancelled():
+                        return
+                    try:
+                        data = next(chunks)
+                    except StopIteration:
+                        reply.put((end, None))
+                        return
+                    except Exception as exc:
+                        reply.put((None, exc))
+                        return
+                    reply.put((data, None))
+        finally:
+            closed.set_result(None)
+
+    thread = threading.Thread(target=run, daemon=True, name="local-mount-reader")
+    thread.start()
+    try:
+        while True:
+            if cancelled():
+                raise CopyIssue("cancelled")
+            pull.set()
+            while True:
+                try:
+                    data, error = reply.get(timeout=.1)
+                    break
+                except queue.Empty:
+                    if cancelled():
+                        raise CopyIssue("cancelled")
+                    if closed.done() and reply.empty():
+                        raise CopyIssue("source")
+            if cancelled():
+                raise CopyIssue("cancelled")
+            if error:
+                raise error
+            if data is end:
+                return
+            yield data
+    finally:
+        stop.set()
+        pull.set()
+        # The file handle must close before the durable reservation can be lifted.
+        thread.join(.1)
+        if not closed.done():
+            defer(closed)
+
+
 def stable_identity(path):
     st = path.lstat()
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
@@ -228,7 +295,7 @@ def _remainder(path: Path, offset: int) -> Iterator[bytes]:
 
 def receive(stage: Path, base: str, stream: dict[str, Any], check: Callable,
             progress: Callable, limit: int, *, source: Path | None = None, resume: dict | None = None,
-            checkpoint: Callable | None = None) -> dict[str, Any]:
+            checkpoint: Callable | None = None, mount_reader: Callable | None = None) -> dict[str, Any]:
     """Write exclusively to an owned stage. Unknown sizes need independent hash evidence."""
     suffix = str(stream.get("suffix") or "").lower()
     size = int(stream.get("size_bytes") or 0)
@@ -253,7 +320,8 @@ def receive(stage: Path, base: str, stream: dict[str, Any], check: Callable,
     verify_space(stage, size - count)
     progress(count, size)
     saved = count
-    with dst.open("r+b" if resume else "xb") as out:
+    reader = closing(mount_reader(chunks)) if mount_reader else nullcontext(chunks)
+    with dst.open("r+b" if resume else "xb") as out, reader as blocks:
         if resume:
             if _local_id(out) != resume["file"]:
                 raise CopyIssue("conflict")
@@ -273,7 +341,7 @@ def receive(stage: Path, base: str, stream: dict[str, Any], check: Callable,
             saved = count
 
         try:
-            for data in chunks:
+            for data in blocks:
                 check()
                 if not isinstance(data, (bytes, bytearray, memoryview)):
                     raise CopyIssue("invalid")
@@ -308,7 +376,7 @@ def receive(stage: Path, base: str, stream: dict[str, Any], check: Callable,
             "revision": stamp(stream.get("revision") or ""), "sidecars": []}
 
 
-def copy_companions(source: Path, folder: Path, record: dict, check: Callable) -> None:
+def copy_companions(source: Path, folder: Path, record: dict, check: Callable, *, mount_reader=None) -> None:
     """Copy only unambiguous same-stem sidecars. Never copy a shared series folder."""
     pairs = list(find_companion_subtitles(source))
     stem = source.stem.casefold()
@@ -334,9 +402,11 @@ def copy_companions(source: Path, folder: Path, record: dict, check: Callable) -
         dest = folder / name
         verify_space(folder, before[0])
         digest = hashlib.sha256()
-        with dest.open("xb") as out:
+        chunks = _chunks(src)
+        reader = closing(mount_reader(chunks)) if mount_reader else closing(chunks)
+        with dest.open("xb") as out, reader as blocks:
             _record_ownership(dest)
-            for chunk in _chunks(src):
+            for chunk in blocks:
                 check()
                 if out.tell() + len(chunk) > before[0]:
                     raise CopyIssue("sidecar")

@@ -46,7 +46,9 @@ def in_flight(root):
                        ORDER BY id DESC LIMIT 256) WHERE julianday(at)
                        BETWEEN julianday('now','-3 minutes') AND julianday('now','+1 minute') LIMIT 1""").fetchone():
             result["playback"] = max(1, result["playback"])
-        result["transfer"] = count("local_copy_jobs WHERE state IN ('planned','queued','copying','checking','indexing')")
+        result["transfer"] = count(
+            "local_copy_jobs WHERE state IN ('planned','queued','copying','checking','indexing') "
+            "OR (state='cancelled' AND failure='cancel_cleanup')")
         result["transfer"] += count("download_tasks WHERE state IN ('sending','submitted','running') AND migration_hold=0")
         result["receipt"] = count("download_tasks WHERE state='needs_review' AND migration_hold=0")
         result["receipt"] += count("pool_deliveries WHERE state='sending'")
