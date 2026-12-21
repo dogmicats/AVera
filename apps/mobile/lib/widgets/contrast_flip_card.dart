@@ -138,13 +138,6 @@ class _ContrastFlipWallState extends State<ContrastFlipWall> {
       );
     }
 
-    final liveUrls = spacedStillMotion(
-      visible
-          .map((p) => pickStillLiveUrl(p.liveCoverWide, p.liveCover))
-          .toList(growable: false),
-      [for (int i = 0; i < visible.length; i++) _workKey(visible[i], i)],
-    );
-
     final app = AveraAppScope.of(context);
     final cols = app.preferences.stillColumns.clamp(1, 3);
     final buckets = List<List<int>>.generate(cols, (_) => <int>[]);
@@ -206,8 +199,8 @@ class _ContrastFlipWallState extends State<ContrastFlipWall> {
                             key: ValueKey<String>(key),
                             pair: pair,
                             flipped: _flippedKeys.contains(key),
-                            liveUrl: liveUrls[idx],
-                            liveActive: widget.liveActive,
+                            liveUrl: '',
+                            liveActive: false,
                             onTap: () {
                               setState(() {
                                 if (_flippedKeys.contains(key)) {
@@ -426,8 +419,8 @@ class _ContrastFlipCardState extends State<ContrastFlipCard>
       children: [
         StillMotionImage(
           staticUrl: url,
-          liveUrl: isBack ? liveUrl : '',
-          liveActive: isBack && widget.liveActive && _backSettled,
+          liveUrl: '',
+          liveActive: false,
           fit: BoxFit.cover,
           onStaticError: _reportInvalid,
         ),
