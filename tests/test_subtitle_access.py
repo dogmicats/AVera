@@ -321,3 +321,66 @@ def test_subtitle_binding_v41_failed_upgrade_restores_then_preserves_choices(tmp
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
         conn.execute("DELETE FROM subtitle_item WHERE canonical_key=?", (key,))
         assert not conn.execute("SELECT * FROM subtitle_sidecars").fetchall()
+
+
+def test_manual_save_and_local_load_on_hardsub_remain_visible_and_selectable(client, cuts, tmp_path, monkeypatch):
+    """Manual online save & local sidecar load on a -C hardsub film must NOT vanish as analysis_only."""
+    ctx, key, iid, admin, reader, first, _ = cuts
+    hardsub_mp4 = tmp_path / "media_alpha" / "ALPHA-001-C.mp4"
+    hardsub_mp4.write_bytes(b"hardsub video")
+    sidecar = tmp_path / "media_alpha" / "ALPHA-001-C.cht.srt"
+    sidecar.write_bytes(srt("本地旁挂繁体字幕"))
+    with ctx.db.catalog_db() as db:
+        db.execute(
+            "UPDATE catalog_sources SET file_path=?, version_tags_json='[\"中字\"]', has_external_sub=0 WHERE id=?",
+            (str(hardsub_mp4), first),
+        )
+    assert ctx.subtitles._item_has_hardsub_zh(key) is True
+
+    # 1) Background auto-match STILL keeps analysis_only=1 (not offered in playback items)
+    auto_raw = srt("后台自动匹配的字幕")
+    auto_res = ctx.subtitles._store_cached_subtitle(
+        auto_raw, canonical_key=key, filename="ALPHA-001.chs.srt",
+        source="online", provider="xunlei", auto_match=True,
+    )
+    assert auto_res["analysis_only"] is True
+    listed = client.get(f"/api/user/subtitles?item_id={iid}&source_id={first}", headers=admin).json()
+    assert all(s["id"] != auto_res["id"] for s in listed["items"])
+
+    # 2) User manual online save promotes even an identical previously analysis_only track to playable
+    from server.ai.subtitle_providers import sign_candidate_ref
+    class _FakeProv:
+        def download(self, _ref):
+            return auto_raw
+    orig_get = ctx.subtitles.providers.get
+    monkeypatch.setattr(ctx.subtitles.providers, "get", lambda p: _FakeProv() if p == "fake_prov" else orig_get(p))
+    ref = sign_candidate_ref("fake_prov", {"url": "https://example.test/sub.srt"})
+    manual = ctx.subtitles.save_online_subtitle(
+        canonical_key=key, provider="fake_prov", ref=ref, lang="chs", name="ALPHA-001.chs.srt"
+    )
+    assert manual["ok"] is True
+    assert manual["analysis_only"] is False
+
+    listed_after = client.get(f"/api/user/subtitles?item_id={iid}&source_id={first}", headers=admin).json()
+    assert any(s["id"] == manual["subtitle_id"] for s in listed_after["items"])
+    choose = client.put(
+        "/api/user/subtitles/choice",
+        json={"item_id": iid, "subtitle_id": manual["subtitle_id"]},
+        headers=admin,
+    )
+    assert choose.is_success
+
+    # 3) Loading an existing local sidecar on the -C film stays visible and selectable too
+    loc = client.get(
+        f"/api/user/subtitles/local?item_id={iid}&name=ALPHA-001-C.cht.srt&source_id={first}",
+        headers=admin,
+    )
+    assert loc.is_success
+    loc_id = loc.json()["id"]
+    listed_loc = client.get(f"/api/user/subtitles?item_id={iid}&source_id={first}", headers=admin).json()
+    assert any(s["id"] == f"local:{first}:ALPHA-001-C.cht.srt" for s in listed_loc["items"])
+    assert client.put(
+        "/api/user/subtitles/choice",
+        json={"item_id": iid, "subtitle_id": loc_id},
+        headers=admin,
+    ).is_success

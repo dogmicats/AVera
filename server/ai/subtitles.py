@@ -3341,7 +3341,15 @@ class SubtitlePlotService:
                     (canonical_key, stored_name),
                 ).fetchone() if source in ("online", "local") else None
                 if existing:
-                    source, provider, eff_analysis_only = existing[0], existing[1], bool(existing[2])
+                    source, provider, prev_analysis = existing[0], existing[1], bool(existing[2])
+                    if analysis_only is False and prev_analysis:
+                        eff_analysis_only = False
+                        uconn.execute(
+                            "UPDATE subtitle_owned SET analysis_only=0 WHERE canonical_key=? AND filename=?",
+                            (canonical_key, stored_name),
+                        )
+                    else:
+                        eff_analysis_only = prev_analysis
                 else:
                     if auto_match and source == "online":
                         # Ingest and the nightly check can find the same film at once.
@@ -3819,6 +3827,7 @@ class SubtitlePlotService:
             source="online",
             provider=provider,
             lang=tag,
+            analysis_only=None if (_auto_match or _batch_commit is not None) else False,
             on_cached=_batch_commit, check_active=_check_active, auto_match=_auto_match,
         )
         # Background matching writes only managed tracks, even when the host media mount is writable.
@@ -3847,7 +3856,9 @@ class SubtitlePlotService:
 
     def import_subtitle_base64(self, *, content_b64: str, filename: str = "subtitle.srt", canonical_key: str = "") -> dict[str, Any]:
         raw = base64.b64decode(content_b64.strip(), validate=True)
-        return self._store_cached_subtitle(raw, canonical_key=canonical_key, filename=filename, source="import")
+        return self._store_cached_subtitle(
+            raw, canonical_key=canonical_key, filename=filename, source="import", analysis_only=False
+        )
 
     def import_subtitle_url(self, *, url: str, canonical_key: str = "") -> dict[str, Any]:
         from server.media.image_proxy import is_safe_public_url
@@ -3888,7 +3899,9 @@ class SubtitlePlotService:
                         if len(buf) > max_bytes:
                             raise ValueError("远程字幕文件超过 5 MiB 上限")
                     fname = Path(cur_url.split("?")[0]).name or "subtitle.srt"
-                    return self._store_cached_subtitle(bytes(buf), canonical_key=canonical_key, filename=fname, source="url")
+                    return self._store_cached_subtitle(
+                        bytes(buf), canonical_key=canonical_key, filename=fname, source="url", analysis_only=False
+                    )
         raise ValueError("远程字幕重定向次数过多")
 
     def list_item_subtitles(
@@ -3980,7 +3993,8 @@ class SubtitlePlotService:
         with path.open("rb") as file:
             raw = file.read(max(MAX_SUB_BYTES, 5 * 1024 * 1024) + 1)
         return self._store_cached_subtitle(
-            raw, canonical_key=canonical_key, filename=filename, source="local", check_active=check_active,
+            raw, canonical_key=canonical_key, filename=filename, source="local", analysis_only=False,
+            check_active=check_active,
             on_cached=(lambda db, sid: on_cached(db, sid, match)) if on_cached else None,
         )
 
