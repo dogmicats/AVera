@@ -284,6 +284,26 @@ def test_rehearsal_cannot_change_prior_decisions(portable, monkeypatch):
         assert not db.execute("SELECT 1 FROM favorites").fetchone()
 
 
+def test_enrollment_cannot_change_owner_source_snapshot(portable, monkeypatch):
+    client, data = portable
+    with closing(sqlite3.connect(data / "db/user.db")) as db, db:
+        db.execute("INSERT INTO work_sync_sources(scope,user_id,plugin_id,job_id,origin,generation) "
+                   "VALUES('snapshot',1,'sample','sync_job','demo',7)")
+    args = approve(portable)
+
+    def changed(rt, target, *, rehearsal):
+        assert rehearsal
+        with closing(sqlite3.connect(rt.root / "rehearsal/db/user.db")) as db, db:
+            db.execute("UPDATE work_sync_sources SET generation=8")
+
+    monkeypatch.setattr(ManagedRuntime, "_launch", changed)
+    with pytest.raises(Ineligible, match="核对失败"):
+        adopt(*args, apply=True)
+    assert not enroll.companion(data).exists()
+    with closing(sqlite3.connect((data / "db/user.db").as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT generation FROM work_sync_sources").fetchone() == (7,)
+
+
 def test_restart_unmanaged_requires_new_approval(portable):
     _, data = portable
     args = approve(portable)

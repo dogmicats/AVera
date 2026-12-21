@@ -98,6 +98,27 @@ def main() -> int:
         OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", OPENCV_FOR_THREADS_NUM="1",
     )
     os.chdir(root / "app")
+    if "--recovery-check" in sys.argv:
+        if sys.argv[1:] != ["--managed", "--recovery-check"]:
+            return 18
+        from deploy.windows.managed import recovery_check
+        sys.stdout.reconfigure(encoding="utf-8")
+        return recovery_check(root)
+    if "--managed" in sys.argv:
+        try:
+            from deploy.windows.managed import run
+            code = run(root, host, restore)
+            if code is not None:
+                return code
+        except FileExistsError:
+            return 15 if restore else 17
+        except OSError as exc:
+            return 12 if getattr(exc, "winerror", 0) in (10013, 10048) else 17
+        except Exception:
+            # A failed handoff must never invoke the standalone boot path.
+            return 17
+    elif (root / ".avera-instance").exists() or (root / ".data.avera-service").exists():
+        return 17
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)

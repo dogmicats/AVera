@@ -1,0 +1,35 @@
+# New, managed installations only. Keep a previous standalone deployment intact.
+# Pin the immutable rescue image by digest. Application releases are verified separately.
+# Read-only recovery check, using this same project and volume when the ordinary service is down:
+# docker compose -f compose.managed.yml run --rm --no-deps avera recovery-check
+services:
+  avera:
+    image: "ghcr.io/dogmicats/avera@sha256:${AVERA_MANAGER_SHA256:?Choose the verified managed installation image}"
+    user: "65532:65532"
+    read_only: true
+    init: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 30m
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,mode=1777,size=512m
+    ports:
+      - "${AVERA_PORT:-8780}:8780"
+    environment:
+      AVERA_SERVER_NAME: "${AVERA_SERVER_NAME:-AVera 服务器}"
+      AVERA_UPGRADE_ZONE: "${AVERA_UPGRADE_ZONE:-Asia/Shanghai}"
+    volumes:
+      - type: volume
+        source: avera_managed
+        target: /var/lib/avera
+      - type: bind
+        source: "${AVERA_MEDIA_LOCAL_DIR:?Choose your existing media folder}"
+        target: /media
+        read_only: true
+        bind:
+          create_host_path: false
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+volumes:
+  avera_managed:

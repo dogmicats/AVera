@@ -19,9 +19,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from server.upgrade_enrollment import build_stamp, claim_lock, companion, verify_grant
 
 from .activity import in_flight
+from .continuity import catalog_journal, personal_journal
 from .control import administrator
 from .locations import enrolled_environment, live_data
 from .packages import atomic, read_release, regular, sync_dir
+from .plugins import PluginUnverified, verify_plugin_copy, verify_plugins
 from .recovery import check_layout, clone_live, discard, fingerprint, seal, size, verify
 from .snapshot import DATABASES
 from .runtime import _schema, _check_portrait_storage
@@ -72,11 +74,19 @@ def _setup(root):
             discard(work, root.parent, frozenset({work.name}))
 
 
-def _idle(data, cfg):
-    if any(in_flight(data).values()):
+def _idle(data, cfg, *, plugin_attest=None, order_attest=None):
+    try:
+        plugin_snap = verify_plugins(data, plugin_attest=plugin_attest, order_attest=order_attest)
+    except PluginUnverified:
+        raise Ineligible("当前安装包含外部插件，请先核对插件接入能力。") from None
+    activity = in_flight(data)
+    if plugin_snap.orders_count > 0:
+        allowed = (activity.get("transfer", 0) == plugin_snap.orders_count and
+                   all(value == 0 for key, value in activity.items() if key != "transfer"))
+    else:
+        allowed = not any(activity.values())
+    if not allowed:
         raise Ineligible("还有播放、取回、生成或待核对的回执。先保留当前安装。")
-    if any((data / "plugins").iterdir()):
-        raise Ineligible("当前安装包含外部插件，请先核对插件接入能力。")
     with socket.socket() as sock:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -88,7 +98,7 @@ def _idle(data, cfg):
             raise Ineligible("原端口仍在使用，请检查已运行的服务。") from None
 
 
-def _grant(data):
+def _grant(data, *, plugin_attest=None, order_attest=None):
     check_layout(data)
     private = data / "db/.signing_key"
     regular(private, 512)
@@ -101,7 +111,7 @@ def _grant(data):
         raise Ineligible("许可已过期、已撤销或与此安装不符。请回到原版本重新准备接入。") from None
     if not administrator(data / "db/user.db", grant["owner"], grant["session"]):
         raise Ineligible("原管理员授权已失效，请回到原版本重新准备接入。")
-    _idle(data, grant["config"])
+    _idle(data, grant["config"], plugin_attest=plugin_attest, order_attest=order_attest)
     return grant
 
 
@@ -138,6 +148,12 @@ def _inventory(data):
             db.execute("PRAGMA query_only=1")
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("BEGIN")
+            version = db.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
+            journal = catalog_journal if file == "catalog.db" else personal_journal
+            try:
+                result.update(json.dumps(journal(db, version), sort_keys=True).encode())
+            except Exception:
+                raise Ineligible("订阅或下载记录核对失败。请保留原安装，检查原有任务和资料。") from None
             for statement in tables:
                 result.update(statement.encode())
                 for row in db.execute(statement):
@@ -167,7 +183,8 @@ def _guard_placement(data, repo):
 
 
 def adopt(data: Path, pubkey: bytes, origin: Path, target: str, *, executable=None,
-          apply=False, zone="UTC", feed=None, reserve=1024**3, slot_limit=32 * 1024**3):
+          apply=False, zone="UTC", feed=None, reserve=1024**3, slot_limit=32 * 1024**3,
+          plugin_attest=None, order_attest=None):
     """Inspection by default. A failed check never replaces or initializes the old data."""
     from .installer import initialize, Installation, architecture
 
@@ -179,7 +196,7 @@ def adopt(data: Path, pubkey: bytes, origin: Path, target: str, *, executable=No
     regular(lease, 8)
     try:
         with claim_lock(data) as held:
-            grant = _grant(data)
+            grant = _grant(data, plugin_attest=plugin_attest, order_attest=order_attest)
             info = _payload(data, grant)
             if grant["version"] != edition.version:
                 raise Ineligible("请先用与运行中程序相同的签名版本接入，升级可在接入后安排。")
@@ -195,7 +212,8 @@ def adopt(data: Path, pubkey: bytes, origin: Path, target: str, *, executable=No
             with _setup(root) as stage:
                 initialize(stage, pubkey, origin, target, host=info["host"], port=info["port"],
                            name=info["name"], zone=zone, feed=feed, reserve=reserve, slot_limit=slot_limit)
-                manager = Installation(stage, **({"executable": executable} if executable else {}))
+                manager = Installation(stage, plugin_attest=plugin_attest, order_attest=order_attest,
+                                       **({"executable": executable} if executable else {}))
                 rt = manager.runtime
                 tree = rt._tree(target)
                 if build_stamp(tree) != grant["program"]:
@@ -214,11 +232,19 @@ def adopt(data: Path, pubkey: bytes, origin: Path, target: str, *, executable=No
                 atomic(snapshot / "expected", proof.encode())
                 trial = stage / "rehearsal"
                 clone_live(checkpoint, trial)
-                rt._launch(target, rehearsal=True)
+                try:
+                    original = verify_plugin_copy(data, trial, plugin_attest=plugin_attest,
+                                                  order_attest=order_attest)
+                    rt._launch(target, rehearsal=True)
+                    verify_plugin_copy(data, trial, expected=original, plugin_attest=plugin_attest,
+                                       order_attest=order_attest)
+                except PluginUnverified:
+                    raise Ineligible("扩展或关联任务有变化。请检查原安装中的插件状态，稍后再试。") from None
                 _validate_schema(trial, release, grant)
                 if _inventory(trial) != _inventory(data):
                     raise Ineligible("试运行时片库、个人记录或任务核对失败。请保留原安装，检查配套程序。")
-                if (grant != _grant(data) or _source_signature(data) != baseline
+                if (grant != _grant(data, plugin_attest=plugin_attest, order_attest=order_attest)
+                        or _source_signature(data) != baseline
                         or _guard_placement(data, origin) != root):
                     raise Ineligible("准备期间资料或授权有变化，已保留原安装。请重新检查。")
                 # All directories below stage were created by this transaction. Never remove data.
