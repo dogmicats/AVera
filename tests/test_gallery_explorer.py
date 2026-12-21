@@ -552,6 +552,62 @@ def test_backfill_is_incremental_and_already_evaluated_stills_do_not_move(api, m
         assert old == tuple(con.execute("SELECT * FROM still_attrs WHERE still_ref=?",(str(a),)).fetchone())
     assert get(c,q=has("white-shirt"))["total"] == 1
 
+def test_mixed_album_does_not_offer_unservable_favourites_or_delete_them(api):
+    c, ctx = api
+    sample(ctx, "NORMAL-1")
+    bad = []
+    for i, size in enumerate(((147, 200), (200, 99), (80, 60))):
+        key = f"STALE-{i}"
+        _, path = sample(ctx, key, indexed=False)
+        Image.new("RGB", size).save(path)
+        bad.append(str(path))
+        with ctx.db.user_db() as db:
+            db.execute("INSERT INTO still_likes(user_id,canonical_key,url,created_at) VALUES(1,?,?,?)",
+                       (key, str(path), utc_now_iso()))
+    query = has(library.ALL_PICTURES)
+    result = get(c, q=query)
+    assert result["total"] == result["works"] == 1
+    assert [p["number"] for p in result["photos"]] == ["NORMAL-1"]
+    assert c.get(result["photos"][0]["url"]).is_success
+    assert get(c)["coverage"]["works"] == 1
+    with ctx.db.user_db() as db:
+        assert sorted(row[0] for row in db.execute("SELECT url FROM still_likes WHERE user_id=1")) == sorted(bad)
+    # Repairing the original locally must restore the favourite on a fresh snapshot.
+    Image.new("RGB", (230, 160)).save(bad[0])
+    ctx.vision._picture_observations = None
+    recovered = get(c, q=query)
+    assert recovered["total"] == 2
+    assert [p["number"] for p in recovered["photos"] if p["liked"]] == ["STALE-0"]
+
+
+def test_failed_unindexed_thumbnail_is_not_replayed(api):
+    c, ctx = api
+    _, path = sample(ctx, "SMALL-1", indexed=False)
+    Image.new("RGB", (88, 90)).save(path)
+    sample(ctx, "NORMAL-2", indexed=False)
+    first = get(c, q=has(library.ALL_PICTURES))
+    item = next(p for p in first["photos"] if p["number"] == "SMALL-1")
+    assert c.get(item["url"]).status_code == 404
+    assert [p["number"] for p in get(c, q=has(library.ALL_PICTURES))["photos"]] == ["NORMAL-2"]
+    assert path.is_file()
+
+
+def test_validate_headers_only_for_returned_photos(api, monkeypatch):
+    c, ctx = api
+    _review_batch(ctx, monkeypatch, 14)
+    read = set()
+    dimensions = library._dimensions
+
+    def checked(path, stamp):
+        read.add(path.stem)
+        return dimensions(path, stamp)
+
+    monkeypatch.setattr(library, "_dimensions", checked)
+    page = get(c, q=has("glasses"), limit=3)
+    assert page["total"] == 14 and len(read) == 3
+    assert read == {item["number"] for item in page["photos"]}
+
+
 def test_missing_geometry_does_not_open_the_archive_or_invent_dimensions(api, monkeypatch):
     c, ctx = api
     refs = [sample(ctx, f"UNREAD-{i}",i=i,indexed=False) for i in range(9)]

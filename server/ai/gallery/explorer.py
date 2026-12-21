@@ -111,6 +111,7 @@ class Gallery:
         self.declared = {}
         self._matches = {}
         self._selected = set()
+        self._unavailable = set()
 
     def revision(self):
         stamp = hashlib.sha256()
@@ -122,12 +123,26 @@ class Gallery:
             stamp.update(str(self.state[key]).encode())
         return stamp.hexdigest()[:24]
 
-    def photo(self, hit, q):
+    def _current(self, hit):
         p = self.photos[hit.id]
         if not p.current():
-            # Invalidate before a reply can show stale labels or the wrong reference.
             self.ctx.vision._picture_observations = None
             raise HTTPException(409, "画面已变化，请刷新再看。")
+        return p
+
+    def _displayable(self, hit, *, focused=False):
+        p = self._current(hit)
+        # A cold catalogue without an index can be listed without opening it.
+        # Personal favourites may be present even without any current geometry.
+        if not (focused or p.indexed or (p.key, p.original) in self.likes):
+            return True
+        if library._dimensions(p.path, p.stamp):
+            return True
+        self._unavailable.add(hit.id)
+        return False
+
+    def photo(self, hit, q):
+        p = self._current(hit)
         try:
             if not library.confirm(self.ctx, self.photos, p):
                 raise _ChangedProof(409, "已排除不再匹配的画面标签，请刷新再看。")
@@ -263,7 +278,9 @@ class Gallery:
         rotate = not (focus or q.text or q.words & self.state["corrections"].keys()
                       or self.reduced or self._affinity_positive_weights())
         best = self.covers.select(ranked, cid, q.included, focus, rotate=rotate)
-        covers = [self.photo(p, q) for p in best]
+        covers = [self.photo(p, q) for p in best if self._displayable(p, focused=bool(focus))]
+        if best and not covers and not keep:
+            return
         self.exposed.add(cid)
         self._selected.add(q)
         return dict(id=cid, name=title, works=len({p.iid for p in matches}), photos=covers,
@@ -438,12 +455,23 @@ class Gallery:
         return rows
 
     def browse(self, options):
+        gallery = self
         try:
-            result = self._page(options)
+            result = gallery._page(options)
         except _ChangedProof:
             # One retry with the corrected observation; never loop on a corrupt import.
             library.check_access(self.ctx, self.user, self.membership)
-            result = Gallery(self.ctx, self.user, incognito=self.incognito)._page(options)
+            gallery = Gallery(self.ctx, self.user, incognito=self.incognito)
+            result = gallery._page(options)
+        if gallery._unavailable:
+            # Recompute counts and refill this page once. Never walk the whole
+            # archive searching for a replacement for a broken cover.
+            library.check_access(self.ctx, self.user, self.membership)
+            library.exclude_unavailable(self.ctx, gallery.photos, gallery._unavailable)
+            gallery = Gallery(self.ctx, self.user, incognito=self.incognito)
+            result = gallery._page(options)
+            if gallery._unavailable:
+                library.exclude_unavailable(self.ctx, gallery.photos, gallery._unavailable)
         library.check_access(self.ctx, self.user, self.membership)
         return result
 
@@ -452,9 +480,13 @@ class Gallery:
         effective, rest = q.expand()
         exploring = bool(q.words or q.refs or q.text or q.actor or q.exclude_actor or options.focus)
         has_refs = _allowed_query(effective, self.photos)
+        if has_refs and any(not self._displayable(self.by_id[r], focused=True) for r in effective.refs):
+            has_refs = False
         conflict = bool(effective.included & effective.exclude)
         if conflict:
             results, message = [], "同一条件也在排除项中，请先去掉其中一个。"
+        elif not has_refs and effective.refs:
+            results, message = [], "参考图已移除，或你已无权查看。请更换参考图。"
         elif exploring:
             results, message = self.matches(q)
         else:
@@ -473,6 +505,9 @@ class Gallery:
             message = "原图已变化或不再符合这些条件。"
         ranked = self.ranking(q, results, options.focus) if results else []
         limit = options.offset + options.limit
+        selected = [p for p in ranked[options.offset:limit] if self._displayable(p, focused=bool(options.focus))]
+        if self._unavailable:
+            ranked = [p for p in ranked if p.id not in self._unavailable]
         terms = [_term(k, self.singles) for k in TERMS if k not in ACTIVE_ONLY - effective.words]
         return dict(
             coverage=None if exploring else {
@@ -482,7 +517,7 @@ class Gallery:
             },
             revision=self.revision(), preferences=self.state["prefs"], tabs=_tab_names(self.singles),
             terms=terms, sections=[] if exploring else self.sections(options.view),
-            photos=[self.photo(p, effective) for p in ranked[options.offset:limit]],
+            photos=[self.photo(p, effective) for p in selected],
             total=len(ranked), works=len({p.iid for p in ranked}), more=limit < len(ranked),
             suggestions=refine(ranked, effective) if ranked else [],
             message=message, suggested_name=q.name if q.text else effective.name,

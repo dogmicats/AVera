@@ -116,6 +116,7 @@ class Photo:
     solo_actor: str = ""
     pending_digest: str = ""
     cover_digest: str = ""
+    indexed: bool = False
 
     def current(self):
         try:
@@ -365,7 +366,7 @@ def _load(ctx, scope, iid=None):
                             flags, quality, str(attr.get("content_sha256") or ""), ref,
                             attr.get("semantic_proof") if isinstance(attr.get("semantic_proof"), dict) else {},
                             observed, solo_actor, pending,
-                            attr["gallery_v1"]["sha256"] if observed > 0 else "")
+                            attr["gallery_v1"]["sha256"] if observed > 0 else "", "_index_time" in attr)
         seen.add((mid, location))
     return photos
 
@@ -407,11 +408,26 @@ def confirm(ctx, photos, p):
     return False
 
 
+def exclude_unavailable(ctx, photos, bad):
+    """Only adjust this snapshot, never remove a saved reference or an on-disk file."""
+    with _LOCK:
+        index = getattr(ctx.vision, "_picture_observations", None)
+        if index and index[2] is photos:
+            ctx.vision._picture_observations = (*index[:2], {k: p for k, p in photos.items() if k not in bad})
+
+
 def allowed_picture(ctx, user, iid, pid):
     membership = _scope(ctx, user), ctx.db.version(*_MEMBERSHIP)
     p = _load(ctx, membership[0], iid).get(pid)
     check_access(ctx, user, membership)
-    if not p or not p.current() or not _dimensions(p.path, p.stamp):
+    if not p or not p.current():
+        raise HTTPException(404, "这张图已移除或不在当前可见范围。")
+    if not _dimensions(p.path, p.stamp):
+        # An unindexed collection's first listing is metadata-only. Remember a
+        # rejected image once its owner actually asks to view it.
+        index = getattr(ctx.vision, "_picture_observations", None)
+        if index and index[0][0] == membership[0] and pid in index[2]:
+            exclude_unavailable(ctx, index[2], {pid})
         raise HTTPException(404, "这张图已移除或不在当前可见范围。")
     return p
 
