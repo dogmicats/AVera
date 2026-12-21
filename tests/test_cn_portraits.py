@@ -62,6 +62,7 @@ def test_secondary_art_and_withdrawal(api, monkeypatch):
     name = "小桃酱"
     seed = next(s for s in load_cn_creators_seed() if s["canonical_name"] == name)
     monkeypatch.setattr(provider, "TAGS", {name})
+    monkeypatch.setattr(provider, "GALLERY", {})
     ingest_creator_trends(ctx.db, [seed], source_kind="curated")
     ingest_creator_trends(ctx.db, [dict(canonical_name="SpringLight", kind="onlyfans", platform="OnlyFans")],
                            source_kind="live_trend", source_plugin="builtin_live_trends")
@@ -109,3 +110,15 @@ def test_secondary_art_and_withdrawal(api, monkeypatch):
 def test_same_layout_different_picture_is_rejected():
     assert provider._same_picture(io.BytesIO(jpeg()), io.BytesIO(jpeg()))
     assert not provider._same_picture(io.BytesIO(jpeg()), io.BytesIO(jpeg("blue")))
+
+
+def test_album_uses_captioned_cover_only():
+    subject = "鱼子酱"
+    path = "/wp-content/uploads/2026/06/yu-zi-jiang-fish_1.jpg"
+    raw = (f'<meta property="og:image" content="{provider.ART}{path}">'
+           f'<meta property="og:title" content="鱼子酱fish角色写真">'
+           f'<img src="{path}" alt="鱼子酱Fish 写真图片 1"/>')
+    assert provider._album(raw.encode(), subject) == provider.ART + path
+    for wrong in (raw.replace("Fish ", "Fish同框 "), raw.replace("fish角色", "角色"),
+                  raw.replace('src="/', 'src="/other/'), raw.replace("tujianshe.com", "tujianshe.com.test")):
+        assert not provider._album(wrong.encode(), subject)
