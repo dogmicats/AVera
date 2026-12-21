@@ -216,8 +216,12 @@ def test_automatic_pipeline_and_batch_match_manual_http_score(api):
     requests = Counter()
 
     def search(query):
+        # Searching with two spellings returns the same two provider records.
+        # The request identity belongs to the cut, not the search string.
+        prefix, digits = query.split("-")
+        key = f"{prefix}-{digits.zfill(3)}"
         return [SubtitleCandidate(
-            "xunlei", f"{query}.chs-{cut}.srt", "简体中文", "srt", ref_payload={"cut": cut, "key": query},
+            "xunlei", f"{key}.chs-{cut}.srt", "简体中文", "srt", ref_payload={"cut": cut, "key": key},
         ) for cut in ("A", "B")]
 
     def download(obj):
@@ -234,6 +238,7 @@ def test_automatic_pipeline_and_batch_match_manual_http_score(api):
 
     url = "/api/v1/subtitles/"
     found = client.get(url + "search", params={"canonical_key": a}).json()["items"]
+    assert len(found) == 2
     assert found[0]["name"].endswith("A.srt") and found[0]["score_kind"] == "meta"
     scored = client.post(url + "score", json={"canonical_key": a, "items": found}).json()["items"]
     assert scored[0]["name"].endswith("B.srt") and scored[0]["detail"]["seg_hits"] == 10

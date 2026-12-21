@@ -1533,7 +1533,7 @@ class SubtitlePlotService:
             saved = self.save_online_subtitle(
                 canonical_key=canonical_key, provider=best["provider"], ref=best["ref"],
                 lang=lang, _checked_lang=best["lang_tag"],
-                name=best["name"], _checked_raw=raw, _check_active=check_active,
+                name=best["name"], _checked_raw=raw, _check_active=check_active, _auto_match=True,
             )
             self._clear_subtitle_cooldown_key(canonical_key)
         except _BatchStopped:
@@ -3179,6 +3179,7 @@ class SubtitlePlotService:
         analysis_only: bool | None = None,
         on_cached: Callable[[sqlite3.Connection, str], None] | None = None,
         check_active: Callable[[], Any] | None = None,
+        auto_match: bool = False,
     ) -> dict[str, Any]:
         max_lim = max(MAX_SUB_BYTES, 5 * 1024 * 1024)
         if not raw or len(raw) > max_lim:
@@ -3211,6 +3212,17 @@ class SubtitlePlotService:
                 if existing:
                     source, provider, eff_analysis_only = existing[0], existing[1], bool(existing[2])
                 else:
+                    if auto_match and source == "online":
+                        # Ingest and the nightly check can find the same film at once.
+                        # Commit one film credit with its first online track of the day.
+                        uconn.execute(
+                            "INSERT INTO ingest_flywheel_daily(date,auto_subtitled,updated_at) "
+                            "SELECT ?,1,? WHERE NOT EXISTS (SELECT 1 FROM subtitle_owned "
+                            "WHERE canonical_key=? AND source='online' AND substr(created_at,1,10)=?) "
+                            "ON CONFLICT(date) DO UPDATE SET auto_subtitled=auto_subtitled+1, "
+                            "updated_at=excluded.updated_at",
+                            (now[:10], now, canonical_key, now[:10]),
+                        )
                     uconn.execute(
                         "INSERT INTO subtitle_owned(canonical_key, filename, source, provider, analysis_only, created_at) "
                         "VALUES(?,?,?,?,?,?) ON CONFLICT(canonical_key, filename) DO UPDATE SET "
@@ -3631,6 +3643,7 @@ class SubtitlePlotService:
         _batch_commit: Callable[[sqlite3.Connection, str], None] | None = None,
         _checked_raw: bytes | None = None,
         _managed_only: bool = False,
+        _auto_match: bool = False,
         _owner: int = 0,
         _checked_lang: str = "",
         _check_active: Callable[[], Any] | None = None,
@@ -3675,10 +3688,10 @@ class SubtitlePlotService:
             source="online",
             provider=provider,
             lang=tag,
-            on_cached=_batch_commit, check_active=_check_active,
+            on_cached=_batch_commit, check_active=_check_active, auto_match=_auto_match,
         )
         # Background matching writes only managed tracks, even when the host media mount is writable.
-        if _batch_commit or _managed_only:
+        if _batch_commit or _managed_only or _auto_match:
             return {"ok": True, "kind": "cache", **stored}
         written = self._try_write_local_sidecar(
             canonical_key,

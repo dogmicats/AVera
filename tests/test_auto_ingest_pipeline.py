@@ -24,10 +24,12 @@ from __future__ import annotations
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -408,7 +410,8 @@ def test_flywheel_end_to_end_four_stages(tmp_path: Path) -> None:
         fw = ddata["flywheel_today"]
         assert fw["new_ingested"] >= 4
         assert fw["auto_scraped"] >= 1
-        assert fw["auto_subtitled"] >= 1
+        assert fw["auto_subtitled"] == 1
+        assert not list((media_root / "sub_a").glob("PRED-777*.srt"))
         assert fw["auto_chapters"] >= 2
         assert fw["auto_translated"] >= 1
         assert fw["upgrade_candidates"] >= 1
@@ -421,6 +424,73 @@ def test_flywheel_end_to_end_four_stages(tmp_path: Path) -> None:
         assert st_resp.status_code == 200
         assert st_resp.json()["queue"]["done"] >= 3
         assert ddata["flywheel_queue"]["done"] >= 3
+
+
+def test_nightly_subtitle_before_ingest_is_managed_and_counted_once(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    ctx = app.state.ctx
+    _install_fake_external_transports(ctx, tmp_path, _build_srt(36, step=195))
+    folder = tmp_path / "writable"
+    folder.mkdir()
+    video = folder / "PRED-777-C.mp4"
+    video.write_bytes(b"\x00" * 4096)
+    client = TestClient(app)
+    try:
+        headers = _setup_admin(client)
+        assert client.post("/api/v1/libraries", headers=headers, json={
+            "library_key": "example", "name": "Test", "provider": "local",
+            "root_path": str(folder), "read_only": False, "is_cloud_mount": False,
+        }).is_success
+        ctx.local_provider.scan_library("example", folder, is_cloud_mount=False)
+        with ctx.db.catalog_db() as c:
+            c.execute("UPDATE catalog_items SET runtime_sec=7200 WHERE canonical_key='PRED-777'")
+        assert ctx.caretaker.run_job("subtitle_backfill")["ok"]
+        with ctx.db.user_db() as c:
+            rows = c.execute("SELECT source,analysis_only FROM subtitle_owned WHERE canonical_key='PRED-777'").fetchall()
+            assert [tuple(r) for r in rows] == [("online", 1)]
+        assert ctx.ingest_pipeline._run_stage3({"canonical_key": "PRED-777"}, {})["reason"] == "subtitle_already_present"
+        assert ctx.ingest_pipeline.today_metrics()["auto_subtitled"] == 1
+        assert ctx.subtitles.auto_match_one("PRED-777")["saved"]
+        assert ctx.ingest_pipeline.today_metrics()["auto_subtitled"] == 1
+        assert list(folder.iterdir()) == [video]
+        pick = ctx.subtitles.search_online(canonical_key="PRED-777")["items"][0]
+        manual = ctx.subtitles.save_online_subtitle(
+            canonical_key="PRED-777", provider=pick["provider"], ref=pick["ref"], lang="chs",
+        )
+        assert manual["kind"] == "library" and len(list(folder.glob("*.srt"))) == 1
+        assert ctx.ingest_pipeline.today_metrics()["auto_subtitled"] == 1
+    finally:
+        client.close()
+
+
+def test_automatic_subtitle_credit_requires_a_committed_file(tmp_path: Path, monkeypatch) -> None:
+    ctx = _make_app(tmp_path).state.ctx
+    service = ctx.subtitles
+
+    def save(n):
+        return service._store_cached_subtitle(
+            _build_srt(36, step=10+n), canonical_key="TEST-123", source="online",
+            filename="example.chs.srt", provider="example", analysis_only=True, auto_match=True,
+        )
+
+    def fail(*_):
+        raise OSError("failed write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_publish_track", fail)
+        with pytest.raises(OSError, match="failed write"):
+            save(0)
+    assert ctx.ingest_pipeline.today_metrics()["auto_subtitled"] == 0
+    with ctx.db.user_db() as c:
+        assert not c.execute("SELECT 1 FROM subtitle_owned").fetchone()
+        assert not c.execute("SELECT 1 FROM subtitle_version").fetchone()
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(save, [0, 1, 0]))
+    assert len({r["subtitle_id"] for r in results}) == 2
+    with ctx.db.user_db() as c:
+        assert c.execute("SELECT COUNT(*) FROM subtitle_version").fetchone()[0] == 2
+    assert ctx.ingest_pipeline.today_metrics()["auto_subtitled"] == 1
 
 
 def test_cloud_mount_anti_ban_and_notify_webhook(tmp_path: Path) -> None:

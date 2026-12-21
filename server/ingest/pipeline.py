@@ -1247,7 +1247,6 @@ class AutoIngestPipeline:
         try:
             mres = self.subtitles.auto_match_one(ck, min_score=min_score, lang="chs")
             if mres.get("ok") and mres.get("saved"):
-                self._bump_daily(auto_subtitled=1)
                 return {
                     "matched": True,
                     "provider": mres.get("provider", ""),
