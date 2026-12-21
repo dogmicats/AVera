@@ -3,6 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-21 15:29:29 香港 · Windows 家庭影音服务器
+
+> 影响前序版本：Windows 默认仅本机，管理员可在本机指定家庭网络。手机进入连接页会查找同网设备，切换服务器地址须重新登录。旧助手无法保护播放时不开放共享。NAS 部署保持原状。
+
+回环发现、权限、播放保护和换网关闭已核，二维码仅含地址。跨设备实测、系统防火墙及整包升级回退待验。
+
 ## 开发中 · 2026-12-21 14:55:12 香港 · 演员转存交接
 
 > 影响前序版本：演员页交给本地保存的任务改由「管理本地保存」逐笔操作。其他批量操作仍使用原入口，停止被拒绝时显示原因。
