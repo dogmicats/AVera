@@ -8,7 +8,7 @@ import unicodedata
 from pathlib import PurePosixPath
 
 from server.domains.creator_visuals import qualified_image
-from server.ingest import cn_archive, cn_identity, cn_directory as directory
+from server.ingest import cn_archive, cn_identity, cn_portraits, cn_directory as directory
 from server.ingest.creator_public import recent
 from server.ingest.inventory import source_condition
 
@@ -209,6 +209,8 @@ def read(db, user_id, allowed, visuals, *, admin=False):
                               "FROM creator_discover_entries WHERE dismissed=0 AND kind!='cn_studio'").fetchall()
         identity_on = directory.get(conn, cn_identity.ENABLED, False)
         verified_images = cn_identity.image_map(conn, visuals, profiles_db)
+        portraits_on = directory.get(conn, cn_portraits.ENABLED, False)
+        secondary = cn_portraits.pictures(conn, visuals, profiles_db)
         for p in profiles_db:
             if not directory.eligible(" ".join((p["canonical_name"], p["bio"], p["recent_highlights_json"]))):
                 continue
@@ -217,6 +219,8 @@ def read(db, user_id, allowed, visuals, *, admin=False):
                 entry["images"] = [p["avatar_url"]]
             elif p["canonical_key"] in verified_images:
                 entry["images"] = [verified_images[p["canonical_key"]]]
+            elif p["canonical_key"] in secondary:
+                entry["images"] = [secondary[p["canonical_key"]][1]]
             people.append(entry)
         digests = directory.get(conn, "cn_equality_v1", {})
         report = directory.get(conn, "cn_frame_progress", {}) if admin else {}
@@ -240,7 +244,7 @@ def read(db, user_id, allowed, visuals, *, admin=False):
             data.append(card(saved["kind"], k, saved["title"], "已收藏 · 本轮未见", heat=0))
     for c in data:
         c["pinned"] = c["key"] in pins
-    return data, dict(enabled=enabled, archive=archive_on, identity=identity_on,
+    return data, dict(enabled=enabled, archive=archive_on, identity=identity_on, portraits=portraits_on,
                       failed=bool(state.get("failed") or archive.get("failed")), progress=report)
 
 

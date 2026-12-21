@@ -193,11 +193,13 @@ class CreatorVisualsService:
     def _fetch(self, url: str, limit: int):
         view = sites(self.db)
         url = view.asset(url)
+        from server.ingest.cn_portraits import FIXED_HOSTS
         profile_api = urlsplit(url).netloc in {"api.fxtwitter.com", "api.vxtwitter.com", "api.fansly.com"}
         headers = {"Accept": "application/json", "User-Agent": "AVera (public profile metadata)"} if profile_api else _HEADERS
         return vision.public_fetch(self.proxy_router, url, timeout=6.0, limit=limit,
                                    headers=headers, transport=self.transport,
-                                   follow_redirects=not (profile_api or view.match(url, view.overrides)))
+                                   follow_redirects=not (profile_api or urlsplit(url).netloc in FIXED_HOSTS
+                                                         or view.match(url, view.overrides)))
 
     def cache_remote_image(self, url: str, *, require_face: bool = True) -> tuple[str, float] | None:
         return self._cache_candidate(url, require_face, set())
@@ -348,7 +350,8 @@ class CreatorVisualsService:
             from server.ingest.cn_directory import INDEX, get
             from server.ingest.cn_archive import INDEX as archive_index
             from server.ingest.cn_identity import INDEX as identity_index
-            for index in (INDEX, archive_index, identity_index):
+            from server.ingest.cn_portraits import INDEX as portraits_index
+            for index in (INDEX, archive_index, identity_index, portraits_index):
                 refs.update(r.get("image", "") for r in get(conn, index, {}).get("entries", []))
         for _, length, path in sorted(files):
             if ASSET_PREFIX + path.name in refs or path.name in self._pending_files:
@@ -545,7 +548,7 @@ class CreatorVisualsService:
 
     def _discovery_batch(self):
         from server.domains.cn_assets import batch, busy
-        from server.ingest import cn_directory, cn_archive, cn_identity
+        from server.ingest import cn_directory, cn_archive, cn_identity, cn_portraits
         import logging
         def interrupted():
             return self._stop.is_set() or bool(self.warmup and (
@@ -553,6 +556,7 @@ class CreatorVisualsService:
                 (getattr(self.warmup, "is_playing", None) and self.warmup.is_playing())))
         for task in (lambda: cn_identity.refresh(self.db, self, stop=lambda: interrupted() or busy(self.db)),
                      lambda: batch(self.db, self.cache_dir.parent, stop=interrupted),
+                     lambda: cn_portraits.refresh(self.db, self, stop=lambda: interrupted() or busy(self.db)),
                      lambda: cn_archive.refresh(self.db, self, stop=lambda: interrupted() or busy(self.db)),
                      lambda: cn_directory.refresh(self.db, self)):
             try:
