@@ -274,35 +274,38 @@ export const ReaderSettingsPopover: React.FC<{
           </button>
         </div>
 
-        {hasClips ? (
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="inline-flex items-center gap-1.5" style={{ color: theme.mutedColor }}>
-                <Film className="w-3.5 h-3.5" /> 高清短动图
-              </span>
-              <span className="text-[10.5px]" style={{ color: theme.faintColor }}>
-                无声 MP4
-              </span>
-            </div>
-            <div className="grid grid-cols-3 gap-1">
-              {([
-                { id: 'off', label: '静帧纯享' },
-                { id: 'curated', label: '精选呼吸' },
-                { id: 'chapter', label: '每章主图' },
-              ] as Array<{ id: ReaderClipMode; label: string }>).map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => onChange({ clipMode: m.id })}
-                  className="py-1.5 rounded-lg text-[11px] border cursor-pointer transition-colors"
-                  style={segBtn(prefs.clipMode === m.id)}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="inline-flex items-center gap-1.5" style={{ color: theme.mutedColor }}>
+              <Film className="w-3.5 h-3.5" /> 高清短动图
+            </span>
+            <span className="text-[10.5px]" style={{ color: theme.faintColor }}>
+              {hasClips ? '无声 MP4' : '仅本地片源生效'}
+            </span>
           </div>
-        ) : null}
+          <div className="grid grid-cols-3 gap-1">
+            {([
+              { id: 'off', label: '静帧纯享' },
+              { id: 'curated', label: '精选呼吸' },
+              { id: 'chapter', label: '每章主图' },
+            ] as Array<{ id: ReaderClipMode; label: string }>).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => onChange({ clipMode: m.id })}
+                className="py-1.5 rounded-lg text-[11px] border cursor-pointer transition-colors"
+                style={segBtn(prefs.clipMode === m.id)}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+          {!hasClips ? (
+            <p className="text-[10.5px] leading-relaxed" style={{ color: theme.faintColor }}>
+              当前影片位于云盘挂载或暂不可本地截帧，设置已保存并将自动应用于本地片库书籍。
+            </p>
+          ) : null}
+        </div>
       </div>
     </div>
   );
