@@ -20,7 +20,7 @@ from test_download_receipt_inventory import KEY, _catalog, connected, drain, ind
 from test_d2_rotation import setup_orders
 from test_download_selection import scoped, sent
 from test_subscription_inventory import api
-from test_upgrade_activity import gate_for
+from test_upgrade_activity import _client, gate_for
 from test_work_source_sync import Source, check_no_sends, envelope, work
 
 
@@ -281,6 +281,109 @@ def test_completed_with_unconfirmed_receipt_protected_by_ownership(connected, tm
         verify_reconciliation(before, capture_basis(tmp_path))
     assert list(receiver.calls) == original
     assert KEY not in json.dumps(before) and task["request_id"] not in json.dumps(before)
+
+
+def test_verified_local_copy_identity_is_part_of_installation_and_upgrade(connected, tmp_path):
+    from deploy.upgrade.adopt import _inventory
+
+    _, ctx, _ = connected
+    item = _catalog(ctx, KEY)
+    origin = indexed_file(ctx, item, KEY + "-original")
+    local = indexed_file(ctx, item, KEY + "-saved")
+    proof = (local, origin, "origin-stamp", 1, 620, 30, "a" * 64)
+    with ctx.db.catalog_db() as db:
+        db.execute("INSERT INTO local_copy_proofs VALUES(?,?,?,?,?,?,?)", proof)
+    accepted, initial = capture_basis(tmp_path), _inventory(tmp_path)
+    assert "origin-stamp" not in json.dumps(accepted)
+    for statement in (
+        "UPDATE local_copy_proofs SET sha256=lower(hex(zeroblob(32)))",
+        "UPDATE local_copy_proofs SET origin_source_id=origin_source_id+1",
+        "UPDATE local_copy_proofs SET origin_revision='new'",
+        "UPDATE local_copy_proofs SET same_cut=0",
+        "UPDATE local_copy_proofs SET bytes=bytes+1",
+        "UPDATE local_copy_proofs SET mtime_ns=mtime_ns+1",
+        "DELETE FROM local_copy_proofs",
+    ):
+        with ctx.db.catalog_db() as db:
+            assert db.execute(statement).rowcount == 1
+        assert _inventory(tmp_path) != initial
+        changed = capture_basis(tmp_path)
+        for mode in ("upgrade", "rollback"):
+            with pytest.raises(ReconciliationError):
+                verify_reconciliation(accepted, changed, mode=mode)
+        with ctx.db.catalog_db() as db:
+            db.execute("INSERT OR REPLACE INTO local_copy_proofs VALUES(?,?,?,?,?,?,?)", proof)
+    verify_reconciliation(accepted, capture_basis(tmp_path))
+    assert _inventory(tmp_path) == initial
+
+
+def test_old_catalog_without_copy_support_differs_from_lost_journal():
+    from deploy.upgrade.continuity import catalog_journal
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        assert catalog_journal(db, 5)["local_copy_proofs"]["count"] == 0
+        with pytest.raises(ValueError, match="missing handoff journal"):
+            catalog_journal(db, 6)
+
+
+@pytest.mark.parametrize("outcome", ["downloaded", "failed"])
+def test_external_reply_during_inventory_must_survive_handoff(connected, tmp_path, tmp_path_factory, outcome):
+    """Ownership can be settled while the original receiver is still answering."""
+    client, ctx, provider = connected
+    gate = gate_for((client, ctx), tmp_path)
+    task = uncertain(client, ctx, True)
+    tid = task["task_id"]
+    assert sum(op == "submit" for op, _ in provider.calls) == 1
+    arrived, release = threading.Event(), threading.Event()
+    entry = ctx.plugins._download_providers[task["provider"]]
+    queries = []
+    identity = {k: task[k] for k in ("request_id", "account_ref", "task_id", "remote_id")}
+    answer = dict(state=outcome, **identity)
+
+    def receiver(op, payload):
+        queries.append(op)
+        assert op == "query" and all(payload[k] == v for k, v in identity.items())
+        arrived.set()
+        assert release.wait(15)
+        return answer.copy()
+
+    entry["handler"] = receiver
+    with ctx.db.user_db() as db:
+        db.execute("DELETE FROM download_observations WHERE task_id=?", (tid,))
+    path = f"/api/v1/downloads/tasks/{tid}"
+    with _client(gate, client.headers) as user, ThreadPoolExecutor(max_workers=1) as pool:
+        reply = pool.submit(user.post, path, json={"action": "check", "revision": task["revision"]})
+        try:
+            assert arrived.wait(5)
+            indexed_file(ctx, _catalog(ctx, KEY), KEY + "_LTX", size=8192)
+            drain(ctx)
+            owned = saved(ctx, tid)
+            assert owned["state"] == "completed" and owned["issue"] == "owned_unconfirmed"
+            assert gate.observe(freeze=True)["receipt"] and not gate.blocked
+            early = capture_basis(tmp_path)
+        finally:
+            release.set()
+        result = reply.result(timeout=12)
+        assert result.is_success and result.json()["remote_outcome"] == outcome
+        action = {"action": "check", "revision": owned["revision"]}
+        assert user.post(path, json=action).is_client_error
+        with ctx.db.user_db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            assert not reconcile.record_late(ctx.downloads, db, owned, entry, answer)
+        assert not any(gate.observe(freeze=True).values()) and gate.blocked
+        assert user.post(path, json=action).status_code == 503
+
+    assert queries == ["query"] and saved(ctx, tid) == owned
+    latest = capture_basis(tmp_path)
+    with pytest.raises(ReconciliationError):
+        verify_reconciliation(latest, early)
+    cold = tmp_path_factory.mktemp("handoff").resolve()
+    capture_pair(tmp_path / "db", cold / "db")
+    verify_pair(cold / "db")
+    verify_reconciliation(latest, capture_basis(cold))
+    with closing(sqlite3.connect((cold / "db/user.db").as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT task_id,outcome FROM download_inventory_reviews").fetchall() == [(tid, outcome)]
+        assert db.execute("SELECT task_id FROM download_receipts WHERE event='checked_inventory'").fetchall() == [(tid,)]
 
 
 @pytest.mark.parametrize("file,trigger", [("user", "inventory_task_closed"),

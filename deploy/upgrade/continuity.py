@@ -15,6 +15,7 @@ import zlib
 
 # First data version, unique ordering key, stable fields beyond that key.
 _CATALOG = {
+    "local_copy_proofs": (6, "local_source_id", "origin_source_id origin_revision same_cut bytes mtime_ns sha256"),
     "inventory_changes": (12, "seq", "item_id"),
 }
 _PERSONAL = {
