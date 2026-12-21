@@ -15,6 +15,8 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from server.api.v1.creators_router import build_creators_router
 from server.api.v1.downloads import build_downloads_router
@@ -39,6 +41,51 @@ from server.config import REPO_ROOT, VERSION, AveraSettings
 from server.context import AppContext
 from server.domains.discovery import ConcurrentMemoryEdit
 from server.mcp.router import build_mcp_router
+
+
+_GZIP_SKIP_MARKERS = (
+    "/stream", "/video", "/events", "/sse", "/mcp", "/img",
+    "/still/", "/frame/", "/clip/", "/thumb/", "/images/", "/portrait",
+    "/live-cover", "/live-portrait", "/sprite", "/preview/",
+)
+
+
+class _SafeGZipMiddleware:
+    """Compress JS/CSS/HTML/JSON while bypassing media binaries, Range playback, and SSE streams."""
+
+    def __init__(self, app: ASGIApp, minimum_size: int = 500) -> None:
+        self.raw_app = app
+        self.gzip_app = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.raw_app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "").lower()
+        if any(m in path for m in _GZIP_SKIP_MARKERS) or path.endswith(
+            (".mp4", ".mkv", ".webm", ".ts", ".m4v", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".ico", ".zip")
+        ):
+            await self.raw_app(scope, receive, send)
+            return
+        headers = {k.lower(): v for k, v in (scope.get("headers") or ())}
+        if b"range" in headers or b"text/event-stream" in headers.get(b"accept", b"").lower():
+            await self.raw_app(scope, receive, send)
+            return
+        await self.gzip_app(scope, receive, send)
+
+
+class _CachedStaticFiles(StaticFiles):
+    """Add long-lived Cache-Control to hashed/versioned frontend build assets."""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304) and "cache-control" not in response.headers:
+            qs = bytes(scope.get("query_string") or b"").decode("latin1", errors="ignore")
+            is_hashed = ("v=" in qs) or path.startswith("chunk-") or ("-" in path and path.endswith((".js", ".css", ".woff2")))
+            response.headers["Cache-Control"] = (
+                "public, max-age=31536000, immutable" if is_hashed else "public, max-age=3600"
+            )
+        return response
 
 
 @lru_cache(maxsize=8)
@@ -178,6 +225,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
     async def memory_conflict(_request: Request, exc: ConcurrentMemoryEdit) -> JSONResponse:
         return JSONResponse({"detail": str(exc)}, status_code=409, headers={"Cache-Control": "private, no-store"})
 
+    app.add_middleware(_SafeGZipMiddleware, minimum_size=500)
     # P0-1: Controlled CORS middleware for Tauri 2 WebView & dev frontends (never '*' with credentials)
     cors_origins = [o for o in (cfg.cors_allowed_origins or []) if o and o != "*"]
     if cors_origins:
@@ -327,7 +375,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                 )
 
         if (web_dist_dir / "assets").is_dir():
-            app.mount("/assets", StaticFiles(directory=str(web_dist_dir / "assets")), name="web-dist-assets")
+            app.mount("/assets", _CachedStaticFiles(directory=str(web_dist_dir / "assets")), name="web-dist-assets")
         app.mount("/web", StaticFiles(directory=str(web_dir)), name="web-assets")
     elif (web_dir / "index.html").is_file():
         @app.get("/", include_in_schema=False)

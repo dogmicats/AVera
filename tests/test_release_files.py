@@ -91,3 +91,16 @@ def test_browser_production_license_closure_is_locked(tree):
     put(tree, "apps/web/node_modules/helper/package.json", json.dumps(pkg("helper", "2")))
     with pytest.raises(ValueError, match="differs from lock"):
         files.browser_notices(tree)
+
+
+def test_web_chunks_follow_lazy_and_shared_routes():
+    prefix = "apps/web/dist/assets/"
+    data = {prefix + "avera-app.js": b'import("./chunk-reader-abcd1234.js")',
+            prefix + "chunk-reader-abcd1234.js": b'import "./chunk-shared-asdf1234.js"',
+            prefix + "chunk-shared-asdf1234.js": b"export default 1"}
+    extra = {"assets/chunk-reader-abcd1234.js", "assets/chunk-shared-asdf1234.js"}
+    files._check_web_chunks(data, extra)
+    with pytest.raises(ValueError, match="Missing Web"):
+        files._check_web_chunks(data, {"assets/chunk-reader-abcd1234.js"})
+    with pytest.raises(ValueError, match="unreferenced"):
+        files._check_web_chunks(data, extra | {"assets/chunk-unused-abcd1234.js"})

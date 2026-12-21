@@ -39,6 +39,7 @@ NOTICES = {
 TABLES = ("alias.tsv", "jp2s.tsv", "pinyin.tsv", "t2s.tsv", "NOTICE.txt",
           "OpenCC-LICENSE.txt", "OpenCC-NOTICE.txt", "pypinyin-LICENSE.txt")
 WEB = ("index.html", "app-icon.png", "assets/avera-app.js", "assets/avera-app.css")
+_WEB_CHUNK_RE = re.compile(r"^assets/chunk-[A-Za-z0-9_-]+-[A-Za-z0-9_-]+\.js$")
 WEB_SOURCES = ("apps/web/dev.html", "apps/web/index.html", "apps/web/public/app-icon.png",
                "apps/web/package.json", "apps/web/package-lock.json", "apps/web/vite.config.ts",
                "apps/web/tsconfig.json", "packages/design-tokens/generated/tokens.css",
@@ -155,14 +156,39 @@ def docker_context(root: Path) -> dict[str, bytes]:
     return files
 
 
+def _check_web_chunks(files: dict[str, bytes], extra: set[str]) -> None:
+    pending = ["assets/avera-app.js"]
+    seen = set()
+    while pending:
+        rel = pending.pop()
+        if rel in seen:
+            continue
+        if rel != "assets/avera-app.js" and rel not in extra:
+            raise ValueError("Missing Web route chunk")
+        seen.add(rel)
+        script = files[f"apps/web/dist/{rel}"]
+        for name in re.findall(rb"""["']\./(chunk-[A-Za-z0-9_-]+\.js)["']""", script):
+            pending.append("assets/" + name.decode("ascii"))
+    if extra - seen:
+        raise ValueError("Unexpected unreferenced Web chunk")
+
+
 def application_files(root: Path) -> dict[str, bytes]:
     files = python_files(root)
     for rel in DATA:
         files[rel] = checked(root, rel)
-    # Only emit the reviewed Vite output shape. New chunks must not silently go missing.
+    # Only emit the reviewed Vite output shape: fixed entry files plus hashed lazy route chunks.
     web = root / "apps/web/dist"
-    if {p.relative_to(web).as_posix() for p in web.rglob("*") if not p.is_dir()} != set(WEB):
+    actual = {p.relative_to(web).as_posix() for p in web.rglob("*") if not p.is_dir()}
+    required = set(WEB)
+    extra = actual - required
+    if not required.issubset(actual) or any(not _WEB_CHUNK_RE.fullmatch(rel) for rel in extra):
         raise ValueError("Unexpected Web output. Rebuild in a clean directory and review new assets.")
+    for rel in sorted(extra):
+        files[f"apps/web/dist/{rel}"] = checked(root, f"apps/web/dist/{rel}")
+    # A lazy route may import its own shared chunks. A glob alone would
+    # silently ship both missing dependencies and stale, unrelated scripts.
+    _check_web_chunks(files, extra)
     for asset in ("avera-app.js", "avera-app.css"):
         if ('"./assets/' + asset + '"').encode() not in files["apps/web/dist/index.html"]:
             raise ValueError(f"Missing Web entry: {asset}")

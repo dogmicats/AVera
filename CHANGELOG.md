@@ -3,6 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-21 17:11:52 香港 · 网页分步加载与传输
+
+> 影响前序版本：保留首页、详情与片库入口，次级页面按需加载。能力状态短时复用，设置变化继续刷新。
+
+接收已运行网页和响应压缩改动，媒体范围与事件流绕过压缩。构包按入口引用收齐共享分块，缺件或混入多余脚本拒绝。日常入口及 27 个分块逐个核对，隔离实走跨页。
+
 ## 开发中 · 2026-12-21 16:57:13 香港 · 日常候选核收 · 首页作品归属
 
 > 影响前序版本：仅修验收样本，首页同一创作者仍只展示一张代表卡。
