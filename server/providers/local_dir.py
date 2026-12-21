@@ -490,19 +490,40 @@ def find_companion_art_for_file(
     return _find_companion_art(video_path, snap, canonical_key=canonical_key)
 
 
+_RESTORE_VARIANT_SUFFIX_RE = re.compile(
+    r"(?:[._\- ]+(?:restored?|decensored|uncensored|cracked|ltx))+$",
+    re.I,
+)
+
+
+def _companion_stem_candidates(stem: str) -> list[str]:
+    low = (stem or "").lower()
+    out = [low] if low else []
+    base = _RESTORE_VARIANT_SUFFIX_RE.sub("", low).strip()
+    if base and base != low:
+        out.append(base)
+    return out
+
+
 def _has_companion_subtitle(video_path: Path, snap: _DirSnapshot | None = None) -> bool:
-    stem = video_path.stem.lower()
+    candidates = _companion_stem_candidates(video_path.stem)
     if snap is None:
         snap = _scan_dir_once(video_path.parent, {})
-    return any(s == stem or s.startswith((stem + ".", stem + "_", stem + "-zh", stem + "-chs",
-                                         stem + "-cht", stem + "-cn")) for s in snap.subtitle_stems)
+    return any(
+        s == stem or s.startswith((stem + ".", stem + "_", stem + "-zh", stem + "-chs", stem + "-cht", stem + "-cn"))
+        for stem in candidates
+        for s in snap.subtitle_stems
+    )
 
 
 def has_zh_companion(stem: str, stems: list[str]) -> bool:
     """A different cut or an English-only subtitle cannot meet a Chinese-language wish."""
-    prefix = re.escape(stem)
-    return any(re.fullmatch(prefix + r"[._-](?:zh(?:[-_](?:cn|tw|hans|hant))?|chs|cht|chi|chinese|zho|cn|简体|繁体|中文|中字)"
-                            r"(?:[._-](?:forced|default|sdh))?", name, re.I) for name in stems)
+    for cand in _companion_stem_candidates(stem):
+        prefix = re.escape(cand)
+        if any(re.fullmatch(prefix + r"[._-](?:zh(?:[-_](?:cn|tw|hans|hant))?|chs|cht|chi|chinese|zho|cn|简体|繁体|中文|中字)"
+                            r"(?:[._-](?:forced|default|sdh))?", name, re.I) for name in stems):
+            return True
+    return False
 
 
 class LocalDirProvider:
