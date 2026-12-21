@@ -49,7 +49,7 @@ import {
   toggleFavorite,
   toggleLikeStill,
 } from '@/api/client';
-import { fetchVirtualFacets } from '@/api/averaV1';
+import { fetchAnalyzedFilmsV1, fetchVirtualFacets } from '@/api/averaV1';
 import { useExperienceCapabilities } from '@/api/firstRun';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { useApp } from '@/state/appStore';
@@ -231,6 +231,7 @@ export const DiscoverPage: React.FC = () => {
     qc.removeQueries({queryKey: similarKey, exact: true});
   };
   const [showTemplates, setShowTemplates] = useState(false);
+  const [showAllChannels, setShowAllChannels] = useState(false);
   const [plotQ, setPlotQ] = useState(searchParams.get('plotq') || '');
   const [plotSearch, setPlotSearch] = useState(plotQ);
   useEffect(() => {
@@ -347,6 +348,28 @@ export const DiscoverPage: React.FC = () => {
     enabled: view === 'hub' && !transport.isDemoMode(),
   });
 
+  const { data: storyBooksRes } = useQuery({
+    queryKey: ['discover-story-bookshelf', authUser?.id ?? authUser?.user_id],
+    queryFn: () => fetchAnalyzedFilmsV1({ story_only: true, limit: 12 }),
+    enabled: view === 'hub' && !transport.isDemoMode(),
+    staleTime: 60_000,
+  });
+  const storyBooks = useMemo(() => {
+    const raw = Array.isArray(storyBooksRes?.items) ? storyBooksRes.items : [];
+    return raw
+      .map((it) => ({
+        id: Number(it.id || it.metadata_id || 0),
+        number: String(it.number || '').trim(),
+        title: String(it.title || it.number || '').trim(),
+        poster: String(it.poster || '').trim(),
+        fanart: String(it.fanart || '').trim(),
+        chapterCount: Number(it.chapter_count || 0),
+        storyTitle: String(it.story_title || '').trim(),
+      }))
+      .filter((b) => b.id > 0);
+  }, [storyBooksRes]);
+  const storyTotal = Number(storyBooksRes?.total || storyBooks.length || 0);
+
   const catalogPool: MediaItem[] = useMemo(() => {
     const items = randomBrowse?.items ?? [];
     const withArt = items.filter((m) => Boolean(m.fanart || m.poster));
@@ -424,6 +447,12 @@ export const DiscoverPage: React.FC = () => {
   const populated = channels.filter(hasContent);
   const templateCount = channels.length - populated.length;
   const visualChannels = view === 'gallery' && showTemplates ? channels : populated;
+  const visibleClassicChannels = useMemo(() => {
+    if (showAllChannels || visualChannels.length <= 12) return visualChannels;
+    return [...visualChannels]
+      .sort((a, b) => Number(b.count || 0) - Number(a.count || 0))
+      .slice(0, 12);
+  }, [visualChannels, showAllChannels]);
   const plotModelMissing = expCapLoaded && !expCap.plot_split && plotTags.length === 0;
   const plotPortalSources = useMemo(
     () => plotTags.slice(0, 4).flatMap((t) => collectPlotTagArt(t)),
@@ -516,7 +545,7 @@ export const DiscoverPage: React.FC = () => {
                 onClick={() => scrollToRef(chapter3Ref)}
                 className="px-3 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/[0.11] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
-                <span className="font-mono text-[10px] text-[var(--ink)]">03</span> 按线索挖宝
+                <span className="font-mono text-[10px] text-[var(--ink)]">03</span> 热榜追更
               </button>
             </nav>
           </header>
@@ -935,56 +964,171 @@ export const DiscoverPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* 卡片 C：高光片段墙 */}
-              <div
-                data-testid="discover-portal-clips"
-                onClick={() => switchView('clips')}
-                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[248px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
-              >
-                {clipArt ? (
-                  <img
-                    src={transport.resolveMediaUrl(clipArt)}
-                    onError={() => rejectArt(clipArt)}
-                    alt=""
-                    className="absolute inset-0 w-full h-full object-cover opacity-55 group-hover:scale-105 transition-transform duration-700"
-                  />
-                ) : (
-                  <div
-                    className="absolute inset-0"
-                    style={{
-                      background:
-                        'radial-gradient(circle at 75% 25%, rgba(var(--accent-rgb),0.32), transparent 60%), #14111B',
-                    }}
-                  />
-                )}
-                <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/65 to-[#0B0B0F]/25" />
+              {/* 卡片 C：优先展示已有内容（有高光展示高光墙，无高光且有已写故事展示故事书架） */}
+              {clipPicks.length === 0 && storyBooks.length > 0 ? (
+                <div
+                  data-testid="discover-portal-stories"
+                  onClick={() => navigate(`/story/${storyBooks[0].id}`)}
+                  className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[248px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
+                >
+                  {firstArt(storyBooks[0]?.fanart, storyBooks[0]?.poster) ? (
+                    <img
+                      src={transport.resolveMediaUrl(firstArt(storyBooks[0]?.fanart, storyBooks[0]?.poster) || '')}
+                      alt={storyBooks[0].title}
+                      className="absolute inset-0 w-full h-full object-cover opacity-55 group-hover:scale-105 transition-transform duration-700"
+                    />
+                  ) : (
+                    <div
+                      className="absolute inset-0"
+                      style={{
+                        background:
+                          'radial-gradient(circle at 75% 25%, rgba(212,145,59,0.28), transparent 60%), #14111B',
+                      }}
+                    />
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/65 to-[#0B0B0F]/25" />
 
-                <div className="relative z-10 flex items-center justify-between gap-2">
-                  <span className="px-2.5 py-0.5 rounded-full bg-[var(--accent)] text-[var(--on-accent)] text-[11px] font-bold tabular-nums inline-flex items-center gap-1 shadow">
-                    <Play className="w-3 h-3 fill-current" />
-                    {clipPicks[0] ? formatMs(clipPicks[0].ms) : '秒级空降'}
-                  </span>
-                  <span className="px-2.5 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[11px] text-white/85 border border-white/10">
-                    {clipPicks.length > 0 ? `${clipPicks.length} 段高光` : '播放按 S 收藏'}
-                  </span>
+                  <div className="relative z-10 flex items-center justify-between gap-2">
+                    <span className="px-2.5 py-0.5 rounded-full bg-amber-500/85 text-slate-950 text-[11px] font-bold tabular-nums inline-flex items-center gap-1 shadow">
+                      <BookOpen className="w-3 h-3 shrink-0" /> 已有 {storyTotal} 部可读
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        switchView('analyzed');
+                      }}
+                      className="px-2.5 py-0.5 rounded-full bg-black/55 hover:bg-black/75 backdrop-blur-md text-[11px] text-white/90 border border-white/15 cursor-pointer"
+                    >
+                      查看全部 →
+                    </button>
+                  </div>
+
+                  <div className="relative z-10 space-y-2.5">
+                    <div>
+                      <h3 className="text-lg font-bold text-white flex items-center gap-2 pill-shadow-text">
+                        <BookOpen className="w-4 h-4 text-[var(--gold)]" /> 故事书架
+                      </h3>
+                      <p className="text-xs text-white/75 mt-0.5">
+                        已为你写好的图文轻小说，不用等待生成，点开就能边读故事边跳正片
+                      </p>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-[var(--gold)] font-medium">
+                      <span className="truncate pr-2">
+                        立即翻开 · {storyBooks[0].number || storyBooks[0].title}
+                      </span>
+                      <ArrowUpRight className="w-4 h-4 shrink-0 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
+                    </div>
+                  </div>
                 </div>
+              ) : (
+                <div
+                  data-testid="discover-portal-clips"
+                  onClick={() => switchView('clips')}
+                  className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[248px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
+                >
+                  {clipArt ? (
+                    <img
+                      src={transport.resolveMediaUrl(clipArt)}
+                      onError={() => rejectArt(clipArt)}
+                      alt=""
+                      className="absolute inset-0 w-full h-full object-cover opacity-55 group-hover:scale-105 transition-transform duration-700"
+                    />
+                  ) : (
+                    <div
+                      className="absolute inset-0"
+                      style={{
+                        background:
+                          'radial-gradient(circle at 75% 25%, rgba(var(--accent-rgb),0.32), transparent 60%), #14111B',
+                      }}
+                    />
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/65 to-[#0B0B0F]/25" />
 
-                <div className="relative z-10 space-y-2.5">
-                  <div>
-                    <h3 className="text-lg font-bold text-white flex items-center gap-2 pill-shadow-text">
-                      <Clapperboard className="w-4 h-4 text-[var(--ink)]" /> 空降高光片段墙
-                    </h3>
-                    <p className="text-xs text-white/70 mt-0.5">
-                      把平时截下的名场面汇成专属跳秒画廊，点一下直接落到最精彩的秒数
-                    </p>
+                  <div className="relative z-10 flex items-center justify-between gap-2">
+                    <span className="px-2.5 py-0.5 rounded-full bg-[var(--accent)] text-[var(--on-accent)] text-[11px] font-bold tabular-nums inline-flex items-center gap-1 shadow">
+                      <Play className="w-3 h-3 fill-current" />
+                      {clipPicks[0] ? formatMs(clipPicks[0].ms) : '秒级空降'}
+                    </span>
+                    <span className="px-2.5 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[11px] text-white/85 border border-white/10">
+                      {clipPicks.length > 0 ? `${clipPicks.length} 段高光` : '播放按 S 收藏'}
+                    </span>
                   </div>
-                  <div className="flex items-center justify-between text-[11px] text-[var(--ink)] font-medium">
-                    <span>{clipPicks[0]?.number ? `最近收藏 · ${clipPicks[0].number}` : '随时随地一键直达高潮'}</span>
-                    <ArrowUpRight className="w-4 h-4 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
+
+                  <div className="relative z-10 space-y-2.5">
+                    <div>
+                      <h3 className="text-lg font-bold text-white flex items-center gap-2 pill-shadow-text">
+                        <Clapperboard className="w-4 h-4 text-[var(--ink)]" /> 空降高光片段墙
+                      </h3>
+                      <p className="text-xs text-white/70 mt-0.5">
+                        把平时截下的名场面汇成专属跳秒画廊，点一下直接落到最精彩的秒数
+                      </p>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-[var(--ink)] font-medium">
+                      <span>{clipPicks[0]?.number ? `最近收藏 · ${clipPicks[0].number}` : '随时随地一键直达高潮'}</span>
+                      <ArrowUpRight className="w-4 h-4 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
+                    </div>
                   </div>
+                </div>
+              )}
+            </div>
+
+            {/* 故事书架直读带（已有已生成故事时直接摆上书架，点开即读，零额外模型开销） */}
+            {storyBooks.length > 0 ? (
+              <div className="space-y-2.5 pt-1" data-testid="discover-story-bookshelf">
+                <div className="flex items-center justify-between text-xs text-[var(--text-dim)]">
+                  <span className="inline-flex items-center gap-1.5 text-white/90 font-medium">
+                    <BookOpen className="w-3.5 h-3.5 text-[var(--gold)]" />
+                    故事书架 · 已写好 {storyTotal} 部（点开即读）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => switchView('analyzed')}
+                    className="text-[var(--ink)] hover:underline cursor-pointer inline-flex items-center gap-0.5"
+                  >
+                    全部已拆解 <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                  {storyBooks.slice(0, 6).map((book) => {
+                    const cover = firstArt(book.fanart, book.poster);
+                    return (
+                      <div
+                        key={book.id}
+                        onClick={() => navigate(`/story/${book.id}`)}
+                        className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-amber-400/55 cursor-pointer transition-all bg-[var(--card)]"
+                      >
+                        {cover ? (
+                          <img
+                            src={transport.resolveMediaUrl(cover)}
+                            onError={() => rejectArt(cover)}
+                            alt={book.title}
+                            loading="lazy"
+                            className="w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-500"
+                          />
+                        ) : (
+                          <div className="w-full h-full bg-gradient-to-br from-amber-500/20 to-[#14111B]" />
+                        )}
+                        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/92 via-black/40 to-transparent" />
+                        <div className="absolute top-2 left-2">
+                          <span className="px-2 py-0.5 rounded-full bg-black/65 text-[10px] font-semibold text-amber-200 border border-amber-400/30">
+                            故事可读
+                          </span>
+                        </div>
+                        <div className="absolute bottom-2 inset-x-2.5 space-y-0.5">
+                          <div className="text-xs font-bold text-white line-clamp-1">
+                            {book.storyTitle || book.title}
+                          </div>
+                          <div className="text-[10px] text-white/65 font-mono truncate">
+                            {book.number}{book.chapterCount > 0 ? ` · ${book.chapterCount} 幕` : ''}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
-            </div>
+            ) : null}
 
             {/* 热门剧情桥段快捷入口（带真实 16:9 剧照封面与台词金句） */}
             {plotTags.length > 0 ? (
@@ -1034,7 +1178,8 @@ export const DiscoverPage: React.FC = () => {
           </section>
 
           {/* ===============================================================
-           * Chapter 03 · 按线索精准挖宝（全面视觉卡片化，彻底告别底部枯燥图标条！）
+           * Chapter 03 · 实时热榜与追更（以剧为核心：短剧 · 以人为核心：创作者）
+           * 辅助工具收敛到页脚轻入口条，聚焦而不删功能
            * =============================================================== */}
           <section ref={chapter3Ref} className="space-y-5 scroll-mt-24" data-testid="discover-tools-dock">
             <div>
@@ -1042,194 +1187,15 @@ export const DiscoverPage: React.FC = () => {
                 <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[10px] font-mono font-bold">
                   03
                 </span>
-                <h2 className="text-lg font-bold text-white">按线索精准挖宝</h2>
+                <h2 className="text-lg font-bold text-white">热榜发现与追更</h2>
               </div>
               <p className="text-xs text-[var(--text-dim)] mt-0.5">
-                用番号厂牌索引或私人分类层直接锁片，多标签组合筛选可直接在媒体库完成
+                以「剧」追更新短剧、以「人」发掘热门创作者——看中就能一键搜源、追更入库
               </p>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-              {/* 视觉卡 1：番号前缀字典（真实前缀海报底 + 杂志感大号等宽字标 + 快捷前缀直达） */}
-              <div
-                onClick={() => switchView('prefix')}
-                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[212px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
-              >
-                <div className="absolute inset-0 grid grid-cols-3 gap-0.5 opacity-35">
-                  {[0, 1, 2].map((i) => {
-                    const art = firstArt(topPrefixes[i]?.art, catalogPool[i]?.poster, catalogPool[i]?.fanart);
-                    return art ? (
-                      <img
-                        key={i}
-                        src={transport.resolveMediaUrl(art)}
-                        onError={() => rejectArt(art)}
-                        alt=""
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
-                      />
-                    ) : (
-                      <div
-                        key={i}
-                        className="w-full h-full"
-                        style={{
-                          background: `linear-gradient(160deg, rgba(var(--accent-rgb), ${0.18 + i * 0.06}), #120F18)`,
-                        }}
-                      />
-                    );
-                  })}
-                </div>
-                <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/72 to-[#0B0B0F]/35" />
-
-                {/* 杂志感大号背景前缀水印 */}
-                <div className="relative z-10 flex items-start justify-between gap-2">
-                  <div className="font-mono text-2xl font-black tracking-widest text-white/20 select-none leading-none">
-                    {topPrefixes.length > 0
-                      ? topPrefixes.slice(0, 2).map((p) => p.prefix).join(' · ')
-                      : 'SSIS · SONE'}
-                  </div>
-                  <span className="w-8 h-8 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white/80 group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors shrink-0">
-                    <ArrowUpRight className="w-4 h-4" />
-                  </span>
-                </div>
-
-                <div className="relative z-10 space-y-2.5">
-                  <div>
-                    <h3 className="text-base font-bold text-white flex items-center gap-1.5">
-                      <Hash className="w-4 h-4 text-[var(--ink)]" /> 番号前缀字典
-                    </h3>
-                    <p className="text-xs text-white/65 mt-0.5">
-                      A–Z 厂牌系列字母索引，点击任意前缀直达全库筛选
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {(topPrefixes.length > 0
-                      ? topPrefixes.map((p) => p.prefix)
-                      : ['SSIS', 'SONE', 'IPZZ']
-                    ).map((pfx) => (
-                      <span
-                        key={pfx}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          navigate(`/library?q=${encodeURIComponent(`${pfx}-`)}`);
-                        }}
-                        className="px-2.5 py-0.5 rounded-full bg-white/[0.10] hover:bg-[var(--accent)] hover:text-[var(--on-accent)] text-[11px] font-mono font-semibold text-white border border-white/15 transition-colors"
-                      >
-                        {pfx}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              {/* 视觉卡 2：自建虚拟分类（斜切三海报个人私藏感） */}
-              <div
-                onClick={() => switchView('self_facet')}
-                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[212px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
-              >
-                <div
-                  className="absolute inset-0 opacity-75 pointer-events-none"
-                  style={{
-                    background:
-                      'radial-gradient(circle at 80% 20%, rgba(var(--accent-rgb),0.26), transparent 55%), radial-gradient(circle at 15% 85%, rgba(43,168,156,0.22), transparent 55%)',
-                  }}
-                />
-                {/* 右上角斜切小海报叠加视觉 */}
-                <div className="relative z-10 flex items-start justify-between gap-2">
-                  <div className="flex items-center -space-x-3">
-                    {[0, 1, 2].map((i) => {
-                      const art = firstArt(catalogPool[i + 4]?.poster, catalogPool[i]?.poster, catalogPool[i]?.fanart);
-                      return (
-                        <div
-                          key={i}
-                          className="w-10 h-14 rounded-lg overflow-hidden border border-white/25 bg-[#1D1826] shadow-lg group-hover:translate-x-0.5 transition-transform"
-                          style={{ transform: `rotate(${(i - 1) * 6}deg)` }}
-                        >
-                          {art ? (
-                            <img src={transport.resolveMediaUrl(art)} onError={() => rejectArt(art)} alt="" className="w-full h-full object-cover" />
-                          ) : (
-                            <div className="w-full h-full bg-gradient-to-br from-[var(--soft)] to-black/70" />
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                  <span className="w-8 h-8 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white/80 group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors shrink-0">
-                    <ArrowUpRight className="w-4 h-4" />
-                  </span>
-                </div>
-
-                <div className="relative z-10 space-y-2.5">
-                  <div>
-                    <h3 className="text-base font-bold text-white flex items-center gap-1.5">
-                      <FolderPlus className="w-4 h-4 text-[var(--ink)]" /> 自建虚拟分类
-                    </h3>
-                    <p className="text-xs text-white/65 mt-0.5">
-                      不改原片 NFO，按你自己的审美维度打造私密标签、系列与厂牌
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {(virtualFacets.length > 0
-                      ? virtualFacets.slice(0, 3).map((vf) => String(vf.name || ''))
-                      : ['私人私藏', '深夜氛围', '随时新建']
-                    )
-                      .filter(Boolean)
-                      .map((name, idx) => (
-                        <span
-                          key={`${name}-${idx}`}
-                          className="px-2.5 py-0.5 rounded-full bg-white/[0.10] text-[11px] text-white/90 border border-white/15"
-                        >
-                          {name}
-                        </span>
-                      ))}
-                  </div>
-                </div>
-              </div>
-
-              {/* 视觉卡 3：热门网黄榜（站外榜单与内置资料，与本地片库清晰区分） */}
-              <div
-                onClick={() => switchView('creators')}
-                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[212px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
-              >
-                <div
-                  className="absolute inset-0 opacity-80 pointer-events-none"
-                  style={{
-                    background:
-                      'radial-gradient(circle at 20% 20%, rgba(236,72,153,0.28), transparent 55%), radial-gradient(circle at 85% 80%, rgba(139,92,246,0.28), transparent 55%)',
-                  }}
-                />
-                <div className="relative z-10 flex items-start justify-between gap-2">
-                  <span className="px-2.5 py-0.5 rounded-full bg-violet-500/25 text-violet-200 border border-violet-400/35 text-[11px] font-semibold inline-flex items-center gap-1">
-                    <Flame className="w-3 h-3 shrink-0" /> 站外榜单 · 内置资料
-                  </span>
-                  <span className="w-8 h-8 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white/80 group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors shrink-0">
-                    <ArrowUpRight className="w-4 h-4" />
-                  </span>
-                </div>
-
-                <div className="relative z-10 space-y-2.5">
-                  <div>
-                    <h3 className="text-base font-bold text-white flex items-center gap-1.5">
-                      <Compass className="w-4 h-4 text-[var(--ink)]" /> 热门网黄榜
-                    </h3>
-                    <p className="text-xs text-white/65 mt-0.5">
-                      {isAdmin
-                        ? '浏览站外创作者档案、标签与代表作，支持追更、复制搜词或直达库内作品'
-                        : '浏览站外创作者档案、标签与代表作，支持复制搜词或直达库内作品'}
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {['OnlyFans', '推特女菩萨', '国产自拍', '热门厂牌'].map((lbl) => (
-                      <span
-                        key={lbl}
-                        className="px-2.5 py-0.5 rounded-full bg-white/[0.10] text-[11px] text-white/90 border border-white/15"
-                      >
-                        {lbl}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              {/* 视觉卡 4：热门短剧（追更集数、本地已收与缺集） */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* 主推卡 1：热门短剧（以剧为核心：续播、缺集、一键搜片源） */}
               <div
                 data-testid="discover-portal-dramas"
                 role="button"
@@ -1247,13 +1213,13 @@ export const DiscoverPage: React.FC = () => {
                   className="absolute inset-0 opacity-80 pointer-events-none"
                   style={{
                     background:
-                      'radial-gradient(circle at 22% 18%, rgba(var(--accent-rgb), 0.24), transparent 56%), radial-gradient(circle at 82% 84%, rgba(var(--ink-rgb), 0.16), transparent 56%)',
+                      'radial-gradient(circle at 22% 18%, rgba(var(--accent-rgb), 0.28), transparent 56%), radial-gradient(circle at 82% 84%, rgba(var(--ink-rgb), 0.18), transparent 56%)',
                   }}
                 />
                 <div className="relative z-10 flex items-start justify-between gap-2">
                   <span className="px-2.5 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] border border-[var(--stroke)] text-[11px] font-semibold inline-flex items-center gap-1 min-w-0">
                     <Flame className="w-3 h-3 shrink-0" />
-                    <span className="truncate">追更提醒 · 本地缺集</span>
+                    <span className="truncate">以剧追更 · 搜片源与续播</span>
                   </span>
                   <span className="w-8 h-8 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white/80 group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors shrink-0">
                     <ArrowUpRight className="w-4 h-4" />
@@ -1266,16 +1232,14 @@ export const DiscoverPage: React.FC = () => {
                       <Clapperboard className="w-4 h-4 text-[var(--ink)] shrink-0" /> 热门短剧
                     </h3>
                     <p className="text-xs text-[var(--text-dim)] mt-0.5 leading-relaxed">
-                      {isAdmin
-                        ? '看热门短剧更新到几集，展开即查本地已收与缺集，点追更后有新集就提醒'
-                        : '看热门短剧更新到几集，展开即查本地已收与缺集，追更后在个人动态看新集'}
+                      顶部直达在追短剧续播，下方浏览热门新剧、核对本地缺集，看中直接一键搜片源下载
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    <button type="button" className="rounded-full px-3 py-1 text-xs bg-[var(--soft)] text-[var(--ink)]"
+                    <button type="button" className="rounded-full px-3 py-1 text-xs bg-[var(--soft)] text-[var(--ink)] cursor-pointer"
                       onClick={e => { e.stopPropagation(); navigate('/library/dramas'); }}
                       onKeyDown={e => e.stopPropagation()}>我的短剧 · 接着看</button>
-                    {['更新集数', '我的来源'].map((lbl) => (
+                    {['实时新剧', '一键搜片源', '缺集提醒'].map((lbl) => (
                       <span
                         key={lbl}
                         className="px-2.5 py-0.5 rounded-full bg-white/[0.08] text-[11px] text-white/90 border border-[var(--stroke)]"
@@ -1285,6 +1249,82 @@ export const DiscoverPage: React.FC = () => {
                     ))}
                   </div>
                 </div>
+              </div>
+
+              {/* 主推卡 2：热门创作者实时榜（以人为核心：全网实时热度、追更与一键搜源） */}
+              <div
+                onClick={() => switchView('creators')}
+                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[212px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
+              >
+                <div
+                  className="absolute inset-0 opacity-80 pointer-events-none"
+                  style={{
+                    background:
+                      'radial-gradient(circle at 20% 20%, rgba(236,72,153,0.28), transparent 55%), radial-gradient(circle at 85% 80%, rgba(139,92,246,0.28), transparent 55%)',
+                  }}
+                />
+                <div className="relative z-10 flex items-start justify-between gap-2">
+                  <span className="px-2.5 py-0.5 rounded-full bg-rose-500/25 text-rose-200 border border-rose-400/35 text-[11px] font-semibold inline-flex items-center gap-1">
+                    <Flame className="w-3 h-3 shrink-0" /> 以人追更 · 全网实时热度
+                  </span>
+                  <span className="w-8 h-8 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white/80 group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors shrink-0">
+                    <ArrowUpRight className="w-4 h-4" />
+                  </span>
+                </div>
+
+                <div className="relative z-10 space-y-2.5">
+                  <div>
+                    <h3 className="text-base font-bold text-white flex items-center gap-1.5">
+                      <Compass className="w-4 h-4 text-[var(--ink)]" /> 热门网黄榜
+                    </h3>
+                    <p className="text-xs text-white/65 mt-0.5">
+                      按全网近期活跃度发现高热创作者，支持一键搜资源下载、追更提醒与直达本地作品
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {['OnlyFans', 'Fansly', '国产自拍', '推特热门'].map((lbl) => (
+                      <span
+                        key={lbl}
+                        className="px-2.5 py-0.5 rounded-full bg-white/[0.10] text-[11px] text-white/90 border border-white/15"
+                      >
+                        {lbl}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 辅助片库工具与专题（安静收纳在底部，不抢焦点、不删入口） */}
+            <div className="rounded-2xl glass-bar edge-light-subtle px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <span className="text-xs text-[var(--text-dim)] font-medium">更多片库工具与专题</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <GlassCapsule size="sm" onClick={() => switchView('prefix')}>
+                  <Hash className="w-3.5 h-3.5 text-[var(--ink)]" />
+                  番号前缀字典
+                  {topPrefixes.length > 0 ? (
+                    <span className="text-[10px] opacity-65 font-mono">
+                      {topPrefixes.slice(0, 2).map((p) => p.prefix).join('/')}
+                    </span>
+                  ) : null}
+                </GlassCapsule>
+                <GlassCapsule size="sm" onClick={() => switchView('self_facet')}>
+                  <FolderPlus className="w-3.5 h-3.5 text-[var(--ink)]" />
+                  自建虚拟分类
+                  {virtualFacets.length > 0 ? (
+                    <span className="text-[10px] opacity-65 tabular-nums">({virtualFacets.length})</span>
+                  ) : null}
+                </GlassCapsule>
+                <GlassCapsule size="sm" onClick={() => switchView('analyzed')}>
+                  <BookOpen className="w-3.5 h-3.5 text-[var(--gold)]" />
+                  已拆解影片
+                </GlassCapsule>
+                {clipPicks.length === 0 ? (
+                  <GlassCapsule size="sm" onClick={() => switchView('clips')}>
+                    <Play className="w-3.5 h-3.5 text-[var(--ink)]" />
+                    高光片段墙
+                  </GlassCapsule>
+                ) : null}
               </div>
             </div>
           </section>
@@ -1541,7 +1581,7 @@ export const DiscoverPage: React.FC = () => {
               </GlassCapsule>}
               {visualChannels.length > 0 ? (
                 <div className="flex flex-wrap items-center gap-2">
-                  {visualChannels.map((ch) => (
+                  {visibleClassicChannels.map((ch) => (
                     <GlassCapsule
                       key={ch.id}
                       size="sm"
@@ -1555,6 +1595,11 @@ export const DiscoverPage: React.FC = () => {
                       {ch.count ? <span className="text-[11px] opacity-70 tabular-nums">{ch.count}</span> : null}
                     </GlassCapsule>
                   ))}
+                  {visualChannels.length > 12 ? (
+                    <GlassCapsule size="sm" onClick={() => setShowAllChannels((v) => !v)}>
+                      {showAllChannels ? '收起为精选 12 个' : `展开全部 ${visualChannels.length} 个频道`}
+                    </GlassCapsule>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -1572,7 +1617,7 @@ export const DiscoverPage: React.FC = () => {
                   />
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                    {visualChannels.map((ch) => (
+                    {visibleClassicChannels.map((ch) => (
                       <div
                         key={ch.id}
                         onClick={() => setActiveChannelId(ch.id)}

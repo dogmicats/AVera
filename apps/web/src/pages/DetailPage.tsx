@@ -1,4 +1,5 @@
 import { SubtitleFinder } from '@/components/SubtitleFinder';
+import { ResourceFinder } from '@/components/ResourceFinder';
 import { PersonalMemory, useChapterJump, useMemoryAccess, useReplayMoment, useSaveBookmark } from '@/components/PersonalMemory';
 import { parseMemorySourceId } from '@/api/personalMemory';
 import { PersonalTags } from '@/components/PersonalTags';
@@ -31,6 +32,7 @@ import {
   Image as ImageIcon,
   Languages,
   Loader2,
+  Magnet,
   MessageSquare,
   MoreHorizontal,
   Play,
@@ -61,6 +63,7 @@ import {
   fetchItemFacetsV1,
   fetchItemSiblingsV1,
   recomputeItemMetadata,
+  removeItemSourceV1,
   rescrapeItemV1,
   runPluginAction,
   translateItemV1,
@@ -203,6 +206,8 @@ function getErrorStatus(err: unknown): number | undefined {
   }
   return undefined;
 }
+let detailVisitSeq = 0;
+const isDetailAccessDeniedStatus = (status: number | undefined): boolean => status === 401 || status === 403 || status === 404;
 
 function isConflictError(err: unknown): boolean {
   return err instanceof TransportError && err.status === 409;
@@ -355,7 +360,7 @@ export const DetailPage: React.FC = () => {
   const metaId = Number(id || 0);
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { openTagModal, openLightbox, pushToast, capabilities, cloudPrefs, authUser, bossMode, captureSession } = useApp();
+  const { openTagModal, openLightbox, pushToast, capabilities, cloudPrefs, authUser, bossMode, captureSession, refreshAuthMe } = useApp();
   const tonight = useTonight();
   const isAdmin = !authUser || authUser.role === 'admin';
   const canCast = isAdmin || authUser?.can_cast !== false;
@@ -399,6 +404,12 @@ export const DetailPage: React.FC = () => {
   const parsedMomentMs = rawMomentMs !== null && rawMomentMs.trim() !== '' ? Number(rawMomentMs) : NaN;
   const momentMs = Number.isFinite(parsedMomentMs) && parsedMomentMs >= 0 ? Math.floor(parsedMomentMs) : null;
   const momentSec = momentMs !== null ? momentMs / 1000 : null;
+  useEffect(() => {
+    if (tab !== 'files' || momentMs === null) return;
+    window.requestAnimationFrame(() => {
+      document.getElementById('item-files')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  }, [tab, momentMs]);
   const setTab = (key: DetailTab) => {
     if (tab === key) return;
     const next = new URLSearchParams(params);
@@ -456,7 +467,7 @@ export const DetailPage: React.FC = () => {
       if (err instanceof TransportError && err.status === 403) {
         pushToast('当前服务仅允许管理员翻译，请切换管理员账号', 'danger');
       } else if (err instanceof TransportError && err.status === 404 && /^(Not Found|HTTP 404)$/i.test(err.message)) {
-        pushToast('当前服务未提供单片翻译，请检查服务端版本', 'danger');
+        pushToast('暂时无法翻译，请稍后重试或检查 AI 助手设置', 'danger');
       } else {
         pushToast(err.message || '翻译失败，请稍后重试', 'danger');
       }
@@ -466,8 +477,66 @@ export const DetailPage: React.FC = () => {
   const [fanartBroken, setFanartBroken] = useState(false);
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [subModalOpen, setSubModalOpen] = useState(false);
+  const [resourceModalOpen, setResourceModalOpen] = useState(false);
   const [castModal, setCastModal] = useState<CompatCastLinkData | null>(null);
   const [castLoading, setCastLoading] = useState(false);
+  const [deleteConfirmSourceId, setDeleteConfirmSourceId] = useState<number | null>(null);
+  const [deletingSourceId, setDeletingSourceId] = useState<number | null>(null);
+  const [deleteSourceNotice, setDeleteSourceNotice] = useState<{
+    sourceId: number;
+    reason: string;
+    hint?: string;
+    readOnlyBlocked?: boolean;
+  } | null>(null);
+  useEffect(() => {
+    setDeleteConfirmSourceId(null);
+    setDeletingSourceId(null);
+    setDeleteSourceNotice(null);
+  }, [metaId]);
+  const handleRemoveItemSource = async (
+    targetSourceId: number,
+    mode: 'record_only' | 'recycle_file',
+    versionLabel: string,
+  ) => {
+    if (!detail || deletingSourceId !== null) return;
+    setDeletingSourceId(targetSourceId);
+    setDeleteSourceNotice(null);
+    try {
+      const res = await removeItemSourceV1(detail.id, targetSourceId, { mode, confirmed: true });
+      if (res.removed) {
+        setDeleteConfirmSourceId(null);
+        setDeleteSourceNotice(null);
+        await Promise.all([
+          qc.invalidateQueries({ queryKey: ['item', metaId] }),
+          qc.invalidateQueries({ queryKey: ['streams', metaId] }),
+          qc.invalidateQueries({ queryKey: ['stream-choice', metaId] }),
+          qc.invalidateQueries({ queryKey: ['local-copies'] }),
+          qc.invalidateQueries({ queryKey: ['browse'] }),
+          qc.invalidateQueries({ queryKey: ['home'] }),
+        ]);
+        pushToast(
+          mode === 'recycle_file'
+            ? `已将「${versionLabel}」移入同盘回收站并移除（可在回收站还原）`
+            : `已从片库移除「${versionLabel}」记录，原文件未改动`,
+          'accent',
+        );
+      } else {
+        setDeleteSourceNotice({
+          sourceId: targetSourceId,
+          reason: res.reason_human || '未能移除该版本，请稍后重试。',
+          hint: res.action_hint,
+          readOnlyBlocked: Boolean(res.read_only_blocked || res.mount_unavailable),
+        });
+      }
+    } catch (err) {
+      setDeleteSourceNotice({
+        sourceId: targetSourceId,
+        reason: err instanceof Error ? err.message : '移除版本失败，请稍后重试。',
+      });
+    } finally {
+      setDeletingSourceId(null);
+    }
+  };
   const [resumePickerOpen, setResumePickerOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [removal, setRemoval] = useState<{
@@ -552,29 +621,57 @@ export const DetailPage: React.FC = () => {
     };
   }, [moreMenuOpen]);
 
-  const { data: detail, isLoading, isFetching: detailFetching } = useQuery({
-    queryKey: ['item', metaId, localCopiesUserScope],
+  const isProtectedDetail = !transport.isDemoMode();
+  const detailAccessScope = `${isProtectedDetail ? 'live' : 'demo'}:${metaId}:${localCopiesUserScope}:${authUser?.role ?? ''}:${canCast ? 1 : 0}:${canEditMeta ? 1 : 0}`;
+  const [detailVisit, setDetailVisit] = useState(() => ({ scope: detailAccessScope, id: ++detailVisitSeq }));
+  if (detailVisit.scope !== detailAccessScope) {
+    setDetailVisit({ scope: detailAccessScope, id: ++detailVisitSeq });
+  }
+  const detailVisitReady = detailVisit.scope === detailAccessScope;
+  const detailVisitId = detailVisit.id;
+  const revokedHandledVisitRef = useRef<number | null>(null);
+  const detailQuery = useQuery({
+    queryKey: isProtectedDetail ? ['item', metaId, localCopiesUserScope, detailVisitId] : ['item', metaId, localCopiesUserScope],
     queryFn: () => fetchItemDetail(metaId),
-    enabled: metaId > 0,
+    enabled: metaId > 0 && detailVisitReady,
+    ...(isProtectedDetail ? { gcTime: 0, refetchOnMount: 'always' as const } : {}),
+    retry: (failureCount, err) => !(isProtectedDetail && isDetailAccessDeniedStatus(getErrorStatus(err))) && failureCount < 1,
   });
+  const detailAccessRevoked = isProtectedDetail && detailQuery.isError && isDetailAccessDeniedStatus(getErrorStatus(detailQuery.error));
+  const detail = detailVisitReady && !detailAccessRevoked ? detailQuery.data : undefined;
+  const isLoading = detailQuery.isLoading || (metaId > 0 && isProtectedDetail && (!detailVisitReady || (detailQuery.isPending && !detailQuery.isError)));
+  const detailFetching = detailQuery.isFetching;
+  const canQueryDetailChildren = metaId > 0 && Boolean(detail);
+  useEffect(() => {
+    if (!detailAccessRevoked || revokedHandledVisitRef.current === detailVisitId) return;
+    revokedHandledVisitRef.current = detailVisitId;
+    const staleItemFilter = { queryKey: ['item', metaId], predicate: (q: { queryKey: readonly unknown[] }) => q.queryKey[3] !== detailVisitId };
+    void qc.cancelQueries(staleItemFilter);
+    qc.removeQueries(staleItemFilter);
+    for (const key of ['chapters', 'highlights', 'streams', 'annotations', 'similar'] as const) {
+      void qc.cancelQueries({ queryKey: [key, metaId] });
+      qc.removeQueries({ queryKey: [key, metaId] });
+    }
+    void refreshAuthMe();
+  }, [detailAccessRevoked, detailVisitId, metaId, qc, refreshAuthMe]);
 
   const { data: chapters, refetch: refetchChapters } = useQuery({
     queryKey: ['chapters', metaId],
     queryFn: () => fetchChapters(metaId),
-    enabled: metaId > 0,
+    enabled: canQueryDetailChildren,
   });
 
   const { data: highlights, isLoading: loadingHighlights, isError: highlightsFailed, refetch: refetchHighlights } = useQuery({
     queryKey: ['highlights', metaId],
     queryFn: () => fetchHighlights(metaId),
-    enabled: metaId > 0,
-    refetchInterval: (q) => (tab === 'highlights' && (q.state.data?.pending ?? 0) > 0 ? 2000 : false),
+    enabled: canQueryDetailChildren,
+    refetchInterval: (q) => (canQueryDetailChildren && tab === 'highlights' && (q.state.data?.pending ?? 0) > 0 ? 2000 : false),
   });
 
   const { data: streams = [], isLoading: streamsLoading } = useQuery({
     queryKey: ['streams', metaId],
     queryFn: () => fetchItemStreams(metaId),
-    enabled: metaId > 0,
+    enabled: canQueryDetailChildren,
   });
 
   useEffect(() => {
@@ -591,13 +688,13 @@ export const DetailPage: React.FC = () => {
   const { data: annotations = [], refetch: refetchAnns } = useQuery({
     queryKey: ['annotations', metaId],
     queryFn: () => fetchAnnotations(metaId),
-    enabled: metaId > 0,
+    enabled: canQueryDetailChildren,
   });
 
   const { data: similar = [] } = useQuery({
     queryKey: ['similar', metaId],
     queryFn: () => fetchItemSimilar(metaId),
-    enabled: metaId > 0,
+    enabled: canQueryDetailChildren,
   });
 
   const { data: localCopies } = useQuery({
@@ -1642,8 +1739,13 @@ export const DetailPage: React.FC = () => {
               <Sparkles className="w-3.5 h-3.5" /> 补全资料
             </GlassCapsule>
           ) : null}
-          {detail.source_count !== 0 && <GlassCapsule size="sm" edgeLight onClick={() => setSubModalOpen(true)}>
-            <Subtitles className="w-3.5 h-3.5 text-[var(--ink)]" /> 字幕管理
+          {!transport.isDemoMode() && !bossMode && (
+            <GlassCapsule size="sm" dim onClick={() => setResourceModalOpen(true)}>
+              <Magnet className="w-3.5 h-3.5 text-[var(--ink)]" /> 搜资源
+            </GlassCapsule>
+          )}
+          {detail.source_count !== 0 && <GlassCapsule size="sm" dim onClick={() => setSubModalOpen(true)}>
+            <Subtitles className="w-3.5 h-3.5 text-[var(--ink)]" /> 字幕
           </GlassCapsule>}
         </div>
 
@@ -1869,19 +1971,6 @@ export const DetailPage: React.FC = () => {
                             className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/80 flex items-center gap-2 cursor-pointer"
                           >
                             <RotateCcw className="w-3.5 h-3.5" /> 清除自选封面
-                          </button>
-                        ) : null}
-                        {canCast && !findSource && !transport.isDemoMode() ? (
-                          <button
-                            type="button"
-                            disabled={castLoading}
-                            onClick={() => {
-                              setMoreMenuOpen(false);
-                              void handleCreateCastLink();
-                            }}
-                            className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 flex items-center gap-2 cursor-pointer disabled:opacity-50"
-                          >
-                            <Cast className="w-3.5 h-3.5 text-[var(--ink)]" /> {castLoading ? '生成投屏直链中…' : '生成投屏直链'}
                           </button>
                         ) : null}
                         <div className="my-1 border-t border-[var(--stroke)]" />
@@ -2327,7 +2416,7 @@ export const DetailPage: React.FC = () => {
           {/* 预告片入口严格随 capabilities.trailersEnabled 默认隐藏 */}
           {capabilities?.trailersEnabled && detail.trailers && detail.trailers.length > 0 ? (
             <section className="glass-card p-5 space-y-3">
-              <SectionHeader title="预告片预览" subtitle="已由服务端配置显式启用" />
+              <SectionHeader title="预告片" />
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {detail.trailers.map((tUrl, idx) => (
                   <video
@@ -2443,10 +2532,10 @@ export const DetailPage: React.FC = () => {
                   <div
                     key={ch.idx}
                     onClick={() => void jumpChapter(detail.id, ch.start_ms)}
-                    className="glass-card p-4 flex flex-col gap-3 cursor-pointer group"
+                    className="glass-card p-3.5 sm:p-4 flex flex-col gap-3 cursor-pointer group touch-manipulation"
                   >
-                    <div className="flex gap-3 sm:gap-4 min-w-0">
-                      <div className="relative w-28 sm:w-36 aspect-video rounded-xl overflow-hidden bg-black/50 shrink-0">
+                    <div className="flex flex-col sm:flex-row gap-3 sm:gap-4 min-w-0">
+                      <div className="relative w-full sm:w-36 aspect-video rounded-xl overflow-hidden bg-black/50 shrink-0">
                         {ch.thumb ? (
                           <img
                             src={transport.resolveMediaUrl(ch.thumb)}
@@ -2454,11 +2543,12 @@ export const DetailPage: React.FC = () => {
                             className="w-full h-full object-cover"
                           />
                         ) : null}
-                        <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-bold text-white tabular-nums">
+                        <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded-md bg-black/75 text-[11px] font-bold text-white inline-flex items-center gap-1 tabular-nums">
+                          <Play className="w-2.5 h-2.5 fill-current" />
                           {formatMs(ch.start_ms)}
                         </span>
                       </div>
-                      <div className="min-w-0 flex-1 space-y-1">
+                      <div className="min-w-0 flex-1 space-y-1.5">
                         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
                           <span
                             className={[
@@ -2470,15 +2560,15 @@ export const DetailPage: React.FC = () => {
                           >
                             {ch.kind === 'plot' ? '剧情幕' : '高潮幕'}
                           </span>
-                          <span className="text-sm font-semibold text-white truncate group-hover:text-[var(--ink)] min-w-0">
+                          <span className="text-sm font-semibold text-white sm:truncate group-hover:text-[var(--ink)] min-w-0">
                             {ch.title}
                           </span>
                         </div>
-                        <p className="text-xs text-[var(--text-dim)] leading-relaxed line-clamp-2 break-words">
+                        <p className="text-xs text-[var(--text-dim)] leading-relaxed sm:line-clamp-2 break-words">
                           {ch.detail}
                         </p>
                         {ch.quote_text ? (
-                          <p className="text-xs text-[var(--gold)] line-clamp-1 break-words">{ch.quote_text}</p>
+                          <p className="text-xs text-[var(--gold)] line-clamp-2 sm:line-clamp-1 break-words">{ch.quote_text}</p>
                         ) : null}
                       </div>
                     </div>
@@ -2487,9 +2577,14 @@ export const DetailPage: React.FC = () => {
                       onClick={(e) => e.stopPropagation()}
                       className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--stroke)] cursor-default"
                     >
-                      <span className="text-[11px] text-[var(--text-dim)] tabular-nums">
-                        {rangeText}
-                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void jumpChapter(detail.id, ch.start_ms)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-[var(--accent)] hover:text-[var(--on-accent)] text-[11px] font-medium text-white/90 tabular-nums transition-colors cursor-pointer touch-manipulation"
+                      >
+                        <Play className="w-3 h-3 fill-current" />
+                        跳播 · {rangeText}
+                      </button>
                       <GlassCapsule
                         type="button"
                         size="sm"
@@ -2939,6 +3034,10 @@ export const DetailPage: React.FC = () => {
                 canManageLocalCopies && canStartLocalCopy(copySrc) && allowedTargets.length > 0 && !hasActiveCopy,
               );
               const isCopyConfirmOpen = copyConfirmSourceId === copySourceId && canSaveToLocal;
+              const canRemoveVersion = Boolean(isAdmin && !transport.isDemoMode() && copySourceId > 0);
+              const isDeleteConfirmOpen = canRemoveVersion && deleteConfirmSourceId === copySourceId;
+              const isSourceOffline = Boolean(sourceMeta.fact && !sourceMeta.fact.online);
+              const versionShortLabel = sourceMeta.displayTitle || label || `版本 #${copySourceId}`;
               const copyConfirmFallbackLabel =
                 hasSegmentedParts && label && label !== sourceMeta.displayTitle && label !== '已授权在线片源'
                   ? `${sourceMeta.displayTitle} · ${label}`
@@ -3053,6 +3152,7 @@ export const DetailPage: React.FC = () => {
                           active={isCopyConfirmOpen}
                           onClick={() => {
                             setCopySubmitError('');
+                            setDeleteConfirmSourceId(null);
                             setCopyConfirmSourceId((cur) => (cur === copySourceId ? null : copySourceId));
                           }}
                         >
@@ -3060,8 +3160,105 @@ export const DetailPage: React.FC = () => {
                           {isCopyConfirmOpen ? '收起' : '存到本地库'}
                         </GlassCapsule>
                       ) : null}
+                      {canRemoveVersion ? (
+                        <GlassCapsule
+                          size="sm"
+                          active={isDeleteConfirmOpen}
+                          className={isDeleteConfirmOpen ? 'border-rose-400/50 text-rose-200' : 'hover:border-rose-400/40 hover:text-rose-200'}
+                          onClick={() => {
+                            setCopyConfirmSourceId(null);
+                            setDeleteSourceNotice(null);
+                            setDeleteConfirmSourceId((cur) => (cur === copySourceId ? null : copySourceId));
+                          }}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          {isDeleteConfirmOpen ? '收起' : '删除此版'}
+                        </GlassCapsule>
+                      ) : null}
                     </div>
                   </div>
+                  {isDeleteConfirmOpen ? (
+                    <div className="rounded-xl border border-rose-500/30 bg-rose-950/20 p-3 space-y-2.5 text-xs">
+                      <div className="space-y-1">
+                        <div className="font-semibold text-white">
+                          确认删除「{versionShortLabel}」？
+                        </div>
+                        <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+                          仅移除这个文件版本，不会删除影片档案、评分、收藏、外挂字幕或观影记录。
+                          {isSourceOffline
+                            ? ' 该版本当前已离线，可直接清理这条失效记录。'
+                            : ' 若选择「移入回收站」，原文件会安全移至同盘回收站，随时可还原；若选「仅移除片库记录」，不会改动磁盘文件（若文件仍在扫描目录内，下次全库扫描可能会重新收录）。'}
+                        </p>
+                      </div>
+                      {deleteSourceNotice && deleteSourceNotice.sourceId === copySourceId ? (
+                        <div className="rounded-lg border border-amber-400/35 bg-amber-500/10 p-2.5 space-y-1.5 text-[11px] text-amber-100">
+                          <div className="font-medium leading-relaxed">{deleteSourceNotice.reason}</div>
+                          {deleteSourceNotice.hint ? (
+                            <div className="text-amber-200/80 leading-relaxed">{deleteSourceNotice.hint}</div>
+                          ) : null}
+                          {deleteSourceNotice.readOnlyBlocked ? (
+                            <div className="flex flex-wrap items-center gap-2 pt-1">
+                              <button
+                                type="button"
+                                disabled={deletingSourceId !== null}
+                                onClick={() => void handleRemoveItemSource(copySourceId, 'record_only', versionShortLabel)}
+                                className="px-2.5 py-1 rounded-full bg-white/15 hover:bg-white/25 text-white font-medium cursor-pointer disabled:opacity-50"
+                              >
+                                改为仅移除片库记录
+                              </button>
+                              {copyPath ? (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const ok = await copyToClipboard(copyPath);
+                                    pushToast(ok ? '已复制原文件路径' : '请手动复制上方路径', ok ? 'accent' : 'info');
+                                  }}
+                                  className="px-2.5 py-1 rounded-full border border-white/20 hover:bg-white/10 text-white/90 cursor-pointer"
+                                >
+                                  复制文件路径
+                                </button>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {!isSourceOffline ? (
+                          <button
+                            type="button"
+                            disabled={deletingSourceId !== null}
+                            onClick={() => void handleRemoveItemSource(copySourceId, 'recycle_file', versionShortLabel)}
+                            className="px-3 py-1.5 rounded-full bg-rose-500/85 hover:bg-rose-500 text-white font-medium cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            {deletingSourceId === copySourceId ? '处理中…' : '移入回收站并移除'}
+                          </button>
+                        ) : null}
+                        <GlassCapsule
+                          size="sm"
+                          disabled={deletingSourceId !== null}
+                          onClick={() => void handleRemoveItemSource(copySourceId, 'record_only', versionShortLabel)}
+                        >
+                          {deletingSourceId === copySourceId
+                            ? '处理中…'
+                            : isSourceOffline
+                              ? '移除这条离线记录'
+                              : '仅移除片库记录'}
+                        </GlassCapsule>
+                        <button
+                          type="button"
+                          disabled={deletingSourceId !== null}
+                          onClick={() => {
+                            setDeleteConfirmSourceId(null);
+                            setDeleteSourceNotice(null);
+                          }}
+                          className="px-2.5 py-1 text-[var(--text-dim)] hover:text-white cursor-pointer"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
                   {isCopyConfirmOpen && copySrc ? (
                     <LocalCopyConfirmPanel
                       source={copySrc}
@@ -3138,32 +3335,54 @@ export const DetailPage: React.FC = () => {
               </div>
             ) : (
               <div className="space-y-2">
-                {annotations.map((a) => (
-                  <div
-                    key={a.id}
-                    onClick={() => void replay(detail.id, 'annotation', a.id, a.file_key, Math.round(a.time_sec * 1000))}
-                    className="p-3 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-[var(--stroke)] flex items-center justify-between gap-3 cursor-pointer"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span className="px-2 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)] text-[11px] font-bold tabular-nums shrink-0">
-                        {formatTime(a.time_sec)}
-                      </span>
-                      <span className="text-xs text-white truncate">{a.text}</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={async (e) => {
-                        e.stopPropagation();
-                        await deleteAnnotation(detail.id, a.id);
-                        void qc.invalidateQueries({ queryKey: ['personal-memory'] });
-                        await refetchAnns();
-                      }}
-                      className="p-1 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer shrink-0"
+                {annotations.map((a) => {
+                  const matchedKey = a.file_key && a.version_status === 'matched' ? a.file_key : '';
+                  const isUnassigned = a.version_status === 'unassigned' || a.version_status === 'unmatched';
+                  const annotationSourceLabel = resolveLinkedSourceLabel(
+                    undefined,
+                    a.file_key,
+                    a.file_label,
+                    a.version_status,
+                  );
+                  return (
+                    <div
+                      key={a.id}
+                      onClick={() => void replay(detail.id, 'annotation', a.id, matchedKey, a.t_ms ?? Math.round(a.time_sec * 1000))}
+                      className="p-3 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-[var(--stroke)] flex items-center justify-between gap-3 cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
+                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                        <span className="px-2 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)] text-[11px] font-bold tabular-nums shrink-0">
+                          {formatTime(a.time_sec)}
+                        </span>
+                        {annotationSourceLabel ? (
+                          <span
+                            className={[
+                              'px-2 py-0.5 rounded-full text-[10px] border shrink-0',
+                              isUnassigned
+                                ? 'bg-amber-500/15 text-amber-200 border-amber-400/35'
+                                : 'bg-white/[0.07] text-white/80 border-white/15',
+                            ].join(' ')}
+                          >
+                            {annotationSourceLabel}
+                          </span>
+                        ) : null}
+                        <span className="text-xs text-white truncate">{a.text}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          await deleteAnnotation(detail.id, a.id);
+                          void qc.invalidateQueries({ queryKey: ['personal-memory'] });
+                          await refetchAnns();
+                        }}
+                        className="p-1 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -3468,6 +3687,19 @@ export const DetailPage: React.FC = () => {
           itemId={detail.id}
           number={detail.number}
           onClose={() => setSubModalOpen(false)}
+        />
+      ) : null}
+
+      {/* 单片多源搜影片资源弹窗（与搜字幕操作逻辑一致） */}
+      {resourceModalOpen && !bossMode ? (
+        <ItemResourceModal
+          itemId={detail.id}
+          canonicalKey={canonicalKey}
+          number={detail.number || canonicalKey}
+          title={detail.title || ''}
+          sourceCount={detail.source_count ?? 0}
+          marks={detail.marks || []}
+          onClose={() => setResourceModalOpen(false)}
         />
       ) : null}
 
@@ -4039,6 +4271,83 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
                 导入
               </GlassCapsule>
             </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const ItemResourceModal: React.FC<{
+  itemId: number;
+  canonicalKey: string;
+  number: string;
+  title: string;
+  sourceCount: number;
+  marks: string[];
+  onClose: () => void;
+}> = ({ itemId, canonicalKey, number, title, sourceCount, marks, onClose }) => {
+  const { authUser, transportCfg } = useApp();
+  const initialQuery = number && !number.startsWith('NONSTD-') ? number : canonicalKey.startsWith('NONSTD-') ? title : canonicalKey;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="影片资源多源搜索"
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-2xl max-h-[82vh] rounded-3xl glass-card edge-light flex flex-col overflow-hidden"
+      >
+        <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--stroke)]">
+          <div className="flex items-center gap-2 min-w-0">
+            <Magnet className="w-4 h-4 text-[var(--ink)] shrink-0" />
+            <h3 className="text-base font-bold text-white truncate">影片资源</h3>
+            {number && (
+              <span className="text-xs font-mono text-[var(--text-dim)] shrink-0">{number}</span>
+            )}
+          </div>
+          <button
+            type="button"
+            aria-label="关闭影片资源弹窗"
+            onClick={onClose}
+            className="p-1.5 rounded-full hover:bg-white/10 text-[var(--text-dim)] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-5 overflow-y-auto space-y-4 text-xs">
+          {/* 当前已有片源状态（镜像外挂字幕里的「当前已挂载字幕」） */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--stroke)] bg-white/[0.03] px-3 py-2">
+            <span className="font-semibold text-[var(--text-dim)]">
+              {sourceCount > 0 ? `当前片库已有 ${sourceCount} 份片源` : '当前片库暂无片源（仅资料）'}
+            </span>
+            {marks.length > 0 && <MarkBadges marks={marks} size="xs" />}
+          </div>
+
+          {/* 多源在线搜索资源（镜像多源在线搜索字幕） */}
+          <div className="space-y-2.5 pt-2 border-t border-[var(--stroke)]">
+            <div className="font-semibold text-[var(--text-dim)]">多源在线搜索</div>
+            <ResourceFinder
+              key={(authUser ? getAccountSessionKey(authUser, transportCfg) : 'anon') + '-' + itemId}
+              itemId={itemId}
+              canonicalKey={canonicalKey}
+              initialQuery={initialQuery}
+              itemTitle={title}
+              onCloseModal={onClose}
+            />
           </div>
         </div>
       </div>

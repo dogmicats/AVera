@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   BookOpen,
+  CheckCheck,
   CheckCircle2,
   ChevronRight,
   Clock,
@@ -561,7 +562,37 @@ export const WritingActivityPanel: React.FC<WritingActivityPanelProps> = ({
   onClose,
 }) => {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { pushToast } = useApp();
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const [clearingAll, setClearingAll] = useState(false);
+
+  const unseenTotal = activity.unreadCount + activity.unfinishedCount;
+
+  const handleClearAllUnread = async () => {
+    if (clearingAll || unseenTotal <= 0) return;
+    setClearingAll(true);
+    try {
+      const res = await transport.request<{ ok?: boolean; cleared?: number }>('/api/user/writing/seen-all', {
+        method: 'POST',
+        body: '{}',
+      });
+      queryClient.setQueryData<WritingActivityQueryData>(activity.queryKey, (old) => {
+        if (!old) return old;
+        return {
+          ...old,
+          items: old.items.map((it) => (it.state === 'writing' ? it : { ...it, seen: true })),
+        };
+      });
+      const cleared = typeof res?.cleared === 'number' ? res.cleared : unseenTotal;
+      pushToast(cleared > 0 ? `已清理 ${cleared} 条未读写作记录` : '已清理未读写作记录', 'accent');
+      void activity.refetch();
+    } catch {
+      pushToast('清理未读失败，请稍后重试', 'danger');
+    } finally {
+      setClearingAll(false);
+    }
+  };
 
   // 打开面板时仅在数据较久未更新时温和刷新；关闭面板不发起任何请求
   const refreshedOnOpenRef = useRef(false);
@@ -630,6 +661,18 @@ export const WritingActivityPanel: React.FC<WritingActivityPanelProps> = ({
           ) : null}
         </div>
         <div className="flex items-center gap-1 shrink-0">
+          {unseenTotal > 0 ? (
+            <button
+              type="button"
+              disabled={clearingAll}
+              onClick={() => void handleClearAllUnread()}
+              title="将所有已完成与未完成的写作记录一键标为已读"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-full border border-[var(--stroke-hi)] bg-white/[0.06] hover:bg-[var(--soft)] hover:text-[var(--ink)] text-[11px] font-medium text-white/90 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <CheckCheck className="w-3.5 h-3.5 shrink-0" />
+              {clearingAll ? '清理中…' : '一键清未读'}
+            </button>
+          ) : null}
           <GlassIconButton
             round
             title="刷新写作记录"

@@ -25,6 +25,7 @@ import {
   RotateCcw,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Star,
   Trash2,
   Users,
@@ -40,6 +41,7 @@ import {
   fetchSmartGroupsV1,
   fetchTopFacetSuggestionsPage,
   previewSmartGroupV1,
+  runManualScrape,
 } from '@/api/averaV1';
 import { browsePageKey } from '@/api/warmRoutes';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
@@ -238,6 +240,81 @@ export const LibraryPage: React.FC = () => {
   const [expandedLibraries, setExpandedLibraries] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
   const [manageGroupsOpen, setManageGroupsOpen] = useState(false);
+  const [quickScrapeOpen, setQuickScrapeOpen] = useState(false);
+  const [quickScrapeInput, setQuickScrapeInput] = useState('');
+  const [quickScrapeBusy, setQuickScrapeBusy] = useState(false);
+  const [quickScrapeResult, setQuickScrapeResult] = useState<{
+    ok: boolean;
+    number: string;
+    title?: string;
+    studio?: string;
+    actors?: string[];
+    item_id?: number;
+    sources_hit?: string[];
+    error?: string;
+  } | null>(null);
+  const quickScrapeRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!quickScrapeOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (quickScrapeRef.current && !quickScrapeRef.current.contains(e.target as Node)) {
+        setQuickScrapeOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setQuickScrapeOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [quickScrapeOpen]);
+  const runQuickScrape = async (overrideNumber?: string) => {
+    const raw = (overrideNumber ?? quickScrapeInput).trim();
+    if (!raw || quickScrapeBusy) return;
+    if (overrideNumber !== undefined) setQuickScrapeInput(raw);
+    setQuickScrapeOpen(true);
+    setQuickScrapeBusy(true);
+    setQuickScrapeResult(null);
+    try {
+      const r = await runManualScrape({ number: raw, use_cache: false, persist: true });
+      const merged = (r.merged || {}) as Record<string, unknown>;
+      const itemId = typeof r.item_id === 'number' && r.item_id > 0 ? r.item_id : undefined;
+      const hits = Array.isArray(r.sources_hit)
+        ? (r.sources_hit as string[])
+        : Object.values((merged.field_sources as Record<string, string>) || {});
+      const uniqueHits = Array.from(new Set(hits.filter(Boolean)));
+      const ok = Boolean(r.ok && (merged.title || merged.studio || itemId || uniqueHits.length > 0));
+      setQuickScrapeResult({
+        ok,
+        number: String(merged.number || raw).toUpperCase(),
+        title: String(merged.title || ''),
+        studio: String(merged.studio || ''),
+        actors: Array.isArray(merged.actors) ? (merged.actors as string[]) : [],
+        item_id: itemId,
+        sources_hit: uniqueHits,
+        error: ok ? undefined : String(r.reason_human || r.error || '暂未在已启用的资料源中查到该番号'),
+      });
+      if (ok) {
+        void qc.invalidateQueries({ queryKey: ['browse'] });
+        void qc.invalidateQueries({ queryKey: ['client-config'] });
+        pushToast(`已刮削并入库 ${String(merged.number || raw).toUpperCase()}`, 'accent');
+      }
+    } catch (err) {
+      setQuickScrapeResult({
+        ok: false,
+        number: raw.toUpperCase(),
+        error: err instanceof Error ? err.message : '刮削失败，请检查资料源网络设置',
+      });
+    } finally {
+      setQuickScrapeBusy(false);
+    }
+  };
+  const looksLikeScrapeCode = (text: string) => /^[A-Za-z]{2,8}[-_ ]?\d{2,6}[A-Za-z]?$/.test(text.trim());
+  const isDramaSeriesCard = (item: MediaItem) =>
+    Boolean((seriesCollapse && contentType === 'comic_3d') || (item.content_type === 'comic_3d' && Number(item.series_episode_count || 0) > 1));
   const selectChannel = (key: string) => {
     const next = new URLSearchParams(searchParams);
     next.delete('group');
@@ -1587,25 +1664,140 @@ export const LibraryPage: React.FC = () => {
               {order === 'desc' ? <ArrowDown className="w-4 h-4" /> : <ArrowUp className="w-4 h-4" />}
             </GlassIconButton>
           </div>
-          <GlassCapsule size="sm" aria-expanded={showFilters}
-            onClick={() => { setShowFilters(!showFilters); setShowAdvanced(false); }}>
-            {showFilters ? <>收起筛选 <ChevronUp className="w-3 h-3" /></> : <>筛选 <ChevronDown className="w-3 h-3" /></>}
-          </GlassCapsule>
-          <GlassCapsule
-            size="sm"
-            active={showAdvanced || advancedActiveCount > 0}
-            aria-expanded={showAdvanced}
-            onClick={() => { setShowFilters(true); setShowAdvanced((v) => !v); }}
-            title="展开更多筛选条件（大小、实测时长、年份、观看状态、标签叠加、阵容人数、片商系列等）"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>更多筛选</span>
-            {advancedActiveCount > 0 ? (
-              <span className="ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-[var(--accent)] text-[var(--on-accent)] tabular-nums">
-                {advancedActiveCount}
-              </span>
-            ) : null}
-          </GlassCapsule>
+          {(() => {
+            const panelFilterCount = libraryIds.length + marks.length + (minRating > 0 ? 1 : 0) + advancedActiveCount;
+            return (
+              <GlassCapsule
+                size="sm"
+                active={showFilters || panelFilterCount > 0}
+                aria-expanded={showFilters}
+                onClick={() => {
+                  if (showFilters) {
+                    setShowFilters(false);
+                    setShowAdvanced(false);
+                  } else {
+                    setShowFilters(true);
+                  }
+                }}
+                title="展开或收起片库筛选（目录、特征、观看状态、年份、时长、标签、片商等）"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>{showFilters ? '收起筛选' : '筛选'}</span>
+                {panelFilterCount > 0 ? (
+                  <span className="ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-[var(--accent)] text-[var(--on-accent)] tabular-nums">
+                    {panelFilterCount}
+                  </span>
+                ) : null}
+                {showFilters ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+              </GlassCapsule>
+            );
+          })()}
+
+          {isAdmin && !transport.isDemoMode() && !bossMode ? (
+            <div ref={quickScrapeRef} className="relative">
+              <GlassCapsule
+                size="sm"
+                active={quickScrapeOpen}
+                aria-expanded={quickScrapeOpen}
+                onClick={() => {
+                  if (!quickScrapeOpen && looksLikeScrapeCode(q) && !quickScrapeInput) {
+                    setQuickScrapeInput(q.trim().toUpperCase());
+                  }
+                  setQuickScrapeOpen((v) => !v);
+                }}
+                title="输入番号直接联网刮削元数据与封面并入库"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />
+                <span>按番号刮削</span>
+              </GlassCapsule>
+              {quickScrapeOpen ? (
+                <div className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] p-4 rounded-2xl bg-[var(--bg-raised)] backdrop-blur-2xl border border-[var(--stroke-hi)] edge-light z-50 space-y-3 shadow-2xl">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-white">输入番号直接刮削入库</span>
+                    <button
+                      type="button"
+                      aria-label="关闭按番号刮削"
+                      onClick={() => setQuickScrapeOpen(false)}
+                      className="text-[var(--text-dim)] hover:text-white cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      autoFocus
+                      value={quickScrapeInput}
+                      onChange={(e) => setQuickScrapeInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && !e.repeat) {
+                          void runQuickScrape();
+                        }
+                      }}
+                      placeholder="输入番号，如 PPPD-130"
+                      className="min-w-0 flex-1 px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--stroke-hi)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--accent)] font-mono uppercase"
+                    />
+                    <PrimaryCta
+                      size="sm"
+                      disabled={quickScrapeBusy || !quickScrapeInput.trim()}
+                      onClick={() => void runQuickScrape()}
+                    >
+                      {quickScrapeBusy ? '刮削中…' : '刮削'}
+                    </PrimaryCta>
+                  </div>
+                  <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+                    直接联网查取封面、标题、演员与简介并写入片库，无需先有本地文件。
+                  </p>
+                  {quickScrapeResult ? (
+                    <div
+                      className={`rounded-xl border p-3 space-y-2 text-xs ${
+                        quickScrapeResult.ok
+                          ? 'border-[var(--stroke-hi)] bg-[var(--card)]'
+                          : 'border-rose-500/30 bg-rose-500/10'
+                      }`}
+                    >
+                      {quickScrapeResult.ok ? (
+                        <>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono font-bold text-[var(--ink)]">{quickScrapeResult.number}</span>
+                            {quickScrapeResult.sources_hit?.length ? (
+                              <span className="text-[10px] text-[var(--text-dim)]">
+                                命中 {quickScrapeResult.sources_hit.length} 个资料源
+                              </span>
+                            ) : null}
+                          </div>
+                          {quickScrapeResult.title ? (
+                            <div className="text-[var(--text-primary)] font-medium line-clamp-2">{quickScrapeResult.title}</div>
+                          ) : null}
+                          {(quickScrapeResult.actors?.length || quickScrapeResult.studio) ? (
+                            <div className="text-[11px] text-[var(--text-dim)] truncate">
+                              {[quickScrapeResult.actors?.slice(0, 3).join(' · '), quickScrapeResult.studio].filter(Boolean).join(' · ')}
+                            </div>
+                          ) : null}
+                          {quickScrapeResult.item_id ? (
+                            <div className="pt-1 flex justify-end">
+                              <PrimaryCta
+                                size="sm"
+                                onClick={() => {
+                                  setQuickScrapeOpen(false);
+                                  navigate(`/item/${quickScrapeResult.item_id}`);
+                                }}
+                              >
+                                查看作品详情 →
+                              </PrimaryCta>
+                            </div>
+                          ) : null}
+                        </>
+                      ) : (
+                        <div className="text-rose-200 leading-relaxed">
+                          {quickScrapeResult.error || '未能刮削到资料，请确认番号是否正确或稍后重试。'}
+                        </div>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
 
           {(filters.length > 0 || savePopoverOpen) ? (
           <div ref={savePopoverRef} className="relative ml-auto">
@@ -1726,11 +1918,27 @@ export const LibraryPage: React.FC = () => {
                 </GlassCapsule>
               </div>
             </div>
+            <div className="flex items-center justify-between pt-1">
+              <button
+                type="button"
+                aria-expanded={showAdvanced}
+                onClick={() => setShowAdvanced((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs text-[var(--ink)] hover:opacity-85 cursor-pointer"
+              >
+                <span>{showAdvanced ? '收起高级条件' : '展开高级条件（观看状态、年份、实测时长、大小、标签、片商等）'}</span>
+                {advancedActiveCount > 0 && !showAdvanced ? (
+                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-[var(--accent)] text-[var(--on-accent)] tabular-nums">
+                    {advancedActiveCount}
+                  </span>
+                ) : null}
+                {showAdvanced ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </button>
+            </div>
           </div>
         )}
 
-        {/* 多维更多筛选抽屉（观看状态 / 发行年份 / 评分与前缀 / 阵容与年龄 / 归属与标签叠加） */}
-        {!customWallActive && showAdvanced ? (
+        {/* 多维高级筛选抽屉（观看状态 / 发行年份 / 评分与前缀 / 阵容与年龄 / 归属与标签叠加） */}
+        {!customWallActive && showFilters && showAdvanced ? (
           <div className="pt-3.5 border-t border-[var(--stroke)] space-y-3 text-xs">
             {/* 第 1 行：观看状态 + 资源条件 + 多词匹配 */}
             <div className="flex flex-wrap items-center gap-2.5">
@@ -2057,7 +2265,12 @@ export const LibraryPage: React.FC = () => {
                   : (discoveryEmptyMeta?.desc ?? '添加片库并完成扫描后，影片会显示在这里。')
               }
               action={
-                !filters.length && discoveryEmptyMeta?.actionLabel ? (
+                isAdmin && !transport.isDemoMode() && !bossMode && looksLikeScrapeCode(q) ? (
+                  <PrimaryCta size="sm" disabled={quickScrapeBusy} onClick={() => void runQuickScrape(q.trim().toUpperCase())}>
+                    <Sparkles className="w-3.5 h-3.5" />
+                    {quickScrapeBusy ? '刮削中…' : `直接联网刮削「${q.trim().toUpperCase()}」并入库`}
+                  </PrimaryCta>
+                ) : !filters.length && discoveryEmptyMeta?.actionLabel ? (
                   <GlassCapsule onClick={handleManualDiscoveryRefresh}>
                     {discoveryEmptyMeta.actionLabel}
                   </GlassCapsule>
@@ -2069,7 +2282,7 @@ export const LibraryPage: React.FC = () => {
           <div className="columns-2 sm:columns-3 md:columns-4 lg:columns-5 gap-4 space-y-4">
             {items.map((item, idx) => (
               <div key={item.id} className="break-inside-avoid">
-                <PosterCard dramaSeries={seriesCollapse && contentType === 'comic_3d'}
+                <PosterCard dramaSeries={isDramaSeriesCard(item)}
                   item={item}
                   list={items}
                   variant={idx % 3 === 0 ? 'landscape' : 'poster'}
@@ -2109,7 +2322,7 @@ export const LibraryPage: React.FC = () => {
                     rowSlice.map((item) => (
                       <div
                         key={item.id}
-                        onClick={() => navigate(`/item/${item.id}`)}
+                        onClick={() => navigate(isDramaSeriesCard(item) ? `/library/dramas/item-${item.id}` : `/item/${item.id}`)}
                         className="glass-card px-4 py-3 flex items-center gap-4 hover:bg-white/[0.04] cursor-pointer transition-colors"
                       >
                         <img
@@ -2166,7 +2379,7 @@ export const LibraryPage: React.FC = () => {
                     >
                       {rowSlice.map((item) => (
                         <div key={item.id} className="relative">
-                          <PosterCard dramaSeries={seriesCollapse && contentType === 'comic_3d'}
+                          <PosterCard dramaSeries={isDramaSeriesCard(item)}
                             item={item}
                             list={items}
                             variant={layout === 'justified' ? 'landscape' : 'poster'}
@@ -2175,8 +2388,18 @@ export const LibraryPage: React.FC = () => {
                             onQuickFav={handleQuickFav}
                           />
                           {item.series_episode_count && item.episode_group_key ? (
-                            <button type="button" onClick={() => setChannelView('episodes', { episodes_of: item.episode_group_key! })}
-                              className="absolute top-2 left-2 max-w-[90%] z-10 px-2 py-1 rounded-xl text-[11px] font-bold bg-[var(--accent)] text-[var(--on-accent)] shadow-md tabular-nums">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (isDramaSeriesCard(item)) {
+                                  navigate(`/library/dramas/item-${item.id}`);
+                                } else {
+                                  setChannelView('episodes', { episodes_of: item.episode_group_key! });
+                                }
+                              }}
+                              className="absolute top-2 left-2 max-w-[90%] z-10 px-2 py-1 rounded-xl text-[11px] font-bold bg-[var(--accent)] text-[var(--on-accent)] shadow-md tabular-nums cursor-pointer"
+                            >
                               已收 {item.series_episode_count} 集
                               {item.series_numbers?.length ? ` · 第 ${item.series_numbers.join('、')} 集` : ''}
                               {item.series_gaps?.length ? ` · 缺 ${item.series_gaps.slice(0, 3).join('、')}${item.series_gaps.length > 3 ? '…' : ''}` : ''} ›

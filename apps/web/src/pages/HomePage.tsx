@@ -12,6 +12,7 @@ import {
   Layers,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
@@ -146,9 +147,26 @@ export const HomePage: React.FC = () => {
     [cloudPrefs.home_modules],
   );
 
+  const todayLocalKey = React.useMemo(() => {
+    const d = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }, []);
+  const [dailyBatch, setDailyBatch] = useState<number>(() => {
+    try {
+      const raw = window.sessionStorage.getItem(`avera:home:daily_batch:${todayLocalKey}`);
+      const n = Number(raw || 0);
+      return Number.isInteger(n) && n >= 0 && n <= 999 ? n : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [shufflingDaily, setShufflingDaily] = useState(false);
+
   const { data: home, isLoading, isError, refetch, isFetching } = useQuery({
-    queryKey: ['home', heroPool],
-    queryFn: () => fetchHome(false, heroPool),
+    queryKey: ['home', heroPool, dailyBatch],
+    queryFn: () => fetchHome(false, heroPool, dailyBatch),
+    placeholderData: (prev) => prev,
   });
 
   const { data: smartGroups = [] } = useQuery({
@@ -312,12 +330,32 @@ export const HomePage: React.FC = () => {
 
   const handleRefreshHero = async () => {
     try {
-      const fresh = await fetchHome(true, heroPool);
-      qc.setQueryData(['home', heroPool], fresh);
+      const fresh = await fetchHome(true, heroPool, dailyBatch);
+      qc.setQueryData(['home', heroPool, dailyBatch], fresh);
       setReplay((n) => n + 1);
       setHeroIdx(0);
     } catch {
       pushToast('暂时无法更换推荐，请稍后再试', 'danger');
+    }
+  };
+
+  const handleShuffleDaily = async () => {
+    if (shufflingDaily || transport.isDemoMode()) return;
+    const nextBatch = (dailyBatch + 1) % 1000;
+    setShufflingDaily(true);
+    try {
+      const nextData = await fetchHome(false, heroPool, nextBatch);
+      qc.setQueryData(['home', heroPool, nextBatch], nextData);
+      setDailyBatch(nextBatch);
+      try {
+        window.sessionStorage.setItem(`avera:home:daily_batch:${todayLocalKey}`, String(nextBatch));
+      } catch {
+        // ignore storage quota errors
+      }
+    } catch {
+      pushToast('换一批推荐失败，请稍后重试', 'danger');
+    } finally {
+      setShufflingDaily(false);
     }
   };
 
@@ -363,8 +401,15 @@ export const HomePage: React.FC = () => {
           <div className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-white/15 to-transparent" />
         </div>
 
-        {/* 顶部轻量化控制栏（独立留白带，不遮挡海报与 16:9 动态预览） */}
-        <div className="relative z-20 flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 px-3 sm:px-5 lg:px-6 pt-3 pb-2.5 min-h-[52px]">
+        {/* 顶部轻量化控制栏：手机端轻浮于横屏画幅顶沿保留首屏满幅视觉；桌面端保持独立留白带不遮挡预览 */}
+        <div
+          className={[
+            'z-20 flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 px-3 md:px-5 lg:px-6',
+            activeHero
+              ? 'absolute inset-x-0 top-0 pt-2.5 pb-2 md:relative md:inset-auto md:pt-3 md:pb-2.5 md:min-h-[52px]'
+              : 'relative pt-3 pb-2.5 min-h-[52px]',
+          ].join(' ')}
+        >
           {/* 左上角个人动态轻入口（不挤既有按钮，不展示标题与私密图片） */}
           <ArrivalsEntry variant="hero" />
           {showHeroLiveToggle ? (
@@ -536,14 +581,14 @@ export const HomePage: React.FC = () => {
               node.dataset.revealed = '1';
               node.animate([{ opacity: 0.35 }, { opacity: 1 }], { duration: 340, easing: 'ease-out' });
             }
-          }} className="relative z-10 px-3 sm:px-5 lg:px-6 pb-4 lg:pb-5 grid grid-cols-1 lg:grid-cols-[minmax(345px,42%)_minmax(0,1fr)] xl:grid-cols-[minmax(404px,42%)_minmax(0,1fr)] gap-4 lg:gap-6 items-center">
-            {/* 右侧（窄屏顶部）16:9 纯净动态画幅：静态 fanart 常驻，动图就绪平滑淡入，零暗角与文字遮挡 */}
+          }} className="relative z-10 px-0 md:px-5 lg:px-6 pb-4 lg:pb-5 grid grid-cols-1 lg:grid-cols-[minmax(345px,42%)_minmax(0,1fr)] xl:grid-cols-[minmax(404px,42%)_minmax(0,1fr)] gap-3.5 md:gap-4 lg:gap-6 items-center">
+            {/* 右侧（窄屏顶部）横屏动态画幅：手机端满幅 3:2 贴合原生横版海报比例，桌面端保持 16:9 影院分屏 */}
             <div className="order-1 lg:order-2 min-w-0 flex flex-col justify-center">
               <button
                 type="button"
                 onClick={() => navigate(`/item/${activeHero.id}`)}
                 aria-label={`查看 ${activeHero.title || activeHero.number || '推荐影片'} 详情`}
-                className="group/stage relative block w-full aspect-video rounded-xl md:rounded-2xl overflow-hidden bg-[var(--card)] border border-[var(--stroke-hi)] shadow-[0_20px_52px_rgba(0,0,0,0.45)] cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                className="group/stage relative block w-full aspect-[3/2] md:aspect-[16/10] lg:aspect-video rounded-t-2xl rounded-b-none md:rounded-2xl overflow-hidden bg-[var(--card)] border-0 border-b md:border border-[var(--stroke-hi)] shadow-[0_18px_46px_rgba(0,0,0,0.45)] cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               >
                 {/* 常驻静态画幅 / 明确无图兜底 */}
                 {heroBackdropSrc ? (
@@ -593,7 +638,17 @@ export const HomePage: React.FC = () => {
                     fallback={heroStill} onStatus={(status) => setStageState({ id: activeHero.id, status })} />
                 )}
 
-                {/* 仅保留极细内边框高光，零暗色遮罩与大段文字干扰 */}
+                {/* 手机端顶/底轻影院过渡：承托顶沿浮控按钮并让横屏海报自然汇入片名区，桌面端零遮罩 */}
+                <span
+                  aria-hidden="true"
+                  className="md:hidden pointer-events-none absolute inset-x-0 top-0 h-16 z-[3] bg-gradient-to-b from-black/65 via-black/22 to-transparent"
+                />
+                <span
+                  aria-hidden="true"
+                  className="md:hidden pointer-events-none absolute inset-x-0 bottom-0 h-14 z-[3] bg-gradient-to-t from-black/55 via-black/15 to-transparent"
+                />
+
+                {/* 仅保留极细内边框高光，桌面端零暗色遮罩与大段文字干扰 */}
                 <span
                   aria-hidden="true"
                   className="pointer-events-none absolute inset-0 z-[4] rounded-[inherit] ring-1 ring-inset ring-white/10"
@@ -602,7 +657,7 @@ export const HomePage: React.FC = () => {
             </div>
 
             {/* 左侧（窄屏下方）真正竖海报（常驻不消失）+ 独立信息与操作栈 */}
-            <div className="order-2 lg:order-1 min-w-0 flex flex-col justify-between gap-3.5" onPointerEnter={(e) => { if (e.pointerType === "mouse") setStageHold(true); }} onPointerLeave={() => setStageHold(false)} onFocus={() => setStageHold(true)} onBlur={() => setStageHold(false)}>
+            <div className="order-2 lg:order-1 min-w-0 px-3.5 md:px-0 flex flex-col justify-between gap-3.5" onPointerEnter={(e) => { if (e.pointerType === "mouse") setStageHold(true); }} onPointerLeave={() => setStageHold(false)} onFocus={() => setStageHold(true)} onBlur={() => setStageHold(false)}>
               <div className="space-y-3 min-w-0">
                 {/* 竖海报 + 核心身份信息并排，宽窄屏均紧凑不留空 */}
                 <div className="flex items-start gap-3 sm:gap-4 min-w-0">
@@ -1152,6 +1207,17 @@ export const HomePage: React.FC = () => {
           badge={home?.home_date || '今日'}
           action={
             <div className="flex flex-wrap items-center gap-2 max-sm:max-w-full">
+              {(home?.recommend ?? []).length > 0 && !transport.isDemoMode() ? (
+                <GlassCapsule
+                  size="sm"
+                  disabled={shufflingDaily}
+                  title="在不改推荐口味的前提下，立即切换一批新的每日推荐"
+                  onClick={() => void handleShuffleDaily()}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${shufflingDaily ? 'animate-spin' : ''}`} />
+                  {shufflingDaily ? '切换中…' : '换一批'}
+                </GlassCapsule>
+              ) : null}
               {(home?.recommend ?? []).length > 0 ? (
                 <GlassCapsule size="sm" onClick={() => setReasonsOpen(true)}>
                   <Sparkles className="w-3.5 h-3.5 text-[var(--gold)]" /> 今日推荐理由

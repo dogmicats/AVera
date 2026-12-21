@@ -1,4 +1,5 @@
 import { SubtitleTranslation } from '@/components/SubtitleTranslation';
+import { PlayerStoryPane } from '@/components/PlayerStoryPane';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { FrameAsCover } from '@/components/media/FrameAsCover';
 import { uploadCustomCover } from '@/api/averaV1';
@@ -8,6 +9,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
   Bookmark,
+  BookOpen,
   Camera,
   Download,
   ExternalLink,
@@ -45,9 +47,10 @@ import { fetchItemCatalogDetailV1 } from '@/api/averaV1';
 import { useExperienceCapabilities, useExperienceFocus } from '@/api/firstRun';
 import {
   applyClipAction,
+  assignAnnotationVersion,
   createAnnotation,
   exportClipGif,
-  fetchAnnotations,
+  fetchAnnotationsBundle,
   fetchChapters,
   fetchItemDetail,
   fetchPreviewMeta,
@@ -165,7 +168,7 @@ function createEmptyPlaybackSession(
 export const PlayerPage: React.FC = () => {
   const { id } = useParams();
   const metaId = Number(id || 0);
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { pushToast, prefs, updatePrefs, setMiniPlayer, mpvInfo, authUser, captureSession } = useApp();
@@ -192,8 +195,9 @@ export const PlayerPage: React.FC = () => {
   const [remuxMode, setRemuxMode] = useState<'auto' | 'direct' | 'remux'>('auto');
   const [nativeState, setNativeState] = useState<NativeMpvState | null>(null);
   const [usedSmb, setUsedSmb] = useState(false);
-  // 默认收起右侧抽屉，首帧 100% 聚焦沉浸观影（需要字幕/章节/笔记时一键展开）
+  // 默认收起右侧抽屉，首帧 100% 聚焦沉浸观影（需要字幕/章节/笔记/伴读小说时一键展开）
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<'controls' | 'story'>('controls');
   const [isNarrowViewport, setIsNarrowViewport] = useState(() =>
     typeof window !== 'undefined' && window.innerWidth < 640,
   );
@@ -209,6 +213,14 @@ export const PlayerPage: React.FC = () => {
   const [subBlobUrl, setSubBlobUrl] = useState('');
   const [aspectMode, setAspectMode] = useState<'contain' | 'cover' | '16:9'>('contain');
   const [activeKeyOverride, setActiveKeyOverride] = useState('');
+  const [unassignedOpen, setUnassignedOpen] = useState(false);
+  const [noteSubmitting, setNoteSubmitting] = useState(false);
+  const annReqGenRef = useRef(0);
+  const activeVersionKeyRef = useRef('');
+
+  useEffect(() => {
+    annReqGenRef.current += 1;
+  }, [metaId, fileKey]);
   const [clipPanelOpen, setClipPanelOpen] = useState(false);
   const [clipStartSec, setClipStartSec] = useState(0);
   const [clipDurSec, setClipDurSec] = useState<3 | 5>(3);
@@ -218,6 +230,7 @@ export const PlayerPage: React.FC = () => {
   const [bookmarkBusyKey, setBookmarkBusyKey] = useState('');
   const bookmarkSubmitLockRef = useRef(false);
   const bookmarkSubmitReqIdRef = useRef(0);
+  const coverCapturedForRef = useRef<number>(0);
   const [clipBusy, setClipBusy] = useState('');
   const [clipActorId, setClipActorId] = useState<number>(0);
   const [exportedGif, setExportedGif] = useState<{ url: string; downloadUrl: string; filename: string; sizeKb: number } | null>(null);
@@ -263,12 +276,6 @@ export const PlayerPage: React.FC = () => {
     queryKey: ['stream-choice', metaId],
     queryFn: () => fetchStreamChoice(metaId),
     enabled: metaId > 0 && !fileKey,
-  });
-
-  const { data: annotations = [], refetch: refetchAnns } = useQuery({
-    queryKey: ['annotations', metaId],
-    queryFn: () => fetchAnnotations(metaId, fileKey),
-    enabled: metaId > 0,
   });
 
   const { data: localCopies } = useQuery({
@@ -405,7 +412,11 @@ export const PlayerPage: React.FC = () => {
     Boolean(fileKey) && !activeKeyOverride && !detailLoading && (!canonicalKey || !v1Loading) && !matchedSource;
   const canApplyStartSec = validStartSec > 0 && !activeKeyOverride && (!fileKey || Boolean(matchedSource));
   const effectiveStartSec = canApplyStartSec ? validStartSec : 0;
-  const activeVersionKey = primarySourceFileKey || (effectiveKey.startsWith('legacy:') ? '' : effectiveKey);
+  const activeVersionKey = primarySource?.id
+    ? `f${primarySource.id}`
+    : effectiveKey && !effectiveKey.startsWith('legacy:')
+      ? effectiveKey
+      : '';
   const resolveFallbackMetaByKey = (key: string) => {
     const m = editions.lookup(parseSourceIdFromFileKey(key));
     if (!m.stableVersionNumber) return undefined;
@@ -423,6 +434,7 @@ export const PlayerPage: React.FC = () => {
   const activeVersionLabel = primarySourceMeta
     ? primarySourceMeta.fullLabel
     : activeVersionKey || '默认片源';
+  activeVersionKeyRef.current = activeVersionKey;
 
   const needsRemuxInWeb = !useNativeMpv && mayNeedExternalPlayer(primarySource?.file_path || detail?.files?.[0]?.path);
   const effectiveRemux = remuxMode === 'remux' || (remuxMode === 'auto' && needsRemuxInWeb);
@@ -437,6 +449,29 @@ export const PlayerPage: React.FC = () => {
   // Wait until item/source metadata resolves so <video> NEVER fires a throwaway cloud stream that collides on FUSE!
   const waitingForKeyedSource = Boolean(effectiveKey) && !matchedSource && Boolean(canonicalKey) && v1Loading;
   const streamReady = !requestedSourceMissing && !detailLoading && !waitingForKeyedSource && (!canonicalKey || !v1Loading || Boolean(signedStreamPath));
+
+  // Version-scoped annotations with strict request-generation + AbortSignal + version guard against late cross-version responses
+  const { data: annBundle, refetch: refetchAnns } = useQuery({
+    queryKey: ['annotations', metaId, activeVersionKey],
+    queryFn: async ({ signal }) => {
+      const reqGen = ++annReqGenRef.current;
+      const reqKey = activeVersionKey;
+      const res = await fetchAnnotationsBundle(metaId, reqKey, signal);
+      if (
+        signal.aborted ||
+        reqGen !== annReqGenRef.current ||
+        activeVersionKeyRef.current !== reqKey ||
+        (res.requested_file_key || '') !== reqKey
+      ) {
+        throw new DOMException('Stale cross-version annotation response discarded', 'AbortError');
+      }
+      return res;
+    },
+    enabled: metaId > 0 && streamReady,
+    retry: false,
+  });
+  const annotations = annBundle?.items ?? [];
+  const unassignedAnnotations = annBundle?.unassigned_items ?? [];
   const streamUrl = !transport.isDemoMode() && streamReady
     ? signedStreamPath
       ? transport.resolveMediaUrl(signedStreamPath)
@@ -791,11 +826,13 @@ export const PlayerPage: React.FC = () => {
     setPlayError('');
     setBuffering(true);
     if (useNativeMpv) nativeStateRef.current = null;
+    annReqGenRef.current += 1;
+    activeVersionKeyRef.current = nextKey;
     setActiveKeyOverride(nextKey);
-    const updated = new URLSearchParams(searchParams);
-    updated.set('key', nextKey);
-    updated.delete('t');
-    navigate({ search: updated.toString() }, { replace: true });
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set('key', nextKey);
+    nextParams.delete('t');
+    setSearchParams(nextParams, { replace: true });
     void saveStreamChoice(metaId, nextKey);
     const targetOption = sourceOptionByKey.get(nextKey);
     flashHud(
@@ -1347,7 +1384,21 @@ export const PlayerPage: React.FC = () => {
           waitingAtPosRef.current = clamped;
         }
       }
-      videoRef.current.currentTime = clamped;
+      if (videoRef.current.readyState >= 1) {
+        try {
+          videoRef.current.currentTime = clamped;
+        } catch {
+          // Wait for loadedmetadata to apply requestedTarget on mobile browsers.
+        }
+      }
+    }
+  };
+
+  const jumpFromDrawer = (sec: number, label?: string) => {
+    seekTo(sec);
+    flashHud(label ? `跳至 ${label}` : `跳至 ${formatTime(sec)}`);
+    if (isNarrowViewport) {
+      setDrawerOpen(false);
     }
   };
 
@@ -1422,7 +1473,7 @@ export const PlayerPage: React.FC = () => {
       number: detail?.number || `#${metaId}`,
       title: detail?.title || '',
       poster: detail?.fanart || detail?.poster,
-      fileKey,
+      fileKey: activeVersionKey || fileKey,
       currentTime,
       duration: totalSec,
       streamUrl,
@@ -1577,13 +1628,25 @@ export const PlayerPage: React.FC = () => {
         flashHud(`音量 ${Math.round(nextVol * 100)}%`);
       }}
     >
-      {/* 字幕样式动态注入（与鸿蒙端 SubStyle 对齐） */}
+      {/* 字幕样式动态注入（与鸿蒙端 SubStyle 对齐，保留双语换行与主/次行视觉层级） */}
       <style>{`
         video::cue {
           font-size: ${prefs.subStyle.fontSize}px;
           color: ${prefs.subStyle.color};
           background-color: rgba(0, 0, 0, ${prefs.subStyle.bgOpacity});
           text-shadow: 0 2px 6px rgba(0,0,0,0.95);
+          white-space: pre-line;
+          line-height: 1.42;
+        }
+        video::cue(.sub-zh) {
+          font-size: ${prefs.subStyle.fontSize}px;
+          color: ${prefs.subStyle.color};
+          font-weight: 600;
+        }
+        video::cue(.sub-orig) {
+          font-size: ${Math.max(12, Math.round(prefs.subStyle.fontSize * 0.78))}px;
+          color: rgba(255, 255, 255, 0.78);
+          font-weight: 400;
         }
       `}</style>
 
@@ -1645,6 +1708,28 @@ export const PlayerPage: React.FC = () => {
                 <Sparkles className="w-3.5 h-3.5" /> 只看剧情 {plotOnly ? '开' : '关'}
               </GlassCapsule>
             ) : null}
+            {metaId > 0 && (expCap.cached_story_styles.length > 0 || expCap.story || chapters.length > 0) ? (
+              <GlassCapsule
+                size="sm"
+                active={effectiveDrawerOpen && drawerTab === 'story'}
+                onClick={() => {
+                  if (effectiveDrawerOpen && drawerTab === 'story') {
+                    setDrawerOpen(false);
+                  } else {
+                    setDrawerTab('story');
+                    setDrawerOpen(true);
+                    setDrawerManualInRecovery(hasRecoveryOverlay && isNarrowViewport);
+                  }
+                }}
+                title="边播边读：在侧栏同步阅读视觉小说，点章节时间可跳播"
+              >
+                <BookOpen className="w-3.5 h-3.5 text-[var(--ink)]" />
+                伴读小说
+                {expCap.cached_story_styles.length > 0 ? (
+                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--ink)]" />
+                ) : null}
+              </GlassCapsule>
+            ) : null}
             <GlassCapsule size="sm" onClick={handleMinimizeToFloat} title="缩小为应用内悬浮小窗继续逛片库">
               <Minimize2 className="w-3.5 h-3.5" /> 迷你小窗
             </GlassCapsule>
@@ -1667,13 +1752,17 @@ export const PlayerPage: React.FC = () => {
             </GlassCapsule>
             <GlassIconButton
               round
-              active={effectiveDrawerOpen}
+              active={effectiveDrawerOpen && drawerTab === 'controls'}
               aria-expanded={effectiveDrawerOpen}
               title={drawerYielded ? '展开章节与字幕侧栏' : '切换章节与字幕侧栏'}
               onClick={() => {
-                const next = !effectiveDrawerOpen;
-                setDrawerOpen(next);
-                setDrawerManualInRecovery(next && hasRecoveryOverlay && isNarrowViewport);
+                if (effectiveDrawerOpen && drawerTab === 'controls') {
+                  setDrawerOpen(false);
+                } else {
+                  setDrawerTab('controls');
+                  setDrawerOpen(true);
+                  setDrawerManualInRecovery(hasRecoveryOverlay && isNarrowViewport);
+                }
               }}
             >
               <ListVideo className="w-4 h-4" />
@@ -1992,6 +2081,48 @@ export const PlayerPage: React.FC = () => {
                     session.ended = v.ended;
                     clearRequestedTarget();
                     if (!v.ended) recordConfirmedPosition(activeSourceToken, t);
+                  }
+                  // Zero-extra-cloud-cost cover capture: when playing a coverless/fallback film,
+                  // silently persist a single decoded frame once playback passes 2s.
+                  if (
+                    metaId > 0 &&
+                    coverCapturedForRef.current !== metaId &&
+                    !transport.isDemoMode() &&
+                    t >= 2.0 &&
+                    v.videoWidth >= 160 &&
+                    v.videoHeight >= 90 &&
+                    (!detail?.poster || (detail as { cover_fallback?: string } | undefined)?.cover_fallback)
+                  ) {
+                    coverCapturedForRef.current = metaId;
+                    try {
+                      const scale = Math.min(1, 720 / v.videoWidth);
+                      const cw = Math.max(160, Math.round(v.videoWidth * scale));
+                      const ch = Math.max(90, Math.round(v.videoHeight * scale));
+                      const canvas = document.createElement('canvas');
+                      canvas.width = cw;
+                      canvas.height = ch;
+                      const ctx2d = canvas.getContext('2d');
+                      if (ctx2d) {
+                        ctx2d.drawImage(v, 0, 0, cw, ch);
+                        canvas.toBlob(
+                          (blob) => {
+                            if (!blob || blob.size < 512) return;
+                            void transport
+                              .request(`/api/v1/media/tempcover/${metaId}/capture`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'image/jpeg' },
+                                body: blob,
+                                timeoutMs: 8000,
+                              })
+                              .catch(() => {});
+                          },
+                          'image/jpeg',
+                          0.82,
+                        );
+                      }
+                    } catch {
+                      // Cross-origin/tainted canvas or unsupported codec: fail silently, never impact playback
+                    }
                   }
                 }}
                 onPlay={(e) => {
@@ -2378,15 +2509,65 @@ export const PlayerPage: React.FC = () => {
         </div>
       </div>
 
-      {/* 右侧抽屉：外挂字幕 & 样式微调 + AI 章节 + 实时时间点笔记（阻止滚轮冒泡以免误调音量） */}
+      {/* 右侧抽屉：外挂字幕 & AI 章节 & 笔记 | 伴读小说（阻止滚轮冒泡以免误调音量） */}
       {effectiveDrawerOpen ? (
         <aside
           onWheel={(e) => e.stopPropagation()}
-          className="absolute inset-y-0 right-0 flex w-[min(17.5rem,calc(100vw-4.5rem))] shrink-0 flex-col bg-[#111016]/95 border-l border-[var(--stroke)] p-3 gap-3 overflow-hidden shadow-2xl z-30 sm:static sm:inset-auto sm:w-[17rem] sm:shadow-none md:w-80 md:p-4 md:gap-4 md:overflow-y-auto"
+          className={[
+            'absolute inset-y-0 right-0 flex shrink-0 flex-col bg-[#111016]/95 border-l border-[var(--stroke)] p-3 gap-3 overflow-hidden shadow-2xl z-30 sm:static sm:inset-auto sm:shadow-none md:p-4 md:gap-3.5',
+            drawerTab === 'story'
+              ? 'w-[min(22rem,calc(100vw-2.5rem))] sm:w-[21rem] md:w-[24rem] lg:w-[27rem]'
+              : 'w-[min(17.5rem,calc(100vw-4.5rem))] sm:w-[17rem] md:w-80 md:overflow-y-auto',
+          ].join(' ')}
         >
+          {/* 顶部模式切换：字幕与章节 / 伴读小说 */}
+          <div className="flex items-center gap-1.5 pb-2 border-b border-[var(--stroke)] shrink-0">
+            <div className="flex flex-1 p-0.5 rounded-xl bg-white/[0.05] border border-white/[0.08]">
+              <button
+                type="button"
+                onClick={() => setDrawerTab('controls')}
+                className={[
+                  'flex-1 px-2 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap',
+                  drawerTab === 'controls' ? 'bg-[var(--soft)] text-[var(--ink)]' : 'text-white/65 hover:text-white',
+                ].join(' ')}
+              >
+                字幕与章节
+              </button>
+              <button
+                type="button"
+                onClick={() => setDrawerTab('story')}
+                className={[
+                  'flex-1 px-2 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap inline-flex items-center justify-center gap-1',
+                  drawerTab === 'story' ? 'bg-[var(--soft)] text-[var(--ink)]' : 'text-white/65 hover:text-white',
+                ].join(' ')}
+              >
+                <BookOpen className="w-3.5 h-3.5 shrink-0" /> 伴读小说
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(false)}
+              title="收起侧栏"
+              aria-label="收起侧栏"
+              className="p-1.5 rounded-xl bg-white/[0.08] hover:bg-white/15 border border-[var(--stroke)] text-white/85 shrink-0 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {drawerTab === 'story' ? (
+            <PlayerStoryPane
+              metaId={metaId}
+              currentTimeSec={currentTime}
+              onSeek={(sec) => jumpFromDrawer(sec)}
+              onOpenFullStory={() => navigate(`/story/${metaId}`)}
+              onClose={() => setDrawerOpen(false)}
+            />
+          ) : (
+            <>
           <div className="flex flex-col gap-2 pb-2 border-b border-[var(--stroke)] shrink-0 min-w-0 md:hidden">
             <div className="flex items-center justify-between gap-2 min-w-0">
-              <span className="min-w-0 flex-1 text-xs font-semibold text-white/90 truncate">章节与字幕</span>
+              <span className="min-w-0 flex-1 text-xs font-semibold text-white/90 truncate">快捷操作</span>
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
@@ -2396,15 +2577,6 @@ export const PlayerPage: React.FC = () => {
                   className="inline-flex items-center justify-center gap-1 min-h-9 px-2.5 py-1.5 rounded-full bg-[var(--soft)] hover:bg-white/15 border border-[var(--stroke-hi)] text-xs font-medium text-white/95 whitespace-nowrap shrink-0 touch-manipulation cursor-pointer"
                 >
                   <Camera className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" /> 截帧
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDrawerOpen(false)}
-                  title="收起章节与字幕侧栏"
-                  aria-label="收起章节与字幕侧栏"
-                  className="inline-flex items-center justify-center gap-1 min-h-9 px-2.5 py-1.5 rounded-full bg-white/10 hover:bg-white/15 border border-[var(--stroke)] text-xs text-white/90 whitespace-nowrap shrink-0 touch-manipulation cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5 shrink-0" /> 收起
                 </button>
               </div>
             </div>
@@ -2628,8 +2800,8 @@ export const PlayerPage: React.FC = () => {
                     >
                       <button
                         type="button"
-                        onClick={() => seekTo(ch.start_ms / 1000)}
-                        className="min-w-0 flex-1 p-2.5 text-left cursor-pointer space-y-1"
+                        onClick={() => jumpFromDrawer(ch.start_ms / 1000, ch.title || formatMs(ch.start_ms))}
+                        className="min-w-0 flex-1 p-2.5 text-left cursor-pointer space-y-1 touch-manipulation"
                       >
                         <div className="flex items-center justify-between gap-2 text-[11px]">
                           <span className={ch.kind === 'plot' ? 'text-[var(--ink)] font-semibold' : 'text-[var(--gold)]'}>
@@ -2660,19 +2832,47 @@ export const PlayerPage: React.FC = () => {
             </div>
           ) : null}
 
-          {/* 3. 时间点弹幕笔记 */}
+          {/* 3. 时间点弹幕笔记（严格绑定当前片源版本；历史未分版本独立隔离展示） */}
           <div className="space-y-2 pt-3 border-t border-[var(--stroke)]">
-            <div className="text-xs font-bold text-[var(--ink)] flex items-center gap-1.5">
-              <MessageSquarePlus className="w-4 h-4" /> 在 {formatTime(currentTime)} 记一笔
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-bold text-[var(--ink)] flex items-center gap-1.5">
+                <MessageSquarePlus className="w-4 h-4" /> 在 {formatTime(currentTime)} 记一笔
+              </div>
+              {activeVersionLabel ? (
+                <span
+                  title={activeVersionLabel}
+                  className="px-2 py-0.5 rounded-full bg-white/[0.08] border border-white/15 text-[10px] text-white/80 truncate max-w-[130px]"
+                >
+                  {activeVersionLabel}
+                </span>
+              ) : null}
             </div>
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                if (!noteInput.trim()) return;
-                await createAnnotation(metaId, currentTime, noteInput.trim(), fileKey);
-                setNoteInput('');
-                pushToast(`已记录时间点笔记 (${formatTime(currentTime)})`, 'accent');
-                await refetchAnns();
+                const cleanText = noteInput.trim();
+                if (!cleanText || noteSubmitting) return;
+                // Snapshot version & timestamp at submit initiation so mid-flight version switches NEVER cross-write!
+                const submitVersionKey = activeVersionKey;
+                const submitTime = currentTime;
+                setNoteSubmitting(true);
+                try {
+                  await createAnnotation(metaId, submitTime, cleanText, submitVersionKey);
+                  setNoteInput('');
+                  pushToast(`已记录时间点笔记 (${formatTime(submitTime)})`, 'accent');
+                  await Promise.all([
+                    qc.invalidateQueries({ queryKey: ['annotations', metaId, submitVersionKey] }),
+                    qc.invalidateQueries({ queryKey: ['annotations', metaId] }),
+                    qc.invalidateQueries({ queryKey: ['mine-annotations'] }),
+                  ]);
+                  if (activeVersionKeyRef.current === submitVersionKey) {
+                    await refetchAnns();
+                  }
+                } catch (err) {
+                  pushToast(err instanceof Error ? err.message : '记录笔记失败', 'danger');
+                } finally {
+                  setNoteSubmitting(false);
+                }
               }}
               className="flex gap-1.5"
             >
@@ -2682,8 +2882,12 @@ export const PlayerPage: React.FC = () => {
                 placeholder="记下当前时间点高光…"
                 className="flex-1 px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-xs text-white focus:outline-none focus:border-[var(--ink)]"
               />
-              <button type="submit" className="px-2.5 py-1.5 rounded-lg cta-gem text-xs cursor-pointer">
-                记录
+              <button
+                type="submit"
+                disabled={noteSubmitting}
+                className="px-2.5 py-1.5 rounded-lg cta-gem text-xs cursor-pointer disabled:opacity-50"
+              >
+                {noteSubmitting ? '…' : '记录'}
               </button>
             </form>
             <div className="space-y-1">
@@ -2691,16 +2895,80 @@ export const PlayerPage: React.FC = () => {
                 <button
                   key={a.id}
                   type="button"
-                  onClick={() => seekTo(a.time_sec)}
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] text-left text-xs flex items-center gap-2 cursor-pointer"
+                  onClick={() => jumpFromDrawer(a.time_sec)}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] text-left text-xs flex items-center gap-2 cursor-pointer touch-manipulation"
                 >
                   <span className="text-[var(--gold)] tabular-nums shrink-0">{formatTime(a.time_sec)}</span>
                   <span className="text-white/90 truncate">{a.text}</span>
                 </button>
               ))}
             </div>
+            {unassignedAnnotations.length > 0 ? (
+              <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => setUnassignedOpen((v) => !v)}
+                  className="w-full flex items-center justify-between text-[11px] text-amber-200/90 hover:text-amber-200 cursor-pointer"
+                >
+                  <span>历史未分版本记录 ({unassignedAnnotations.length})</span>
+                  <span>{unassignedOpen ? '收起' : '展开'}</span>
+                </button>
+                {unassignedOpen ? (
+                  <div className="space-y-1">
+                    {unassignedAnnotations.map((ua) => (
+                      <div
+                        key={ua.id}
+                        className="px-2.5 py-1.5 rounded-lg bg-amber-500/[0.08] border border-amber-400/20 text-xs flex items-center justify-between gap-2"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => jumpFromDrawer(ua.time_sec)}
+                          className="min-w-0 flex-1 flex items-center gap-2 text-left cursor-pointer touch-manipulation"
+                        >
+                          <span className="text-amber-300 tabular-nums shrink-0">{formatTime(ua.time_sec)}</span>
+                          <span className="text-white/85 truncate">{ua.text}</span>
+                        </button>
+                        {activeVersionKey ? (
+                          <button
+                            type="button"
+                            title={
+                              primarySourceMeta?.isPart
+                                ? `显式归入当前正在播放的 ${primarySourceMeta.baseTitle}`
+                                : '显式归入当前正在播放的版本'
+                            }
+                            onClick={async () => {
+                              try {
+                                await assignAnnotationVersion(metaId, ua.id, activeVersionKey);
+                                pushToast(
+                                  primarySourceMeta?.isPart
+                                    ? `已归入 ${primarySourceMeta.baseTitle}`
+                                    : '已归入当前版本',
+                                  'accent',
+                                );
+                                await Promise.all([
+                                  qc.invalidateQueries({ queryKey: ['annotations', metaId] }),
+                                  qc.invalidateQueries({ queryKey: ['mine-annotations'] }),
+                                ]);
+                                await refetchAnns();
+                              } catch (err) {
+                                pushToast(err instanceof Error ? err.message : '归属失败', 'danger');
+                              }
+                            }}
+                            className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] text-amber-100 shrink-0 cursor-pointer"
+                          >
+                            {primarySourceMeta?.isPart ? '归入当前段' : '归入当前版'}
+                          </button>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
           </div>
           </div>
+            </>
+          )}
         </aside>
       ) : null}
 

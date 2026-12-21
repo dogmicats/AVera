@@ -113,7 +113,7 @@ export function ReviewArtwork({ url, alt, className, loading, onUnavailable, onE
         setVisible(true);
         watcher.disconnect();
       }
-    }, { rootMargin: '160px' });
+    }, { rootMargin: '400px' });
     watcher.observe(targetRef.current);
     return () => watcher.disconnect();
   }, [isPoolArt, allowed, visible, sig]);
@@ -122,6 +122,7 @@ export function ReviewArtwork({ url, alt, className, loading, onUnavailable, onE
     queryKey: ['private-picture', scope, cleanUrl],
     queryFn: ({ signal }) => transport.request<{ url: string }>(`${cleanUrl}?inline=true`, { signal }),
     enabled: inline && allowed && visible,
+    staleTime: 5 * 60 * 1000,
     gcTime: 0,
     retry: false,
   });
@@ -160,6 +161,7 @@ export function ReviewArtwork({ url, alt, className, loading, onUnavailable, onE
       {...props}
       alt={alt ?? ''}
       loading={loading}
+      decoding="async"
       className={className}
       src={src}
       onError={(e) => {

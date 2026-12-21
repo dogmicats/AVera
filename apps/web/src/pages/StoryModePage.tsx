@@ -168,6 +168,72 @@ function narrationLines(raw?: string): string[] {
     .filter(Boolean);
 }
 
+interface StoryInterleavedBeat {
+  frameUrl?: string;
+  frameIdx?: number;
+  paragraphs: string[];
+}
+
+function splitLongTextIntoChunks(text: string, targetParts: number): string[] {
+  const clean = text.trim();
+  if (!clean || targetParts <= 1) return clean ? [clean] : [];
+  const sentences = clean.match(/[^。！？!?…\n]+[。！？!?…]*/g)?.map((s) => s.trim()).filter(Boolean) || [];
+  if (sentences.length < targetParts) return [clean];
+  const chunks: string[] = [];
+  const totalLen = clean.length;
+  let cur = '';
+  let usedParts = 0;
+  for (let i = 0; i < sentences.length; i += 1) {
+    const s = sentences[i];
+    const remainingParts = targetParts - usedParts;
+    const remainingSentences = sentences.length - i;
+    if (remainingParts > 1 && cur.length >= totalLen / targetParts && remainingSentences >= remainingParts) {
+      chunks.push(cur);
+      cur = s;
+      usedParts += 1;
+    } else {
+      cur += s;
+    }
+  }
+  if (cur) chunks.push(cur);
+  return chunks.length > 0 ? chunks : [clean];
+}
+
+function interleaveFramesAndParagraphs(frames: string[], paragraphs: string[]): StoryInterleavedBeat[] {
+  if (frames.length === 0) {
+    return paragraphs.length > 0 ? [{ paragraphs }] : [];
+  }
+  if (frames.length === 1) {
+    return [{ frameUrl: frames[0], frameIdx: 0, paragraphs }];
+  }
+  let blocks = paragraphs;
+  if (blocks.length > 0 && blocks.length < frames.length) {
+    const expanded: string[] = [];
+    const perParaTarget = Math.ceil(frames.length / blocks.length);
+    for (let i = 0; i < blocks.length; i += 1) {
+      const remainingAfter = blocks.length - i - 1;
+      if (expanded.length + remainingAfter < frames.length) {
+        expanded.push(...splitLongTextIntoChunks(blocks[i], perParaTarget));
+      } else {
+        expanded.push(blocks[i]);
+      }
+    }
+    if (expanded.length >= blocks.length) blocks = expanded;
+  }
+  const beats: StoryInterleavedBeat[] = [];
+  const count = frames.length;
+  for (let i = 0; i < count; i += 1) {
+    const start = Math.floor((i * blocks.length) / count);
+    const end = Math.floor(((i + 1) * blocks.length) / count);
+    beats.push({
+      frameUrl: frames[i],
+      frameIdx: i,
+      paragraphs: blocks.slice(start, end),
+    });
+  }
+  return beats;
+}
+
 function pageFrames(pg: StoryPage): string[] {
   const arr = Array.isArray(pg.frames) && pg.frames.length > 0 ? pg.frames : pg.thumb ? [pg.thumb] : [];
   return arr.filter(Boolean).slice(0, 3);
@@ -671,8 +737,21 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     setTocOpen(false);
     setCurIdx(idx);
     if (isBookMode) {
-      const el = document.getElementById(`story-ch-${idx}`);
-      el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const scrollToTarget = () => {
+        const el = document.getElementById(`story-ch-${idx}`);
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        const targetTop = Math.max(0, Math.round(rect.top + window.scrollY - readingTop));
+        window.scrollTo({ top: targetTop, behavior: 'smooth' });
+      };
+      // Wait for fixed TOC overlay teardown before scrolling so mobile browsers never drop the scroll.
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(scrollToTarget);
+      });
+    } else {
+      window.requestAnimationFrame(() => {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      });
     }
   };
 
@@ -815,15 +894,16 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
       {/* 顶部进度条 + 标题 + 文风菜单（1:1 对齐 StoryModePage.ets） */}
       <header ref={readingHeader} className="sticky top-0 z-30 glass-bar bg-[var(--bg-root)]/95 backdrop-blur-xl border-b border-[var(--stroke)]">
         {pages.length > 0 ? (
-          <div className="flex gap-1 px-4 pt-2">
+          <div className="flex gap-1 px-4 pt-1.5">
             {pages.map((pg, i) => (
               <button
                 key={pg.idx}
                 type="button"
                 onClick={() => jumpToChapter(i)}
                 title={`第 ${i + 1} 章：${pg.title}`}
+                aria-label={`跳到第 ${i + 1} 章：${pg.title}`}
                 style={{ flexGrow: chapterWeight(pg), flexBasis: 0 }}
-                className="min-w-[6px] py-1 cursor-pointer group"
+                className="min-w-[8px] py-2 cursor-pointer group touch-manipulation"
               >
                 <div
                   className="rounded-full transition-all"
@@ -1186,6 +1266,8 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
           {/* 完整章节正文流 */}
           {pages.map((pg, idx) => {
             const frames = pageFrames(pg);
+            const paras = narrationLines(pg.narration);
+            const mobileBeats = interleaveFramesAndParagraphs(frames, paras);
             const pov = povBadge(pg.pov);
             const quote = pg.inline_dialogue ? '' : cleanQuote(pg.quote);
             return (
@@ -1194,7 +1276,15 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                   <span className="font-bold tracking-wider text-[var(--ink)] tabular-nums">
                     第 {fmtSceneNum(idx + 1)} 章
                   </span>
-                  <span className="text-[#8C877E] tabular-nums">{formatMs(pg.start_ms)}</span>
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/play/${metaId}?t=${Math.floor(pg.start_ms / 1000)}`)}
+                    title={`从第 ${idx + 1} 章 ${formatMs(pg.start_ms)} 开始播放`}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.07] hover:bg-[var(--accent)] hover:text-[var(--on-accent)] text-[#D5CFC4] tabular-nums transition-colors cursor-pointer touch-manipulation"
+                  >
+                    <Play className="w-2.5 h-2.5 fill-current" />
+                    {formatMs(pg.start_ms)}
+                  </button>
                   {voicePicker(pg) ?? (pov ? (
                     <span className={`px-2 py-0.5 rounded-md text-[10px] font-medium ${pov.cls}`}>{pov.text}</span>
                   ) : null)}
@@ -1205,31 +1295,31 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
 
                 <h2 className="text-xl font-bold text-[#FAF6EE] leading-snug">{pg.title}</h2>
 
-                {/* 主插画 + 两幅辅帧 */}
-                {frames.length > 0 ? (
-                  <div className="space-y-2">
-                    <StoryHeroFrame
-                      staticUrl={frames[0]}
-                      clipUrl={isStreamingDraft ? undefined : pg.clip}
-                      clipsEnabled={clipsEnabled}
-                      eager={idx === 0}
-                      timestampMs={parseFrameMs(frames[0], pg.start_ms)}
-                      className="rounded-xl border border-white/15"
-                      onOpenLightbox={() => openFrameLightbox(pg, 0)}
-                      onJumpPlay={() =>
-                        navigate(`/play/${metaId}?t=${Math.floor(parseFrameMs(frames[0], pg.start_ms) / 1000)}`)
-                      }
-                    />
-                    {frames.length > 1 ? (
-                      <div className="grid grid-cols-2 gap-2">
-                        {frames.slice(1).map((subUrl, subIdx) => (
+                {/* 手机端：一图 + 一文交错排版，避免下滑只剩大段纯文字 */}
+                <div className="md:hidden space-y-4">
+                  {mobileBeats.map((beat, bIdx) => (
+                    <div key={`${pg.idx}-mbeat-${bIdx}`} className="space-y-3">
+                      {beat.frameUrl ? (
+                        beat.frameIdx === 0 ? (
+                          <StoryHeroFrame
+                            staticUrl={beat.frameUrl}
+                            clipUrl={isStreamingDraft ? undefined : pg.clip}
+                            clipsEnabled={clipsEnabled}
+                            eager={idx === 0}
+                            timestampMs={parseFrameMs(beat.frameUrl, pg.start_ms)}
+                            className="rounded-xl border border-white/15"
+                            onOpenLightbox={() => openFrameLightbox(pg, 0)}
+                            onJumpPlay={() =>
+                              navigate(`/play/${metaId}?t=${Math.floor(parseFrameMs(beat.frameUrl!, pg.start_ms) / 1000)}`)
+                            }
+                          />
+                        ) : (
                           <div
-                            key={`${pg.idx}-sub-${subIdx}`}
-                            onClick={() => openFrameLightbox(pg, subIdx + 1)}
+                            onClick={() => openFrameLightbox(pg, beat.frameIdx ?? bIdx)}
                             className="relative aspect-video rounded-xl overflow-hidden border border-white/15 bg-white/10 cursor-zoom-in"
                           >
                             <img
-                              src={transport.resolveMediaUrl(subUrl)}
+                              src={transport.resolveMediaUrl(beat.frameUrl)}
                               alt=""
                               loading={idx > 0 ? 'lazy' : 'eager'}
                               decoding="async"
@@ -1239,26 +1329,85 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                navigate(`/play/${metaId}?t=${Math.floor(parseFrameMs(subUrl, pg.start_ms) / 1000)}`);
+                                navigate(`/play/${metaId}?t=${Math.floor(parseFrameMs(beat.frameUrl!, pg.start_ms) / 1000)}`);
                               }}
-                              className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded-md bg-[#0B0B12]/80 text-[10px] text-white/90 hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer tabular-nums"
+                              className="absolute bottom-2 left-2 px-2 py-1 rounded-lg bg-[#0B0B12]/80 text-[11px] text-white/90 inline-flex items-center gap-1 hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer tabular-nums touch-manipulation"
                             >
-                              {formatMs(parseFrameMs(subUrl, pg.start_ms))}
+                              <Play className="w-2.5 h-2.5 fill-current" />
+                              {formatMs(parseFrameMs(beat.frameUrl, pg.start_ms))}
                             </button>
                           </div>
-                        ))}
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                {/* 暖象牙色自然段落 */}
-                <div className="space-y-3.5 pt-1">
-                  {narrationLines(pg.narration).map((para, pi) => (
-                    <p key={pi} className="text-[15.5px] text-[#ECE7DF] leading-[1.9] tracking-[0.02em]">
-                      {para}
-                    </p>
+                        )
+                      ) : null}
+                      {beat.paragraphs.length > 0 ? (
+                        <div className="space-y-3">
+                          {beat.paragraphs.map((para, pi) => (
+                            <p key={pi} className="text-[15.5px] text-[#ECE7DF] leading-[1.9] tracking-[0.02em]">
+                              {para}
+                            </p>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
                   ))}
+                </div>
+
+                {/* 桌面端：保持原有主插画 + 两幅辅帧 + 正文书卷排版 */}
+                <div className="hidden md:block space-y-4">
+                  {frames.length > 0 ? (
+                    <div className="space-y-2">
+                      <StoryHeroFrame
+                        staticUrl={frames[0]}
+                        clipUrl={isStreamingDraft ? undefined : pg.clip}
+                        clipsEnabled={clipsEnabled}
+                        eager={idx === 0}
+                        timestampMs={parseFrameMs(frames[0], pg.start_ms)}
+                        className="rounded-xl border border-white/15"
+                        onOpenLightbox={() => openFrameLightbox(pg, 0)}
+                        onJumpPlay={() =>
+                          navigate(`/play/${metaId}?t=${Math.floor(parseFrameMs(frames[0], pg.start_ms) / 1000)}`)
+                        }
+                      />
+                      {frames.length > 1 ? (
+                        <div className="grid grid-cols-2 gap-2">
+                          {frames.slice(1).map((subUrl, subIdx) => (
+                            <div
+                              key={`${pg.idx}-sub-${subIdx}`}
+                              onClick={() => openFrameLightbox(pg, subIdx + 1)}
+                              className="relative aspect-video rounded-xl overflow-hidden border border-white/15 bg-white/10 cursor-zoom-in"
+                            >
+                              <img
+                                src={transport.resolveMediaUrl(subUrl)}
+                                alt=""
+                                loading={idx > 0 ? 'lazy' : 'eager'}
+                                decoding="async"
+                                className="w-full h-full object-cover"
+                              />
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  navigate(`/play/${metaId}?t=${Math.floor(parseFrameMs(subUrl, pg.start_ms) / 1000)}`);
+                                }}
+                                className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded-md bg-[#0B0B12]/80 text-[10px] text-white/90 hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer tabular-nums"
+                              >
+                                {formatMs(parseFrameMs(subUrl, pg.start_ms))}
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {/* 暖象牙色自然段落 */}
+                  <div className="space-y-3.5 pt-1">
+                    {paras.map((para, pi) => (
+                      <p key={pi} className="text-[15.5px] text-[#ECE7DF] leading-[1.9] tracking-[0.02em]">
+                        {para}
+                      </p>
+                    ))}
+                  </div>
                 </div>
 
                 {/* 章末原声台词 */}
@@ -1329,11 +1478,13 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                   : 'var(--accent)';
           const boxBg = effectiveStyle === 'noir' ? '#09090D' : '#101018';
 
+          const sceneParas = narrationLines(activePage.narration);
+          const sceneMobileBeats = interleaveFramesAndParagraphs(frames, sceneParas);
           return (
-            <div className="relative z-10 max-w-4xl mx-auto px-5 pt-6 space-y-5">
-              {/* 3 帧电影分镜条（桌面横向并排，点图放大，点时间直达） */}
+            <div className="relative z-10 max-w-4xl mx-auto px-4 sm:px-5 pt-5 sm:pt-6 space-y-5">
+              {/* 桌面端：3 帧电影分镜条横向并排 */}
               {frames.length > 0 ? (
-                <div className={`grid gap-3 ${frames.length === 1 ? 'grid-cols-1' : frames.length === 2 ? 'grid-cols-2' : 'grid-cols-1 md:grid-cols-3'}`}>
+                <div className={`hidden md:grid gap-3 ${frames.length === 1 ? 'grid-cols-1' : frames.length === 2 ? 'grid-cols-2' : 'grid-cols-3'}`}>
                   {frames.map((fUrl, fIdx) => {
                     const ms = parseFrameMs(fUrl, activePage.start_ms);
                     if (fIdx === 0 && activePage.clip) {
@@ -1374,15 +1525,23 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                 </div>
               ) : null}
 
-              {/* 两段式暗色叙事框（1:1 对齐 StoryModePage.ets） */}
+              {/* 两段式暗色叙事框（手机端一图+一文交错，桌面端保持上方分镜条+下方叙事框） */}
               <div
-                className="rounded-3xl p-6 space-y-4 border border-[rgba(var(--ink-rgb),0.28)] shadow-2xl"
+                className="rounded-3xl p-4 sm:p-6 space-y-4 border border-[rgba(var(--ink-rgb),0.28)] shadow-2xl"
                 style={{ backgroundColor: boxBg }}
               >
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold tracking-wider text-[var(--ink)] bg-[rgba(var(--accent-rgb),0.22)] tabular-nums">
                     SCENE {fmtSceneNum(curIdx + 1)} / {fmtSceneNum(pages.length)}
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/play/${metaId}?t=${Math.floor(activePage.start_ms / 1000)}`)}
+                    title={`从本幕 ${formatMs(activePage.start_ms)} 开始播放`}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/[0.08] hover:bg-[var(--accent)] hover:text-[var(--on-accent)] text-[11px] text-white/90 tabular-nums transition-colors cursor-pointer touch-manipulation"
+                  >
+                    <Play className="w-2.5 h-2.5 fill-current" /> {formatMs(activePage.start_ms)}
+                  </button>
                   {activePage.kind === 'nsfw' ? (
                     <span className="px-2 py-0.5 rounded-md text-[10px] text-[#FFD1E3] bg-[#FF4F8B]/22">高潮</span>
                   ) : activePage.spoiler ? (
@@ -1395,18 +1554,76 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                   ) : null}
                 </div>
 
-                {/* 段 1：按文风差异化排版的叙事段落 */}
+                {/* 手机端：一图 + 一文交错呈现 */}
+                <div className="md:hidden space-y-4">
+                  {sceneMobileBeats.map((beat, bIdx) => {
+                    const ms = beat.frameUrl ? parseFrameMs(beat.frameUrl, activePage.start_ms) : activePage.start_ms;
+                    return (
+                      <div key={`${activePage.idx}-smbeat-${bIdx}`} className="space-y-3">
+                        {beat.frameUrl ? (
+                          beat.frameIdx === 0 && activePage.clip ? (
+                            <StoryHeroFrame
+                              staticUrl={beat.frameUrl}
+                              clipUrl={isStreamingDraft ? undefined : activePage.clip}
+                              clipsEnabled={clipsEnabled}
+                              eager
+                              timestampMs={ms}
+                              className="rounded-2xl border border-[rgba(var(--ink-rgb),0.28)] shadow-lg"
+                              onOpenLightbox={() => openFrameLightbox(activePage, 0)}
+                              onJumpPlay={() => navigate(`/play/${metaId}?t=${Math.floor(ms / 1000)}`)}
+                            />
+                          ) : (
+                            <div
+                              onClick={() => openFrameLightbox(activePage, beat.frameIdx ?? bIdx)}
+                              className="relative aspect-video rounded-2xl overflow-hidden border border-[rgba(var(--ink-rgb),0.28)] bg-white/10 shadow-lg cursor-zoom-in"
+                            >
+                              <img src={transport.resolveMediaUrl(beat.frameUrl)} alt="" className="w-full h-full object-cover" />
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  navigate(`/play/${metaId}?t=${Math.floor(ms / 1000)}`);
+                                }}
+                                className="absolute bottom-2 left-2 px-2 py-1 rounded-lg bg-[#0B0B12]/80 text-[11px] text-white/90 inline-flex items-center gap-1 hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer tabular-nums touch-manipulation"
+                              >
+                                <Play className="w-2.5 h-2.5 fill-current" /> {formatMs(ms)}
+                              </button>
+                            </div>
+                          )
+                        ) : null}
+                        {beat.paragraphs.length > 0 ? (
+                          <div className={effectiveStyle === 'noir' ? 'space-y-2' : 'space-y-3'}>
+                            {beat.paragraphs.map((ln, li) => (
+                              <p
+                                key={li}
+                                className={
+                                  effectiveStyle === 'noir'
+                                    ? 'text-[15px] text-white/92 leading-7 tracking-[0.04em]'
+                                    : `text-[15px] leading-8 ${narrationCls}`
+                                }
+                              >
+                                {ln}
+                              </p>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* 桌面端段 1：按文风差异化排版的叙事段落 */}
                 {effectiveStyle === 'noir' ? (
-                  <div className="space-y-2">
-                    {narrationLines(activePage.narration).map((ln, li) => (
+                  <div className="hidden md:block space-y-2">
+                    {sceneParas.map((ln, li) => (
                       <p key={li} className="text-[15px] text-white/92 leading-7 tracking-[0.04em]">
                         {ln}
                       </p>
                     ))}
                   </div>
                 ) : (
-                  <div className="space-y-3">
-                    {narrationLines(activePage.narration).map((ln, li) => (
+                  <div className="hidden md:block space-y-3">
+                    {sceneParas.map((ln, li) => (
                       <p key={li} className={`text-[15px] leading-8 ${narrationCls}`}>
                         {ln}
                       </p>
@@ -1429,7 +1646,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
 
                 {/* 底部翻幕控制或末幕进入正片 */}
                 <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/10">
-                  <GlassCapsule size="sm" disabled={curIdx === 0} onClick={() => setCurIdx((i) => Math.max(0, i - 1))}>
+                  <GlassCapsule size="sm" disabled={curIdx === 0} onClick={() => jumpToChapter(Math.max(0, curIdx - 1))}>
                     <ChevronLeft className="w-4 h-4" /> 上一幕
                   </GlassCapsule>
                   {curIdx === pages.length - 1 ? (
@@ -1437,7 +1654,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                       <Play className="w-4 h-4 fill-current" /> 进入正片
                     </PrimaryCta>
                   ) : (
-                    <PrimaryCta size="sm" onClick={() => setCurIdx((i) => Math.min(pages.length - 1, i + 1))}>
+                    <PrimaryCta size="sm" onClick={() => jumpToChapter(Math.min(pages.length - 1, curIdx + 1))}>
                       下一幕 <ChevronRight className="w-4 h-4" />
                     </PrimaryCta>
                   )}

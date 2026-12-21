@@ -90,7 +90,7 @@ const footprintTabs = [
   ['history', '观看记录'], ['ratings', '我的评分'], ['watch_later', '稍后再看'], ...assetTabs,
 ] as const;
 const statsTabs = [['report', '观影统计'], ['taste', '口味画像']] as const;
-const settingsTabs = [['layout', '外观'], ['account', '账号'], ['cast', '投屏'], ['about', '关于']] as const;
+const settingsTabs = [['layout', '外观'], ['account', '我的账号'], ['about', '关于']] as const;
 
 type Pillar = typeof pillars[number][0];
 type FavoriteTab = typeof favoriteTabs[number][0];
@@ -320,7 +320,6 @@ export const PersonalPreferences: React.FC<{
       {!hideSubPills ? <SubPills label="个人偏好" options={settingsTabs} active={active} onChange={onChange} /> : null}
       {active === 'layout' && <AppearancePrefsPanel key={`layout:${sessionKey}`} />}
       {active === 'account' && <AccountSelfServicePanel key={`account:${sessionKey}`} />}
-      {active === 'cast' && <CastLinks key={`cast:${sessionKey}`} sessionKey={sessionKey} />}
       {active === 'about' && <AboutVersion key={`about:${sessionKey}`} sessionKey={sessionKey} />}
     </div>
   );
@@ -349,7 +348,7 @@ export const PreferencesPage: React.FC = () => {
         <div className="min-w-0">
           <h1 className="text-2xl font-bold text-white tracking-tight">个人偏好</h1>
           <p className="text-xs text-[var(--text-faint)] mt-0.5">
-            外观布局、账号安全、投屏口令与版本信息
+            外观布局、账号安全与版本信息
           </p>
         </div>
         {isAdmin ? (

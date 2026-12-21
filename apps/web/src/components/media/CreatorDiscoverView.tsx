@@ -52,7 +52,15 @@ type DiscoverProfileCompat = CreatorDiscoverProfile & {
   profile_label?: string;
   display_bio?: string;
   display_platform?: string;
+  trend_badge?: string;
 };
+
+function formatRefreshStamp(raw?: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const m = s.match(/(\d{2}-\d{2})[T\s](\d{2}:\d{2})/);
+  return m ? `${m[1]} ${m[2]}` : s.slice(0, 16);
+}
 
 const TIER_STYLES: Record<string, string> = {
   殿堂级: 'bg-amber-500/20 text-[var(--gold)] border-amber-400/35',
@@ -74,20 +82,22 @@ function normalizeCompare(text: string): string {
 
 function resolveSourceLabel(c: DiscoverProfileCompat): string {
   const kind = (c.source_kind || c.source || '').trim().toLowerCase();
-  if (kind === 'curated') return '内置资料';
+  if (kind === 'live_trend') return (c.source_name || '').trim() || '全网实时热度';
+  if (kind === 'curated') return '基础参考';
   const raw = (c.profile_label || c.source_name || '').trim();
   if (!raw || LEGACY_CURATED_LABELS.has(raw)) {
-    return kind === 'plugin' ? '外部榜单' : '内置资料';
+    return kind === 'plugin' ? '外部榜单' : '基础参考';
   }
   return raw;
 }
 
 function resolveSourceOptionLabel(opt: { key: string; label: string; kind?: string }): string {
   const kind = (opt.kind || opt.key || '').trim().toLowerCase();
-  if (kind === 'curated') return '内置资料';
+  if (kind === 'live_trend') return (opt.label || '').trim() || '全网实时热度';
+  if (kind === 'curated') return '基础参考';
   const raw = (opt.label || '').trim();
   if (!raw || LEGACY_CURATED_LABELS.has(raw)) {
-    return opt.key === 'all' ? '全部来源' : '内置资料';
+    return opt.key === 'all' ? '全部来源' : '基础参考';
   }
   return raw;
 }
@@ -461,9 +471,17 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
       if (actionGenRef.current !== gen) return;
       setFailedUrls(new Set());
       const parts: string[] = [];
-      if (res.plugins_run > 0) parts.push(`已同步 ${res.plugins_run} 个榜单插件（更新 ${res.ingested} 条）`);
-      if (res.visuals_queued > 0) parts.push(`后台尝试更新 ${res.visuals_queued} 位资料图`);
-      pushToast(parts.length > 0 ? parts.join(' · ') : '榜单已是最新状态', 'accent');
+      if (res.ingested > 0) {
+        parts.push(
+          res.plugins_run > 0
+            ? `已同步实时热榜与 ${res.plugins_run} 个榜单插件（更新 ${res.ingested} 位创作者）`
+            : `已同步全网实时热榜（更新 ${res.ingested} 位创作者）`,
+        );
+      } else if (res.plugins_run > 0) {
+        parts.push(`已同步 ${res.plugins_run} 个榜单插件`);
+      }
+      if (res.visuals_queued > 0) parts.push(`后台更新 ${res.visuals_queued} 位资料图`);
+      pushToast(parts.length > 0 ? parts.join(' · ') : '热榜已是最新状态', 'accent');
       await Promise.all([refetch(), refetchSources()]);
     } catch (e) {
       if (actionGenRef.current !== gen) return;
@@ -503,9 +521,14 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
         <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
           <div className="space-y-1.5 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-violet-500/20 text-violet-200 border border-violet-400/35 inline-flex items-center gap-1">
-                <TrendingUp className="w-3 h-3 shrink-0" /> 站外创作者榜单
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/20 text-rose-200 border border-rose-400/35 inline-flex items-center gap-1">
+                <TrendingUp className="w-3 h-3 shrink-0" /> 热门创作者实时榜
               </span>
+              {sourcesInfo?.last_refresh_at ? (
+                <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/[0.06] text-white/70 border border-white/10 tabular-nums">
+                  更新于 {formatRefreshStamp(sourcesInfo.last_refresh_at)}
+                </span>
+              ) : null}
               {data?.visuals_warming ? (
                 <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-500/15 text-[var(--gold)] border border-amber-400/25 inline-flex items-center gap-1">
                   <RefreshCw className="w-3 h-3 animate-spin shrink-0" /> 资料图后台更新中
@@ -734,6 +757,8 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
               const subBusy = busyKeys.has(`sub-${cardKey}`);
               const dismissBusy = busyKeys.has(`dismiss-${cardKey}`);
               const isPlugin = (c.source_kind || c.source) === 'plugin';
+              const isLiveTrend = (c.source_kind || c.source) === 'live_trend';
+              const trendBadge = (c.trend_badge || '').trim();
               const showDismiss = isAdmin && !isOwned;
               const visibleAliases = (c.aliases || [])
                 .map((a) => String(a || '').trim())
@@ -838,12 +863,14 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                             title={sourceLabel}
                             className={[
                               'px-2 py-0.5 rounded-full text-[10px] border backdrop-blur-md max-w-[10.5rem] truncate',
-                              isPlugin
-                                ? 'bg-violet-600/80 text-white border-violet-300/40'
-                                : 'bg-black/65 text-white/85 border-white/15',
+                              isLiveTrend
+                                ? 'bg-rose-500/85 text-white border-rose-300/45 font-semibold'
+                                : isPlugin
+                                  ? 'bg-violet-600/80 text-white border-violet-300/40'
+                                  : 'bg-black/65 text-white/85 border-white/15',
                             ].join(' ')}
                           >
-                            {sourceLabel}
+                            {trendBadge && isLiveTrend ? `${sourceLabel} · ${trendBadge}` : sourceLabel}
                           </span>
                         </div>
 
@@ -912,12 +939,14 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                               title={sourceLabel}
                               className={[
                                 'px-2 py-0.5 rounded-full text-[10px] border max-w-[10.5rem] truncate',
-                                isPlugin
-                                  ? 'bg-violet-600/80 text-white border-violet-300/40'
-                                  : 'bg-white/[0.07] text-white/85 border-white/15',
+                                isLiveTrend
+                                  ? 'bg-rose-500/80 text-white border-rose-300/45 font-semibold'
+                                  : isPlugin
+                                    ? 'bg-violet-600/80 text-white border-violet-300/40'
+                                    : 'bg-white/[0.07] text-white/85 border-white/15',
                               ].join(' ')}
                             >
-                              {sourceLabel}
+                              {trendBadge && isLiveTrend ? `${sourceLabel} · ${trendBadge}` : sourceLabel}
                             </span>
                           </div>
                           {showDismiss ? (

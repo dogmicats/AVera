@@ -3,8 +3,10 @@ import { useNavigate, useParams, useLocation, useNavigationType } from 'react-ro
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BadgeCheck,
+  Download,
   Search,
   ExternalLink,
+  HardDrive,
   Heart,
   Image as ImageIcon,
   Layers,
@@ -19,7 +21,9 @@ import {
   Trash2,
 } from 'lucide-react';
 import { transport, TransportError } from '@/adapters/transport';
-import { fetchActorStillsV1, fetchPlugins } from '@/api/averaV1';
+import { fetchActorStillsV1, fetchPlugins, fetchPoolItems } from '@/api/averaV1';
+import { ActorLocalCopyModal } from '@/components/actors/ActorLocalCopyModal';
+import { ActorPoolBatchModal } from '@/components/actors/ActorPoolBatchModal';
 import { ActorPluginBatchModal } from '@/components/plugins/ActorPluginBatchModal';
 import {
   autoFetchActorGallery,
@@ -599,6 +603,23 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
     actionId: string;
     label: string;
   } | null>(null);
+  const [poolBatchOpen, setPoolBatchOpen] = useState(false);
+  const [localCopyOpen, setLocalCopyOpen] = useState(false);
+  React.useEffect(() => {
+    setPoolBatchOpen(false);
+    setLocalCopyOpen(false);
+  }, [actorId]);
+
+  const canBatchPool = !transport.isDemoMode() && Boolean(authUser);
+  const canBatchLocalCopy = !transport.isDemoMode() && authUser?.role === 'admin';
+
+  const { data: actorPoolSummary } = useQuery({
+    queryKey: ['actor-pool-pending-count', actorId, authUser?.id || 0],
+    queryFn: () => fetchPoolItems({ actor_id: actorId, state: 'review', limit: 1 }),
+    enabled: actorId > 0 && canBatchPool,
+    staleTime: 30_000,
+  });
+  const actorPendingPoolCount = Number(actorPoolSummary?.total || 0);
 
   const { data: pluginsRes } = useQuery({
     queryKey: ['plugins-actor-mounts'],
@@ -1189,6 +1210,27 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
                 </GlassCapsule>
               );
             })()}
+            {canBatchPool && (
+              <GlassCapsule
+                size="sm"
+                active={actorPendingPoolCount > 0}
+                onClick={() => setPoolBatchOpen(true)}
+                title="查看该演员订阅池里的待下载作品，支持一键筛选破解版并批量入库下载"
+              >
+                <Download className="w-3.5 h-3.5 text-[var(--ink)]" />
+                订阅待下载{actorPendingPoolCount > 0 ? ` · ${actorPendingPoolCount}` : ''}
+              </GlassCapsule>
+            )}
+            {canBatchLocalCopy && (
+              <GlassCapsule
+                size="sm"
+                onClick={() => setLocalCopyOpen(true)}
+                title="将该演员已入库网盘的破解或其他片源一键转存到本地片库"
+              >
+                <HardDrive className="w-3.5 h-3.5 text-[var(--ink)]" />
+                网盘转存本地
+              </GlassCapsule>
+            )}
             {actorPluginActions.map((pa) => (
               <GlassCapsule
                 key={`${pa.pluginId}:${pa.actionId}`}
@@ -1610,6 +1652,34 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
           </div>
         </section>
       ) : null}
+
+      {poolBatchOpen && (
+        <ActorPoolBatchModal
+          actorId={actorId}
+          actorName={actor.name}
+          onClose={() => setPoolBatchOpen(false)}
+          onCompleted={() => {
+            void qc.invalidateQueries({ queryKey: ['actor', actorId] });
+            void qc.invalidateQueries({ queryKey: ['actor-media', actorId] });
+            void qc.invalidateQueries({ queryKey: ['actor-pool-pending', actorId] });
+            void qc.invalidateQueries({ queryKey: ['actor-pool-pending-count', actorId] });
+            void qc.invalidateQueries({ queryKey: ['pool'] });
+          }}
+        />
+      )}
+
+      {localCopyOpen && (
+        <ActorLocalCopyModal
+          actorId={actorId}
+          actorName={actor.name}
+          onClose={() => setLocalCopyOpen(false)}
+          onCompleted={() => {
+            void qc.invalidateQueries({ queryKey: ['actor', actorId] });
+            void qc.invalidateQueries({ queryKey: ['actor-media', actorId] });
+            void qc.invalidateQueries({ queryKey: ['local-copies'] });
+          }}
+        />
+      )}
 
       {activePluginAction && (
         <ActorPluginBatchModal

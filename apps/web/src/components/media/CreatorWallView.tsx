@@ -2,12 +2,13 @@ import { CreatorSourceNotice } from '@/components/SiteRepairLink';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, ArrowUpRight, Bell, Building2, Camera, Check, Clock, Compass, Copy, Film, Layers, Magnet, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, Bell, Building2, Camera, Check, Clock, Compass, Copy, Film, FolderOpen, Layers, Magnet, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
 import { formatBytes, formatTime } from '@/adapters/player';
 import { transport } from '@/adapters/transport';
 import { copyToClipboard } from '@/utils/clipboard';
 import {
   claimCreatorSuggestionV1,
+  claimFolderToCreatorV1,
   claimItemToCreatorV1,
   cropCreatorAvatarV1,
   dismissCreatorSuggestionV1,
@@ -17,6 +18,7 @@ import {
   fetchCreatorSuggestionsV1,
   fetchCreatorsV1,
   fetchDedupCandidatesV1,
+  fetchUnassignedFoldersV1,
   fetchUnassignedItemsV1,
   keepCreatorClue,
   resolveDedupCandidateV1,
@@ -28,6 +30,7 @@ import {
   type CreatorSniffResponse,
   type CreatorV1,
   type StudioCardV1,
+  type UnassignedFolderV1,
 } from '@/api/averaV1';
 import type { MediaItem } from '@/types/amane';
 import {
@@ -1244,6 +1247,13 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   };
 
   const [personSearch, setPersonSearch] = useState('');
+  const [newFolderCreator, setNewFolderCreator] = useState<Record<string, string>>({});
+  const { data: unassignedFoldersResp } = useQuery({
+    queryKey: ['v1-unassigned-folders', creatorKind, viewer],
+    queryFn: () => fetchUnassignedFoldersV1('cn_selfie'),
+    enabled: isAdmin && viewingUnassigned && creatorKind === 'cn_selfie',
+  });
+  const unassignedFolders: UnassignedFolderV1[] = unassignedFoldersResp?.folders ?? [];
   const unassigned = useInfiniteQuery({
     queryKey: ['v1-unassigned-items', 'pages', creatorKind, searchQuery.trim(), viewer],
     initialPageParam: 0,
@@ -1342,6 +1352,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     void qc.invalidateQueries({ queryKey: ['v1-creator-suggestions'] });
     void qc.invalidateQueries({ queryKey: ['v1-dedup-candidates'] });
     void qc.invalidateQueries({ queryKey: ['v1-unassigned-items'] });
+    void qc.invalidateQueries({ queryKey: ['v1-unassigned-folders'] });
   };
 
   // Sub-view C: Standalone / unassigned clips drawer
@@ -1360,6 +1371,130 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
           </div>
           <span className="text-xs text-[var(--text-dim)]">{isAdmin ? "可打开作品或为散片选择创作者" : "打开作品查看可用片源"}</span>
         </div>
+
+        {isAdmin && unassignedFolders.length > 0 ? (
+          <div className="glass-card p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <FolderOpen className="w-4 h-4 text-[var(--ink)] shrink-0" />
+                <h3 className="text-sm font-semibold text-white">按文件夹一键归类</h3>
+                <span className="px-2 py-0.5 rounded-full text-[11px] bg-[var(--soft)] text-[var(--ink)] tabular-nums">
+                  {unassignedFolders.length} 个目录
+                </span>
+              </div>
+              <span className="text-[11px] text-[var(--text-dim)]">
+                归入后自动记住该目录，后续新视频扫完自动归到同一创作者
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {unassignedFolders.map((f) => {
+                const fkey = `${f.library_key}::${f.folder}`;
+                const busy = busyKey === `folder-${fkey}`;
+                const draftName = newFolderCreator[fkey] ?? '';
+                return (
+                  <div
+                    key={fkey}
+                    className="rounded-xl border border-[var(--stroke)] bg-white/[0.03] p-3 space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-white truncate" title={f.folder}>
+                          {f.folder}
+                        </div>
+                        <div className="text-[11px] text-[var(--text-faint)] truncate">
+                          {f.library_name || f.library_key} · {f.item_count} 部
+                        </div>
+                      </div>
+                    </div>
+                    {f.sample_titles.length > 0 ? (
+                      <div className="text-[11px] text-[var(--text-dim)] truncate">
+                        示例：{f.sample_titles.slice(0, 2).join(' / ')}
+                      </div>
+                    ) : null}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {creators.length > 0 ? (
+                        <select
+                          defaultValue=""
+                          disabled={busy}
+                          onChange={async (e) => {
+                            const cid = Number(e.target.value);
+                            if (!cid) return;
+                            setBusyKey(`folder-${fkey}`);
+                            try {
+                              const res = await claimFolderToCreatorV1({
+                                library_key: f.library_key,
+                                folder: f.folder,
+                                creator_id: cid,
+                                remember: true,
+                              });
+                              pushToast(
+                                `已将「${f.folder}」下 ${res.claimed} 部归入「${res.creator_name}」，后续自动归类`,
+                                'accent',
+                              );
+                              invalidateAll();
+                            } catch (err) {
+                              pushToast(formatFriendlyError(err, '目录归类失败，请稍后重试'), 'danger');
+                            } finally {
+                              setBusyKey('');
+                            }
+                          }}
+                          className="flex-1 min-w-[140px] px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-[11px] text-white cursor-pointer"
+                        >
+                          <option value="" className="bg-[#161215]">整文件夹归给已有创作者…</option>
+                          {creators.map((c) => (
+                            <option key={c.id} value={c.id} className="bg-[#161215]">
+                              {c.name} ({c.item_count}部)
+                            </option>
+                          ))}
+                        </select>
+                      ) : null}
+                      <div className="flex items-center gap-1 flex-1 min-w-[160px]">
+                        <input
+                          type="text"
+                          value={draftName}
+                          disabled={busy}
+                          placeholder="或输入新创作者名"
+                          onChange={(e) => setNewFolderCreator((prev) => ({ ...prev, [fkey]: e.target.value }))}
+                          className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-[11px] text-white placeholder:text-[var(--text-faint)]"
+                        />
+                        <button
+                          type="button"
+                          disabled={busy || !draftName.trim()}
+                          onClick={async () => {
+                            const name = draftName.trim();
+                            if (!name) return;
+                            setBusyKey(`folder-${fkey}`);
+                            try {
+                              const res = await claimFolderToCreatorV1({
+                                library_key: f.library_key,
+                                folder: f.folder,
+                                creator_name: name,
+                                remember: true,
+                              });
+                              setNewFolderCreator((prev) => ({ ...prev, [fkey]: '' }));
+                              pushToast(
+                                `已新建「${res.creator_name}」并归入 ${res.claimed} 部，后续自动归类`,
+                                'accent',
+                              );
+                              invalidateAll();
+                            } catch (err) {
+                              pushToast(formatFriendlyError(err, '目录归类失败，请稍后重试'), 'danger');
+                            } finally {
+                              setBusyKey('');
+                            }
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg border border-[var(--accent)] bg-[var(--soft)] text-[11px] font-medium text-[var(--ink)] disabled:opacity-45 shrink-0 cursor-pointer"
+                        >
+                          归入
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
 
         {isAdmin && <div className="flex flex-wrap items-center gap-2">
           <input type="search" placeholder="按姓名或别名查找可归入的创作者" value={personSearch}

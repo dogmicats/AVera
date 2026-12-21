@@ -104,7 +104,7 @@ const PROVIDER_STATE_META: Record<string, { label: string; tone: Tone }> = {
 };
 
 const ITEM_STATE_META: Record<string, { label: string; tone: Tone }> = {
-  found: { label: '待核验', tone: 'neutral' },
+  found: { label: '可选用', tone: 'neutral' },
   checking: { label: '核验中', tone: 'active' },
   waiting: { label: '等待中', tone: 'warn' },
   downloading: { label: '获取正文中', tone: 'active' },
@@ -1134,7 +1134,7 @@ export function SubtitleFinder({
   }, [pendingCheckId, session?.items]);
 
   const sendAction = useCallback(
-    async (op: 'retry' | 'check' | 'save', key: string) => {
+    async (op: 'retry' | 'check' | 'save' | 'quick_save', key: string) => {
       const currentSessionId = session?.id;
       if (!currentSessionId) return;
 
@@ -1152,19 +1152,19 @@ export function SubtitleFinder({
         }
       }
 
-      if (op === 'check') {
+      if (op === 'check' || op === 'quick_save') {
         const targetItem = session?.items.find((it) => it.id === key);
         const provider = targetItem ? providerMap.get(targetItem.provider) : undefined;
         const limitInfo = getProviderLimitInfo(provider, providerCooldowns, currentNow);
         if (limitInfo.isLocked) {
           setLiveNotice(
             limitInfo.remainingSec !== null
-              ? `该来源当前受限，暂不可核对，请等待 ${formatCooldownWait(limitInfo.remainingSec)} 后手动重试或换其他可用来源。`
-              : '该来源当前受限，暂不可核对，请先换其他可用来源。'
+              ? `该来源当前受限，暂不可选用，请等待 ${formatCooldownWait(limitInfo.remainingSec)} 后重试或换其他可用来源。`
+              : '该来源当前受限，暂不可选用，请先换其他可用来源。'
           );
           return;
         }
-        if (activeCheckItemId !== null) {
+        if (op === 'check' && activeCheckItemId !== null) {
           setLiveNotice('一次仅核验一条候选字幕，请等这次核对结束。');
           return;
         }
@@ -1188,10 +1188,19 @@ export function SubtitleFinder({
         setPendingCheckId(key);
         setSelectedId(key);
         setLiveNotice('正在按需核验字幕正文…');
-      } else if (op === 'save') {
+      } else if (op === 'save' || op === 'quick_save') {
         setPendingSaveId(key);
+        setSelectedId(key);
         savingTargetIdRef.current = key;
-        setLiveNotice(lab ? '正在存入本次临时区…' : '正在保存字幕…');
+        setLiveNotice(
+          op === 'quick_save'
+            ? lab
+              ? '正在自动核验并存入临时区…'
+              : '正在自动核验并保存字幕…'
+            : lab
+              ? '正在存入本次临时区…'
+              : '正在保存字幕…'
+        );
       }
 
       try {
@@ -1219,7 +1228,7 @@ export function SubtitleFinder({
         ) {
           return;
         }
-        if (op === 'save') {
+        if (op === 'save' || op === 'quick_save') {
           savingTargetIdRef.current = null;
         }
         if (session?.running) {
@@ -1244,7 +1253,7 @@ export function SubtitleFinder({
             });
           } else if (op === 'check') {
             setPendingCheckId((prev) => (prev === key ? null : prev));
-          } else if (op === 'save') {
+          } else if (op === 'save' || op === 'quick_save') {
             setPendingSaveId((prev) => (prev === key ? null : prev));
           }
         }
@@ -1442,7 +1451,7 @@ export function SubtitleFinder({
         <div style={{ ...STYLES.banner, ...getToneStyle('warn') }} role="status">
           <span>
             {lab
-              ? '还没找到可用的中文字幕，可以先核对日语字幕。'
+              ? '还没找到可用的中文字幕，可以先选用日语字幕。'
               : '还没找到可用的中文字幕。保存日语字幕后，可从播放器的字幕菜单选择翻译。'}
           </span>
         </div>
@@ -1733,27 +1742,31 @@ export function SubtitleFinder({
                           {canTriggerCheck ? (
                             <button
                               type="button"
-                              disabled={isThisChecking || checkLockedByOther || checkLockedByLimit}
+                              disabled={isThisChecking || isThisSaving || checkLockedByLimit}
                               title={
                                 checkLockedByLimit
                                   ? limitCardHint
-                                  : checkLockedByOther
-                                    ? '当前已有候选正在核验，请等待完成'
-                                    : '按需获取并核验该候选正文'
+                                  : lab
+                                    ? '自动下载核验并存入本次临时区'
+                                    : '自动下载核验并直接选用这条字幕'
                               }
-                              onClick={() => void sendAction('check', item.id)}
+                              onClick={() => void sendAction('quick_save', item.id)}
                               style={{
                                 ...STYLES.buttonCompactPrimary,
-                                ...(isThisChecking || checkLockedByOther || checkLockedByLimit
+                                ...(isThisChecking || isThisSaving || checkLockedByLimit
                                   ? STYLES.disabled
                                   : {}),
                               }}
                             >
                               {checkLockedByLimit
                                 ? '来源受限'
-                                : item.state === 'failed'
-                                  ? '重新核验'
-                                  : '下载并核对'}
+                                : isThisSaving || isThisChecking
+                                  ? '选用中…'
+                                  : item.state === 'failed'
+                                    ? '重试选用'
+                                    : lab
+                                      ? '核验并暂存'
+                                      : '选用字幕'}
                             </button>
                           ) : null}
 
@@ -1770,10 +1783,10 @@ export function SubtitleFinder({
                               {isThisSaving
                                 ? lab
                                   ? '暂存中…'
-                                  : '保存中…'
+                                  : '选用中…'
                                 : lab
                                   ? '存入临时区'
-                                  : '保存字幕'}
+                                  : '选用字幕'}
                             </button>
                           ) : null}
 

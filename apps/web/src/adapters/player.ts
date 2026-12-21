@@ -83,13 +83,70 @@ export async function launchExternalPlayer(
   return true;
 }
 
+const KANA_RE = /[\u3041-\u3096\u30a1-\u30fa\uff66-\uff9f]/;
+const HAN_RE = /[\u3400-\u9fff]/;
+
+function styleBilingualCueText(rawText: string): string {
+  const lines = rawText
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length < 2) return lines.join('\n');
+  const first = lines[0];
+  const rest = lines.slice(1).join('\n');
+  const firstHasKana = KANA_RE.test(first);
+  const restHasKana = KANA_RE.test(rest);
+  const firstHasHan = HAN_RE.test(first);
+  const restHasHan = HAN_RE.test(rest);
+  const isZhFirstBilingual =
+    (firstHasHan && !firstHasKana && restHasKana) ||
+    (firstHasHan && !firstHasKana && /[A-Za-z]{3,}/.test(rest) && !restHasHan);
+  const isOrigFirstBilingual =
+    (firstHasKana && restHasHan && !restHasKana) ||
+    (/[A-Za-z]{3,}/.test(first) && !firstHasHan && restHasHan && !restHasKana);
+  if (isZhFirstBilingual) {
+    return `<c.sub-zh>${first}</c>\n<c.sub-orig>${rest}</c>`;
+  }
+  if (isOrigFirstBilingual) {
+    return `<c.sub-zh>${rest}</c>\n<c.sub-orig>${first}</c>`;
+  }
+  return lines.join('\n');
+}
+
+function formatVttCueBlocks(vttText: string): string {
+  const blocks = vttText.split(/\n{2,}/);
+  const out: string[] = [];
+  for (const blk of blocks) {
+    const trimmed = blk.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('WEBVTT') || trimmed.startsWith('NOTE') || trimmed.startsWith('STYLE')) {
+      out.push(trimmed);
+      continue;
+    }
+    const lines = trimmed.split('\n');
+    const timeIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timeIdx < 0) {
+      out.push(trimmed);
+      continue;
+    }
+    const header = lines.slice(0, timeIdx + 1);
+    const body = lines.slice(timeIdx + 1).join('\n');
+    if (body.includes('<c.')) {
+      out.push([...header, body].join('\n'));
+    } else {
+      out.push([...header, styleBilingualCueText(body)].join('\n'));
+    }
+  }
+  return out.join('\n\n');
+}
+
 /**
- * 将 SRT / ASS / VTT 字幕内容统一转换为浏览器 <track> 可直接渲染的 WebVTT 文本
+ * 将 SRT / ASS / VTT 字幕内容统一转换为浏览器 <track> 可直接渲染的 WebVTT 文本（保留双语多行换行并标注主/次行层级）
  * 严格遵循规范 §5.3：ASS 按 [Events] Format 行动态解析列序，cue 之间保留空行
  */
 export function convertSubtitleToVtt(raw: string): string {
   const clean = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
-  if (clean.startsWith('WEBVTT')) return clean;
+  if (clean.startsWith('WEBVTT')) return formatVttCueBlocks(clean);
 
   if (clean.includes('[Events]') && clean.includes('Dialogue:')) {
     const lines = clean.split('\n');
@@ -132,7 +189,7 @@ export function convertSubtitleToVtt(raw: string): string {
         .trim();
       if (start && end && text) {
         cues.push(`${start} --> ${end}`);
-        cues.push(text);
+        cues.push(styleBilingualCueText(text));
         cues.push('');
       }
     }
@@ -142,7 +199,7 @@ export function convertSubtitleToVtt(raw: string): string {
   const vttBody = clean
     .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')
     .replace(/^\d+\s*$/gm, '');
-  return `WEBVTT\n\n${vttBody}`;
+  return formatVttCueBlocks(`WEBVTT\n\n${vttBody}`);
 }
 
 function parseVttMs(ts: string): number {

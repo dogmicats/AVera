@@ -3,8 +3,11 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { transport } from '@/adapters/transport';
-import { Bell, Check, ChevronDown, ChevronUp, RefreshCw, CheckCheck } from 'lucide-react';
+import { Bell, Check, ChevronDown, ChevronUp, Copy, Magnet, Play, RefreshCw, CheckCheck, X } from 'lucide-react';
 import { DramaPoster, LocalEpisodes, normalizeInventory, type DramaInventory } from './DramaLibrary';
+import { SaveResource, resourceLabel } from '@/components/downloads/SaveResource';
+import { copyToClipboard } from '@/utils/clipboard';
+import { useApp } from '@/state/appStore';
 
 export interface Series {
   key: string;
@@ -57,6 +60,7 @@ interface Props {
   onSeen: () => void;
   onRetryCover?: () => void;
   onSelectAlternative?: (key: string) => void;
+  onSniff?: () => void;
 }
 
 const LEGACY_EPISODE_LIMIT = 24;
@@ -114,6 +118,7 @@ export function SeriesRow({
   onSeen,
   onRetryCover,
   onSelectAlternative,
+  onSniff,
 }: Props) {
   const [showAllLegacy, setShowAllLegacy] = useState(false);
 
@@ -208,18 +213,37 @@ export function SeriesRow({
   const btn = 'min-h-8 sm:min-h-9 py-1 sm:py-1.5 px-2.5 rounded-full border text-[11px] whitespace-nowrap inline-flex items-center justify-center gap-1 shrink-0 cursor-pointer disabled:opacity-50 transition-colors';
   const subBtn = 'min-h-8 sm:min-h-9 py-1 sm:py-1.5 px-2.5 rounded-full border text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition-colors';
 
-  const actionButtons = (canExpand || !isRef) ? (
+  const actionButtons = (canExpand || !isRef || onSniff) ? (
     <div className={expanded ? 'flex flex-wrap items-center gap-1.5 pt-0.5' : 'flex items-center gap-1.5 mt-auto sm:px-3 sm:pb-3'}>
+      {hasLocalLibrary && playableCount > 0 ? (
+        <button
+          type="button"
+          onClick={openDrama}
+          className={`${btn} ${expanded ? '' : 'flex-1 min-w-0'} border-[rgba(var(--ink-rgb),0.45)] bg-[var(--soft)] hover:bg-[var(--hover)] text-[var(--ink)] font-semibold`}
+        >
+          <Play className="w-3 h-3 fill-current" />
+          续播 ({playableCount}集)
+        </button>
+      ) : onSniff ? (
+        <button
+          type="button"
+          onClick={onSniff}
+          className={`${btn} ${expanded ? '' : 'flex-1 min-w-0'} border-[var(--stroke-hi)] bg-[var(--soft)] hover:bg-[var(--hover)] text-[var(--ink)] font-medium`}
+        >
+          <Magnet className="w-3 h-3" />
+          搜片源
+        </button>
+      ) : null}
       {canExpand && (
         <button
           type="button"
           onClick={onExpand}
           disabled={busy && !expanded}
           aria-expanded={expanded}
-          className={`${btn} ${expanded ? '' : 'flex-1 min-w-0'} border-[var(--stroke)] bg-white/[0.05] hover:bg-white/[0.12] text-white/85`}
+          className={`${btn} border-[var(--stroke)] bg-white/[0.05] hover:bg-white/[0.12] text-white/85`}
         >
           {expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-          {expanded ? '收起' : item.disabled ? '查看记录' : '查看分集'}
+          {expanded ? '收起' : item.disabled ? '记录' : '分集'}
         </button>
       )}
       {!isRef && (
@@ -235,7 +259,7 @@ export function SeriesRow({
           }`}
         >
           {pending && !expanded ? <RefreshCw className="w-3 h-3 animate-spin" /> : item.following ? <Check className="w-3 h-3" /> : <Bell className="w-3 h-3" />}
-          {item.following ? '取消追更' : '追更'}
+          {item.following ? '已追' : '追更'}
         </button>
       )}
     </div>
@@ -650,6 +674,25 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
   const [explained, setExplained] = useState('');
   const [coverDetailsOpen, setCoverDetailsOpen] = useState(false);
   const [retryingCoverKey, setRetryingCoverKey] = useState('');
+  const navigate = useNavigate();
+  const { pushToast } = useApp();
+  const [ownedSeries, setOwnedSeries] = useState<Array<{
+    key: string;
+    title: string;
+    poster_url?: string;
+    available: number;
+    total: number;
+    unread: number;
+    resume?: { item_id: number; source_id: number; position: number; episode_label: string; finished: boolean } | null;
+    next?: { item_id: number; source_id: number; position: number; episode_label: string; finished: boolean } | null;
+    first?: { item_id: number; source_id: number; position: number; episode_label: string; finished: boolean } | null;
+  }>>([]);
+  const [sniffModal, setSniffModal] = useState<{
+    title: string;
+    loading: boolean;
+    items: Array<{ title: string; uri: string; size_text?: string; seeders?: number; source?: string; protocol?: string }>;
+    error: string;
+  } | null>(null);
   const qc = useQueryClient();
   const inflight = useRef<AbortController | null>(null);
   const writing = useRef(false);
@@ -802,12 +845,59 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
     setMessage('');
   }
 
+  useEffect(() => {
+    let alive = true;
+    void transport.request<{ items?: typeof ownedSeries }>('/api/v1/short-dramas/library', { cache: 'no-store' })
+      .then((res) => {
+        if (alive && Array.isArray(res?.items)) {
+          setOwnedSeries(res.items.filter((x) => (x.available || 0) > 0).slice(0, 8));
+        }
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [scope]);
+
+  const handleSniffDrama = async (dramaTitle: string) => {
+    const cleanTitle = safeText(dramaTitle);
+    if (!cleanTitle) return;
+    setSniffModal({ title: cleanTitle, loading: true, items: [], error: '' });
+    try {
+      const res = await transport.request<{
+        items?: Array<{ title: string; uri: string; size_text?: string; seeders?: number; source?: string; protocol?: string }>;
+      }>('/api/v1/short-dramas/catalog/sniff', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: cleanTitle, limit: 16 }),
+      });
+      setSniffModal({ title: cleanTitle, loading: false, items: Array.isArray(res?.items) ? res.items : [], error: '' });
+    } catch (err) {
+      setSniffModal({
+        title: cleanTitle,
+        loading: false,
+        items: [],
+        error: err instanceof Error ? err.message : '搜索片源暂时失败，请稍后重试',
+      });
+    }
+  };
+
   const enabled = data?.active === true;
   const manage = admin && data?.can_fetch;
   const follows = data?.items.filter(it => it.following).length ?? 0;
   const list = data?.items.filter(it => tab === 'charts' ? it.reference : tab === 'following' ? it.following : !it.reference) ?? [];
   const q = term.trim().toLocaleLowerCase();
-  const visible = q ? list.filter(it => (safeText(it.title) + ' ' + safeText(it.source_name)).toLocaleLowerCase().includes(q)) : list;
+  const filteredRaw = q ? list.filter(it => (safeText(it.title) + ' ' + safeText(it.source_name)).toLocaleLowerCase().includes(q)) : list;
+  // Prioritize owned/followed dramas and series with real covers over blank text placeholders.
+  const visible = [...filteredRaw].sort((a, b) => {
+    const aOwned = Boolean(normalizeInventory(a.shelf ?? a.library)?.episodes?.some((e) => e.versions.some((v) => v.online)));
+    const bOwned = Boolean(normalizeInventory(b.shelf ?? b.library)?.episodes?.some((e) => e.versions.some((v) => v.online)));
+    if (aOwned !== bOwned) return aOwned ? -1 : 1;
+    if (a.following !== b.following) return a.following ? -1 : 1;
+    if (tab === 'charts' && a.rank > 0 && b.rank > 0 && a.rank !== b.rank) return a.rank - b.rank;
+    const aHasPoster = posterKind(a.poster_url) !== 'none' || a.cover_state === 'ready';
+    const bHasPoster = posterKind(b.poster_url) !== 'none' || b.cover_state === 'ready';
+    if (aHasPoster !== bHasPoster) return aHasPoster ? -1 : 1;
+    return 0;
+  });
   const boards = data?.boards.filter(it => (it.reference ?? ['charts', 'calendar'].includes(it.source)) === (tab === 'charts')) || [];
   const degradedSources = new Set(
     boards
@@ -920,6 +1010,63 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
 
   return (
     <section data-testid="drama-catalog" className="min-w-0 space-y-4 pb-24 sm:pb-6 text-xs">
+      {ownedSeries.length > 0 ? (
+        <div className="rounded-2xl border border-[var(--stroke-hi)] bg-white/[0.03] p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-bold text-white">我在追 · 片库直接续播</span>
+              <span className="text-[11px] text-[var(--text-dim)]">{ownedSeries.length} 部可播</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => navigate('/library/dramas')}
+              className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+            >
+              管理全部我的短剧 ›
+            </button>
+          </div>
+          <div className="flex gap-2.5 overflow-x-auto pb-1">
+            {ownedSeries.map((s) => {
+              const ep = s.resume ?? s.next ?? s.first;
+              return (
+                <div
+                  key={s.key}
+                  className="w-56 shrink-0 rounded-xl border border-[var(--stroke)] bg-black/25 p-2.5 flex items-center gap-2.5"
+                >
+                  <DramaPoster url={s.poster_url} title={s.title} size="sm" className="w-12 aspect-[3/4] rounded-lg shrink-0" />
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/library/dramas/${s.key}`)}
+                      className="text-left text-xs font-semibold text-white hover:text-[var(--ink)] line-clamp-1 cursor-pointer"
+                    >
+                      {s.title}
+                    </button>
+                    <div className="text-[10.5px] text-[var(--text-dim)] truncate">
+                      可播 {s.available} 集{s.unread > 0 ? ` · ${s.unread} 新集` : ''}
+                    </div>
+                    {ep ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const qs = new URLSearchParams({ key: `f${ep.source_id}`, drama: s.key });
+                          if (ep.position > 0 && !ep.finished) qs.set('t', String(ep.position));
+                          navigate(`/play/${ep.item_id}?${qs.toString()}`);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--accent)] text-[var(--on-accent)] text-[10.5px] font-semibold cursor-pointer hover:opacity-90"
+                      >
+                        <Play className="w-2.5 h-2.5 fill-current" />
+                        {ep.episode_label || '继续播放'}
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
       <nav className="flex flex-wrap gap-2" aria-label="短剧来源">
         {(Object.keys(tabs) as Tab[]).map(t => (
           <button key={t} type="button" aria-pressed={tab === t} onClick={() => show(t)}
@@ -1088,6 +1235,7 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
                 onSeen={() => void request('/seen', { key: it.key, revision: it.revision })}
                 onRetryCover={() => void retryItemCover(it)}
                 onSelectAlternative={selectAlternative}
+                onSniff={() => void handleSniffDrama(it.title)}
               />;
             })}
           </div> : <div className="py-8 text-center text-sm text-[var(--text-dim)]">
@@ -1102,6 +1250,83 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
           </div>}
         </> : !error && <p role="status">正在读取短剧目录…</p>}
       </>}
+
+      {sniffModal ? (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
+          onClick={() => setSniffModal(null)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[82vh] rounded-3xl glass-bar edge-light flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-[var(--stroke)] flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-sm font-bold text-white truncate">搜片源 · 《{sniffModal.title}》</div>
+                <div className="text-[11px] text-[var(--text-dim)]">找到磁力或电驴后可直接发送到你的网盘或下载工具</div>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭搜片源"
+                onClick={() => setSniffModal(null)}
+                className="p-1.5 rounded-full hover:bg-white/10 text-[var(--text-dim)] hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-5 space-y-2.5">
+              {sniffModal.loading ? (
+                <div className="py-10 text-center text-[var(--text-dim)] flex flex-col items-center gap-2">
+                  <RefreshCw className="w-5 h-5 animate-spin text-[var(--ink)]" />
+                  <span>正在全网公开索引里搜寻《{sniffModal.title}》片源…</span>
+                </div>
+              ) : sniffModal.error ? (
+                <div className="py-6 text-center text-amber-200 space-y-2">
+                  <div>{sniffModal.error}</div>
+                  <button type="button" className={action} onClick={() => void handleSniffDrama(sniffModal.title)}>重试</button>
+                </div>
+              ) : sniffModal.items.length === 0 ? (
+                <div className="py-8 text-center text-[var(--text-dim)] space-y-2">
+                  <div className="text-sm font-semibold text-white">暂未搜到公开磁力资源</div>
+                  <p className="text-xs">部分新上短剧在公开磁力站尚未放出，可先点「追更」留意更新，或在「我的来源」粘贴群组/网盘分享链接。</p>
+                </div>
+              ) : (
+                sniffModal.items.map((res, idx) => (
+                  <div key={`${res.uri}-${idx}`} className="p-3 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] space-y-2">
+                    <div className="text-xs font-medium text-white break-words">{resourceLabel(res.title, `资源 ${idx + 1}`)}</div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-dim)]">
+                        {res.size_text ? <span>{res.size_text}</span> : null}
+                        {typeof res.seeders === 'number' && res.seeders > 0 ? <span className="text-emerald-300">热度 {res.seeders}</span> : null}
+                        {res.source ? <span>来源：{res.source}</span> : null}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const ok = await copyToClipboard(res.uri);
+                            pushToast(ok ? '已复制链接' : '复制失败，请手动复制', ok ? 'accent' : 'info');
+                          }}
+                          className="min-h-8 px-2.5 rounded-full border border-[var(--stroke)] bg-white/[0.05] hover:bg-white/[0.12] text-[11px] text-white/90 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" /> 复制
+                        </button>
+                        <SaveResource
+                          resource={{
+                            selected_uri: res.uri,
+                            title: res.title || sniffModal.title,
+                            origin: 'discovery',
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }
