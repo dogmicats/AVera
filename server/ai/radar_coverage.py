@@ -34,6 +34,8 @@ def public(raw, name):
     report = state.get("_coverage")
     report = report if isinstance(report, dict) else {}
     output = {"next_pages": positions(state), "legacy": not report}
+    if report.get("prefix_missing") is True:
+        output["prefix_missing"] = True
     if not report and not output["next_pages"]:
         return None
     for key in ("scanned", "expected", "unique", "owned", "filtered", "folded", "eligible", "batches"):
@@ -83,7 +85,7 @@ def classify(reason):
 
 @dataclass
 class Scan:
-    # These sets exist only during a single job. Persist counters, never full filmographies.
+    # These sets belong to this job. The independent catalogue has its own retention scope.
     seen: set = field(default_factory=set)
     counts: dict = field(default_factory=dict)
     decisions: Counter = field(default_factory=Counter)

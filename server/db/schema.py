@@ -2538,6 +2538,30 @@ CREATE TABLE IF NOT EXISTS gallery_links (
 );
 """
 
+USER_SCHEMA_V44 = """
+BEGIN IMMEDIATE;
+CREATE TABLE radar_catalogue (
+    user_id INTEGER NOT NULL,
+    target TEXT NOT NULL, number TEXT NOT NULL, site TEXT NOT NULL,
+    title TEXT NOT NULL, released TEXT NOT NULL, folded INTEGER NOT NULL,
+    version TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY(user_id,target,number,site)
+) WITHOUT ROWID;
+CREATE TRIGGER radar_catalogue_user_removed AFTER DELETE ON users BEGIN
+    DELETE FROM radar_catalogue WHERE user_id=OLD.id;
+END;
+CREATE TRIGGER radar_catalogue_subscription_removed AFTER DELETE ON radar_subscriptions
+WHEN OLD.kind='actor' BEGIN
+    DELETE FROM radar_catalogue WHERE user_id=OLD.user_id AND target=OLD.target_value;
+END;
+CREATE TRIGGER radar_catalogue_follow_removed AFTER DELETE ON radar_follows
+WHEN NOT EXISTS(SELECT 1 FROM radar_subscriptions
+    WHERE user_id=OLD.user_id AND kind='actor' AND target_value=OLD.actor_key)
+BEGIN
+    DELETE FROM radar_catalogue WHERE user_id=OLD.user_id AND target=OLD.actor_key;
+END;
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -2582,4 +2606,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (41, "Owner scoped local save batches and interrupted attempts", USER_SCHEMA_V41),
     (42, "Bind cached sidecar tracks to their library and source", USER_SCHEMA_V42),
     (43, "Reversible gallery evidence and owner maintenance", USER_SCHEMA_V43),
+    (44, "Keep actor catalogue evidence separate from alert decisions", USER_SCHEMA_V44),
 ]

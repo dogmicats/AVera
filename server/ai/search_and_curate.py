@@ -1279,9 +1279,13 @@ class SearchAndCurateService:
 
         items: list[dict] = []
         seen: set[str] = set()
+        collisions = set()
         for data in raw_works:
             num = _norm_number(str(data.get("dvd_id") or ""))
-            if not num or num in seen:
+            if not num:
+                continue
+            if num in seen:
+                collisions.add(num)
                 continue
             seen.add(num)
             title = str(data.get("title_ja") or data.get("title_en") or "").strip()
@@ -1314,7 +1318,9 @@ class SearchAndCurateService:
                 "cast_count": cast_cnt,
                 "source": "r18dev_local",
             })
-        return items
+        if unresolved is not None:
+            unresolved.extend(("number", n) for n in sorted(collisions))
+        return [item for item in items if item["number"] not in collisions]
 
     @staticmethod
     def _merge_actor_release_sources(*batches: list[dict]) -> list[dict]:
@@ -2010,6 +2016,7 @@ class SearchAndCurateService:
         # starve a long catalogue or cause completed pages to be fetched in a loop.
         continuations = set()
         batches = []
+        conflicts = set()
         old_problems = previous.get("problems", {})
         prior_status = previous.get("statuses", {})
         for site in ("avbase", "javdb", "javbus", "r18dev_local"):
@@ -2035,7 +2042,8 @@ class SearchAndCurateService:
                     evidence = {work.get("number") for batch in batches for work in batch}
                     unresolved = []
                     lane = self._fetch_r18_offline_actor(candidate_names, evidence=evidence, unresolved=unresolved)
-                    if unresolved:
+                    conflicts.update(_norm_number(e[1]) for e in unresolved if isinstance(e, tuple))
+                    if "identity" in unresolved:
                         issue = "同名演员，需确认身份"
                 else:
                     reader = self._fetch_javdb_actor if site == "javdb" else self._fetch_javbus_actor
@@ -2065,7 +2073,11 @@ class SearchAndCurateService:
 
         if first:
             batches.extend(self._fetch_plugin_radar_actor(ak, candidate_names))
-        items = self._merge_actor_release_sources(*batches)
+        # Preserve each site's actual dates before an enrichment or another site fills gaps.
+        from server.ai.radar_catalogue import capture
+        sample["_rows"] = capture(batches, getattr(getattr(self, "scraper", None), "r18", None), conflicts)
+        items = [item for item in self._merge_actor_release_sources(*batches)
+                 if item["number"] not in conflicts]
         if continuations:
             error = coverage.CONTINUATION + "，已保存各来源进度。"
         elif sample["problems"] or (not first and old_problems):
@@ -2134,6 +2146,10 @@ class SearchAndCurateService:
             conn.execute("BEGIN IMMEDIATE")
             if not self._still_followed(conn, rule, uid):
                 return
+            if kind == "actor" and rule.get("_catalogue"):
+                from server.ai.radar_catalogue import store
+                # Keep the pending rows until both the catalogue and resume point commit.
+                store(conn, uid, target, rule["_catalogue"], now)
             # Partial results are usable, but not a new recovery point.
             conn.execute(
                 "INSERT INTO radar_checks(user_id,kind,target_value,last_attempt,last_sync,last_status,last_error,"
@@ -2152,8 +2168,19 @@ class SearchAndCurateService:
                     (bool(error), now, status, error, fetched, uid, target),
                 )
 
+        rule.pop("_catalogue", None)
+
     @staticmethod
     def _still_followed(conn, rule, uid):
+        if rule.get("kind") == "actor":
+            owner = conn.execute("SELECT is_disabled FROM users WHERE id=?", (uid,)).fetchone()
+            if owner is not None:
+                if owner[0]:
+                    return False
+            elif (uid != 1 or conn.execute("SELECT 1 FROM users LIMIT 1").fetchone()
+                  or conn.execute("SELECT 1 FROM sqlite_sequence WHERE name='users' AND seq>0").fetchone()):
+                # The pre-account bootstrap is distinct from a deleted account.
+                return False
         if rule.get("_review_only") and not conn.execute(
                 "SELECT 1 FROM users WHERE id=? AND NOT is_disabled", (uid,)).fetchone():
             return False
@@ -2360,8 +2387,18 @@ class SearchAndCurateService:
                     scope = sub_rule["_resume"][actor] = {}
                 before = coverage.positions(scope)
                 previous_report = scope.pop("_coverage", None)
-                if isinstance(previous_report, dict):
-                    scope["_previous"] = dict(previous_report, _explicit_full=mode == "full")
+                prior = previous_report if isinstance(previous_report, dict) else {}
+                # Existing alerts and old incremental heads have no corresponding catalogue.
+                # Finish the saved tail, then re-read from page one on the next cycle.
+                prefix_missing = bool(before and (not prior.get("catalogue_v1") or prior.get("prefix_missing")))
+                bootstrap = not prior.get("catalogue_v1") or bool(prior.get("prefix_missing"))
+                if bootstrap and previous:
+                    sub_rule["_catalogue_review"] = True
+                if not bootstrap or before:
+                    scope["_previous"] = dict(prior, _explicit_full=mode == "full" or bootstrap)
+                if bootstrap and not before:
+                    for lane in ("avbase", "javdb", "javbus"):
+                        scope.pop(lane, None)
                 for source in ("avbase", "javdb", "javbus"):
                     if source in scope and not isinstance(scope[source],dict):
                         scope.pop(source)
@@ -2427,6 +2464,13 @@ class SearchAndCurateService:
                 # A name, filter or subscription may have changed during the request.
                 if not self._still_followed(conn, sub_rule, user_id):
                     continue
+                held, review_only = set(), set()
+                if scan and found:
+                    from server.ai.radar_catalogue import hold_for_review
+                    held, review_only = hold_for_review(
+                        conn, user_id, actor, scope.get("_sample", {}).get("_rows", ()),
+                        owned_numbers, str(sub_rule.get("baseline_date") or ""),
+                    )
             checked += 1
             if scan and scan.seen:
                 # A later page may confirm an already stored work. Update only its evidence.
@@ -2458,6 +2502,10 @@ class SearchAndCurateService:
                 partial_results += int(bool(discovered))
             for cand in discovered:
                 ck = str(cand.get("canonical_key") or cand.get("number") or "").strip().upper()
+                if scan and _norm_number(ck) in held:
+                    scan.decisions["filtered"] += 1
+                    filtered_out += 1
+                    continue
                 ext_id = str(cand.get("external_id") or "").strip()
                 w_sig = self._western_scene_dedup_sig(
                     str(cand.get("studio") or ""),
@@ -2504,7 +2552,8 @@ class SearchAndCurateService:
                     scan.decisions[key] += 1
                 if res["is_compilation"]:
                     folded += 1
-                elif pool_service is not None and res["state"] != "ignored" and ck not in enqueued_cks:
+                elif (pool_service is not None and res["state"] != "ignored" and ck not in enqueued_cks
+                      and _norm_number(ck) not in review_only):
                     sq = str(cand.get("search_query") or "").strip()
                     channel = "western_radar" if cand.get("is_western") else "actor_radar"
                     # Newly participating catalogues must not broaden an existing automatic push rule.
@@ -2533,6 +2582,7 @@ class SearchAndCurateService:
                                                        kind == "actor" and sub_rule.get("mode") == "new_only"
                                                    ),
                                                    **({"review_only": True} if secondary_only or sub_rule.get("_review_only")
+                                                      or sub_rule.get("_catalogue_review")
                                                       or (kind == "actor" and full and sub_rule.get("mode") == "new_only")
                                                       else {}),
                                                    origin_label=follow_attribution(kind, channel, actor)[0])
@@ -2540,7 +2590,10 @@ class SearchAndCurateService:
             added = enqueued - added_before
             if scan:
                 scan.added += added
+                sub_rule["_catalogue"] = scope.get("_sample", {}).pop("_rows", [])
                 report = scan.finish(scope, error)
+                report["catalogue_v1"] = True
+                report["prefix_missing"] = prefix_missing
                 more = report["phase"] == "continuing"
                 self._record_radar_poll(sub_rule, user_id, len(scan.seen), error, scan.added, set(scan.counts))
             else:

@@ -1069,6 +1069,17 @@ def build_m3_router() -> APIRouter:
     ) -> dict[str, Any]:
         return ctx.search_curate.get_radar_feed(user_id=principal.user_id)
 
+    @router.get("/radar/catalogue")
+    def actor_catalogue(name: str = Query(min_length=1, max_length=256), view: str = "all",
+                        offset: int = Query(0, ge=0), limit: int = Query(24, ge=1, le=80),
+                        q: str = Query("", max_length=120), site: str = "",
+                        principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        from server.ai.radar_catalogue import directory
+        try:
+            return directory(ctx.db, principal.user_id, name, view, offset, limit, q, site)
+        except LookupError as exc:
+            raise HTTPException(404, "当前账号未追更该演员。") from exc
+
     @router.post("/radar/sync")
     def sync_actor_radar(
         payload: RadarSyncPayload | None = None,

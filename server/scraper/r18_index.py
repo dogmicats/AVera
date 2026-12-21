@@ -368,10 +368,10 @@ def works_by_actress(path: Path, actress_names: list[str], *, limit: int | None 
         results: list[dict] = []
         for code in codes:
             rows = conn.execute("SELECT body FROM movies WHERE code=? LIMIT 13", (code,)).fetchall()
-            if not rows or len(rows) > 12:
-                continue
-            item = _hydrate(conn, code, [_unpack(r[0]) for r in rows])
+            item = _hydrate(conn, code, [_unpack(r[0]) for r in rows]) if 0 < len(rows) <= 12 else None
             if item:
                 results.append(item)
+            elif unresolved is not None:
+                unresolved.append(("number", code))
         results.sort(key=lambda x: (str(x.get("release_date") or ""), str(x.get("dvd_id") or "")), reverse=True)
         return results if limit is None else results[: max(1, int(limit))]

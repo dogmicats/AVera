@@ -1,3 +1,4 @@
+import { RadarCatalogue } from '@/components/RadarCatalogue';
 import { RadarDownload } from '@/components/downloads/RadarDownload';
 import { SaveResource } from '@/components/downloads/SaveResource';
 import {
@@ -858,10 +859,10 @@ function ignoredReason(reason: unknown) {
 }
 
 const RADAR_TABS = [
-  { key: 'all', label: '全部缺片' },
+  { key: 'all', label: '全部缺片提醒' },
   { key: 'upcoming', label: '即将发售' },
   { key: 'missing_new', label: '近期新作' },
-  { key: 'missing_old', label: '往期缺片' },
+  { key: 'missing_old', label: '往期提醒' },
   { key: 'wanted', label: '想看' },
 ];
 
@@ -1139,7 +1140,7 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
             <>
               <strong className="font-medium text-[var(--text-primary)]">{selected.actor_name}</strong>
               {selectedHasKnown
-                ? ` · 在库/已知 ${selected.owned_count}/${selected.total_count} 部 · 缺 ${Math.max(0, selected.total_count - selected.owned_count)} 部`
+                ? ` · 在库 ${selected.owned_count} 部 · 提醒范围缺 ${Math.max(0, selected.total_count - selected.owned_count)} 部`
                 : selectedHasOwned
                   ? ` · 在库 ${selected.owned_count} 部`
                   : selectedMeta?.status === 'ok'
@@ -1152,14 +1153,14 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
                   {(selectedMeta.lastFetched != null || selectedMeta.lastAdded != null) && (
                     selectedMeta.lastFetched === 0 && (selectedMeta.lastAdded ?? 0) === 0
                       ? (selectedHasKnown || selectedHasOwned ? ' · 本轮无新增' : ' · 本轮未查到作品')
-                      : ` · 查到 ${selectedMeta.lastFetched ?? 0} 条，新增待审 ${selectedMeta.lastAdded ?? 0} 部`
+                      : ` · 本轮返回 ${selectedMeta.lastFetched ?? 0} 条，新增待审 ${selectedMeta.lastAdded ?? 0} 部`
                   )}
                 </>
               )}
               {selectedMeta && checkpoint(selectedMeta) && ` · 已保存进度 · ${progressText(selectedMeta.coverage!)}`}
               {selectedMeta?.status === 'partial' && !checkpoint(selectedMeta) && (
                 <span className="text-[var(--gold)]">
-                  {` · 部分结果${selectedAttemptTime ? `（${selectedAttemptTime}）` : ''} · 查到 ${selectedMeta.lastFetched ?? 0} 条`}
+                  {` · 部分结果${selectedAttemptTime ? `（${selectedAttemptTime}）` : ''} · 本轮返回 ${selectedMeta.lastFetched ?? 0} 条`}
                 </span>
               )}
               {selectedMeta?.status === 'error' && !checkpoint(selectedMeta) && (
@@ -1303,7 +1304,7 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
                       <span className="mx-1.5 text-[var(--text-dim)]">·</span>
                       <span className="text-[var(--text-dim)]">
                         {entry.meta.lastAttempt ? `本轮 ${formatSyncTime(entry.meta.lastAttempt)}` : '本轮部分结果'}
-                        {` · 查到 ${entry.meta.lastFetched ?? 0} 条，新增待审 ${entry.meta.lastAdded ?? 0} 部`}
+                        {` · 本轮返回 ${entry.meta.lastFetched ?? 0} 条，新增待审 ${entry.meta.lastAdded ?? 0} 部`}
                         {entry.meta.lastSources.length > 0 ? ` · 有结果来源：${entry.meta.lastSources.join('、')}` : ''}
                         {entry.meta.lastSync ? ` · 上次完整成功 ${formatSyncTime(entry.meta.lastSync)}` : ' · 尚未完整成功'}
                       </span>
@@ -1339,12 +1340,12 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
                   const hasKnown = (entry.knownCount ?? 0) > 0;
                   const hasOwned = (entry.ownedCount ?? 0) > 0;
                   const countText = isActor
-                    ? (hasKnown ? `在库/已知 ${entry.ownedCount ?? 0}/${entry.knownCount}` : hasOwned ? `在库 ${entry.ownedCount} 部` : '已知 0 部')
+                    ? (hasKnown ? `在库 ${entry.ownedCount ?? 0} 部` : hasOwned ? `在库 ${entry.ownedCount} 部` : '已知 0 部')
                     : '';
                   const fetchedText = (entry.meta.lastFetched != null || entry.meta.lastAdded != null)
                     ? (entry.meta.lastFetched === 0 && (entry.meta.lastAdded ?? 0) === 0
                       ? (isActor ? (hasKnown || hasOwned ? '本轮无新增' : '本轮未查到作品') : '查到 0 条')
-                      : `查到 ${entry.meta.lastFetched ?? 0} 条，新增待审 ${entry.meta.lastAdded ?? 0} 部`)
+                      : `本轮返回 ${entry.meta.lastFetched ?? 0} 条，新增待审 ${entry.meta.lastAdded ?? 0} 部`)
                     : '';
                   return (
                     <li key={entry.key} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 rounded-lg bg-[var(--card)]/55 px-2.5 py-1.5">
@@ -1392,7 +1393,7 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
             <div className="space-y-2 rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)]/40 p-2.5 text-[var(--text-dim)]">
               <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
                 <span className="font-medium text-[var(--text-primary)]">
-                  来源现状{providerSummaryParts.length > 0 ? `（${providerSummaryParts.join(' · ')}）` : ''}
+                  全部演员的站点记录{providerSummaryParts.length > 0 ? `（${providerSummaryParts.join(' · ')}）` : ''}
                 </span>
                 <span className="text-[11px] text-[var(--text-dim)]">
                   仅反映最近一次检查记录，不代表当前实时网络
@@ -3180,9 +3181,9 @@ export const RadarPage: React.FC = () => {
             inferredPartial > 0 ? `${inferredPartial} 项部分结果` : '',
             totalFailed > 0 ? `${totalFailed} 项失败` : '',
           ].filter(Boolean).join('、');
-          pushToast(`已检查 ${checked} 项（${issueParts}），查到 ${fetched} 条，新增待审 ${added} 部`, totalFailed > 0 ? 'danger' : 'info');
+          pushToast(`已检查 ${checked} 项（${issueParts}），本轮返回 ${fetched} 条，新增待审 ${added} 部`, totalFailed > 0 ? 'danger' : 'info');
         } else {
-          pushToast(`已检查 ${checked} 项追更，查到 ${fetched} 条记录，新增待审 ${added} 部`, added > 0 ? 'accent' : 'info');
+          pushToast(`已检查 ${checked} 项追更，本轮返回 ${fetched} 条记录，新增待审 ${added} 部`, added > 0 ? 'accent' : 'info');
         }
       } else {
         syncActiveRef.current = true;
@@ -4265,7 +4266,7 @@ export const RadarPage: React.FC = () => {
               <option value="">常规列表</option><option value="recent">订阅更新</option><option value="history">往期补齐</option><option value="folded_compilation">已折叠合集 · {foldedCount}</option>
             </select>
             {(age || period) && <GlassCapsule size="sm" onClick={() => changeFacet('reset')}>清除全部条件</GlassCapsule>}
-            {stateFilter === 'recent' && <span>日常同步发现的作品或版本更新，含已处理作品。查看全部缺片请从追更进入。</span>}
+            {stateFilter === 'recent' && <span>日常同步发现的作品或版本更新，含已处理作品。查看全部缺片提醒请从追更进入。</span>}
             {stateFilter === 'history' && <span>首次同步或补查时找到的作品，与发行时间无关。</span>}
           </div>
 
@@ -5238,7 +5239,7 @@ export const RadarPage: React.FC = () => {
               const hasOwned = f.owned_count > 0;
               const syncTitle = [
                 modeText,
-                hasKnown ? `在库/已知作品 ${f.owned_count}/${f.total_count}` : hasOwned ? `在库 ${f.owned_count} 部` : '暂无已知作品',
+                hasKnown ? `在库 ${f.owned_count} · 提醒范围缺 ${f.missing_count}` : hasOwned ? `在库 ${f.owned_count} 部` : '暂无已知作品',
                 savedPage ? progressText(meta.coverage!) : cardSyncing
                   ? '正在检查'
                   : meta.status === 'never'
@@ -5250,15 +5251,15 @@ export const RadarPage: React.FC = () => {
                         : `已完成${okTimeText ? `（${okTimeText}）` : ''}`,
                 meta.status !== 'ok' && syncTimeText ? `上次完整成功：${syncTimeText}` : '',
                 (meta.status === 'ok' || !savedPage && meta.status === 'partial') && (meta.lastFetched != null || meta.lastAdded != null)
-                  ? `查到 ${meta.lastFetched ?? 0} 条，新增待审 ${meta.lastAdded ?? 0} 部`
+                  ? `本轮返回 ${meta.lastFetched ?? 0} 条，新增待审 ${meta.lastAdded ?? 0} 部`
                   : '',
                 meta.lastSources.length > 0 ? `有结果来源：${meta.lastSources.join('、')}` : '',
                 (!savedPage && meta.status === 'error' || !savedPage && meta.status === 'partial') ? meta.lastError : '',
               ].filter(Boolean).join(' · ');
               const topRightText = savedPage && !hasKnown ? '待续查' : cardSyncing
-                ? (hasKnown ? `在库 ${f.owned_count} · 缺 ${f.missing_count}` : hasOwned ? `在库 ${f.owned_count} 部` : '检查中')
+                ? (hasKnown ? `在库 ${f.owned_count} · 提醒缺 ${f.missing_count}` : hasOwned ? `在库 ${f.owned_count} 部` : '检查中')
                 : hasKnown
-                  ? `在库 ${f.owned_count} · 缺 ${f.missing_count}`
+                  ? `在库 ${f.owned_count} · 提醒缺 ${f.missing_count}`
                   : hasOwned
                     ? `在库 ${f.owned_count} 部`
                     : meta.status === 'never'
@@ -5283,7 +5284,7 @@ export const RadarPage: React.FC = () => {
                 : meta.status === 'never'
                   ? (hasKnown || hasOwned ? '未检查' : modeText)
                   : !savedPage && meta.status === 'partial'
-                    ? `部分结果${attemptText ? ` · ${attemptText}` : ''}${meta.lastFetched != null ? ` · 查到 ${meta.lastFetched}` : ''}`
+                    ? `部分结果${attemptText ? ` · ${attemptText}` : ''}${meta.lastFetched != null ? ` · 本轮返回 ${meta.lastFetched}` : ''}`
                     : !savedPage && meta.status === 'error'
                       ? `检查失败${attemptText ? ` · ${attemptText}` : ''}`
                       : meta.lastAdded
@@ -5398,13 +5399,13 @@ export const RadarPage: React.FC = () => {
                           {meta.lastAdded
                             ? ` · +${meta.lastAdded} 待审`
                             : meta.lastFetched != null
-                              ? ` · 查到 ${meta.lastFetched} 条`
+                              ? ` · 本轮返回 ${meta.lastFetched} 条`
                               : ''}
                         </span>
                       ) : meta.status === 'partial' ? (
                         <span className="block truncate text-[var(--gold)]">
                           部分结果{attemptText ? ` · ${attemptText}` : ''}
-                          {meta.lastFetched != null ? ` · 查到 ${meta.lastFetched} 条` : ''}
+                          {meta.lastFetched != null ? ` · 本轮返回 ${meta.lastFetched} 条` : ''}
                         </span>
                       ) : (
                         <span className="block truncate text-[var(--danger)]">
@@ -5472,13 +5473,13 @@ export const RadarPage: React.FC = () => {
                             {meta.lastAdded
                               ? ` · +${meta.lastAdded} 待审`
                               : meta.lastFetched != null
-                                ? ` · 查到 ${meta.lastFetched} 条`
+                                ? ` · 本轮返回 ${meta.lastFetched} 条`
                                 : ''}
                           </span>
                         ) : meta.status === 'partial' ? (
                           <span className="block truncate text-[var(--gold)]">
                             部分结果{attemptText ? ` · ${attemptText}` : ''}
-                            {meta.lastFetched != null ? ` · 查到 ${meta.lastFetched} 条` : ''}
+                            {meta.lastFetched != null ? ` · 本轮返回 ${meta.lastFetched} 条` : ''}
                           </span>
                         ) : (
                           <span className="block truncate text-[var(--danger)]">
@@ -5493,6 +5494,10 @@ export const RadarPage: React.FC = () => {
             </div>
           )}
 
+          {!transport.isDemoMode() && selected?.actor_name && !bossMode &&
+            <RadarCatalogue key={authKey + ':' + selected.actor_name} owner={authKey}
+              name={selected.actor_name} stamp={selectedMeta?.lastAttempt} busy={syncing}
+              onCheck={() => void handleSync('incremental', 0, [selected.actor_name])} />}
           <StatusBanner
             data={radarData}
             selected={selected}
@@ -5544,7 +5549,7 @@ export const RadarPage: React.FC = () => {
                 const partSync = formatSyncTime(firstPartial.meta.lastSync);
                 const descParts = [
                   partAttempt ? `本轮 ${partAttempt}` : '本轮部分结果',
-                  `查到 ${firstPartial.meta.lastFetched ?? 0} 条，新增待审 ${firstPartial.meta.lastAdded ?? 0} 部`,
+                  `本轮返回 ${firstPartial.meta.lastFetched ?? 0} 条，新增待审 ${firstPartial.meta.lastAdded ?? 0} 部`,
                   firstPartial.meta.lastSources.length > 0 ? `有结果来源：${firstPartial.meta.lastSources.join('、')}` : '',
                   partSync ? `上次完整成功：${partSync}` : '',
                   formatErrorWithHint(firstPartial.kind, firstPartial.meta.lastError, firstPartial.meta.unconfiguredCreator, true),
@@ -5553,7 +5558,7 @@ export const RadarPage: React.FC = () => {
                   title={selected ? `「${selected.actor_name}」本轮仅获得部分结果` : '本轮仅获得部分结果'}
                   desc={descParts}
                   action={<div className="flex flex-wrap justify-center gap-2">
-                    {hasAllItems && <GlassCapsule size="sm" onClick={() => setRadarTab('all')}>查看全部缺片</GlassCapsule>}
+                    {hasAllItems && <GlassCapsule size="sm" onClick={() => setRadarTab('all')}>查看全部缺片提醒</GlassCapsule>}
                     {!transport.isDemoMode() && !activeJustSaved && (
                       <PrimaryCta size="sm" disabled={syncing} onClick={() => void handleSync('incremental', selected?.actor_id || 0)}>
                         <RefreshCw className="size-3.5" /> {selected ? '仅更新此演员' : '增量更新全部'}
@@ -5577,7 +5582,7 @@ export const RadarPage: React.FC = () => {
                     : selected ? `「${selected.actor_name}」最近检查失败` : '最近检查失败'}
                   desc={descParts}
                   action={<div className="flex flex-wrap justify-center gap-2">
-                    {hasAllItems && <GlassCapsule size="sm" onClick={() => setRadarTab('all')}>查看全部缺片</GlassCapsule>}
+                    {hasAllItems && <GlassCapsule size="sm" onClick={() => setRadarTab('all')}>查看全部缺片提醒</GlassCapsule>}
                     {!transport.isDemoMode() && !activeJustSaved && (
                       <PrimaryCta size="sm" disabled={syncing} onClick={() => void handleSync('incremental', selected?.actor_id || 0)}>
                         <RefreshCw className="size-3.5" /> {selected ? '仅更新此演员' : '增量更新全部'}
@@ -5611,7 +5616,7 @@ export const RadarPage: React.FC = () => {
                     ? `另有 ${detailParts}；已完成的 ${scopedOkCount} 项当前无符合条件的新缺片`
                     : `当前包含 ${detailParts}，暂未产生可展示的待补作品`}
                   action={<div className="flex flex-wrap justify-center gap-2">
-                    {hasAllItems && <GlassCapsule size="sm" onClick={() => setRadarTab('all')}>查看全部缺片</GlassCapsule>}
+                    {hasAllItems && <GlassCapsule size="sm" onClick={() => setRadarTab('all')}>查看全部缺片提醒</GlassCapsule>}
                     {!transport.isDemoMode() && !activeJustSaved && (
                       <GlassCapsule size="sm" disabled={syncing} onClick={() => void handleSync('incremental', selected?.actor_id || 0)}>
                         <RefreshCw className="size-3.5" /> {selected ? '仅更新此演员' : '增量更新全部'}
@@ -5628,7 +5633,7 @@ export const RadarPage: React.FC = () => {
                 desc={selectedZeroKnown
                   ? `已完成检查${scopedLatestOkIso ? `（${formatSyncTime(scopedLatestOkIso)}）` : ''}，暂未查到该演员的已知作品记录`
                   : `已完成检查${scopedLatestOkIso ? `（${formatSyncTime(scopedLatestOkIso)}）` : ''}，当前没有需要补齐的新作`}
-                action={radarTab !== 'all' && <GlassCapsule size="sm" onClick={() => setRadarTab('all')}>查看全部缺片</GlassCapsule>} />;
+                action={radarTab !== 'all' && <GlassCapsule size="sm" onClick={() => setRadarTab('all')}>查看全部缺片提醒</GlassCapsule>} />;
             })()}
 
           {noiseCount > 0 && (
