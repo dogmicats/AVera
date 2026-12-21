@@ -13,7 +13,7 @@ const tabs = [
 const pill = 'inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-full text-xs border border-[var(--stroke)] hover:border-[var(--accent)] transition-colors';
 type Entry = { key:string; kind:string; title:string; detail:string; images:string[]; members:number[];
   pinned:boolean; url?:string; role?:boolean };
-type Stream = { items:Entry[]; total:number; enabled:boolean; archive:boolean; identity:boolean; deferred:boolean; failed:boolean; updating:boolean; progress:{filled?:number} };
+type Stream = { items:Entry[]; total:number; enabled:boolean; archive:boolean; identity:boolean; portraits?:boolean; deferred:boolean; failed:boolean; updating:boolean; progress:{filled?:number} };
 
 export function Pin({id, saved}: {id:string; saved:boolean}) {
   const qc = useQueryClient();
@@ -56,8 +56,8 @@ export function IndependentFeed({admin, viewer, children}: {
     refetchInterval: query=>tab==='account' && query.state.data?.updating ? 4000 : false,
   });
   const config=useMutation({
-    mutationFn:(source:'bluesky'|'x'|'identity')=>transport.request(base+'directory',{
-      method:'POST',body:JSON.stringify({source,enabled:source==='identity'?!data?.identity:source==='x'?!data?.archive:!data?.enabled})}),
+    mutationFn:(source:'bluesky'|'x'|'identity'|'portraits')=>transport.request(base+'directory',{
+      method:'POST',body:JSON.stringify({source,enabled:source==='portraits'?!data?.portraits:source==='identity'?!data?.identity:source==='x'?!data?.archive:!data?.enabled})}),
     onSuccess:async ()=>{
       setOffset(0);
       await Promise.all(['cn-feed','v1-creator-discover'].map(key=>qc.invalidateQueries({queryKey:[key]})));
@@ -119,6 +119,9 @@ export function IndependentFeed({admin, viewer, children}: {
             <span className={hasDiscoverySource?'text-[var(--accent)]':'text-[var(--text-dim)]'}>
               发现新账号：{discoverySummary}
             </span>
+            {typeof data.portraits==='boolean'&&<span className={data.portraits?'text-[var(--accent)]':'text-[var(--text-dim)]'}>
+              第三方头像与封面：{data.portraits?'已开启':'未开启'}
+            </span>}
           </div>
           <button type="button" aria-expanded={sourcesOpen}
             className={pill+(sourcesOpen?' border-[var(--accent)] text-[var(--accent)]':'')}
@@ -154,6 +157,17 @@ export function IndependentFeed({admin, viewer, children}: {
               来源：Bluesky 公开源与 X 公开归档。仅拉取公开账号目录，不发送本地片库、收藏或站内搜索记录。
             </p>
           </div>
+          {typeof data.portraits==='boolean'&&<div className="md:col-span-2 pt-2.5 border-t border-[var(--stroke)] space-y-2 min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium">第三方头像与作品封面</span>
+              <button type="button" disabled={config.isPending} aria-pressed={data.portraits}
+                className={pill+(data.portraits?' bg-[var(--accent)] text-[var(--on-accent)]':'')}
+                onClick={()=>config.mutate('portraits')}>{data.portraits?'关闭':'开启'}第三方头像与封面</button>
+            </div>
+            <p className="text-[var(--text-dim)] leading-relaxed">
+              来源：用公开榜单账号核对 OnlyFinds 和 OnlySeeka，用内置名单在白露 COS 社查作品封面。不会发送私人搜索；作品封面不会当作头像使用。
+            </p>
+          </div>}
           {config.isError&&<p role="alert" className="md:col-span-2 text-[var(--accent)]">保存失败，请稍后重试</p>}
         </div>}
       </div>}
