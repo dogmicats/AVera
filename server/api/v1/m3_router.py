@@ -220,6 +220,13 @@ class DiscoverIngestPayload(BaseModel):
     items: list[dict[str, Any]]
 
 
+class DiscoverPicture(BaseModel):
+    key: str = Field(min_length=1, max_length=256)
+    revision: str = Field(default="", max_length=64)
+    candidate: str = Field(default="", max_length=256)
+    upload: str = Field(default="", max_length=4194304)
+
+
 class DiscoverRefreshPayload(BaseModel):
     warm_visuals: bool = True
     visual_limit: int = Field(default=16, ge=0)
@@ -1920,6 +1927,7 @@ def build_m3_router() -> APIRouter:
 
     @router.get("/creators/discover")
     def discover_creators(
+        mode: Literal["recommended", "recent", "following"] = "recommended",
         category: str = "", style: str = "", q: str = "", only_unowned: bool = False,
         scope: Literal["all", "owned", "unowned"] = "all", source: str = "",
         limit: int = Query(default=48, ge=1), offset: int = Query(default=0, ge=0),
@@ -1927,11 +1935,14 @@ def build_m3_router() -> APIRouter:
     ) -> dict[str, Any]:
         result = discover_popular_creators(
             ctx.db, user_id=principal.user_id, category=category, style=style, q=q, only_unowned=only_unowned,
-            scope=scope, source=source, limit=limit, offset=offset, visuals=ctx.creator_visuals,
+            scope=scope, source=source, limit=limit, offset=offset, visuals=ctx.creator_visuals, mode=mode,
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
         )
 
         def public(ref: str) -> str:
+            if ref.startswith(ASSET_PREFIX + "c5") and len(ref) == len(ASSET_PREFIX)+43:
+                path = ctx.creator_visuals.cached_path(ref)
+                return ctx.public_image_url(str(path)) if path else ""
             return ref if is_asset_url(ref) else ctx.public_image_url(ref)
 
         for item in result["items"]:
@@ -1939,8 +1950,18 @@ def build_m3_router() -> APIRouter:
             item["preview_images"] = [public(u) for u in item["preview_images"]]
         return result
 
+    @router.post("/creators/discover/picture")
+    def discover_picture(payload: DiscoverPicture, _admin: AuthPrincipal = Depends(require_admin),
+                         ctx: AppContext = Depends(get_ctx)):
+        try:
+            return ctx.creator_visuals.picture(payload.key, payload.revision, payload.candidate, payload.upload)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @router.get("/creators/discover/asset/{filename}")
     def creator_discovery_asset(filename: str, ctx: AppContext = Depends(get_ctx)) -> FileResponse:
+        if filename.startswith("c5") and len(filename) == 43:
+            raise HTTPException(404, "请重新打开创作者档案")
         path = ctx.creator_visuals.cached_path(ASSET_PREFIX + filename)
         if not path:
             raise HTTPException(status_code=404, detail="预览图不存在，请重新同步榜单")
@@ -2001,13 +2022,15 @@ def build_m3_router() -> APIRouter:
         except ValueError:
             # Ambiguous alias: search only the supplied phrase, never borrow another profile.
             entry = {}
-        return ctx.sniffer.sniff_creator_resources(
+        result = ctx.sniffer.sniff_creator_resources(
             payload.name.strip(), aliases=payload.aliases or entry.get("aliases", []),
             handles=payload.handles or entry.get("handles", []), kind=entry.get("kind", "cn_selfie"),
             limit=payload.limit, plugin_manager=ctx.plugins, allow_public_fallback=True,
             user_id=principal.user_id, public_sources=payload.public_sources,
             live_platform=entry.get("platform", "") if entry.get("source_plugin") == "builtin_live_trends" else "",
         )
+
+        return ctx.downloads.links.offer_discovery(principal.user_id, result)
 
     @router.post("/creators/discover/subscribe")
     def subscribe_discovered_creator(
@@ -2040,7 +2063,7 @@ def build_m3_router() -> APIRouter:
             kind=creator["creator_kind"], limit=payload.limit if payload else limit, plugin_manager=ctx.plugins,
             user_id=principal.user_id,
         )
-        return {**result, "creator_id": creator_id}
+        return ctx.downloads.links.offer_discovery(principal.user_id, {**result, "creator_id": creator_id})
 
     @router.post("/creators/{creator_id}/subscribe")
     def subscribe_creator(

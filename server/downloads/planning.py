@@ -325,6 +325,9 @@ class Planning:
                       can_choose_folder=state in BOUND and allow_folder and not existing,
                       auto_submit=bool(self.center.dispatch.enabled or proof))
         result["explanation"] = explain(result["purpose"], result["marks"], result["rule"], result["protocol"])
+        if res.key.startswith("RESOURCE:"):
+            result.update(number="", resource_only=True, auto_submit=False,
+                          library="仅核对相同资源", explanation="无作品编号，仅按资源查重。请确认文件和保存位置。")
         if res.fulfilled and seen.item_id and not status:
             result["explanation"] = "片库已有其他版本。" + result["explanation"] + "原订阅仍为已完成。"
         if link_id and status and not review:

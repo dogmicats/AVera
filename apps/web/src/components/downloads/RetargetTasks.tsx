@@ -137,7 +137,7 @@ function formatQuotaText(left?: number | null, total?: number | null): string {
 
 function formatTaskHeading(title: string, canonicalKey: string): string {
   const t = title.trim();
-  const k = canonicalKey.trim();
+  const k = canonicalKey.trim().replace(/^RESOURCE:[A-F0-9]{64}$/i, '');
   if (!t && !k) return '未命名任务';
   if (!k) return t;
   if (!t) return k;

@@ -4,7 +4,9 @@ import { useNavigate } from 'react-router-dom';
 import { Download } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
-import { confirmSelection, previewDownloads, saveLink, transfersChanged,
+import { resolveDefaultDownloadRoute } from './defaultRoute';
+import type { CreatorSniffItem } from '@/api/averaV1';
+import { downloadChoices, confirmSelection, previewDownloads, saveLink, transfersChanged,
   type DownloadChoices, type DownloadTask, type SelectionDraft, type SelectionPreview } from '@/api/downloads';
 import { GlassCapsule } from '@/components/ui/GlassKit';
 import { SaveResource } from './SaveResource';
@@ -23,7 +25,24 @@ function statusLabel(task: Status) {
   return '已加入下载';
 }
 
-export function RadarDownload({ number, uri, owned, multiple, route, choices }: {
+export function CreatorDownload({ item }: {item: CreatorSniffItem}) {
+  const { authUser, bossMode, transportCfg } = useApp();
+  const enabled = !!authUser && !bossMode && !transport.isDemoMode() &&
+    (authUser.role === 'admin' || authUser.can_download !== false);
+  const {data, isError} = useQuery({
+    queryKey: ['download-choices', authUser ? getAccountSessionKey(authUser, transportCfg) : '', transportCfg.serverBase],
+    queryFn: downloadChoices, enabled: enabled && !!item.download_ticket, staleTime: 30000, retry: false,
+  });
+  if (!enabled) return null;
+  if (!item.download_ticket || !data || isError) return <SaveResource compact resource={{
+    selected_uri: item.uri, title: item.title?.slice(0, 240), origin:'discovery',
+  }}/>;
+  return <RadarDownload key={item.download_ticket} discovery={item} uri={item.uri} number=""
+    choices={data} route={resolveDefaultDownloadRoute(data, item.uri)} />;
+}
+
+export function RadarDownload({ number, uri, owned, multiple, route, choices, discovery }: {
+  discovery?: CreatorSniffItem;
   number: string; uri: string; owned?: boolean; multiple?: boolean; route: Route | null; choices?: DownloadChoices;
 }) {
   const { authUser, bossMode, captureSession, transportCfg, pushToast } = useApp();
@@ -31,7 +50,7 @@ export function RadarDownload({ number, uri, owned, multiple, route, choices }: 
   const cache = useQueryClient();
   const allowed = !!authUser && !bossMode && !transport.isDemoMode() &&
     (authUser.role === 'admin' || authUser.can_download !== false) && /^(magnet:\?|ed2k:\/\/\|file\|)/i.test(uri);
-  const key = ['radar-work-task', authUser ? getAccountSessionKey(authUser, transportCfg) : '', number];
+  const key = ['radar-work-task', authUser ? getAccountSessionKey(authUser, transportCfg) : '', discovery?.download_ticket ?? number];
   const lock = JSON.stringify(key);
   const [busy, setBusy] = useState(false);
   const [plan, setPlan] = useState<Plan>();
@@ -41,20 +60,20 @@ export function RadarDownload({ number, uri, owned, multiple, route, choices }: 
   const live = useRef(true);
   useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
   const status = useQuery({
-    queryKey: key, enabled: allowed && !owned, retry: false, gcTime: 0,
-    queryFn: () => transport.request<{task: Status | null}>('/api/v1/downloads/work-status',
+    queryKey: key, enabled: allowed && !owned && !discovery, retry: false, gcTime: 0,
+    queryFn: () => discovery ? Promise.resolve({task:null}) : transport.request<{task: Status | null}>('/api/v1/downloads/work-status',
       {method: 'POST', body: JSON.stringify({number})}),
     refetchInterval: q => q.state.data?.task && q.state.data.task.state !== 'completed' ? 15000 : false,
   });
   if (!allowed) return null;
-  const resource = { selected_uri: uri, canonical_key: number, origin: 'sniff' as const };
+  const resource = discovery ? { selected_uri: uri, title: discovery.title?.slice(0,240), origin:'discovery' as const } : { selected_uri: uri, canonical_key: number, origin: 'sniff' as const };
   const task = status.data?.task;
   const canSelect = !!choices && !choices.restricted && choices.services.length > 0;
   const selected = canSelect && service ? choices.services.find(x => x.id === service) : undefined;
   const provider = selected?.id || route?.provider;
   const check = () => navigate('/downloads');
   const run = async (confirm = false, folder?: string) => {
-    if (locks.has(lock) || task || uncertain || !provider || !choices || status.isError || !status.data) return;
+    if (locks.has(lock) || task || uncertain || !provider || !choices || status.isError || (!discovery && !status.data)) return;
     const current = captureSession();
     locks.add(lock);
     setBusy(true);
@@ -65,20 +84,20 @@ export function RadarDownload({ number, uri, owned, multiple, route, choices }: 
         const linkId = plan?.draft.link_id;
         next = undefined;
         setPlan(undefined);
-        const id = folder !== undefined && linkId !== undefined ? linkId : (await saveLink(resource)).id;
+        const id = folder !== undefined && linkId !== undefined ? linkId : (await saveLink({...resource, download_ticket: discovery?.download_ticket})).id;
         if (!current() || !live.current) return;
         const draft: SelectionDraft = {link_id: id, provider, use_route: !selected && route?.useRoute,
           selection_revision: selected ? undefined : route?.selectionRevision, folder_key: folder};
         const item = (await previewDownloads([draft])).items[0];
         if (!current() || !live.current) return;
-        if (!item || !item.number || item.number !== number || item.existing || !item.can_confirm) {
+        if (!item || (discovery ? !item.number && !item.resource_only : !item.number || item.number !== number) || item.existing || !item.can_confirm) {
           setPlan(undefined);
-          pushToast(item && item.number !== number ? '链接归属与当前作品不符，未提交。' : item?.note || '请先核对资源和关联任务，未提交。', 'info', {label:'查看下载中心', run:check});
+          pushToast(!discovery && item && item.number !== number ? '链接归属与当前作品不符，未提交。' : item?.note || '请先核对资源和关联任务，未提交。', 'info', {label:'查看下载中心', run:check});
           void status.refetch();
           return;
         }
         next = {draft, item};
-        if (options || !item.auto_submit || !item.folder || item.service_state?.startsWith('waiting') || item.fallback) {
+        if (discovery || options || !item.auto_submit || !item.folder || item.service_state?.startsWith('waiting') || item.fallback) {
           setPlan(next);
           return;
         }
@@ -110,7 +129,7 @@ export function RadarDownload({ number, uri, owned, multiple, route, choices }: 
       !choices?.intent_preview || !choices.link_shelf || (!provider && !canSelect) ?
         <GlassCapsule size="sm" onClick={check}>设置下载器</GlassCapsule> :
       <>
-        <GlassCapsule size="sm" active disabled={busy || !status.data} title={route ? [route.serviceName,route.folderName].filter(Boolean).join(' / ') : '选择去向'}
+        <GlassCapsule size="sm" active disabled={busy || (!discovery && !status.data)} title={route ? [route.serviceName,route.folderName].filter(Boolean).join(' / ') : '选择去向'}
           onClick={() => provider ? void run(!!plan) : setOptions(true)}>
           <Download className="size-4" />{busy ? '核对中…' : plan ? '确认加入' : options || !provider ? '选择去向' : '下载'}
         </GlassCapsule>
@@ -118,7 +137,7 @@ export function RadarDownload({ number, uri, owned, multiple, route, choices }: 
           {options || plan ? '收起' : '更多'}
         </GlassCapsule>
       </>}
-    <SaveResource resource={resource} compact />
+    {(!discovery || options) && <SaveResource resource={resource} compact />}
     {!task && !owned && (options || plan) && <div className="flex w-full flex-wrap items-center gap-2 py-1">
       {options && canSelect && <select className="max-w-full rounded-xl bg-[var(--bg-root)] p-2" aria-label="本次下载器" value={service} disabled={busy}
         onChange={e => {setPlan(undefined);setService(e.target.value);}}>

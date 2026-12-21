@@ -29,7 +29,7 @@ from server.domains.file_facts import creator_works
 from server.db import actor_identity
 from server.domains.creator_profiles import CATALOG_KINDS, Directory, profile_match, project_builtin, strongest
 from server.domains import creator_review
-from server.domains.creator_visuals import is_asset_url, qualified_image
+from server.domains.creator_visuals import ASSET_PREFIX, is_asset_url, qualified_image
 from server.media.cn_parser import strip_ad_domains, to_simplified_zh
 from server.domains.library_art import cached_stills, cover_hint, creator_facts, reader_art
 from server.media.creator_titles import folder_label, locked_title, presentation_title, serial_order
@@ -2599,22 +2599,27 @@ def _source_facts(conn, cards, allowed):
 
 
 def _local_previews(conn: sqlite3.Connection, page: list[dict], *, wall: bool = False,
-                    cloud_roots: list[str] | None = None) -> None:
+                    cloud_roots: list[str] | None = None, personal=None) -> None:
     from server.media.cloud_guard import is_path_on_cloud_mount
     from server.media.scene_art import still_refs
     # These IDs have already passed the same library visibility check as owned_count.
     ids = {iid for item in page for iid in item["_works"]}
     posters = {}
+    reader_refs = set()
     if ids:
         for row in conn.execute(
-            "SELECT ci.id,ci.poster_path,ci.fanart_path,ci.extrafanart_json FROM catalog_items ci "
+            "SELECT ci.id,ci.canonical_key,ci.poster_path,ci.fanart_path,ci.extrafanart_json FROM catalog_items ci "
             "WHERE ci.id IN (SELECT value FROM json_each(?)) "
-            "AND (ci.poster_path!='' OR ci.fanart_path!='' OR ci.extrafanart_json NOT IN ('','[]')) "
+            "AND (? OR ci.poster_path!='' OR ci.fanart_path!='' OR ci.extrafanart_json NOT IN ('','[]')) "
             "AND (SELECT COUNT(*) FROM item_actors ia WHERE ia.item_id=ci.id)=1",
-            (json.dumps(sorted(ids)),),
+            (json.dumps(sorted(ids)), bool(personal)),
         ):
             if wall:
                 refs = [*still_refs(row["extrafanart_json"]), row["fanart_path"], row["poster_path"]]
+                chosen = (personal or {}).get(row["canonical_key"])
+                if chosen:
+                    reader_refs.add(chosen[0])
+                    refs.insert(0, chosen[0])
                 posters[row["id"]] = [ref for ref in dict.fromkeys(refs)
                                       if ref and not ref.startswith(("//", "\\", "http:", "https:"))]
             else:
@@ -2639,7 +2644,7 @@ def _local_previews(conn: sqlite3.Connection, page: list[dict], *, wall: bool = 
                     if checked >= 24 or (picked and len(extra) >= 3):
                         break
                     checked += 1
-                    if not usable(ref):
+                    if ref not in reader_refs and not usable(ref):
                         continue
                 if ref and ref not in local and not ref.lower().startswith(("http:", "https:", "//")):
                     if not picked:
@@ -2656,12 +2661,15 @@ def _local_previews(conn: sqlite3.Connection, page: list[dict], *, wall: bool = 
 def discover_popular_creators(
     db: DatabaseManager, *, user_id: int = 1, scope: str = "all", category: str = "", style: str = "",
     source: str = "", q: str = "", only_unowned: bool = False, limit: int = 48, offset: int = 0,
-    allowed_library_keys: set[str] | None = None, visuals=None,
+    allowed_library_keys: set[str] | None = None, visuals=None, mode: str = "recommended",
 ) -> dict[str, Any]:
     with db.user_db() as conn:
         profiles = [_discovery_row(r) for r in conn.execute(
             "SELECT * FROM creator_discover_entries WHERE dismissed=0 ORDER BY rowid")]
         subscribed = creator_subscription_ids(conn, user_id)
+    from server.ingest.discovery_search import allowed_listing
+    profiles = [p for p in profiles if allowed_listing(dict(title=p["canonical_name"], category=p["style_tags"],
+                tags=p["recent_highlights"], description=p["bio"]))]
     profiles = [p for p in profiles if p["source_kind"] != "live_trend" or not creator_review.uncertain(p["canonical_name"])]
     taste, performers = _creator_taste(db, user_id, allowed_library_keys, profiles)
     top = [tag for tag, _ in taste.most_common(8)]
@@ -2685,9 +2693,13 @@ def discover_popular_creators(
     sources = _source_options(selected)
     selected = [p for p in selected if source in ("", "all", p["source_kind"], p["source_plugin"])]
     owned = 0
+    considered = 0
     items = []
     with db.catalog_db() as conn:
         for p, actor, works, ids in _profile_actors(conn, selected, allowed_library_keys):
+            if mode == "following" and not subscribed.intersection(ids):
+                continue
+            considered += 1
             count = len(works)
             owned += bool(count)
             if (scope == "unowned" and count) or (scope == "owned" and not count):
@@ -2717,6 +2729,8 @@ def discover_popular_creators(
             })
         items.sort(key=lambda x: (-x["_rank"], bool(x["owned_count"]), -_TIER_SCORE.get(x["tier"], 0),
                                   x["canonical_key"]))
+        if mode == "recent":
+            items.sort(key=lambda x: x.get("last_seen_at") or "", reverse=True)
         offset, limit = max(0, offset), max(1, limit)
         page = items[offset:offset + limit]
 
@@ -2726,12 +2740,14 @@ def discover_popular_creators(
 
         for item in page:
             item.pop("_rank")
-            item["avatar_url"] = item.pop("_avatar") or (item["avatar_url"] if cached(item["avatar_url"], item["canonical_key"]) else "")
+            local_avatar = item.pop("_avatar")
+            art = item["avatar_url"] if cached(item["avatar_url"], item["canonical_key"]) else ""
+            item["avatar_url"] = art if art.startswith(ASSET_PREFIX + "c5") else local_avatar or art
             item["preview_images"] = [u for u in item["preview_images"] if cached(u, item["canonical_key"])][:3]
         if any(p["_works"] for p in page):
             from server.media.cloud_guard import get_cloud_mount_scope
             _, roots = get_cloud_mount_scope(db)
-            _local_previews(conn, page, wall=True, cloud_roots=roots)
+            _local_previews(conn, page, wall=True, cloud_roots=roots, personal=reader_art(db, user_id))
         else:
             for item in page:
                 item.pop("_works", None)
@@ -2742,7 +2758,7 @@ def discover_popular_creators(
             visuals.schedule_warmup(missing, limit=12)
     return {
         "ok": True, "items": page, "total": len(items), "has_more": offset + len(page) < len(items),
-        "owned_total": owned, "unowned_total": len(selected) - owned,
+        "owned_total": owned, "unowned_total": considered - owned,
         "plugin_total": sum(p["source_kind"] in ("plugin", "live_trend") for p in selected),
         "visuals_warming": bool(visuals and visuals.is_warming()), "sources": sources,
         "styles": styles, "user_taste_tags": top,

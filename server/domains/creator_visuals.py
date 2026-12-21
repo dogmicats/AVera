@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import html
 import io
@@ -50,7 +51,7 @@ def _owner_prefix(owner: str) -> str:
 
 def qualified_image(url: str, owner: str) -> bool:
     return bool(owner and isinstance(url, str) and is_asset_url(url)
-                and url.startswith(ASSET_PREFIX + _owner_prefix(owner))
+                and url.startswith((ASSET_PREFIX + _owner_prefix(owner), ASSET_PREFIX + "c5" + _owner_prefix(owner)[2:]))
                 and len(url) == len(ASSET_PREFIX) + 38 + len(".webp"))
 
 
@@ -180,6 +181,8 @@ class CreatorVisualsService:
         return path if not path.is_symlink() and path.is_file() else None
 
     def _ready(self, row) -> bool:
+        if self._locked(row):
+            return True
         def present(url):
             return qualified_image(url, row["canonical_key"]) and self.cached_path(url)
         return bool(present(row["avatar_url"]) and
@@ -222,27 +225,101 @@ class CreatorVisualsService:
                 rgb.save(buf, "WEBP", quality=82)
             data = buf.getvalue()
             prefix = _owner_prefix(owner) if owner else ""
-            filename = prefix + hashlib.sha1(data).hexdigest()[:24] + ".webp"
-            path = self.cache_dir / filename
-            with self._cache_lock:
-                if not path.is_file() or path.is_symlink():
-                    if not self._prune_cache(reserve=len(data)):
-                        return None
-                    tmp = tempfile.NamedTemporaryFile(dir=self.cache_dir, delete=False)
-                    tmp_path = Path(tmp.name)
-                    try:
-                        with tmp:
-                            tmp.write(data)
-                        tmp_path.replace(path)
-                    finally:
-                        tmp_path.unlink(missing_ok=True)
-                if pending is not None:
-                    pending.append(filename)
-                    self._pending_files[filename] += 1
+            stored = self._store(data, prefix, pending)
+            if not stored:
+                return None
             hashes.add(digest)
-            return self.asset_url(filename), score
+            return stored, score
         except (OSError, ValueError, httpx.HTTPError, httpx.InvalidURL, Image.DecompressionBombError, SyntaxError, EOFError):
             return None
+
+    def _store(self, data, prefix, pending=None):
+        filename = prefix + hashlib.sha1(data).hexdigest()[:24] + ".webp"
+        path = self.cache_dir / filename
+        with self._cache_lock:
+            if not path.is_file() or path.is_symlink():
+                if not self._prune_cache(reserve=len(data)):
+                    return None
+                tmp = tempfile.NamedTemporaryFile(dir=self.cache_dir, delete=False)
+                tmp_path = Path(tmp.name)
+                try:
+                    with tmp:
+                        tmp.write(data)
+                    tmp_path.replace(path)
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+            if pending is not None:
+                pending.append(filename)
+                self._pending_files[filename] += 1
+        return self.asset_url(filename)
+
+    @staticmethod
+    def _locked(row):
+        return row["avatar_url"].startswith(ASSET_PREFIX + "c5") and qualified_image(
+            row["avatar_url"], row["canonical_key"])
+
+    def picture(self, key, revision="", candidate="", upload=""):
+        """Review owner-bound legacy candidates in private. Never fetch a supplied URL."""
+        with self.db.user_db() as conn:
+            row = conn.execute("SELECT * FROM creator_discover_entries WHERE canonical_key=? AND dismissed=0",
+                               (key,)).fetchone()
+        if not row:
+            raise ValueError("已找不到这位创作者")
+        state = [row[k] for k in ("canonical_key", "canonical_name", "handles_json", "aliases_json",
+                                   "kind", "source_plugin", "avatar_url", "preview_images_json", "updated_at")]
+        version = hashlib.sha256(json.dumps(state).encode()).hexdigest()
+        bound = ASSET_PREFIX + "c3" + _owner_prefix(key)[2:]
+        options = [url for url in dict.fromkeys([row["avatar_url"], *json.loads(row["preview_images_json"])])
+                   if isinstance(url, str) and url.startswith(bound) and len(url) == len(bound)+29
+                   and self.cached_path(url)]
+        if not candidate and not upload:
+            return dict(revision=version, candidates=options, manual=self._locked(row))
+        if not revision or revision != version:
+            raise ValueError("资料已更新，请重新打开封面选择")
+        if candidate and (upload or candidate not in options):
+            raise ValueError("请选择这份档案中的图片")
+        try:
+            if candidate:
+                path = self.cached_path(candidate)
+                if not path or path.stat().st_size > 3145728:
+                    raise ValueError
+                data = path.read_bytes()
+            else:
+                data = base64.b64decode(upload, validate=True)
+            with Image.open(io.BytesIO(data), formats=["JPEG", "PNG", "WEBP"]) as im:
+                if im.width * im.height > 16000000 or getattr(im, "is_animated", False):
+                    raise ValueError
+                im.thumbnail((960, 960))
+                rgb = ImageOps.exif_transpose(im).convert("RGB")
+                rgb.info.clear()
+                out = io.BytesIO()
+                rgb.save(out, "WEBP", quality=88)
+        except (OSError, ValueError, Image.DecompressionBombError, SyntaxError, EOFError) as exc:
+            raise ValueError("请选择 3 MB 以内的静态 JPG、PNG 或 WebP 图片") from exc
+        pending = []
+        try:
+            url = self._store(out.getvalue(), "c5" + _owner_prefix(key)[2:], pending)
+            if not url:
+                raise ValueError("图片空间不足，请清理缓存后重试")
+            with self.db.user_db() as conn:
+                now = utc_now_iso()
+                saved = conn.execute(
+                    "UPDATE creator_discover_entries SET avatar_url=?, visuals_updated_at=?, updated_at=? "
+                    "WHERE canonical_key=? AND canonical_name=? AND handles_json=? AND aliases_json=? "
+                    "AND kind=? AND source_plugin=? AND avatar_url=? AND preview_images_json=? AND updated_at=? AND dismissed=0",
+                    (url, now, now, *state))
+                if not saved.rowcount:
+                    raise ValueError("档案已变化，请重新打开后确认")
+            return {"ok": True}
+        finally:
+            self._unpin(pending)
+
+    def _unpin(self, pending):
+        with self._cache_lock:
+            for filename in pending:
+                self._pending_files[filename] -= 1
+                if not self._pending_files[filename]:
+                    del self._pending_files[filename]
 
     def _prune_cache(self, *, reserve: int = 0) -> bool:
         """Called under the cache lock. Never evict a referenced or in-progress asset."""
@@ -301,18 +378,14 @@ class CreatorVisualsService:
                                (canonical_key,)).fetchone()
         if not row:
             return {"ok": False, "detail": "创作者不存在或已隐藏"}
-        if not force and self._ready(row):
+        if self._locked(row) or (not force and self._ready(row)):
             return {"ok": True, "skipped": True, "avatar_url": row["avatar_url"],
                     "preview_images": json.loads(row["preview_images_json"])}
         pending: list[str] = []
         try:
             return self._collect(row, plugin_avatar, plugin_previews, pending, force)
         finally:
-            with self._cache_lock:
-                for filename in pending:
-                    self._pending_files[filename] -= 1
-                    if not self._pending_files[filename]:
-                        del self._pending_files[filename]
+            self._unpin(pending)
 
     def _collect(self, row, plugin_avatar, plugin_previews, pending, force):
         people = row["kind"] != "cn_studio"

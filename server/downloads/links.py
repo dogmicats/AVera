@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import threading
+import time
 from dataclasses import dataclass, replace
 from urllib.parse import parse_qsl, unquote
 
@@ -114,6 +116,44 @@ class Shelf:
     def __init__(self, center):
         self.center = center
         self.db = center.db
+        self._offers = {}
+        self._offers_lock = threading.Lock()
+
+    def offer_discovery(self, uid, result):
+        """Only native search results can be confirmed in place. Search alone saves nothing."""
+        now = time.monotonic()
+        with self._offers_lock:
+            for item in result.get("items", ()):
+                uri = item.get("uri", "")
+                if not q.resource_identity(uri) or item.get("source") == "saved":
+                    continue
+                ticket = secrets.token_hex(16)
+                self._offers[ticket] = (uid, uri, now + 900, _clean_title(item.get("title") or ""))
+                item["download_ticket"] = ticket
+            while self._offers:
+                first = next(iter(self._offers))
+                if len(self._offers) <= 2048 and self._offers[first][2] > now:
+                    break
+                del self._offers[first]
+        return result
+
+    def _accept_discovery(self, c, uid, resource, ticket):
+        with self._offers_lock:
+            owner, uri, expiry, title = self._offers.get(ticket, (None, "", 0, ""))
+        if (owner != uid or uri != resource.uri or expiry <= time.monotonic() or
+                resource.source != "发现选片" or resource.conflict or resource.catalog_id or resource.item_id):
+            raise ValueError("结果已变化或已过期，请重新搜索并核对资源。")
+        # This namespace is internal to the receiver. Never identify a work by creator or title.
+        if title:
+            resource = replace(resource, title=title)
+        key = resource.key or ("RESOURCE:" + q.resource_key(uri).upper())
+        c.execute(
+            "INSERT INTO sniff_scoped(user_id,canonical_key,protocol,title,uri,file_size,badges_json,"
+            "quality_score,source_plugin,published_at,created_at) VALUES(?,?,?,?,?,0,'[]',0,'creator_discovery','',?) "
+            "ON CONFLICT(user_id,canonical_key,uri) DO NOTHING",
+            (uid, key, "magnet" if uri.lower().startswith("magnet:") else "ed2k",
+             resource.title, uri, utc_now_iso()))
+        return replace(resource, key=key)
 
     def _visible(self, uid, rows):
         if not rows:
@@ -175,18 +215,27 @@ class Shelf:
             label = {"discovery": "发现选片", "sniff": "资源嗅探"}.get(origin, "手动保存")
         return resolve(c, uid, selected_uri, canonical_key, label, title, catalog_id=catalog_id)
 
-    def save(self, uid, **data):
+    def save(self, uid, *, download_ticket="", **data):
         with self.db.user_db() as c:
             c.execute("BEGIN IMMEDIATE")
             q.check_user(c, uid)
             res = self._input(c, uid, **data)
+            if download_ticket:
+                res = self._accept_discovery(c, uid, res, download_ticket)
             self.check(uid, res)
             rk = q.resource_key(res.uri)
-            old = c.execute("SELECT id,canonical_key,catalog_id FROM download_saved_links "
+            old = c.execute("SELECT id,canonical_key,catalog_id,uri,pool_item_id,source FROM download_saved_links "
                             "WHERE user_id=? AND resource_id=?", (uid, rk)).fetchone()
             if old:
                 if not self._visible(uid, [old]):
                     raise PermissionError
+                if download_ticket:
+                    if (old["uri"] != res.uri or old["catalog_id"] or old["pool_item_id"]
+                            or old["canonical_key"] not in ("", res.key) or old["source"] != res.source):
+                        raise ValueError("已保存同一资源，请到下载中心核对原链接。")
+                    if not old["canonical_key"]:
+                        c.execute("UPDATE download_saved_links SET canonical_key=? WHERE id=? AND user_id=?",
+                                  (res.key, old["id"], uid))
                 return dict(created=False, id=old["id"])
             lid = secrets.token_hex(16)
             c.execute("INSERT INTO download_saved_links(id,user_id,resource_id,uri,protocol,canonical_key,title,"
@@ -236,7 +285,7 @@ class Shelf:
                     continue
                 associated = c.execute("SELECT 1 FROM download_tasks WHERE user_id=? AND resource_id=? "
                                        "AND state!='cancelled' LIMIT 1", (uid, row["resource_id"])).fetchone()
-                results.append(dict(id=row["id"], title=row["title"], number=row["canonical_key"],
+                results.append(dict(id=row["id"], title=row["title"], number="" if row["canonical_key"].startswith("RESOURCE:") else row["canonical_key"],
                                     source=row["source"], protocol=row["protocol"], marks=marks,
                                     created_at=row["created_at"], submitted=bool(associated)))
             return dict(user_id=uid, items=results, total=total)
@@ -276,11 +325,12 @@ class Shelf:
         sniff_verified = False
         if restricted:
             sniff_verified = bool(
-                row["source"] in ("资源嗅探", "影片详情")
+                row["source"] in ("资源嗅探", "影片详情", "发现选片")
                 and row["canonical_key"]
                 and c.execute(
-                    "SELECT 1 FROM sniff_scoped WHERE user_id=? AND canonical_key=? AND uri=?",
-                    (uid, row["canonical_key"], row["uri"]),
+                    "SELECT 1 FROM sniff_scoped WHERE user_id=? AND canonical_key=? AND uri=? "
+                    "AND (? <> '发现选片' OR source_plugin='creator_discovery')",
+                    (uid, row["canonical_key"], row["uri"], row["source"]),
                 ).fetchone()
             )
             if not sniff_verified:

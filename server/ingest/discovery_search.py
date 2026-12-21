@@ -1,6 +1,7 @@
 """Scoped recall and per-source accounting for explicit searches. No delivery here."""
 import json
 import re
+import unicodedata
 from collections import Counter
 
 from server.domains.creator_review import clean_name, compact, match_term
@@ -71,11 +72,35 @@ _RANGE = re.compile(
     r"(?:第|EP?)?\s*(?P<a>\d{1,3})\s*[集话期]?\s*(?:-|~|～|至|到|—)\s*"
     r"(?:第|EP?)?\s*(?P<b>\d{1,3})(?!\d)\s*[集话期]?", re.I)
 _CUT = re.compile(r"精剪|混剪|剪辑|高光|片段|预告|花絮|解说|速看|抢先看|trailer|highlights?", re.I)
-_THEME = re.compile(r"男同(?!学|事|桌|伴|行)(?:性恋|题材|志)?|男男|耽美|同志题材|(?<![a-z])(?:gay|bl)(?![a-z])", re.I)
+_THEME = re.compile(r"男同(?!学|事|桌|伴|行)(?:性恋|题材|志)?|男男|耽美|同志题材|(?<![a-z])(?:gay|bl(?![-_ ]?\d))(?![a-z])", re.I)
 
 
 def theme(title):
-    return "male_romance" if _THEME.search(title) else "unknown"
+    value = unicodedata.normalize("NFKC", title).replace("\u200b", "")
+    return "male_romance" if _THEME.search(value) or re.search(
+        r"男[×xX✕/＆&]男|男性向け男性|男生[和与]男生的恋爱|男孩[间之]+的爱情|同性爱情[（(]男|"
+        r"(?<![a-z])(?:yaoi|boys?['’]?\s*love|m/m|g[. _-]a[. _-]y)(?![a-z])", value, re.I
+    ) else "unknown"
+
+
+def allowed_listing(item):
+    parts = [item.get(k) for k in ("title", "category", "summary", "description", "genre", "tags", "subtitle")]
+    return item.get("theme") != "male_romance" and theme(" ".join(str(x) for x in parts if x)) == "unknown"
+
+
+def drama_display(item):
+    """Three feeds append an advertising sentence. Keep raw identity for all joins."""
+    title = item["title"]
+    if item.get("source") not in ("net", "recent", "happ") or item.get("locked_fields") or item.get("manual"):
+        return title, ""
+    m = re.fullmatch(r"([^:：]{2,})[:：]([^:：]{5,})", title)
+    if not m:
+        return title, ""
+    name, tail = (v.strip() for v in m.groups())
+    if (len(name) < 2 or len(re.findall(r"[一-鿿]", tail)) < 5
+            or re.search(r"(?:第.{1,4}[季部章集]|[上下前后]篇|篇$|篇章|特别版|番外|剧场版|续集|外传|S\d+)", tail, re.I)):
+        return title, ""
+    return name, tail
 
 
 def span(title):

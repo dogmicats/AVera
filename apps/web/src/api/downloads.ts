@@ -436,6 +436,7 @@ export interface StoredLink {
   marks: string[]; created_at: string; submitted: boolean;
 }
 export interface SaveLink {
+  download_ticket?: string;
   selected_uri: string; item_id?: number; catalog_id?: number; canonical_key?: string;
   title?: string; origin?: 'manual' | 'discovery' | 'sniff';
 }
@@ -444,6 +445,7 @@ export interface SelectionDraft {
   provider: string; use_route?: boolean; selection_revision?: string; folder_key?: string; once_folder_id?: string;
 }
 export interface SelectionPreview extends DownloadIntent {
+  resource_only?: boolean;
   revision: string; can_confirm: boolean; note: string; title: string; number: string;
   provider: string; folder_key: string; existing: boolean;
   can_choose_folder?: boolean; service_state?: string; auto_submit?: boolean;

@@ -24,6 +24,7 @@ function overlap(row: FoundResource, owned?: DramaInventory | null) {
 }
 
 export interface Series {
+  tagline?: string;
   theme?: string;
   key: string;
   title: string;
@@ -382,6 +383,7 @@ export function SeriesRow({
             </h3>
           </div>
 
+          {expanded && item.tagline && <p className="text-xs text-[var(--text-dim)]">{item.tagline}</p>}
           {/* 来源与更新进度（简练纯排版，不堆小胶囊） */}
           <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--text-dim)] min-w-0">
             <span className="max-w-[140px] truncate">{sourceLabel}</span>
@@ -937,11 +939,11 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
   const enabled = data?.active === true;
   const manage = admin && data?.can_fetch;
   const follows = data?.items.filter(it => it.following).length ?? 0;
-  const list = data?.items.filter(it => tab === 'charts' ? it.reference : tab === 'following' ? it.following : !it.reference) ?? [];
+  const list = data?.items.filter(it => it.theme !== 'male_romance').filter(it => tab === 'charts' ? it.reference : tab === 'following' ? it.following : !it.reference) ?? [];
   const q = term.trim().toLocaleLowerCase();
   const normalizeTerm = (v: string) => v.normalize('NFKC').toLocaleLowerCase().replace(/[\s._·-]/g, '');
   const candidates = q ? list.filter(it => normalizeTerm(safeText(it.title) + ' ' + safeText(it.source_name)).includes(normalizeTerm(q))) : list;
-  const excluded = (it: Series) => it.theme === 'male_romance' || hiddenKeys.includes(it.key);
+  const excluded = (it: Series) => hiddenKeys.includes(it.key);
   const filteredRaw = includeAll || tab === 'following' ? candidates : candidates.filter(it => !excluded(it));
   // Prioritize owned/followed dramas and series with real covers over blank text placeholders.
   const visible = [...filteredRaw].sort((a, b) => {
@@ -1145,13 +1147,12 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
               placeholder="输入剧名或筛选来源" maxLength={96} className="min-h-9 min-w-0 w-40 max-sm:w-28 max-sm:flex-1 max-w-full rounded-full bg-white/[0.05] border border-[var(--stroke)] px-3" />
             <button type="button" className={action} disabled={!term.trim()} onClick={() => void handleSniffDrama(term.trim())}>搜片源</button>
             <PublicSources value={publicSources} onChange={setPublicSources} />
-            {tab !== 'following' && candidates.some(excluded) &&
-              <button type="button" className={action} aria-pressed={includeAll} onClick={() => setIncludeAll(v => !v)}>
-                {includeAll ? '恢复个人筛选' : '查看已隐藏和已标明的男男题材（' + (candidates.length - filteredRaw.length) + ' 部）'}</button>}
             {manage && enabled && <button type="button" className={action} disabled={busy || checking}
               onClick={() => void request('/refresh')}>查新</button>}
             {manage && <button type="button" className={action} aria-expanded={settings} onClick={() => { setRepairSite(''); setSettings(!settings); }}>站外设置</button>}
           </div>
+          {settings && hiddenKeys.length > 0 && <button type="button" className={action} aria-pressed={includeAll}
+            onClick={() => setIncludeAll(v => !v)}>{includeAll ? '恢复筛选' : '管理我隐藏的短剧'}</button>}
           {(settings || !enabled) && <div className="space-y-2 rounded-xl border border-[var(--stroke)] p-3 text-[var(--text-dim)]">
             <p>{data.active === null ? '还没有查询站外目录。' : !enabled ? '站外更新已暂停，已有记录与本地剧集仍可查看。' : ''}
               {manage ? '由服务器采集公开目录与更新进度。只有追更的剧会定时核对，约每 4 小时一次。此开关影响全服，个人追更各自可见。' :

@@ -424,6 +424,8 @@ class ResourceSnifferService:
                     continue
                 if parsed:
                     key, item = parsed
+                    if not discovery_search.allowed_listing(item):
+                        continue
                     stats[source]["matched"] += 1
                     if series:
                         item.update(discovery_search.coverage(item["title"]))

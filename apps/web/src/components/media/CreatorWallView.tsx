@@ -1,3 +1,4 @@
+import { CreatorDownload } from '@/components/downloads/RadarDownload';
 import { CreatorMaintenance, CreatorEditor } from './CreatorMaintenance';
 import { CreatorSourceNotice } from '@/components/SiteRepairLink';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -1553,7 +1554,8 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                       ))}
                     </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {isClueItem(it) && <CreatorDownload item={it} />}
                     {isClueItem(it) && <button type="button" disabled={Boolean(clueStates[String(it.uri || '').trim()])} title="仅保留线索到我的待审池，不触发下载" onClick={() => void handleKeepClue(it)} className="cursor-pointer whitespace-nowrap rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-2 py-1 text-[11px] font-medium text-[var(--ink)] hover:border-[var(--stroke-hi)] disabled:cursor-not-allowed disabled:opacity-60">{clueLabels[clueStates[String(it.uri || '').trim()]] || '想看'}</button>}
                     <GlassCapsule
                       size="sm"

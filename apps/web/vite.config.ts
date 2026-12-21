@@ -28,6 +28,13 @@ function averaDualHostPlugin(): Plugin {
       const devOut = path.join(distDir, 'dev.html');
       const idxOut = path.join(distDir, 'index.html');
       if (fs.existsSync(devOut)) {
+        // FastAPI versions the stable entry with ?v=. A lazy import of the
+        // unversioned entry would start a second root with a second React.
+        const page = fs.readFileSync(devOut, 'utf8');
+        const entry = page.match(/src="\.\/assets\/(chunk-app-[\w-]+\.js)"/)?.[1];
+        if (!entry) throw new Error('Missing application entry');
+        fs.writeFileSync(path.join(distDir, 'assets/avera-app.js'), `import "./${entry}";\n`);
+        fs.writeFileSync(devOut, page.replace(`src="./assets/${entry}"`, 'src="./assets/avera-app.js"'));
         fs.renameSync(devOut, idxOut);
       }
     },
@@ -84,7 +91,7 @@ export default defineConfig({
     rollupOptions: {
       input: path.resolve(__dirname, 'dev.html'),
       output: {
-        entryFileNames: 'assets/avera-app.js',
+        entryFileNames: 'assets/chunk-app-[hash].js',
         chunkFileNames: 'assets/chunk-[name]-[hash].js',
         assetFileNames: (assetInfo) => {
           const name = assetInfo.names?.[0] || assetInfo.name || '';

@@ -90,7 +90,7 @@ function dedupeTitleAndKey(
   rawKey: string,
 ): { displayCode: string | null; displayTitle: string } {
   const title = rawTitle.trim();
-  const key = rawKey.trim();
+  const key = rawKey.trim().replace(/^RESOURCE:[A-F0-9]{64}$/i, '');
 
   if (!title && !key) return { displayCode: null, displayTitle: '未命名任务' };
   if (!key) return { displayCode: null, displayTitle: title };

@@ -261,4 +261,6 @@ def library(ctx, user, *, target="", enabled=None, revision=None, directory=None
     items = [item for _, item, _ in sorted(catalog.values(), key=lambda x: (
         bool(x[1]["resume"]), bool(x[1]["unread"]), x[1]["following"], x[0], x[1]["key"]
     ), reverse=True)]
+    from server.ingest.discovery_search import allowed_listing
+    items = [item for item in items if allowed_listing(item)]
     return dict(items=items, unread=sum(i["unread"] for i in items))

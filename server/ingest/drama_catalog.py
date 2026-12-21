@@ -308,6 +308,7 @@ def parse_board(source, data, *, page=1, suggestions=None):
     board = boards()[source]
     items = {}
     doc = _page(data)
+    from server.ingest.discovery_search import theme
     covers, alternates = {}, {}
     for name, path, progress, rank, card in _cards(doc, source):
         title = _name(name)
@@ -326,6 +327,8 @@ def parse_board(source, data, *, page=1, suggestions=None):
             continue
         items.setdefault(key, dict(key=key, source=source, title=title, path=path, reported=count,
                                    rank=rank, complete=bool(re.search(r"已完结|全\s*\d+\s*集|全集", progress))))
+        if theme(card.text()) == "male_romance":
+            items[key]["theme"] = "male_romance"
         if key not in covers:
             unlisted = {} if suggestions is not None else None
             if images := _cover_options(board, card, unlisted):

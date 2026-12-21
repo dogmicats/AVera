@@ -219,8 +219,17 @@ def _inventory(item, matches, uncertain, libraries, identical):
 
 
 def enrich(ctx, user, response):
-    from server.ingest.discovery_search import theme
-    items = response.get("items", ())
+    from server.ingest.discovery_search import theme, allowed_listing, drama_display
+    original = response.get("items", ())
+    items = [it for it in original if allowed_listing(it)]
+    if len(items) != len(original):
+        response["items"] = items
+        visible = {it["key"] for it in items}
+        for it in items:
+            if "same_title" in it:
+                it["same_title"] = [k for k in it["same_title"] if k in visible]
+        if "unread" in response:
+            response["unread"] = sum(bool(it.get("new_numbers")) for it in items)
     if not items:
         return response
     by_name = defaultdict(set)
@@ -243,4 +252,9 @@ def enrich(ctx, user, response):
     # Keep the local-only inventory for clients that manage physical copies.
     from server.domains.drama_watching import join_discovery
     join_discovery(ctx, user, items)
+    for item in items:
+        name, text = drama_display(item)
+        if text:
+            item["title"] = name
+            item["tagline"] = text
     return response

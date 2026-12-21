@@ -1153,6 +1153,7 @@ export async function deleteAffixRule(id: number): Promise<void> {
 }
 
 export interface CreatorSniffItem {
+  download_ticket?: string;
   uri: string;
   title: string;
   label?: string;
@@ -1269,6 +1270,7 @@ export interface CreatorDiscoverSourcesInfo {
 }
 
 export async function fetchCreatorDiscoverV1(params?: {
+  mode?: 'recommended' | 'recent' | 'following';
   scope?: 'unowned' | 'owned' | 'all';
   category?: string;
   style?: string;
@@ -1279,6 +1281,7 @@ export async function fetchCreatorDiscoverV1(params?: {
   offset?: number;
 }): Promise<CreatorDiscoverResponse> {
   const sp = new URLSearchParams();
+  if (params?.mode) sp.set('mode', params.mode);
   if (params?.scope) sp.set('scope', params.scope);
   if (params?.category && params.category !== 'all') sp.set('category', params.category);
   if (params?.style) sp.set('style', params.style);

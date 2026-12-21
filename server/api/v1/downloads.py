@@ -157,6 +157,7 @@ class RoutePreference(_Payload):
 
 
 class LinkInput(_Payload):
+    download_ticket: str = Field(default="", pattern=r"^(?:[0-9a-f]{32})?$")
     selected_uri: str = Field(min_length=1, max_length=8192)
     item_id: int | None = Field(default=None, ge=1, le=2**53 - 1)
     catalog_id: int | None = Field(default=None, ge=1, le=2**53 - 1)

@@ -1,3 +1,4 @@
+import { CreatorDownload } from '@/components/downloads/RadarDownload';
 import { CreatorSourceNotice } from '@/components/SiteRepairLink';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -10,17 +11,15 @@ import {
   Copy,
   ExternalLink,
   EyeOff,
-  Flame,
   Magnet,
   Plug,
   RefreshCw,
   Search,
-  Sparkles,
-  TrendingUp,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
-import { SaveResource, resourceLabel } from '@/components/downloads/SaveResource';
+import { resourceLabel } from '@/components/downloads/SaveResource';
 import { copyToClipboard } from '@/utils/clipboard';
 import {
   dismissDiscoveredCreatorV1,
@@ -42,11 +41,36 @@ import {
 } from '@/components/ui/GlassKit';
 import { useApp } from '@/state/appStore';
 
+export type CreatorDiscoverMode = 'recommended' | 'recent' | 'following';
+
+export interface CreatorDiscoverQueryParams {
+  mode: CreatorDiscoverMode;
+  scope: 'unowned' | 'owned' | 'all';
+  category: string;
+  style: string;
+  source: string;
+  q: string;
+  limit: number;
+  offset: number;
+}
+
 interface CreatorDiscoverViewProps {
   isAdmin: boolean;
   onOpenOwnedCreator?: (creatorId: number) => void;
   externalSearch?: string;
+  discoverMode?: CreatorDiscoverMode;
+  availableModes?: readonly CreatorDiscoverMode[];
+  onDiscoverModeChange?: (mode: CreatorDiscoverMode) => void;
+  fetchDiscover?: (
+    params: CreatorDiscoverQueryParams,
+  ) => ReturnType<typeof fetchCreatorDiscoverV1>;
 }
+
+const MODE_META: ReadonlyArray<{ key: CreatorDiscoverMode; label: string }> = [
+  { key: 'recommended', label: '推荐' },
+  { key: 'recent', label: '最近' },
+  { key: 'following', label: '已关注' },
+];
 
 type DiscoverProfileCompat = CreatorDiscoverProfile & {
   source_kind?: string;
@@ -63,16 +87,9 @@ function formatRefreshStamp(raw?: string): string {
   return m ? `${m[1]} ${m[2]}` : s.slice(0, 16);
 }
 
-const TIER_STYLES: Record<string, string> = {
-  殿堂级: 'bg-amber-500/20 text-[var(--gold)] border-amber-400/35',
-  顶流热门: 'bg-[var(--soft)] text-[var(--ink)] border-[rgba(var(--ink-rgb),0.45)]',
-  口碑精选: 'bg-emerald-500/18 text-emerald-300 border-emerald-400/30',
-  风格宝藏: 'bg-sky-500/18 text-sky-300 border-sky-400/30',
-};
-
 const PAGE_SIZE = 36;
 
-const LEGACY_CURATED_LABELS = new Set(['站内精选', '精选底库', '精选发现', '站外精选']);
+const LEGACY_CURATED_LABELS = new Set(['站内精选', '精选底库', '精选发现', '站外精选', '内置资料', '基础参考']);
 
 function normalizeCompare(text: string): string {
   return text
@@ -81,65 +98,21 @@ function normalizeCompare(text: string): string {
     .toLowerCase();
 }
 
-function resolveSourceLabel(c: DiscoverProfileCompat): string {
-  const kind = (c.source_kind || c.source || '').trim().toLowerCase();
-  if (kind === 'live_trend') return '近期发布';
-  if (kind === 'curated') return '基础参考';
-  const raw = (c.profile_label || c.source_name || '').trim();
-  if (!raw || LEGACY_CURATED_LABELS.has(raw)) {
-    return kind === 'plugin' ? '外部榜单' : '基础参考';
-  }
+function resolveCleanPlatform(c: DiscoverProfileCompat): string {
+  const raw = (c.display_platform || c.platform || '').trim();
+  if (!raw || LEGACY_CURATED_LABELS.has(raw)) return '';
   return raw;
 }
 
 function resolveSourceOptionLabel(opt: { key: string; label: string; kind?: string }): string {
   const kind = (opt.kind || opt.key || '').trim().toLowerCase();
-  if (kind === 'live_trend') return '近期发布';
-  if (kind === 'curated') return '基础参考';
+  if (kind === 'live_trend') return '近期动态';
+  if (kind === 'curated') return '默认推荐';
   const raw = (opt.label || '').trim();
   if (!raw || LEGACY_CURATED_LABELS.has(raw)) {
-    return opt.key === 'all' ? '全部来源' : '基础参考';
+    return opt.key === 'all' ? '全部来源' : '默认推荐';
   }
   return raw;
-}
-
-function resolveDistinctTier(c: DiscoverProfileCompat, sourceLabel: string): string {
-  const tier = (c.tier || '').trim();
-  if (!tier) return '';
-  const nt = normalizeCompare(tier);
-  if (
-    nt === normalizeCompare(sourceLabel) ||
-    nt === '站内精选' ||
-    nt === '站外未收录' ||
-    nt === '内置资料'
-  ) {
-    return '';
-  }
-  return tier;
-}
-
-function resolveDistinctMatchReason(c: DiscoverProfileCompat, sourceLabel: string): string {
-  const reason = (c.match_reason || '').trim();
-  if (!reason) return '';
-  const nr = normalizeCompare(reason);
-  const ns = normalizeCompare(sourceLabel);
-  if (
-    nr === '站内精选' ||
-    nr === '站外未收录' ||
-    nr === '站外发现' ||
-    nr === '内置资料' ||
-    nr === '未收录' ||
-    nr === '已入库'
-  ) {
-    return '';
-  }
-  if (ns && nr.includes(ns)) {
-    const rest = nr
-      .replace(ns, '')
-      .replace(/(来自|来源|榜单|热榜|实时|推荐|收录|外部|发现|精选|热门|周榜|日榜|月榜|上榜)/g, '');
-    if (!rest) return '';
-  }
-  return reason;
 }
 
 function getSearchTerms(c: CreatorDiscoverProfile): string[] {
@@ -176,6 +149,10 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
   isAdmin,
   onOpenOwnedCreator,
   externalSearch = '',
+  discoverMode,
+  availableModes,
+  onDiscoverModeChange,
+  fetchDiscover,
 }) => {
   const navigate = useNavigate();
   const qc = useQueryClient();
@@ -184,12 +161,30 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
   const authKey = authUser ? `${authUser.id ?? 'user'}:${authUser.role ?? ''}` : 'guest';
   const actionGenRef = useRef(0);
 
+  const [localMode, setLocalMode] = useState<CreatorDiscoverMode>('recommended');
+  const visibleModes = useMemo(() => {
+    if (!availableModes || availableModes.length === 0 || !onDiscoverModeChange) {
+      return MODE_META;
+    }
+    const allowed = new Set<CreatorDiscoverMode>(availableModes);
+    const filtered = MODE_META.filter((m) => allowed.has(m.key));
+    return filtered.length > 0 ? filtered : MODE_META.filter((m) => m.key === 'recommended');
+  }, [availableModes, onDiscoverModeChange]);
+
+  const activeMode: CreatorDiscoverMode =
+    discoverMode && visibleModes.some((m) => m.key === discoverMode)
+      ? discoverMode
+      : localMode;
+  const canFetchMode = visibleModes.some(m => m.key === activeMode);
+
   const [scope, setScope] = useState<'unowned' | 'owned' | 'all'>('unowned');
   const [category, setCategory] = useState<string>('all');
   const [style, setStyle] = useState<string>('');
   const [source, setSource] = useState<string>('all');
   const [localQ, setLocalQ] = useState<string>('');
   const [limit, setLimit] = useState<number>(PAGE_SIZE);
+  const [filtersOpen, setFiltersOpen] = useState<boolean>(false);
+  const [bioExpanded, setBioExpanded] = useState<boolean>(false);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [activeProfile, setActiveProfile] = useState<DiscoverProfileCompat | null>(null);
@@ -267,10 +262,15 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
   useEffect(() => {
     actionGenRef.current += 1;
     setActiveProfile(null);
+    setBioExpanded(false);
     setBusyKeys(new Set());
     setRefreshing(false);
     setFailedUrls(new Set());
   }, [authKey]);
+
+  useEffect(() => {
+    setBioExpanded(false);
+  }, [activeProfile?.canonical_key, activeProfile?.canonical_name]);
 
   useEffect(() => () => {
     actionGenRef.current += 1;
@@ -286,28 +286,46 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeProfile]);
 
-  // Reset pagination whenever filters change
+  // Reset pagination whenever mode or filters change
   useEffect(() => {
     setLimit(PAGE_SIZE);
-  }, [scope, category, style, source, effectiveQ]);
+  }, [activeMode, scope, category, style, source, effectiveQ]);
 
   const { data, isLoading, isError, refetch, dataUpdatedAt } = useQuery({
-    queryKey: ['v1-creator-discover', authKey, scope, category, style, source, effectiveQ, limit],
+    queryKey: ['v1-creator-discover', authKey, activeMode, scope, category, style, source, effectiveQ, limit],
+    enabled: canFetchMode,
     queryFn: () =>
-      fetchCreatorDiscoverV1({
-        scope,
-        category,
-        style,
-        source,
-        q: effectiveQ,
-        limit,
-        offset: 0,
-      }),
+      fetchDiscover
+        ? fetchDiscover({
+            mode: activeMode,
+            scope,
+            category,
+            style,
+            source,
+            q: effectiveQ,
+            limit,
+            offset: 0,
+          })
+        : fetchCreatorDiscoverV1({
+            mode: activeMode, scope,
+            category,
+            style,
+            source,
+            q: effectiveQ,
+            limit,
+            offset: 0,
+          }),
     staleTime: 30_000,
-    placeholderData: (prev, prior) => prior?.queryKey[1] === authKey &&
-      prior.queryKey[2] === scope && prior.queryKey[3] === category &&
-      prior.queryKey[4] === style && prior.queryKey[5] === source &&
-      prior.queryKey[6] === effectiveQ ? prev : undefined,
+    placeholderData: (prev, prior) =>
+      prior?.queryKey[1] === authKey &&
+      prior.queryKey[2] === activeMode &&
+      prior.queryKey[3] === scope &&
+      prior.queryKey[4] === category &&
+      prior.queryKey[5] === style &&
+      prior.queryKey[6] === source &&
+      prior.queryKey[7] === effectiveQ
+        ? prev
+        : undefined,
   });
 
   const { data: sourcesInfo, refetch: refetchSources } = useQuery({
@@ -318,12 +336,12 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
 
   // Keep gentle auto-refresh when server reports background warming
   useEffect(() => {
-    if (!data?.visuals_warming) return;
+    if (!data?.visuals_warming || !canFetchMode) return;
     const tid = window.setTimeout(() => {
       void refetch();
     }, 3500);
     return () => window.clearTimeout(tid);
-  }, [data?.visuals_warming, dataUpdatedAt, refetch]);
+  }, [data?.visuals_warming, dataUpdatedAt, refetch, canFetchMode]);
 
   const items: DiscoverProfileCompat[] = (data?.items ?? []) as DiscoverProfileCompat[];
   const categories = data?.categories ?? [
@@ -334,9 +352,21 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
     { key: 'cn_studio', label: '热门厂牌' },
   ];
   const styles = data?.styles ?? [];
-  const userTaste = data?.user_taste_tags ?? [];
   const sourceOpts = data?.sources ?? [];
   const pluginCount = sourcesInfo?.registered_plugins?.length ?? 0;
+
+  const activeFilterCount =
+    (scope !== 'unowned' ? 1 : 0) +
+    (category !== 'all' ? 1 : 0) +
+    (style ? 1 : 0) +
+    (source !== 'all' ? 1 : 0);
+
+  const resetFilters = () => {
+    setScope('unowned');
+    setCategory('all');
+    setStyle('');
+    setSource('all');
+  };
 
   const currentProfile = useMemo<DiscoverProfileCompat | null>(() => {
     if (!activeProfile) return null;
@@ -355,16 +385,16 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
   };
 
   const resolvePreviewUrls = (c: CreatorDiscoverProfile): string[] => {
-    if (!Array.isArray(c.preview_images) || c.preview_images.length === 0) return [];
     const seen = new Set<string>();
     const out: string[] = [];
-    for (const raw of c.preview_images) {
+    for (const raw of [c.avatar_url, ...(c.preview_images || [])]) {
       const trimmed = String(raw || '').trim();
       if (!trimmed) continue;
       const resolved = transport.resolveMediaUrl(trimmed);
       if (!resolved || seen.has(resolved) || failedUrls.has(resolved)) continue;
       seen.add(resolved);
       out.push(resolved);
+      if (out.length >= 3) break;
     }
     return out;
   };
@@ -498,12 +528,8 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
     ? (currentProfile.display_name || currentProfile.canonical_name || '').trim() || '未命名创作者'
     : '';
   const activePreviews = currentProfile ? resolvePreviewUrls(currentProfile) : [];
-  const activeSourceLabel = currentProfile ? resolveSourceLabel(currentProfile) : '';
-  const activeTier = currentProfile ? resolveDistinctTier(currentProfile, activeSourceLabel) : '';
-  const activeMatchReason = currentProfile ? resolveDistinctMatchReason(currentProfile, activeSourceLabel) : '';
   const activeBio = currentProfile ? (currentProfile.display_bio || currentProfile.bio || '').trim() : '';
-  const activeSite = currentProfile ? (currentProfile.display_platform || currentProfile.platform || '').trim() : '';
-  const activePlatform = normalizeCompare(activeSite) === normalizeCompare(activeSourceLabel) ? '' : activeSite;
+  const activePlatform = currentProfile ? resolveCleanPlatform(currentProfile) : '';
   const activeAliases = currentProfile
     ? (currentProfile.aliases || [])
         .map((a) => String(a || '').trim())
@@ -516,53 +542,23 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
   const activeDismissBusy = currentProfile
     ? busyKeys.has(`dismiss-${currentProfile.canonical_key || currentProfile.canonical_name}`)
     : false;
+  const isLongActiveBio = activeBio.length > 120;
 
   return (
-    <div className="space-y-5">
-      {/* 顶部筛选与状态控制台 */}
-      <div className="glass-card edge-light p-3.5 sm:p-4 md:p-5 space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
-          <div className="space-y-1.5 min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/20 text-rose-200 border border-rose-400/35 inline-flex items-center gap-1">
-                <TrendingUp className="w-3 h-3 shrink-0" /> 创作者发现
-              </span>
-              {sourcesInfo?.last_refresh_at ? (
-                <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/[0.06] text-white/70 border border-white/10 tabular-nums">
-                  更新于 {formatRefreshStamp(sourcesInfo.last_refresh_at)}
-                </span>
-              ) : null}
-              {data?.visuals_warming ? (
-                <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-500/15 text-[var(--gold)] border border-amber-400/25 inline-flex items-center gap-1">
-                  <RefreshCw className="w-3 h-3 animate-spin shrink-0" /> 资料图后台更新中
-                </span>
-              ) : null}
-            </div>
-            {userTaste.length > 0 ? (
-              <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
-                <span className="text-[var(--gold)] inline-flex items-center gap-1 font-medium">
-                  <Sparkles className="w-3 h-3 shrink-0" /> 结合观影偏好排序：
-                </span>
-                {userTaste.slice(0, 6).map((t) => (
-                  <span
-                    key={t}
-                    className="px-2 py-0.5 rounded-full bg-amber-500/15 text-[var(--gold)] border border-amber-400/25"
-                  >
-                    {t}
-                  </span>
-                ))}
-              </div>
-            ) : null}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 shrink-0 w-full lg:w-auto">
-            <div className="relative flex-1 sm:flex-none min-w-0">
+    <div className="space-y-4">
+      {/* 顶层简化栏：搜索、推荐／最近／已关注、筛选（配置收进筛选二级） */}
+      <div className="glass-card edge-light p-3 sm:p-3.5 space-y-3">
+        <div className="flex flex-col md:flex-row md:items-center gap-2.5">
+          {/* 搜索 */}
+          <div className="flex items-center gap-1.5 flex-1 min-w-0">
+            <div className="relative flex-1 min-w-0">
               <Search className="w-3.5 h-3.5 text-[var(--text-dim)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 value={localQ}
                 onChange={(e) => setLocalQ(e.target.value)}
-                placeholder="筛选榜单或输入公开艺名" maxLength={80}
-                className="w-full sm:w-52 pl-8 pr-7 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--accent)]"
+                placeholder="搜索创作者或艺名"
+                maxLength={80}
+                className="w-full pl-8 pr-7 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--accent)]"
               />
               {localQ ? (
                 <button
@@ -576,82 +572,168 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
               ) : null}
             </div>
             {isAdmin ? (
-              <>
-                <GlassCapsule size="sm" disabled={!effectiveQ || effectiveQ.length > 80}
-                  onClick={() => void handleSniff({canonical_name: effectiveQ})}>搜片源</GlassCapsule>
-                <PublicSources value={publicSources} onChange={setPublicSources} />
+              <div className="shrink-0">
                 <GlassCapsule
                   size="sm"
-                  onClick={() => void handleRefreshBoard()}
-                  disabled={refreshing}
-                  title="拉取已接入的外部榜单插件并尝试更新可用资料图"
+                  disabled={!effectiveQ || effectiveQ.length > 80}
+                  onClick={() => void handleSniff({ canonical_name: effectiveQ })}
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 text-[var(--ink)] shrink-0 ${refreshing ? 'animate-spin' : ''}`} />
-                  {refreshing ? '同步中…' : '同步榜单'}
+                  搜片源
                 </GlassCapsule>
-                <GlassCapsule
-                  size="sm"
-                  onClick={() => navigate('/admin?tab=plugins')}
-                  title="在插件中心安装或管理外部热榜源"
-                >
-                  <Plug className="w-3.5 h-3.5 text-violet-300 shrink-0" />
-                  {pluginCount > 0 ? `榜单插件 (${pluginCount})` : '接入榜单插件'}
-                </GlassCapsule>
-              </>
+              </div>
             ) : null}
           </div>
-        </div>
 
-        {/* 收录状态分段开关 + 分类筛选 */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-white/[0.06]">
-          <div className="flex flex-wrap items-center gap-1 p-1 rounded-2xl sm:rounded-full glass-bar edge-light-subtle max-w-full">
+          {/* 排序模式（仅展示具备真实数据能力的模式） + 筛选开关 */}
+          <div className="flex flex-wrap items-center justify-between md:justify-end gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle max-w-full">
+              {visibleModes.map((m) => (
+                <GlassCapsule
+                  key={m.key}
+                  size="sm"
+                  active={activeMode === m.key}
+                  onClick={() => {
+                    if (m.key !== activeMode) {
+                      setLocalMode(m.key);
+                      if (m.key === 'following') setScope('all');
+                      else if (activeMode === 'following') setScope('unowned');
+                      onDiscoverModeChange?.(m.key);
+                    }
+                  }}
+                >
+                  {m.label}
+                </GlassCapsule>
+              ))}
+            </div>
+
             <GlassCapsule
               size="sm"
-              active={scope === 'unowned'}
-              onClick={() => setScope('unowned')}
+              active={filtersOpen || activeFilterCount > 0}
+              onClick={() => setFiltersOpen((prev) => !prev)}
             >
-              <Flame className="w-3.5 h-3.5 text-[var(--gold)] shrink-0" />
-              未收录
-              {data ? <span className="tabular-nums opacity-80">({data.unowned_total})</span> : null}
-            </GlassCapsule>
-            <GlassCapsule
-              size="sm"
-              active={scope === 'owned'}
-              onClick={() => setScope('owned')}
-            >
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-              已入库
-              {data ? <span className="tabular-nums opacity-80">({data.owned_total})</span> : null}
-            </GlassCapsule>
-            <GlassCapsule
-              size="sm"
-              active={scope === 'all'}
-              onClick={() => setScope('all')}
-            >
-              全部
-              {data ? <span className="tabular-nums opacity-80">({data.owned_total + data.unowned_total})</span> : null}
+              <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+              筛选
+              {activeFilterCount > 0 ? (
+                <span className="tabular-nums opacity-90">({activeFilterCount})</span>
+              ) : null}
             </GlassCapsule>
           </div>
+        </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            {categories.map((cat) => (
-              <GlassCapsule
-                key={cat.key}
-                size="sm"
-                active={category === cat.key}
-                onClick={() => setCategory(cat.key)}
+        {/* 筛选收起时，仅在存在非默认条件时展示可一键移除的摘要标签 */}
+        {!filtersOpen && activeFilterCount > 0 ? (
+          <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-white/[0.06] text-[11px]">
+            {scope !== 'unowned' ? (
+              <button
+                type="button"
+                onClick={() => setScope('unowned')}
+                className="px-2.5 py-0.5 rounded-full bg-white/[0.08] text-white/90 border border-[var(--stroke)] inline-flex items-center gap-1 cursor-pointer hover:bg-white/[0.14]"
               >
-                {cat.label}
-              </GlassCapsule>
-            ))}
+                {scope === 'owned' ? '已入库' : '全部收录'} <X className="w-3 h-3 shrink-0" />
+              </button>
+            ) : null}
+            {category !== 'all' ? (
+              <button
+                type="button"
+                onClick={() => setCategory('all')}
+                className="px-2.5 py-0.5 rounded-full bg-white/[0.08] text-white/90 border border-[var(--stroke)] inline-flex items-center gap-1 cursor-pointer hover:bg-white/[0.14]"
+              >
+                {categories.find((cat) => cat.key === category)?.label || category}
+                <X className="w-3 h-3 shrink-0" />
+              </button>
+            ) : null}
+            {style ? (
+              <button
+                type="button"
+                onClick={() => setStyle('')}
+                className="px-2.5 py-0.5 rounded-full bg-[var(--accent)] text-[var(--on-accent)] font-semibold inline-flex items-center gap-1 cursor-pointer"
+              >
+                #{style} <X className="w-3 h-3 shrink-0" />
+              </button>
+            ) : null}
+            {source !== 'all' ? (
+              <button
+                type="button"
+                onClick={() => setSource('all')}
+                className="px-2.5 py-0.5 rounded-full bg-white/[0.08] text-white/90 border border-[var(--stroke)] inline-flex items-center gap-1 cursor-pointer hover:bg-white/[0.14] max-w-[14rem] truncate"
+              >
+                {resolveSourceOptionLabel(
+                  sourceOpts.find((so) => so.key === source) || { key: source, label: source },
+                )}
+                <X className="w-3 h-3 shrink-0" />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="px-2 py-0.5 text-[var(--text-dim)] hover:text-white cursor-pointer"
+            >
+              重置
+            </button>
           </div>
-        </div>
+        ) : null}
 
-        {/* 风格标签 + 资料来源过滤 */}
-        {styles.length > 0 || sourceOpts.length > 1 ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            {styles.length > 0 ? (
+        {/* 筛选与高级配置二级面板 */}
+        {filtersOpen ? (
+          <div className="pt-3 border-t border-white/[0.06] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-[var(--text-faint)] mr-0.5">收录：</span>
+                <GlassCapsule
+                  size="sm"
+                  active={scope === 'unowned'}
+                  onClick={() => setScope('unowned')}
+                >
+                  未收录
+                  {data ? <span className="tabular-nums opacity-80">({data.unowned_total})</span> : null}
+                </GlassCapsule>
+                <GlassCapsule
+                  size="sm"
+                  active={scope === 'owned'}
+                  onClick={() => setScope('owned')}
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                  已入库
+                  {data ? <span className="tabular-nums opacity-80">({data.owned_total})</span> : null}
+                </GlassCapsule>
+                <GlassCapsule
+                  size="sm"
+                  active={scope === 'all'}
+                  onClick={() => setScope('all')}
+                >
+                  全部
+                  {data ? (
+                    <span className="tabular-nums opacity-80">({data.owned_total + data.unowned_total})</span>
+                  ) : null}
+                </GlassCapsule>
+              </div>
+              {activeFilterCount > 0 ? (
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="text-[11px] text-[var(--text-dim)] hover:text-white cursor-pointer"
+                >
+                  重置筛选
+                </button>
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-[var(--text-faint)] mr-0.5">分类：</span>
+              {categories.map((cat) => (
+                <GlassCapsule
+                  key={cat.key}
+                  size="sm"
+                  active={category === cat.key}
+                  onClick={() => setCategory(cat.key)}
+                >
+                  {cat.label}
+                </GlassCapsule>
+              ))}
+            </div>
+
+            {styles.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                 <span className="text-[var(--text-faint)] mr-0.5">风格：</span>
                 {style ? (
                   <button
@@ -676,11 +758,11 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                     </button>
                   ))}
               </div>
-            ) : <div />}
+            ) : null}
 
             {sourceOpts.length > 1 ? (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[var(--text-faint)]">来源：</span>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-[var(--text-faint)] mr-0.5">来源：</span>
                 {sourceOpts.map((so) => (
                   <button
                     key={so.key}
@@ -689,14 +771,56 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                     className={[
                       'px-2.5 py-0.5 rounded-full border cursor-pointer transition-colors max-w-[14rem] truncate',
                       source === so.key
-                        ? 'bg-violet-500/25 text-violet-100 border-violet-400/45 font-semibold'
-                        : 'bg-white/[0.04] text-white/70 border-[var(--stroke)] hover:bg-white/[0.10]',
+                        ? 'bg-[var(--soft)] text-[var(--ink)] border-[rgba(var(--ink-rgb),0.45)] font-semibold'
+                        : 'bg-white/[0.04] text-white/75 border-[var(--stroke)] hover:bg-white/[0.10]',
                     ].join(' ')}
                     title={resolveSourceOptionLabel(so)}
                   >
                     {resolveSourceOptionLabel(so)} ({so.count})
                   </button>
                 ))}
+              </div>
+            ) : null}
+
+            {/* 高级与数据源配置 */}
+            {isAdmin || sourcesInfo?.last_refresh_at || data?.visuals_warming ? (
+              <div className="pt-2.5 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-dim)]">
+                  {isAdmin ? <span className="text-[var(--text-faint)]">高级</span> : null}
+                  {sourcesInfo?.last_refresh_at ? (
+                    <span className="tabular-nums">
+                      更新于 {formatRefreshStamp(sourcesInfo.last_refresh_at)}
+                    </span>
+                  ) : null}
+                  {data?.visuals_warming ? (
+                    <span className="inline-flex items-center gap-1 text-[var(--gold)]">
+                      <RefreshCw className="w-3 h-3 animate-spin shrink-0" /> 图片更新中
+                    </span>
+                  ) : null}
+                </div>
+                {isAdmin ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <CoverReview key={authKey} missing={items.filter(it=>!resolvePreviewUrls(it).length)} />
+                    <PublicSources value={publicSources} onChange={setPublicSources} />
+                    <GlassCapsule
+                      size="sm"
+                      onClick={() => void handleRefreshBoard()}
+                      disabled={refreshing}
+                      title="刷新创作者列表与可用图片"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 text-[var(--ink)] shrink-0 ${refreshing ? 'animate-spin' : ''}`} />
+                      {refreshing ? '刷新中…' : '刷新数据'}
+                    </GlassCapsule>
+                    <GlassCapsule
+                      size="sm"
+                      onClick={() => navigate('/admin?tab=plugins')}
+                      title="管理已接入的数据源"
+                    >
+                      <Plug className="w-3.5 h-3.5 text-violet-300 shrink-0" />
+                      {pluginCount > 0 ? `数据源 (${pluginCount})` : '管理数据源'}
+                    </GlassCapsule>
+                  </div>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -712,30 +836,23 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
         </div>
       ) : isError ? (
         <EmptyGlassState
-          title="热门网黄榜加载失败"
+          title="创作者列表加载失败"
           desc="请检查与服务器的连接状态后重试。"
           action={<PrimaryCta size="sm" onClick={() => void refetch()}>重新加载</PrimaryCta>}
         />
       ) : items.length === 0 ? (
         <EmptyGlassState
-          title={scope === 'owned' ? '当前榜单中暂无已入库的创作者' : '当前筛选条件下没有匹配的创作者'}
+          title={scope === 'owned' ? '暂无已入库的创作者' : '当前筛选条件下没有匹配的创作者'}
           desc={
             scope === 'owned'
-              ? isAdmin
-                ? '可切换到「未收录」或「全部」查看榜单，或在插件中心同步更多外部来源。'
-                : '可切换到「未收录」或「全部」查看榜单内容。'
-              : isAdmin
-                ? '试试放宽风格、来源或搜索条件，也可点击上方「同步榜单」。'
-                : '试试放宽风格、来源或搜索条件。'
+              ? '可切换到「未收录」或「全部」查看更多创作者。'
+              : '试试放宽筛选条件或更换搜索词。'
           }
           action={
             <GlassCapsule
               size="sm"
               onClick={() => {
-                setScope('unowned');
-                setCategory('all');
-                setStyle('');
-                setSource('all');
+                resetFilters();
                 setLocalQ('');
               }}
             >
@@ -745,48 +862,41 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
         />
       ) : (
         <>
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 items-start">
             {items.map((c) => {
               const cardKey = c.canonical_key || c.canonical_name;
               const isOwned = c.owned_count > 0;
               const previews = resolvePreviewUrls(c);
+              const hasVisual = previews.length > 0;
               const displayName = (c.display_name || c.canonical_name || '').trim() || '未命名创作者';
-              const sourceLabel = resolveSourceLabel(c);
-              const distinctTier = resolveDistinctTier(c, sourceLabel);
-              const tierCls = TIER_STYLES[distinctTier] || 'bg-white/[0.08] text-white/85 border-white/15';
-              const distinctReason = resolveDistinctMatchReason(c, sourceLabel);
-              const bioText = (c.display_bio || c.bio || '').trim();
-              const site = (c.display_platform || c.platform || '').trim();
-              const platformText = normalizeCompare(site) === normalizeCompare(sourceLabel) ? '' : site;
+              const platformText = resolveCleanPlatform(c);
               const primaryHandle = (c.handles?.[0] || '').trim();
               const searchTerms = getSearchTerms(c);
               const subBusy = busyKeys.has(`sub-${cardKey}`);
               const dismissBusy = busyKeys.has(`dismiss-${cardKey}`);
-              const isPlugin = (c.source_kind || c.source) === 'plugin';
-              const isLiveTrend = (c.source_kind || c.source) === 'live_trend';
-              const trendBadge = (c.trend_badge || '').trim();
               const showDismiss = isAdmin && !isOwned;
               const visibleAliases = (c.aliases || [])
                 .map((a) => String(a || '').trim())
                 .filter((a) => a && normalizeCompare(a) !== normalizeCompare(displayName))
                 .slice(0, 2);
+              const visibleTags = (c.style_tags || []).slice(0, 3);
 
               return (
                 <article
                   key={cardKey}
                   className={[
-                    'group rounded-3xl overflow-hidden flex flex-col justify-between transition-all shadow-lg bg-[var(--card)] border min-w-0',
+                    'group rounded-3xl overflow-hidden flex flex-col transition-all shadow-lg bg-[var(--card)] border min-w-0',
                     isOwned
                       ? 'border-emerald-400/35 hover:border-emerald-400/70'
                       : 'border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)]',
                   ].join(' ')}
                 >
-                  <div className="min-w-0">
-                    {previews.length > 0 ? (
-                      /* 有可用预览图：保留多图拼贴 / 双图 / 单图质感，不叠旧单头像 */
+                  {hasVisual ? (
+                    <>
+                      {/* 有图卡片：以图为主，保持清晰画面与低干扰角标 */}
                       <div
                         onClick={() => setActiveProfile(c)}
-                        className="relative aspect-[16/10] bg-[var(--card-hi)] overflow-hidden cursor-pointer"
+                        className="relative aspect-[4/3] bg-[var(--card-hi)] overflow-hidden cursor-pointer"
                       >
                         {previews.length >= 3 ? (
                           <div className="grid grid-cols-12 gap-0.5 w-full h-full">
@@ -847,40 +957,16 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                           />
                         )}
 
-                        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[var(--card)] via-transparent to-black/35" />
+                        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/45 via-transparent to-black/20" />
 
-                        {/* 左上角：收录状态与资料来源分离，不重复展示 */}
-                        <div
-                          className={[
-                            'absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5 z-10',
-                            showDismiss ? 'right-11' : 'right-2.5',
-                          ].join(' ')}
-                        >
-                          {isOwned ? (
-                            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/90 text-slate-950 shadow inline-flex items-center gap-1 tabular-nums shrink-0">
+                        {isOwned ? (
+                          <div className="absolute top-2.5 left-2.5 z-10">
+                            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/90 text-slate-950 shadow inline-flex items-center gap-1 tabular-nums">
                               <CheckCircle2 className="w-3 h-3 shrink-0" /> 已入库 · {c.owned_count} 部
                             </span>
-                          ) : (
-                            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-black/70 text-amber-200 border border-amber-400/35 shadow backdrop-blur-md shrink-0">
-                              未收录
-                            </span>
-                          )}
-                          <span
-                            title={sourceLabel}
-                            className={[
-                              'px-2 py-0.5 rounded-full text-[10px] border backdrop-blur-md max-w-[10.5rem] truncate',
-                              isLiveTrend
-                                ? 'bg-rose-500/85 text-white border-rose-300/45 font-semibold'
-                                : isPlugin
-                                  ? 'bg-violet-600/80 text-white border-violet-300/40'
-                                  : 'bg-black/65 text-white/85 border-white/15',
-                            ].join(' ')}
-                          >
-                            {trendBadge && isLiveTrend ? `${sourceLabel} · ${trendBadge}` : sourceLabel}
-                          </span>
-                        </div>
+                          </div>
+                        ) : null}
 
-                        {/* 右上角：不感兴趣隐藏按钮（仅管理员且未收录） */}
                         {showDismiss ? (
                           <button
                             type="button"
@@ -896,90 +982,64 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                             <EyeOff className="w-3.5 h-3.5" />
                           </button>
                         ) : null}
+                      </div>
 
-                        {/* 左下角：纯排版人物署名层（长名可两行自然折行） */}
-                        <div className="absolute bottom-2.5 left-3.5 right-3.5 z-10 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                            <h3 className="text-sm font-bold text-white leading-snug line-clamp-2 break-words pill-shadow-text">
-                              {displayName}
-                            </h3>
-                            {distinctTier ? (
-                              <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold border shrink-0 ${tierCls}`}>
-                                {distinctTier}
-                              </span>
-                            ) : null}
-                          </div>
+                      {/* 图下清晰人名与精简信息 */}
+                      <div className="px-4 pt-3 pb-2.5 space-y-2 min-w-0">
+                        <div
+                          onClick={() => setActiveProfile(c)}
+                          className="space-y-0.5 min-w-0 cursor-pointer"
+                        >
+                          <h3 className="text-sm font-bold text-white leading-snug line-clamp-2 break-words group-hover:text-[var(--ink)] transition-colors">
+                            {displayName}
+                          </h3>
                           {platformText || primaryHandle ? (
-                            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-white/80 min-w-0">
+                            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--text-dim)] min-w-0">
                               {platformText ? <span className="truncate max-w-full">{platformText}</span> : null}
                               {platformText && primaryHandle ? <span className="opacity-40">·</span> : null}
                               {primaryHandle ? (
-                                <span className="font-mono text-white/85 break-all line-clamp-1">{primaryHandle}</span>
+                                <span className="font-mono text-white/75 break-all line-clamp-1">{primaryHandle}</span>
                               ) : null}
                             </div>
                           ) : null}
                         </div>
-                      </div>
-                    ) : (
-                      /* 无可用图或图片全部加载失败：按姓名、资料、标签自然排版，不留破图或虚假提示 */
-                      <div
-                        onClick={() => setActiveProfile(c)}
-                        className="relative px-4 pt-3.5 pb-4 border-b border-white/[0.06] space-y-3 cursor-pointer"
-                        style={{
-                          background:
-                            'radial-gradient(circle at 20% 20%, rgba(var(--accent-rgb),0.22), transparent 62%), var(--card-hi)',
-                        }}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                            {isOwned ? (
-                              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/90 text-slate-950 shadow inline-flex items-center gap-1 tabular-nums shrink-0">
-                                <CheckCircle2 className="w-3 h-3 shrink-0" /> 已入库 · {c.owned_count} 部
-                              </span>
-                            ) : (
-                              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-black/60 text-amber-200 border border-amber-400/35 shrink-0">
-                                未收录
-                              </span>
-                            )}
-                            <span
-                              title={sourceLabel}
-                              className={[
-                                'px-2 py-0.5 rounded-full text-[10px] border max-w-[10.5rem] truncate',
-                                isLiveTrend
-                                  ? 'bg-rose-500/80 text-white border-rose-300/45 font-semibold'
-                                  : isPlugin
-                                    ? 'bg-violet-600/80 text-white border-violet-300/40'
-                                    : 'bg-white/[0.07] text-white/85 border-white/15',
-                              ].join(' ')}
-                            >
-                              {trendBadge && isLiveTrend ? `${sourceLabel} · ${trendBadge}` : sourceLabel}
-                            </span>
-                          </div>
-                          {showDismiss ? (
-                            <button
-                              type="button"
-                              aria-label="不感兴趣，隐藏此推荐"
-                              title="不感兴趣，隐藏此推荐"
-                              disabled={dismissBusy}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleDismiss(c);
-                              }}
-                              className="w-7 h-7 rounded-full bg-black/45 hover:bg-black/75 text-white/75 hover:text-white border border-white/15 shrink-0 flex items-center justify-center cursor-pointer disabled:opacity-50"
-                            >
-                              <EyeOff className="w-3.5 h-3.5" />
-                            </button>
-                          ) : null}
-                        </div>
 
-                        <div className="space-y-1 min-w-0">
+                        {visibleTags.length > 0 ? (
+                          <div className="flex flex-wrap gap-1.5">
+                            {visibleTags.map((tg) => (
+                              <button
+                                key={tg}
+                                type="button"
+                                onClick={() => setStyle(tg === style ? '' : tg)}
+                                className={[
+                                  'px-2 py-0.5 rounded-full text-[11px] border cursor-pointer transition-colors max-w-full truncate',
+                                  tg === style
+                                    ? 'bg-[var(--accent)] text-[var(--on-accent)] border-transparent font-semibold'
+                                    : 'bg-white/[0.05] text-white/80 border-[var(--stroke)] hover:bg-white/[0.12]',
+                                ].join(' ')}
+                              >
+                                #{tg}
+                              </button>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    </>
+                  ) : (
+                    /* 缺图卡片：紧凑排版，保留清晰人名与隐藏入口 */
+                    <div className="px-4 pt-3.5 pb-2.5 space-y-2 min-w-0">
+                      <div className="flex items-start justify-between gap-2 min-w-0">
+                        <div
+                          onClick={() => setActiveProfile(c)}
+                          className="space-y-1 min-w-0 flex-1 cursor-pointer"
+                        >
                           <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                            <h3 className="text-base font-bold text-white leading-snug line-clamp-2 break-words">
+                            <h3 className="text-[15px] font-bold text-white leading-snug line-clamp-2 break-words group-hover:text-[var(--ink)] transition-colors">
                               {displayName}
                             </h3>
-                            {distinctTier ? (
-                              <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold border shrink-0 ${tierCls}`}>
-                                {distinctTier}
+                            {isOwned ? (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-200 border border-emerald-400/35 tabular-nums shrink-0">
+                                已入库 · {c.owned_count} 部
                               </span>
                             ) : null}
                           </div>
@@ -989,42 +1049,38 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                               {primaryHandle ? (
                                 <>
                                   {platformText ? <span className="opacity-40">·</span> : null}
-                                  <span className="font-mono text-white/80 break-all line-clamp-1">{primaryHandle}</span>
+                                  <span className="font-mono text-white/75 break-all line-clamp-1">{primaryHandle}</span>
                                 </>
                               ) : null}
                               {visibleAliases.length > 0 ? (
                                 <>
                                   {platformText || primaryHandle ? <span className="opacity-40">·</span> : null}
-                                  <span className="break-words line-clamp-1">又称 {visibleAliases.join(' / ')}</span>
+                                  <span className="break-words line-clamp-1">{visibleAliases.join(' / ')}</span>
                                 </>
                               ) : null}
                             </div>
                           ) : null}
                         </div>
+                        {showDismiss ? (
+                          <button
+                            type="button"
+                            aria-label="不感兴趣，隐藏此推荐"
+                            title="不感兴趣，隐藏此推荐"
+                            disabled={dismissBusy}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDismiss(c);
+                            }}
+                            className="w-7 h-7 rounded-full bg-white/[0.06] hover:bg-white/[0.14] text-white/75 hover:text-white border border-white/15 shrink-0 flex items-center justify-center cursor-pointer disabled:opacity-50"
+                          >
+                            <EyeOff className="w-3.5 h-3.5" />
+                          </button>
+                        ) : null}
                       </div>
-                    )}
 
-                    {/* 中间信息区：偏好匹配理由 + 简介 + 风格标签 + 近期热点/代表作 */}
-                    <div className="p-4 space-y-2.5 min-w-0">
-                      {distinctReason ? (
-                        <div className="px-2.5 py-1 rounded-xl bg-amber-500/[0.09] border border-amber-400/20 text-[11px] text-[var(--gold)] flex items-start gap-1.5">
-                          <Sparkles className="w-3 h-3 shrink-0 mt-0.5" />
-                          <span className="line-clamp-2 break-words">{distinctReason}</span>
-                        </div>
-                      ) : null}
-
-                      {bioText ? (
-                        <p
-                          onClick={() => setActiveProfile(c)}
-                          className="text-xs text-white/80 leading-relaxed line-clamp-2 break-words cursor-pointer hover:text-white"
-                        >
-                          {bioText}
-                        </p>
-                      ) : null}
-
-                      {c.style_tags && c.style_tags.length > 0 ? (
+                      {visibleTags.length > 0 ? (
                         <div className="flex flex-wrap gap-1.5">
-                          {c.style_tags.slice(0, previews.length > 0 ? 4 : 6).map((tg) => (
+                          {visibleTags.map((tg) => (
                             <button
                               key={tg}
                               type="button"
@@ -1041,37 +1097,28 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                           ))}
                         </div>
                       ) : null}
-
-                      {c.recent_highlights?.length || c.signature_works?.length ? (
-                        <div className="text-[11px] text-[var(--text-dim)] leading-relaxed line-clamp-2 break-words">
-                          <span className="text-white/55">
-                            {c.recent_highlights?.length ? '近期动态：' : '代表作：'}
-                          </span>
-                          {(c.recent_highlights?.length ? c.recent_highlights : c.signature_works).slice(0, 2).join(' · ')}
-                        </div>
-                      ) : null}
                     </div>
-                  </div>
+                  )}
 
-                  {/* 底部操作栏：保留库内直达、复制搜词（有时）、追更与完整档案 */}
-                  <div className="px-4 py-3 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-2 bg-black/20">
-                    <div className="flex flex-wrap items-center gap-1.5">
+                  {/* 底部必要主操作 */}
+                  <div className="px-4 py-2.5 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-2 bg-black/20">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                       {isOwned && c.creator_id ? (
                         <button
                           type="button"
                           onClick={() => openOwnedWorks(c.creator_id!)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 text-xs font-semibold cursor-pointer transition-colors"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 text-xs font-semibold cursor-pointer transition-colors"
                         >
-                          看本地作品 ({c.owned_count} 部) <ExternalLink className="w-3 h-3 shrink-0" />
+                          本地作品 ({c.owned_count}) <ExternalLink className="w-3 h-3 shrink-0" />
                         </button>
-                      ) : searchTerms.length > 0 ? (
-                        <GlassCapsule size="sm" onClick={() => void handleCopyKeywords(c)}>
-                          <Copy className="w-3 h-3 shrink-0" /> 复制搜词
-                        </GlassCapsule>
                       ) : null}
                       {isAdmin ? (
                         <GlassCapsule size="sm" onClick={() => void handleSniff(c)}>
                           <Magnet className="w-3 h-3 shrink-0" /> 搜片源
+                        </GlassCapsule>
+                      ) : !isOwned && searchTerms.length > 0 ? (
+                        <GlassCapsule size="sm" onClick={() => void handleCopyKeywords(c)}>
+                          <Copy className="w-3 h-3 shrink-0" /> 复制搜词
                         </GlassCapsule>
                       ) : null}
                       {isAdmin ? (
@@ -1092,7 +1139,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                       onClick={() => setActiveProfile(c)}
                       className="text-[11px] text-white/75 hover:text-white cursor-pointer py-1 shrink-0"
                     >
-                      查看档案 →
+                      档案 →
                     </button>
                   </div>
                 </article>
@@ -1128,7 +1175,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
-              <div className="space-y-1.5 min-w-0 flex-1">
+              <div className="space-y-1 min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-lg font-bold text-white leading-snug break-words">
                     {activeDisplayName}
@@ -1137,38 +1184,27 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                     <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/25 text-emerald-200 border border-emerald-400/40 shrink-0 tabular-nums">
                       已入库 · {currentProfile.owned_count} 部
                     </span>
-                  ) : (
-                    <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-black/50 text-amber-200 border border-amber-400/35 shrink-0">
-                      未收录
-                    </span>
-                  )}
-                  <span className="px-2.5 py-0.5 rounded-full text-[11px] bg-violet-500/20 text-violet-200 border border-violet-400/35 max-w-full truncate">
-                    {activeSourceLabel}
-                  </span>
-                </div>
-                <div className="text-xs text-[var(--text-dim)] flex flex-wrap items-center gap-x-2 gap-y-1">
-                  {activePlatform ? <span>{activePlatform}</span> : null}
-                  {activeTier ? (
-                    <>
-                      {activePlatform ? <span className="opacity-40">·</span> : null}
-                      <span>{activeTier}</span>
-                    </>
-                  ) : null}
-                  {activeAliases.length > 0 ? (
-                    <>
-                      {activePlatform || activeTier ? <span className="opacity-40">·</span> : null}
-                      <span className="break-words">别名：{activeAliases.join(' / ')}</span>
-                    </>
-                  ) : null}
-                  {currentProfile.handles?.length ? (
-                    <>
-                      {activePlatform || activeTier || activeAliases.length > 0 ? (
-                        <span className="opacity-40">·</span>
-                      ) : null}
-                      <span className="font-mono text-white/85 break-all">{currentProfile.handles.join(' ')}</span>
-                    </>
                   ) : null}
                 </div>
+                {activePlatform || activeAliases.length > 0 || currentProfile.handles?.length ? (
+                  <div className="text-xs text-[var(--text-dim)] flex flex-wrap items-center gap-x-2 gap-y-1">
+                    {activePlatform ? <span>{activePlatform}</span> : null}
+                    {activeAliases.length > 0 ? (
+                      <>
+                        {activePlatform ? <span className="opacity-40">·</span> : null}
+                        <span className="break-words">别名：{activeAliases.join(' / ')}</span>
+                      </>
+                    ) : null}
+                    {currentProfile.handles?.length ? (
+                      <>
+                        {activePlatform || activeAliases.length > 0 ? (
+                          <span className="opacity-40">·</span>
+                        ) : null}
+                        <span className="font-mono text-white/85 break-all">{currentProfile.handles.join(' ')}</span>
+                      </>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
               <button
                 type="button"
@@ -1180,7 +1216,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
               </button>
             </div>
 
-            {/* 资料图网格（加载失败自动剔除，点击放大灯箱） */}
+            {/* 优先展示内容图（加载失败自动剔除，点击放大灯箱） */}
             {activePreviews.length > 0 ? (
               <div
                 className={[
@@ -1189,7 +1225,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                     ? 'grid-cols-1 max-w-[15rem] mx-auto'
                     : activePreviews.length === 2
                       ? 'grid-cols-2'
-                      : 'grid-cols-3',
+                      : 'grid-cols-2 sm:grid-cols-3',
                 ].join(' ')}
               >
                 {activePreviews.map((url, idx) => (
@@ -1205,7 +1241,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                         idx,
                       )
                     }
-                    aria-label={`放大第 ${idx + 1} 张资料图`}
+                    aria-label={`放大第 ${idx + 1} 张预览图`}
                     className="aspect-[3/4] rounded-2xl overflow-hidden bg-black/50 border border-white/15 hover:border-[var(--ink)] cursor-pointer group"
                   >
                     <img
@@ -1219,15 +1255,23 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
               </div>
             ) : null}
 
-            {activeMatchReason ? (
-              <div className="px-3 py-2 rounded-2xl bg-amber-500/12 border border-amber-400/25 text-xs text-[var(--gold)] flex items-start gap-2">
-                <Sparkles className="w-4 h-4 shrink-0 mt-0.5" />
-                <span className="break-words">{activeMatchReason}</span>
+            {isAdmin && <CoverPicker key={currentProfile.canonical_key} owner={currentProfile.canonical_key} />}
+            {currentProfile.recent_highlights && currentProfile.recent_highlights.length > 0 ? (
+              <div className="space-y-1.5">
+                <div className="text-xs font-semibold text-white/80">近期动态</div>
+                <ul className="space-y-1 text-xs text-[var(--text-dim)] list-disc list-inside break-words">
+                  {currentProfile.recent_highlights.slice(0, 2).map((h, i) => (
+                    <li key={i} className="line-clamp-1">{h}</li>
+                  ))}
+                </ul>
               </div>
             ) : null}
 
-            {activeBio ? (
-              <p className="text-sm text-white/85 leading-relaxed break-words">{activeBio}</p>
+            {currentProfile.signature_works && currentProfile.signature_works.length > 0 ? (
+              <div className="text-xs text-[var(--text-dim)] leading-relaxed break-words">
+                <span className="text-white/75 font-medium">代表作：</span>
+                {currentProfile.signature_works.slice(0, 2).join(' · ')}
+              </div>
             ) : null}
 
             {currentProfile.style_tags?.length > 0 ? (
@@ -1243,21 +1287,25 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
               </div>
             ) : null}
 
-            {currentProfile.recent_highlights && currentProfile.recent_highlights.length > 0 ? (
-              <div className="space-y-1.5">
-                <div className="text-xs font-semibold text-white/80">近期动态</div>
-                <ul className="space-y-1 text-xs text-[var(--text-dim)] list-disc list-inside break-words">
-                  {currentProfile.recent_highlights.map((h, i) => (
-                    <li key={i}>{h}</li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
-
-            {currentProfile.signature_works && currentProfile.signature_works.length > 0 ? (
-              <div className="text-xs text-[var(--text-dim)] leading-relaxed break-words">
-                <span className="text-white/75 font-medium">代表作（参考资料）：</span>
-                {currentProfile.signature_works.join(' · ')}
+            {activeBio ? (
+              <div className="space-y-1">
+                <p
+                  className={[
+                    'text-xs sm:text-sm text-white/80 leading-relaxed break-words',
+                    isLongActiveBio && !bioExpanded ? 'line-clamp-3' : '',
+                  ].join(' ')}
+                >
+                  {activeBio}
+                </p>
+                {isLongActiveBio ? (
+                  <button
+                    type="button"
+                    onClick={() => setBioExpanded((prev) => !prev)}
+                    className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                  >
+                    {bioExpanded ? '收起简介' : '展开简介'}
+                  </button>
+                ) : null}
               </div>
             ) : null}
 
@@ -1368,11 +1416,11 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                       </div>
                       <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-dim)]">
                         {it.size_text ? <span>{it.size_text}</span> : null}
-                        {it.source ? <span>{it.source}</span> : null}
+                        {it.source === 'saved' ? <span>已保存</span> : null}
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {isClueItem(it) && <SaveResource resource={{ selected_uri: it.uri, title: it.title, origin: 'discovery' }} />}
+                      {isClueItem(it) && <CreatorDownload item={it} />}
                       {isClueItem(it) && <button type="button" disabled={Boolean(clueStates[String(it.uri || '').trim()])} title="仅保留线索到我的待审池，不触发下载" onClick={() => void handleKeepClue(it)} className="cursor-pointer whitespace-nowrap rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-2 py-1 text-[11px] font-medium text-[var(--ink)] hover:border-[var(--stroke-hi)] disabled:cursor-not-allowed disabled:opacity-60">{clueLabels[clueStates[String(it.uri || '').trim()]] || '想看'}</button>}
                       <GlassCapsule
                         size="sm"
@@ -1394,3 +1442,90 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
     </div>
   );
 };
+
+function CoverReview({missing}: {missing: CreatorDiscoverProfile[]}) {
+  const [list, setList] = useState<CreatorDiscoverProfile[]>([]);
+  const first = list[0];
+  const next = () => setList(prev => prev[0] === first ? prev.slice(1) : prev);
+  if (!first) return missing.length ? <GlassCapsule size="sm" onClick={() => setList(missing)}>逐个补图</GlassCapsule> : null;
+  return <div className="w-full min-w-0 space-y-2 text-xs">
+    <div className="flex gap-3 items-center flex-wrap">
+      <strong className="break-all">{first.display_name || first.canonical_name}</strong>
+      <span>本页还剩 {list.length} 位</span>
+      <button onClick={next}>跳过</button>
+      <button onClick={() => setList([])}>结束</button>
+    </div>
+    <CoverPicker key={first.canonical_key} owner={first.canonical_key} afterSave={next}/>
+  </div>;
+}
+
+function CoverPicker({owner, afterSave}: {owner: string; afterSave?: () => void}) {
+  const qc = useQueryClient();
+  const [open, setOpen] = useState(!!afterSave);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const { captureSession, authUser } = useApp();
+  const endpoint = '/api/v1/creators/discover/picture';
+  const pictures = useQuery({
+    queryKey: ['creator-cover', authUser?.id, owner],
+    enabled: open, retry: false,
+    queryFn: () => transport.request<{revision:string; candidates:string[]; manual:boolean}>(endpoint, {
+      method:'POST', body: JSON.stringify({key:owner}),
+    }),
+  });
+  const save = async (candidate: string, file?: File) => {
+    if (!pictures.data || busy || pictures.isFetching) return;
+    const current = captureSession();
+    if (file && file.size > 3145728) { setMessage('图片不能超过 3 MB'); return; }
+    setBusy(true);
+    setMessage('');
+    try {
+      let upload = '';
+      if (file) {
+        const data = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(new Error('无法读取图片'));
+          reader.readAsDataURL(file);
+        });
+        upload = data.split(',')[1] || '';
+        if (!upload) throw new Error('无法读取图片');
+      }
+      if (!current()) return;
+      await transport.request(endpoint, {method:'POST', body:JSON.stringify({
+        key:owner, candidate, upload, revision:pictures.data.revision,
+      })});
+      if (!current()) return;
+      setOpen(false);
+      setMessage('已设为榜单封面');
+      afterSave?.();
+      await qc.invalidateQueries({queryKey:['v1-creator-discover']});
+    } catch (e) {
+      setMessage(e instanceof Error ? e.message : '封面未保存，请重新选择');
+      void pictures.refetch();
+    } finally { setBusy(false); }
+  };
+  return <section className="space-y-2 text-xs">
+    <button type="button" disabled={busy} onClick={() => { setOpen(!open); setMessage(''); }}
+      className="text-[var(--text-dim)] hover:text-white py-1">{open ? '收起' : '设置榜单封面'}</button>
+    {open && (pictures.isError ? <button onClick={() => void pictures.refetch()}>加载失败，重试</button>
+      : pictures.isFetching || !pictures.data ? <span>正在查找图片…</span>
+      : afterSave && pictures.data.manual ? <span>已有手选封面，请跳过。</span>
+      : <div className="space-y-2">
+        {pictures.data.candidates.length > 0 && <>
+          <p>旧图可能不准确，确认是本人后点击设为封面。</p>
+          <div className="flex gap-2 flex-wrap">{pictures.data.candidates.map((url,i) =>
+            <button key={url} type="button" disabled={busy} onClick={() => void save(url)}
+              aria-label={`使用第${i+1}张作为榜单封面`}>
+              <img src={transport.resolveMediaUrl(url)} className="rounded-lg w-20 h-24 object-cover" alt="待确认" />
+            </button>)}</div>
+        </>}
+        <label className="inline-block cursor-pointer underline">选择本机图片
+          <input type="file" className="sr-only" accept="image/jpeg,image/png,image/webp" disabled={busy}
+            onChange={e => {const file=e.currentTarget.files?.[0]; e.currentTarget.value=''; if (file) void save('',file);}} />
+        </label>
+        <p className="text-[var(--text-dim)]">对所有成员可见，自动更新会保留你的选择。</p>
+      </div>)}
+    <span role="status">{busy ? '正在保存…' : message}</span>
+  </section>;
+}

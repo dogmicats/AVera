@@ -622,6 +622,7 @@ class DramaTracker:
                 pending += 1
             cover_state, cover_hint, retryable = self.art.state(key) if self.art else ("missing", "", False)
             visible.append(dict(
+                **({"theme": item["theme"]} if item.get("theme") else {}),
                 cover_state=cover_state, cover_hint=cover_hint,
                 cover_retryable=bool(retryable and active and user.is_admin and not disabled
                                      and key in cover_pages.get(item["source"], {})),
