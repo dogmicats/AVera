@@ -6,6 +6,7 @@ import {
   ChevronUp,
   Clapperboard,
   Compass,
+  Download,
   EyeOff,
   Film,
   Flame,
@@ -33,7 +34,7 @@ import {
 } from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { fetchSmartGroupsV1 } from '@/api/averaV1';
-import { PREF_TAB_TO_SUB, resolveAdminTab, WORKBENCH_GROUPS, type AdminTab } from '@/components/admin/settingsNav';
+import { PREF_TAB_TO_SUB, resolveAdminTab, tabMatchesNavKey, WORKBENCH_GROUPS, type AdminTab } from '@/components/admin/settingsNav';
 import { THEME_PALETTES } from '@/design/palettes';
 import { DEFAULT_SHORTCUTS, eventMatchesShortcut, formatShortcutLabel } from '@/design/shortcuts';
 import { isTauriRuntime, transport } from '@/adapters/transport';
@@ -71,6 +72,7 @@ const NAV_GROUPS: Array<{
     key: 'personal',
     items: [
       { to: '/radar', label: '订阅雷达', icon: Radar },
+      { to: '/downloads', label: '下载中心', icon: Download },
       { to: '/mine', label: '我的', icon: User },
     ],
   },
@@ -129,6 +131,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
   const [writingMenuOpen, setWritingMenuOpen] = useState(false);
   const [sidebarGroupsExpanded, setSidebarGroupsExpanded] = useState(false);
+  const [advancedSettingsOpen, setAdvancedSettingsOpen] = useState(false);
   const isSettingsRoute = location.pathname === '/admin' || location.pathname === '/preferences';
   const [settingsDrawerOpen, setSettingsDrawerOpen] = useState(isSettingsRoute);
   const settingsList = useRef<HTMLDivElement>(null);
@@ -184,7 +187,6 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     if (location.pathname === '/preferences') {
       const sub = (sp.get('sub') ?? '').trim().toLowerCase();
       if (sub === 'account') return 'pref-account';
-      if (sub === 'cast') return 'pref-cast';
       if (sub === 'about') return 'pref-about';
       return 'pref-layout';
     }
@@ -704,16 +706,32 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 ].join(' ')}
               >
                 <div ref={settingsList} className="flex-1 overflow-y-auto overscroll-contain px-2.5 py-2.5 space-y-2.5">
-                  {visibleSettingsGroups.map((g, gi) => (
+                  {visibleSettingsGroups.map((g, gi) => {
+                    const hasActiveChild = isSettingsRoute && g.tabs.some((t) => tabMatchesNavKey(activeSettingsTab, t.key));
+                    const groupOpen = !g.collapsible || advancedSettingsOpen || hasActiveChild;
+                    return (
                     <div
                       key={g.group}
                       className={gi > 0 ? 'pt-2 border-t border-[var(--stroke)]/70 space-y-0.5' : 'space-y-0.5'}
                     >
-                      <div className="px-2.5 pb-1 text-[10.5px] font-semibold tracking-wider text-[var(--text-faint)]">
-                        {g.group}
-                      </div>
-                      {g.tabs.map(({ key, label, icon: Icon }) => {
-                        const active = isSettingsRoute && activeSettingsTab === key;
+                      {g.collapsible ? (
+                        <button
+                          type="button"
+                          tabIndex={settingsDrawerOpen ? 0 : -1}
+                          aria-expanded={groupOpen}
+                          onClick={() => setAdvancedSettingsOpen((v) => !v)}
+                          className="w-full flex items-center justify-between gap-1.5 px-2.5 py-1 text-[10.5px] font-semibold tracking-wider text-[var(--text-faint)] hover:text-white transition-colors cursor-pointer text-left"
+                        >
+                          <span className="truncate">{groupOpen ? g.group : (g.collapsedLabel || g.group)}</span>
+                          <ChevronRight className={`w-3 h-3 shrink-0 transition-transform ${groupOpen ? 'rotate-90' : ''}`} />
+                        </button>
+                      ) : (
+                        <div className="px-2.5 pb-1 text-[10.5px] font-semibold tracking-wider text-[var(--text-faint)]">
+                          {g.group}
+                        </div>
+                      )}
+                      {groupOpen ? g.tabs.map(({ key, label, icon: Icon }) => {
+                        const active = isSettingsRoute && tabMatchesNavKey(activeSettingsTab, key);
                         return (
                           <button
                             key={key}
@@ -739,9 +757,10 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                             <span className="truncate">{label}</span>
                           </button>
                         );
-                      })}
+                      }) : null}
                     </div>
-                  ))}
+                    );
+                  })}
                   <div className="pt-2 border-t border-[var(--stroke)]/70">
                     <button
                       type="button"
@@ -1225,7 +1244,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         ) : null}
 
         {/* 页面内容 */}
-        <main className={isImmersiveRoute ? 'flex-1' : 'flex-1 px-4 md:px-7 pb-24 md:pb-12'}>
+        <main className={isImmersiveRoute ? 'flex-1 min-w-0' : 'flex-1 min-w-0 px-4 md:px-7 pb-24 md:pb-12'}>
           {connected && authUser ? children : null}
         </main>
       </div>

@@ -2,6 +2,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { SiteRulesPanel } from './SiteRulesPanel';
 import { useMemoryAccess } from '@/components/PersonalMemory';
 import { ExternalAccess } from './ExternalAccess';
+import { DownloadServiceSettings } from '@/components/downloads/DownloadServiceSettings';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -561,6 +562,15 @@ export const PluginsAndMcpPanel: React.FC<{ section?: PluginSection }> = ({ sect
                   <Search className="w-3.5 h-3.5" /> {filtersVisible ? '收起筛选' : '查找'}
                 </GlassCapsule>
               ) : null}
+              {download ? (
+                <Link
+                  to="/downloads"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-[var(--accent)] bg-[var(--soft)] text-xs font-medium text-[var(--ink)] hover:bg-[var(--hover)] transition-colors"
+                >
+                  <Download aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />
+                  打开下载中心
+                </Link>
+              ) : null}
               <GlassCapsule
                 size="sm"
                 onClick={async () => {
@@ -587,40 +597,7 @@ export const PluginsAndMcpPanel: React.FC<{ section?: PluginSection }> = ({ sect
           />
         ) : null}
         {showDownloadHint ? <DownloadToolsHint onOpenDownloads={openDownloadsTab} /> : null}
-        {download && (
-          <div className="max-w-3xl rounded-2xl border border-[var(--stroke)] bg-white/[0.03] p-4 sm:p-5 space-y-3">
-            <div className="space-y-1.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <Download aria-hidden="true" className="w-4 h-4 text-[var(--ink)] shrink-0" />
-                <h3 className="text-sm font-semibold text-white">下载中心</h3>
-              </div>
-              <p className="text-xs sm:text-sm text-[var(--text-dim)] leading-relaxed">
-                选择接收服务和保存目录。下载进度、待核实的回执和本地副本都能在下载中心查看。
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Link
-                to="/downloads"
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[var(--accent)] bg-[var(--soft)] text-xs font-medium text-[var(--ink)] hover:bg-[var(--hover)] transition-colors"
-              >
-                <Download aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />
-                下载中心
-              </Link>
-              <Link
-                to="/downloads?settings=1"
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[var(--stroke)] bg-[var(--bg-raised)] text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--hover)] transition-colors"
-              >
-                连接账号与目录
-              </Link>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--stroke)] text-xs">
-              <span className="text-[var(--text-faint)]">只需手动复制磁力或 ED2K 链接时，无需任何设置。</span>
-              <Link to="/radar?mode=pool" className="inline-flex items-center text-[var(--ink)] hover:underline shrink-0">
-                前往订阅池选择链接 ›
-              </Link>
-            </div>
-          </div>
-        )}
+        {download && <DownloadServiceSettings />}
         {renderDownloadLegacyContainer(() => (
           <>
         {!download && extensionPlugins.length > 0 && visiblePlugins.length === 0 ? (
@@ -671,10 +648,10 @@ export const PluginsAndMcpPanel: React.FC<{ section?: PluginSection }> = ({ sect
                       />
                       {localSource ? (
                         <span
-                          title="本地自装插件"
+                          title="本地自定义插件"
                           className="px-2 py-0.5 rounded-full text-[10px] bg-white/10 text-white/80"
                         >
-                          自装
+                          自定义
                         </span>
                       ) : null}
                       <span className="text-[10px] text-[var(--text-faint)]">v{p.version}</span>
@@ -719,7 +696,7 @@ export const PluginsAndMcpPanel: React.FC<{ section?: PluginSection }> = ({ sect
                       disabled={Boolean(changing || installBusyId)}
                       onClick={() => void save(p, !p.enabled, download && p.enabled ? p.config ?? {} : cfg)}
                     >
-                      {download ? '停用接收' : (p.enabled ? '已启用' : '已禁用')}
+                      {download ? '停用' : (p.enabled ? '已启用' : '已禁用')}
                     </GlassCapsule>}
                   </div>
                 </div>

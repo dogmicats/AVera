@@ -420,8 +420,17 @@ export const CategorySourceConfigPanel: React.FC<{
   const handleScanFolder = async (lib: AveraLibrary) => {
     setScanningKey(lib.library_key);
     try {
-      const r = await scanV1Library(lib.library_key);
+      const useAsync = !lib.is_cloud_mount && (lib.provider === 'local' || lib.provider === 'strm');
+      const r = await scanV1Library(lib.library_key, { asyncMode: useAsync });
       const res = (r || {}) as Record<string, unknown>;
+      if (res.async_started) {
+        pushToast(`「${lib.name}」已在后台开始扫描，大片库无需等待，新影片会陆续入库`, 'accent');
+        window.setTimeout(() => {
+          void refetchLibs();
+          void queryClient.invalidateQueries({ queryKey: ['browse'] });
+        }, 5000);
+        return;
+      }
       const scanned = Number(res.scanned ?? 0);
       const isOffline = res.root_online === false || res.monitor_status === 'offline';
       const isFailed = res.ok === false || res.monitor_status === 'error';

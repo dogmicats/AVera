@@ -33,6 +33,7 @@ import { GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKi
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 import { PreviewScope } from './PreviewScope';
 import { PortraitStorage } from './PortraitStorage';
+import { AdvancedFold } from './ScraperQualityOrganizerPanels';
 
 export interface WarmupPanelProps {
   onBack?: () => void;
@@ -1139,9 +1140,76 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
         <>
           <section className="glass-card p-5 sm:p-6 space-y-4">
             <SectionHeader
-              title="自动生成"
-              subtitle="前五项无需大模型。部分图片来自已启用的站点。"
+              title="流畅度预设（一键生效）"
+              subtitle="按你的硬盘空间与观影体验选一档即可，其余后台会自动安排"
             />
+            {(() => {
+              const isPaused = (k: WarmupLaneKey) => Boolean(status.lanes?.[k]?.paused);
+              const activeCount = LANE_ORDER.filter((k) => !isPaused(k)).length;
+              const applyPreset = async (label: string, enableLanes: readonly WarmupLaneKey[]) => {
+                const wantSet = new Set<WarmupLaneKey>(enableLanes);
+                for (const lane of LANE_ORDER) {
+                  const wantPaused = !wantSet.has(lane);
+                  if (isPaused(lane) !== wantPaused) {
+                    await handleToggleLane(lane, wantPaused);
+                  }
+                }
+                pushToast(`已切换为「${label}」模式`, 'accent');
+              };
+              const presetBusy = Object.values(pendingLanes).some(Boolean);
+              const presets = [
+                {
+                  id: 'light',
+                  title: '省空间',
+                  desc: '只提前加载轻量演员头像，不占额外硬盘空间',
+                  lanes: ['photos', 'creators'] as const,
+                  active: activeCount <= 2 && isPaused('covers') && isPaused('portraits'),
+                },
+                {
+                  id: 'balanced',
+                  title: '均衡流畅（推荐）',
+                  desc: '提前准备动态封面与演员写真，浏览丝滑又省空间',
+                  lanes: ['covers', 'photos', 'creators'] as const,
+                  active: !isPaused('covers') && !isPaused('photos') && isPaused('portraits'),
+                },
+                {
+                  id: 'full',
+                  title: '极致丝滑',
+                  desc: '全部开启（含演员动态肖像与以图搜图），体验拉满',
+                  lanes: ['covers', 'portraits', 'photos', 'creators', 'vision'] as const,
+                  active: activeCount === LANE_ORDER.length,
+                },
+              ];
+              return (
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                  {presets.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      disabled={presetBusy}
+                      onClick={() => void applyPreset(p.title, p.lanes)}
+                      className={[
+                        'p-4 rounded-2xl border text-left transition-colors cursor-pointer space-y-1.5',
+                        p.active
+                          ? 'bg-[rgba(var(--accent-rgb),0.16)] border-[rgba(var(--ink-rgb),0.45)]'
+                          : 'bg-[var(--bg-raised)] border-[var(--stroke)] hover:bg-white/[0.06]',
+                      ].join(' ')}
+                    >
+                      <div className="text-sm font-bold text-white">{p.title}</div>
+                      <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">{p.desc}</p>
+                    </button>
+                  ))}
+                </div>
+              );
+            })()}
+          </section>
+
+          <AdvancedFold
+            title="逐项微调（高级）"
+            subtitle="单独控制动态封面、演员肖像、写真、创作者图、剧照找图与影片章节"
+            badge={`${LANE_ORDER.filter((k) => !status.lanes?.[k]?.paused).length}/${LANE_ORDER.length} 项开启`}
+            defaultOpen={false}
+          >
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
               {LANE_ORDER.map((lane) => {
                 const meta = LANE_META[lane];
@@ -1246,12 +1314,12 @@ export const WarmupPanel: React.FC<WarmupPanelProps> = ({ onBack, onGoChapters }
                   </>
                 ) : (
                   <p className="text-xs text-[var(--text-dim)] leading-relaxed">
-                    在「AI 模型」中启用章节拆解后，可以在这里查看自动生成方式。
+                    在「AI 助手」中启用章节拆解后，可以在这里查看自动生成方式。
                   </p>
                 )}
               </div>
             </div>
-          </section>
+          </AdvancedFold>
 
           <section ref={tasksRef} className="glass-card p-5 sm:p-6 space-y-5 scroll-mt-20">
             <div className="space-y-2">

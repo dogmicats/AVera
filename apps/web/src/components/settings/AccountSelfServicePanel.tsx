@@ -84,9 +84,6 @@ export const AccountSelfServicePanel: React.FC = () => {
               <span className="px-2 py-0.5 rounded-full bg-white/[0.05]">
                 可见片库：{authUser.allowed_library_ids === null || authUser.allowed_library_ids === undefined ? '全部' : `${authUser.allowed_library_ids.length} 个指定库`}
               </span>
-              {authUser.can_cast === false && !isAdmin ? (
-                <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300">未开启投屏</span>
-              ) : null}
               {authUser.can_use_ai === false && !isAdmin ? (
                 <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300">未开启 AI</span>
               ) : null}

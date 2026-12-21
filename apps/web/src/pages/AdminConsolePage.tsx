@@ -50,10 +50,18 @@ import {
   toggleV1LlmPause,
   updateCaretakerJob,
   upsertLlmProfile,
+  type SourceSyncHealth,
   type V1LlmConfigPatch,
   type V1LlmConfigState,
   type V1LlmProfileItem,
 } from '@/api/averaV1';
+import {
+  CaretakerHealthAlerts,
+  CaretakerJobHealthRow,
+  formatSyncResultToast,
+  getHealthSeverity,
+  isCaretakerJobAbnormal,
+} from '@/components/FeedSyncStatus';
 import {
   addSearchAlias,
   fetchSearchAliases,
@@ -90,6 +98,7 @@ import { PersonalPreferences } from '@/pages/MinePage';
 import {
   PREF_TAB_TO_SUB,
   resolveAdminTab,
+  tabMatchesNavKey,
   TAB_META_MAP,
   WORKBENCH_GROUPS,
   type AdminTab,
@@ -130,14 +139,13 @@ const ADMIN_SETTINGS_INDEX: SettingSearchEntry[] = [
   { id: 'plugins-dl', title: '下载服务与接收配置', desc: '连接下载工具账号、选择保存目录与可选自建脚本', section: '扩展 · 下载服务', keywords: ['脚本', '下载', '磁力', '115', 'pikpak', 'qb', 'aria2', '下载器', '接收端', 'download', 'magnet'], action: { kind: 'tab', tab: 'downloads' } },
   { id: 'plugins-mcp', title: 'MCP 助手授权与接入', desc: '配置只读 / 整理 / 插件写入三级授权，生成 MCP 地址与令牌', section: '扩展 · MCP 助手', keywords: ['mcp', 'token', '令牌', 'claude', 'cursor', '助手', '授权', '分级'], action: { kind: 'tab', tab: 'mcp' } },
   { id: 'plugins-userscript', title: '油猴浏览器伴侣脚本', desc: '安装油猴脚本，在浏览网页时一键查库、标记想看与推送编号', section: '扩展 · 油猴脚本', keywords: ['油猴', '脚本', '浏览器', '伴侣', 'tampermonkey', 'userscript'], action: { kind: 'tab', tab: 'userscript' } },
-  { id: 'system-users', title: '成员权限与在线设备', desc: '新建/停用成员、分配可见片库、查看在线设备并踢下线', section: '系统 · 成员权限', keywords: ['成员', '用户', '账号', '密码', '权限', '分库', '设备', '踢下线', '登录', '外网', '隐藏', 'user', 'session', 'auth'], action: { kind: 'tab', tab: 'members' } },
+  { id: 'system-users', title: '多成员管理与权限', desc: '新建/停用其他成员、分配可见片库、查看全服在线设备并踢下线', section: '系统 · 多成员管理', keywords: ['成员', '多成员', '用户', '账号', '密码', '权限', '分库', '设备', '踢下线', '登录', '外网', '隐藏', 'user', 'session', 'auth'], action: { kind: 'tab', tab: 'members' } },
   { id: 'system-proxy', title: '网络代理与局域网发现', desc: '配置 HTTP / SOCKS5 代理地址与局域网自动发现设置', section: '系统 · 网络代理', keywords: ['网络', '代理', 'http', 'socks', 'proxy', 'clash', 'vpn', '端口', '局域网'], action: { kind: 'tab', tab: 'network' } },
   { id: 'system-updates', title: '服务器版本与自动更新', desc: '查看新版、安排空闲升级或恢复上一版本', section: '系统 · 版本更新', keywords: ['版本', '更新', '升级', '回退', '预约', 'update'], action: { kind: 'tab', tab: 'updates' } },
   { id: 'system-backup', title: '备份存储与演员合并', desc: '手动/自动备份数据库、查看缓存空间与合并演员曾用名', section: '系统 · 备份存储', keywords: ['备份', '恢复', '数据库', '存储', '缓存', '清理缓存', '空间', '合并', '演员', 'backup', 'storage'], action: { kind: 'tab', tab: 'backup' } },
   { id: 'connect', title: '服务器地址与账号切换', desc: '修改局域网/公网连接地址或切换当前登录账号', section: '个人 · 连接切换', keywords: ['服务器', '地址', '切号', '切换账号', '局域网', '公网', 'connect', 'server'], action: { kind: 'connect' } },
   { id: 'personal-appearance', title: '外观、卡片标题与主题色', desc: '自定义海报卡片标题模板、宝石主题色、列数与首页模块', section: '个人 · 外观', keywords: ['个人偏好', '偏好', '外观', '主题', '颜色', '卡片', '标题', '卡片标题', '模板', '列数', '首页模块', '个人设置', 'preferences', 'appearance', 'theme', 'card', 'layout'], action: { kind: 'tab', tab: 'pref-layout' } },
-  { id: 'personal-account', title: '个人资料、改密码与本人设备', desc: '修改本人显示名称、头像、登录密码与管理本人在线设备', section: '个人 · 账号', keywords: ['个人偏好', '偏好', '账号', '我的账号', '个人资料', '昵称', '头像', '改密码', '密码', '在线设备', '账号安全', 'account', 'profile', 'password'], action: { kind: 'tab', tab: 'pref-account' } },
-  { id: 'personal-cast', title: '投屏临时口令', desc: '查看或停用已签发的投屏直链临时口令', section: '个人 · 投屏', keywords: ['个人偏好', '偏好', '投屏', '口令', '直链', 'cast', 'token'], action: { kind: 'tab', tab: 'pref-cast' } },
+  { id: 'personal-account', title: '我的账号、改密码与本人设备', desc: '修改本人显示名称、头像、登录密码与管理本人在线设备', section: '个人 · 我的账号', keywords: ['个人偏好', '偏好', '账号', '我的账号', '个人资料', '昵称', '头像', '改密码', '密码', '在线设备', '账号安全', 'account', 'profile', 'password'], action: { kind: 'tab', tab: 'pref-account' } },
   { id: 'personal-about', title: '关于 AVera 与版本信息', desc: '检查服务端与客户端版本及更新说明', section: '个人 · 关于', keywords: ['个人偏好', '偏好', '关于', '版本', '更新', '升级', 'about', 'version', 'update'], action: { kind: 'tab', tab: 'pref-about' } },
 ];
 
@@ -259,6 +267,7 @@ export const AdminConsolePage: React.FC = () => {
   }
 
   const prefSub = PREF_TAB_TO_SUB[tab];
+  const sessionKey = getAccountSessionKey(authUser, transportCfg);
 
   return (
     <div className="space-y-5 max-w-6xl mx-auto">
@@ -371,7 +380,7 @@ export const AdminConsolePage: React.FC = () => {
                 <div className="px-2 text-[10.5px] font-semibold tracking-wider text-[var(--text-faint)]">{g.group}</div>
                 <div className="grid grid-cols-2 gap-1">
                   {g.tabs.map(({ key, label, icon: Icon }) => {
-                    const active = tab === key;
+                    const active = tabMatchesNavKey(tab, key);
                     return (
                       <button
                         key={key}
@@ -410,10 +419,12 @@ export const AdminConsolePage: React.FC = () => {
         ) : null}
       </div>
 
-      {/* 满宽内容区（桌面设置目录由左下角向上长出的侧栏承载，彻底杜绝双边栏挤压） */}
+      {/* 满宽内容区（桌面设置目录由左下角向上长出的侧栏承载，每个核心项直接按真名直达） */}
       <div className="min-w-0 space-y-6">
         {tab === 'overview' ? (
           <OverviewTab
+            key={sessionKey}
+            sessionKey={sessionKey}
             onGoLibrary={() => switchTab('sources')}
             onGoCleanup={() => switchTab('cleanup')}
             onGoScraper={() => switchTab('scraper', 'triage')}
@@ -521,49 +532,113 @@ const ScraperWorkbenchTab: React.FC = () => {
  * 总览
  * ========================================================================= */
 const OverviewTab: React.FC<{
+  sessionKey: string;
   onGoLibrary: () => void;
   onGoCleanup: () => void;
   onGoScraper: () => void;
   onGoWarmup: () => void;
   onOpenMigration: () => void;
 }> = ({
+  sessionKey,
   onGoLibrary,
   onGoCleanup,
   onGoScraper,
   onGoWarmup,
   onOpenMigration,
 }) => {
-  const { pushToast } = useApp();
+  const { pushToast, bossMode } = useApp();
   const serverEnv = useServerEnvironment();
   const [runningJob, setRunningJob] = useState('');
   const [diagModal, setDiagModal] = useState<{ title: string; json: string } | null>(null);
   const [harnessCfg, setHarnessCfg] = useState<ExternalHarnessConfig>(() => loadExternalHarnessConfig());
+  const sessionKeyRef = useRef(sessionKey);
+  sessionKeyRef.current = sessionKey;
+  const mountedRef = useRef(true);
+  const runReqRef = useRef(0);
+  const toggleReqRef = useRef(0);
 
-  const overview = useQuery({ queryKey: ['v1-caretaker-digest'], queryFn: fetchCaretakerDigest });
-  const inbox = useQuery({ queryKey: ['v1-triage-inbox'], queryFn: () => fetchTriageInbox('open') });
-  const versions = useQuery({ queryKey: ['v1-quality-red'], queryFn: () => fetchQualityRedundant(false) });
-  const libs = useQuery({ queryKey: ['v1-libs'], queryFn: fetchV1Libraries });
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      runReqRef.current += 1;
+      toggleReqRef.current += 1;
+    };
+  }, []);
+
+  const overview = useQuery({
+    queryKey: ['v1-caretaker-digest', sessionKey],
+    queryFn: fetchCaretakerDigest,
+  });
+  const inbox = useQuery({ queryKey: ['v1-triage-inbox', sessionKey], queryFn: () => fetchTriageInbox('open') });
+  const versions = useQuery({ queryKey: ['v1-quality-red', sessionKey], queryFn: () => fetchQualityRedundant(false) });
+  const libs = useQuery({ queryKey: ['v1-libs', sessionKey], queryFn: fetchV1Libraries });
   const sections = [overview, inbox, versions, libs];
   const refreshing = sections.some(query => query.isFetching);
   const refresh = () => Promise.all(sections.map(query => query.refetch()));
   const failed = ['后台任务', '待确认文件', '重复版本', '片库'].filter((_, i) => sections[i].isError);
   const digest = overview.data;
   const jobs = digest?.jobs ?? [];
-  const incidents = digest?.open_incidents ?? [];
+  const openIncidents = digest?.open_incidents ?? [];
+  const incidentFor = (jobId: string) => openIncidents.find((inc) => inc.job_id === jobId);
+  const abnormalJobs = useMemo(
+    () => jobs.filter(j => isCaretakerJobAbnormal(j) &&
+      (j.health || !openIncidents.some(inc => inc.job_id === j.job_id)))
+      .sort((a, b) => getHealthSeverity(b.health) - getHealthSeverity(a.health)),
+    [jobs, openIncidents],
+  );
+  const incidents = openIncidents.filter(inc => !abnormalJobs.some(j => j.job_id === inc.job_id));
+  const diagnosticsFor = (jobId: string) => {
+    const inc = incidentFor(jobId);
+    if (!inc || bossMode) return null;
+    return <GlassCapsule size="sm" onClick={async () => {
+      const reqSession = sessionKeyRef.current;
+      try {
+        const d = await fetchIncidentDiagnostics(inc.id);
+        if (!mountedRef.current || sessionKeyRef.current !== reqSession) return;
+        setDiagModal({ title: inc.title, json: JSON.stringify(d, null, 2) });
+      } catch {
+        if (mountedRef.current && sessionKeyRef.current === reqSession) {
+          pushToast('无法读取错误详情，请刷新重试', 'danger');
+        }
+      }
+    }}>
+      <ClipboardCopy className="w-3 h-3" /> 错误详情
+    </GlassCapsule>;
+  };
+  const hasAbnormalJobs = abnormalJobs.length > 0;
+  const headlineText = overview.isLoading
+    ? '正在加载…'
+    : overview.isError
+      ? null
+      : hasAbnormalJobs && (!digest?.headline || /一切正常|全部正常|运行正常|无异常|暂无新增处理记录/.test(digest.headline))
+        ? (bossMode ? '当前有待关注项（隐私模式已隐藏详情）' : `有 ${abnormalJobs.length} 项来源或后台任务需要关注`)
+        : digest?.headline;
   const inboxCount = inbox.data?.total ?? inbox.data?.items?.length ?? 0;
   const dupGroups = versions.data?.duplicate_groups ?? 0;
   const [changing, setChanging] = useState('');
 
   const handleRun = async (jobId: string, name: string) => {
+    const reqId = ++runReqRef.current;
+    const reqSession = sessionKeyRef.current;
     setRunningJob(jobId);
     try {
       const res = await runCaretakerJob(jobId);
-      pushToast(String(res.summary || (res.ok === false ? name + '未完成' : name + '已完成')), res.ok === false ? 'danger' : 'accent');
+      if (!mountedRef.current || runReqRef.current !== reqId || sessionKeyRef.current !== reqSession) return;
+      const typed = res as { ok?: boolean; summary?: string; error?: string; health?: SourceSyncHealth };
+      const toast = formatSyncResultToast(name, typed);
+      pushToast(bossMode ? (toast.tone === 'accent' ? '任务已结束' : '任务状态需关注') : toast.message, toast.tone);
     } catch {
-      pushToast(`没收到「${name}」的结果，请先刷新查看`, 'danger');
+      if (mountedRef.current && runReqRef.current === reqId && sessionKeyRef.current === reqSession) {
+        pushToast(`没收到「${name}」的结果，请先刷新查看`, 'danger');
+      }
     } finally {
-      await refresh();
-      setRunningJob('');
+      if (mountedRef.current && runReqRef.current === reqId && sessionKeyRef.current === reqSession) {
+        await refresh();
+        if (mountedRef.current && runReqRef.current === reqId && sessionKeyRef.current === reqSession) {
+          setRunningJob('');
+        }
+      }
     }
   };
 
@@ -575,7 +650,7 @@ const OverviewTab: React.FC<{
             <Activity className="w-4 h-4 text-[var(--ink)]" /> 片库管家
           </h2>
           <div className="text-sm text-[var(--text-dim)]" aria-live="polite">
-            {overview.isLoading ? '正在加载…' : overview.isError ? null : digest?.headline}
+            {headlineText}
           </div>
           {failed.length > 0 && <p role="alert" className="text-xs text-[var(--danger)]">
             {failed.join('、')}未能更新，请刷新重试。
@@ -595,13 +670,13 @@ const OverviewTab: React.FC<{
       {libs.isSuccess && libs.data.length === 0 ? (
         <div className="glass-card p-5 border-[var(--stroke-hi)] bg-[var(--soft)] space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="min-w-0 flex-1 space-y-1">
+            <div className="min-w-0 grow basis-64 space-y-1">
               <div className="text-sm font-bold text-white">刚开始使用 AVera？</div>
               <div className="text-xs text-[var(--text-dim)] leading-relaxed break-words">
                 可以先接入一个影片文件夹，或从旧片库带回收藏和观看进度。
               </div>
             </div>
-            <div className="flex flex-wrap gap-2 shrink-0">
+            <div className="flex flex-wrap gap-2">
               <PrimaryCta size="sm" onClick={onOpenMigration}>
                 <ArrowRightLeft className="w-3.5 h-3.5" /> 三步搬家向导
               </PrimaryCta>
@@ -630,7 +705,7 @@ const OverviewTab: React.FC<{
         </div>
       )}
 
-      {incidents.length > 0 ? (
+      {incidents.length > 0 && !bossMode ? (
         <div className="glass-card p-6 space-y-3 border-[rgba(255,90,90,0.35)]">
           <SectionHeader title="需要处理" badge={`${incidents.length} 条`} />
           {incidents.map((inc) => (
@@ -643,19 +718,7 @@ const OverviewTab: React.FC<{
                   {inc.can_run && <GlassCapsule size="sm" disabled={!!runningJob} onClick={() => void handleRun(inc.job_id, inc.title)}>
                     {runningJob === inc.job_id ? '重试中' : '重试'}
                   </GlassCapsule>}
-                  <GlassCapsule
-                    size="sm"
-                    onClick={async () => {
-                      try {
-                        const d = await fetchIncidentDiagnostics(inc.id);
-                        setDiagModal({ title: inc.title, json: JSON.stringify(d, null, 2) });
-                      } catch {
-                        pushToast('无法读取错误详情，请刷新重试', 'danger');
-                      }
-                    }}
-                  >
-                    <ClipboardCopy className="w-3 h-3" /> 错误详情
-                  </GlassCapsule>
+                  {diagnosticsFor(inc.job_id)}
                 </div>
               </div>
               <div className="text-[var(--text-dim)] space-y-1 break-words">
@@ -668,18 +731,43 @@ const OverviewTab: React.FC<{
         </div>
       ) : null}
 
-      {jobs.length > 0 && <section className="glass-card p-4 sm:p-6 space-y-2">
-        <SectionHeader title="后台任务" />
+      {hasAbnormalJobs && !bossMode ? (
+        <CaretakerHealthAlerts
+          jobs={abnormalJobs}
+          diagnosticsFor={diagnosticsFor}
+          runningJobId={runningJob}
+          checkingStatus={overview.isFetching}
+          onCheckStatus={() => void overview.refetch()}
+          onRunJob={(jobId, name) => void handleRun(jobId, name)}
+        />
+      ) : null}
+
+      {overview.isSuccess && libs.isSuccess && libs.data.length > 0 && inboxCount === 0 && dupGroups === 0 && incidents.length === 0 && !hasAbnormalJobs ? (
+        <div className="glass-card p-5 border-emerald-400/25 bg-emerald-500/[0.06] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <CheckCircle2 className="w-5 h-5 text-emerald-300 shrink-0" />
+            <div className="space-y-0.5">
+              <div className="text-sm font-semibold text-white">一切正常，后台自动值守中</div>
+              <div className="text-xs text-[var(--text-dim)]">新片入库、资料补全、字幕匹配与封面优化都会自动完成，目前没有需要你操心的事。</div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {jobs.length > 0 && (
+        <AdvancedFold
+          title="后台自动维护任务"
+          subtitle="默认按最佳节奏静默运行，通常无需手动操作"
+          badge={`${jobs.filter((j) => j.enabled).length} 项已启用${hasAbnormalJobs && !bossMode ? ` · ${abnormalJobs.length} 项需关注` : ''}`}
+          defaultOpen={false}
+        >
         <div className="divide-y divide-[var(--stroke)]">
           {jobs.map((j) => {
+            if (bossMode && j.health) return null;
             const on = Boolean(j.enabled);
             const external = j.category === 'external';
             const canRun = j.can_run ?? !external;
             const manual = !external && j.schedule_mode === 'manual';
-            const when = j.last_run_at && new Date(j.last_run_at);
-            const time = when && Number.isFinite(when.getTime()) ? when.toLocaleString('zh-CN', {
-              month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
-            }) : '';
             const toggle = external ? (on ? '关闭提醒' : '开启提醒') : (on ? '暂停自动运行' : '开启自动运行');
             return (
               <div key={j.job_id} className="py-3 flex flex-wrap items-center gap-2 sm:gap-4">
@@ -691,22 +779,29 @@ const OverviewTab: React.FC<{
                     </summary>
                     {j.description && <p className="mt-1 text-xs leading-relaxed text-[var(--text-dim)] break-words">{j.description}</p>}
                   </details>
-                  {!!j.last_summary && <p className="text-xs text-[var(--text-dim)] break-words">
-                    {time && <time className="mr-2" dateTime={j.last_run_at}>{time}</time>}
-                    {j.last_summary}
-                  </p>}
+                  <CaretakerJobHealthRow job={j} hidePersonalAlerts={bossMode} />
                 </div>
                 <div className="flex flex-wrap items-center gap-2 ml-auto">
                   {!manual && <GlassCapsule size="sm" disabled={!!changing} onClick={async () => {
+                    const reqId = ++toggleReqRef.current;
+                    const reqSession = sessionKeyRef.current;
                     setChanging(j.job_id);
                     try {
                       await updateCaretakerJob(j.job_id, { enabled: !on });
-                      pushToast(`${j.name} · 已${toggle}`, 'accent');
+                      if (mountedRef.current && toggleReqRef.current === reqId && sessionKeyRef.current === reqSession) {
+                        pushToast(`${j.name} · 已${toggle}`, 'accent');
+                      }
                     } catch {
-                      pushToast('无法确认设置是否生效，请刷新查看', 'danger');
+                      if (mountedRef.current && toggleReqRef.current === reqId && sessionKeyRef.current === reqSession) {
+                        pushToast('无法确认设置是否生效，请刷新查看', 'danger');
+                      }
                     } finally {
-                      await overview.refetch();
-                      setChanging('');
+                      if (mountedRef.current && toggleReqRef.current === reqId && sessionKeyRef.current === reqSession) {
+                        await overview.refetch();
+                        if (mountedRef.current && toggleReqRef.current === reqId && sessionKeyRef.current === reqSession) {
+                          setChanging('');
+                        }
+                      }
                     }
                   }}>{changing === j.job_id ? '保存中' : toggle}</GlassCapsule>}
                   {canRun && <GlassCapsule size="sm" disabled={!!runningJob} onClick={() => void handleRun(j.job_id, j.name)}>
@@ -717,10 +812,11 @@ const OverviewTab: React.FC<{
             );
           })}
         </div>
-      </section>}
+        </AdvancedFold>
+      )}
       {overview.isSuccess && jobs.length === 0 && <p className="text-sm text-[var(--text-dim)]">暂无后台任务</p>}
 
-      {diagModal ? (
+      {diagModal && !bossMode ? (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setDiagModal(null)}>
           <div className="w-full max-w-2xl rounded-3xl glass-bar edge-light p-6 space-y-4" onClick={(e) => e.stopPropagation()}>
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1184,51 +1280,101 @@ const AiModelsTab: React.FC = () => {
         </div>
       </div>
 
-      <section className="glass-card p-5 sm:p-6 space-y-5 text-xs">
-        <div className="flex flex-wrap items-center gap-2">
-          <h2 className="text-base font-bold">今日用量</h2>
-          {usage && (
-            <span className={`rounded-full px-2 py-0.5 text-[11px] ${tripped ? 'bg-rose-500/15 text-rose-300' : 'bg-emerald-500/15 text-emerald-300'}`}>
-              {tripped ? '已熔断' : '正常'}
+      <section className="glass-card p-5 sm:p-6 space-y-4 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-base font-bold text-white">每日自动处理节奏</h2>
+            {usage && (
+              <span className={`rounded-full px-2 py-0.5 text-[11px] ${tripped ? 'bg-rose-500/15 text-rose-300' : 'bg-emerald-500/15 text-emerald-300'}`}>
+                {tripped ? '暂时停用' : '正常'}
+              </span>
+            )}
+            {tripped && (
+              <GlassCapsule size="sm" disabled={resetting} onClick={resetBreaker}>
+                <RefreshCw className={`w-3.5 h-3.5 ${resetting ? 'animate-spin' : ''}`} />恢复使用
+              </GlassCapsule>
+            )}
+          </div>
+          {usage ? (
+            <span className="text-[var(--text-dim)] tabular-nums">
+              今日已自动处理 <strong className="text-white">{backItems}</strong> 部 · 估算花费 <strong className="text-white">${totalCost.toFixed(4)}</strong>
             </span>
-          )}
-          {tripped && (
-            <GlassCapsule size="sm" disabled={resetting} onClick={resetBreaker}>
-              <RefreshCw className={`w-3.5 h-3.5 ${resetting ? 'animate-spin' : ''}`} />复位熔断
-            </GlassCapsule>
-          )}
-          <GlassCapsule className="ml-auto" size="sm" active={limitsOpen} aria-expanded={limitsOpen}
-            disabled={!cfg || savingLimits} onClick={() => setLimitsOpen(!limitsOpen)}>
-            {limitsOpen ? '收起限额' : '调整限额'}
-          </GlassCapsule>
+          ) : null}
         </div>
+        {cfg ? (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {([
+              {
+                id: 'saver',
+                title: '省钱仅手动',
+                desc: '日常少花钱，主要在你点拆解或翻译时才用 AI',
+                patch: { daily_backfill_item_limit: 5, daily_backfill_token_limit: 200000, daily_light_token_limit: 200000 },
+                active: backItemLimit <= 10,
+              },
+              {
+                id: 'balanced',
+                title: '均衡日常（推荐）',
+                desc: '每天自动处理约 30 部新片，花费克制且省心',
+                patch: { daily_backfill_item_limit: 30, daily_backfill_token_limit: 1000000, daily_light_token_limit: 500000 },
+                active: backItemLimit > 10 && backItemLimit <= 60,
+              },
+              {
+                id: 'full',
+                title: '火力全开',
+                desc: '大批量补齐旧片库剧情章节与翻译（最多 200 部/天）',
+                patch: { daily_backfill_item_limit: 200, daily_backfill_token_limit: 5000000, daily_light_token_limit: 2000000 },
+                active: backItemLimit > 60,
+              },
+            ] as const).map((tier) => (
+              <button
+                key={tier.id}
+                type="button"
+                disabled={savingLimits}
+                onClick={() => void saveLimits(tier.patch)}
+                className={[
+                  'p-3 rounded-xl border text-left transition-colors cursor-pointer space-y-1',
+                  tier.active
+                    ? 'bg-[rgba(var(--accent-rgb),0.16)] border-[rgba(var(--ink-rgb),0.45)]'
+                    : 'bg-white/[0.03] border-[var(--stroke)] hover:bg-white/[0.06]',
+                ].join(' ')}
+              >
+                <div className="font-semibold text-white">{tier.title}</div>
+                <div className="text-[11px] text-[var(--text-dim)] leading-relaxed">{tier.desc}</div>
+              </button>
+            ))}
+          </div>
+        ) : null}
         {(usageError || cfgError) && (
           <div className="flex items-center gap-2 text-amber-200">
             {usageError ? '用量读取失败' : '限额读取失败'}
             <GlassCapsule size="sm" onClick={() => void Promise.all([refetchCfg(), refetchUsage()])}>重试</GlassCapsule>
           </div>
         )}
-        {usage ? (
-          <>
+        <AdvancedFold
+          title="查看详细额度与自定义上限（高级）"
+          subtitle="查看分任务调用次数、Token 明细或自定义每日上限"
+          defaultOpen={limitsOpen}
+        >
+          {usage ? (
             <div className="space-y-4">
-              <QuotaBar label="后台处理部数" used={backItems} limit={backItemLimit} items />
-              <QuotaBar label="后台回填额度" used={backTok} limit={backTokLimit} />
-              <QuotaBar label="日常交互额度" used={lightTok} limit={lightTokLimit} />
+              <QuotaBar label="后台自动处理部数" used={backItems} limit={backItemLimit} items />
+              <QuotaBar label="后台自动处理额度" used={backTok} limit={backTokLimit} />
+              <QuotaBar label="日常点选互动额度" used={lightTok} limit={lightTokLimit} />
+              {!!usage.by_task_type?.length && (
+                <div className="flex flex-wrap items-center gap-2 text-[var(--text-dim)]">
+                  <span>分项统计</span>
+                  {usage.by_task_type.map((task) => (
+                    <span key={task.task_type} className="rounded-full border border-[var(--stroke)] bg-white/[0.04] px-3 py-1 tabular-nums">
+                      <span className="text-white">{taskNames[task.task_type] ?? task.task_type}</span>
+                      {' · '}{task.calls ?? 0} 次 · {(task.tok_total ?? task.tokens ?? ((task.tok_in ?? 0) + (task.tok_out ?? 0))).toLocaleString()} tok
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
-            {!!usage.by_task_type?.length && (
-              <div className="flex flex-wrap items-center gap-2 text-[var(--text-dim)]">
-                <span>任务累计</span>
-                {usage.by_task_type.map((task) => (
-                  <span key={task.task_type} className="rounded-full border border-[var(--stroke)] bg-white/[0.04] px-3 py-1 tabular-nums">
-                    <span className="text-white">{taskNames[task.task_type] ?? task.task_type}</span>
-                    {' · '}{task.calls ?? 0} 次 · {(task.tok_total ?? task.tokens ?? ((task.tok_in ?? 0) + (task.tok_out ?? 0))).toLocaleString()} tok
-                  </span>
-                ))}
-              </div>
-            )}
-          </>
-        ) : !usageError && <p className="text-[var(--text-dim)]">正在读取今日用量…</p>}
-        {limitsOpen && cfg && <LimitEditor cfg={cfg} saving={savingLimits} onSave={saveLimits} />}
+          ) : !usageError && <p className="text-[var(--text-dim)]">正在读取今日用量…</p>}
+          {cfg && <LimitEditor cfg={cfg} saving={savingLimits} onSave={saveLimits} />}
+        </AdvancedFold>
       </section>
 
       {/* 按需展开的唯一模型配置表单 */}

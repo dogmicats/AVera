@@ -60,6 +60,7 @@ import {
 } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
+import { AdvancedFold } from '@/components/admin/ScraperQualityOrganizerPanels';
 
 interface SourceMetaEntry {
   source_id: string;
@@ -72,6 +73,8 @@ interface SourceMetaEntry {
   consecutive_failures: number;
   cooldown_remaining_sec: number;
   last_error: string;
+  suspect_changed?: boolean;
+  is_plugin?: boolean;
 }
 
 interface RecentPipelineJob {
@@ -120,9 +123,9 @@ function CloudWatch({ lib }: { lib: LibraryMonitorEntry }) {
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2 text-[var(--text-dim)]">
         {lib.indexed_dirs != null || lib.hot_dirs != null || lib.coverage_pct != null
-          ? <span className="tabular-nums">已纳管 {lib.indexed_dirs ?? '—'} 个深层子目录 · 热点 {lib.hot_dirs ?? '—'} 个 · 24h 覆盖 {lib.coverage_pct ?? '—'}%</span>
-          : <span>暂未收到深层目录巡检数据</span>}
-        {lib.throttled && <span className="rounded-full px-2 py-1 bg-amber-400/10 text-amber-300">已自动降速防风控</span>}
+          ? <span className="tabular-nums">已索引 {lib.indexed_dirs ?? '—'} 个子目录{lib.hot_dirs ? ` · 近期活跃 ${lib.hot_dirs} 个` : ''}</span>
+          : <span>等待首次自动巡检</span>}
+        {lib.throttled && <span className="rounded-full px-2 py-1 bg-amber-400/10 text-amber-300">已自动放慢频率防限制</span>}
         <GlassCapsule size="sm" active={draft !== null} aria-expanded={draft !== null} disabled={save.isPending}
           onClick={() => {
             save.reset();
@@ -145,14 +148,27 @@ function CloudWatch({ lib }: { lib: LibraryMonitorEntry }) {
   );
 }
 
-const SOURCE_STATE_LABEL: Record<string, { text: string; dot: string; textCls: string }> = {
-  healthy: { text: '正常', dot: 'bg-emerald-400', textCls: 'text-emerald-300' },
-  closed: { text: '正常', dot: 'bg-emerald-400', textCls: 'text-emerald-300' },
-  ok: { text: '正常', dot: 'bg-emerald-400', textCls: 'text-emerald-300' },
-  degraded: { text: '降级重试', dot: 'bg-amber-400', textCls: 'text-amber-300' },
-  tripped: { text: '熔断冷却', dot: 'bg-rose-400', textCls: 'text-rose-300' },
-  open: { text: '熔断冷却', dot: 'bg-rose-400', textCls: 'text-rose-300' },
-};
+function sourceHumanState(src: SourceMetaEntry): {
+  kind: 'healthy' | 'fallback' | 'changed';
+  text: string;
+  dot: string;
+  textCls: string;
+} {
+  const isOk = src.state === 'healthy' || src.state === 'closed' || src.state === 'ok';
+  if (isOk && !src.suspect_changed) {
+    return { kind: 'healthy', text: '正常', dot: 'bg-emerald-400', textCls: 'text-emerald-300' };
+  }
+  const suspectChanged = Boolean(src.suspect_changed) || /改版|换了网址/.test(src.last_error || '');
+  if (suspectChanged) {
+    return { kind: 'changed', text: '可能换了网址或页面改版', dot: 'bg-rose-400', textCls: 'text-rose-300' };
+  }
+  return {
+    kind: 'fallback',
+    text: '暂时连不上，已自动用其他来源替代',
+    dot: 'bg-amber-400',
+    textCls: 'text-amber-300',
+  };
+}
 
 const OUTCOME_BADGE: Record<string, { label: string; cls: string }> = {
   scraped: { label: '刮削完成', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/30' },
@@ -229,6 +245,15 @@ export const ScraperCenterPanel: React.FC<{
   const [params, setParams] = useSearchParams();
   const activeTab = scraperTabs.find((key) => key === params.get('sub')) ??
     (params.get('tab') === 'triage' ? 'triage' : 'timeline');
+  const isAdvancedTab = activeTab === 'mirrors' || activeTab === 'automation' || activeTab === 'fields';
+  const [advancedSub, setAdvancedSub] = useState<'mirrors' | 'automation' | 'fields'>(
+    isAdvancedTab ? activeTab : 'mirrors',
+  );
+  useEffect(() => {
+    if (activeTab === 'mirrors' || activeTab === 'automation' || activeTab === 'fields') {
+      setAdvancedSub(activeTab);
+    }
+  }, [activeTab]);
   const setActiveTab = (key: typeof scraperTabs[number]) => {
     const next = new URLSearchParams(params);
     next.set('tab', 'scraper');
@@ -238,6 +263,9 @@ export const ScraperCenterPanel: React.FC<{
 
   const [timelineFilter, setTimelineFilter] = useState<'all' | 'failed'>('all');
   const [batchRetrying, setBatchRetrying] = useState(false);
+  const [editingDomainId, setEditingDomainId] = useState<string | null>(null);
+  const [domainDraft, setDomainDraft] = useState('');
+  const [savingDomainId, setSavingDomainId] = useState<string | null>(null);
   const [jobRowFeedback, setJobRowFeedback] = useState<
     Record<string, { busy?: boolean; kind?: 'retry' | 'rescrape'; ok?: boolean; msg?: string }>
   >({});
@@ -258,22 +286,22 @@ export const ScraperCenterPanel: React.FC<{
   const { data: mirrorsData, refetch: refetchMirrors } = useQuery({
     queryKey: ['v1-scraper-mirrors'],
     queryFn: fetchScraperMirrors,
-    enabled: activeTab === 'mirrors',
+    enabled: activeTab === 'mirrors' || advancedSub === 'mirrors',
   });
   const { data: proxiesData, refetch: refetchProxies } = useQuery({
     queryKey: ['v1-proxies'],
     queryFn: fetchProxies,
-    enabled: activeTab === 'mirrors',
+    enabled: activeTab === 'mirrors' || advancedSub === 'mirrors',
   });
   const { data: pipeCfg, refetch: refetchPipeCfg } = useQuery({
     queryKey: ['v1-ingest-pipeline-cfg'],
     queryFn: fetchIngestPipelineConfig,
-    enabled: activeTab === 'automation' || activeTab === 'timeline',
+    enabled: activeTab === 'automation' || activeTab === 'timeline' || advancedSub === 'automation',
   });
   const { data: affixes = [], refetch: refetchAffix } = useQuery({
     queryKey: ['v1-affixes'],
     queryFn: fetchAffixRules,
-    enabled: activeTab === 'fields',
+    enabled: activeTab === 'fields' || advancedSub === 'fields',
   });
   const { data: clusterRes, refetch: refetchClusters } = useQuery({
     queryKey: ['v1-triage-clusters'],
@@ -590,28 +618,19 @@ export const ScraperCenterPanel: React.FC<{
         </div>
       </div>
 
-      {/* 一级横向分区栏：常用在前，高阶配置平级直达 */}
+      {/* 一级横向分区栏：只留最常用的 3 项，低频精细配置统一沉入下方「高级设置」 */}
       <div className="flex flex-wrap items-center gap-1.5 pb-1">
         <GlassCapsule size="sm" active={activeTab === 'timeline'} onClick={() => setActiveTab('timeline')}>
           <FolderSync className="w-3.5 h-3.5 text-[var(--ink)]" />
-          入库流水 {recentJobs.length > 0 ? `(${recentJobs.length})` : ''}
+          最近动态 {recentJobs.length > 0 ? `(${recentJobs.length})` : ''}
         </GlassCapsule>
         <GlassCapsule size="sm" active={activeTab === 'triage'} onClick={() => setActiveTab('triage')}>
           <Inbox className="w-3.5 h-3.5 text-amber-300" />
-          待确认收件箱 {inboxItems.length > 0 ? `(${inboxItems.length})` : ''}
+          待确认 {inboxItems.length > 0 ? `(${inboxItems.length})` : ''}
         </GlassCapsule>
         <GlassCapsule size="sm" active={activeTab === 'sources'} onClick={() => setActiveTab('sources')}>
           <Settings2 className="w-3.5 h-3.5 text-[var(--ink)]" />
-          数据源 ({sourcesMeta.length || 18})
-        </GlassCapsule>
-        <GlassCapsule size="sm" active={activeTab === 'mirrors'} onClick={() => setActiveTab('mirrors')}>
-          <Globe className="w-3.5 h-3.5" /> 镜像代理
-        </GlassCapsule>
-        <GlassCapsule size="sm" active={activeTab === 'automation'} onClick={() => setActiveTab('automation')}>
-          <Webhook className="w-3.5 h-3.5" /> 自动入库
-        </GlassCapsule>
-        <GlassCapsule size="sm" active={activeTab === 'fields'} onClick={() => setActiveTab('fields')}>
-          <ShieldCheck className="w-3.5 h-3.5" /> 清洗规则
+          资料来源 ({sourcesMeta.length || 18})
         </GlassCapsule>
       </div>
 
@@ -703,10 +722,8 @@ export const ScraperCenterPanel: React.FC<{
                     <strong className="break-all">{lib.name}</strong>
                     <span className="rounded-full px-2 py-1 bg-white/5 text-[var(--text-dim)]">
                       {lib.monitor_mode === 'remote_api' ? '远程媒体库'
-                        : cloud && lib.monitor_mode === 'cloud_low_qps' && lib.indexed_dirs == null
-                          ? `网盘低频巡检 · 每${minutes}分`
-                          : cloud ? '智能防风控全深轮巡（热点 15 分 · 限速滚动全树）'
-                          : interval <= 0 ? '仅手动或通知触发' : `本地实时增量 · 每${minutes}分`}
+                        : cloud ? '网盘自动巡检'
+                        : interval <= 0 ? '仅手动触发' : `本地自动巡检 · 每 ${minutes} 分钟`}
                     </span>
                     <span className={`rounded-full px-2 py-1 ${color}`}>{label}</span>
                     <span className="text-[var(--text-faint)] tabular-nums">上次巡检 {fmtShortTime(lib.last_check_at || lib.last_scan_at || '')}</span>
@@ -1195,43 +1212,44 @@ export const ScraperCenterPanel: React.FC<{
         </div>
       ) : null}
 
-      {/* ==================== 面板 3A：数据源启停、分级、真实健康状态与一键复位 ==================== */}
+      {/* ==================== 面板 3A：数据源状态与极简维护 ==================== */}
       {activeTab === 'sources' ? (
         <div className="pt-3 border-t border-[var(--stroke)] space-y-3 text-xs">
               <R18OfflinePanel />
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
                 <span>
-                  T0 主源默认并发查询，T1 备源与 T2 厂牌专源按番号前缀精准触发；单源被挡会自动冷却跳过，不阻塞其他源。
+                  每次刮削都会同时查询多个来源并自动补全；某个站暂时连不上时，会自动用其他来源顶上，不需要手动切换。
                 </span>
                 <div className="flex items-center gap-2">
+                  <GlassCapsule size="sm" onClick={() => void refetchHealth()}>刷新状态</GlassCapsule>
                   <GlassCapsule
                     size="sm"
                     onClick={async () => {
                       try {
                         await rollbackScraperRules();
-                        pushToast('已回滚到上一版刮削规则包', 'accent');
+                        pushToast('已恢复上一版数据源设置', 'accent');
                         await refetchHealth();
                       } catch (e) {
-                        pushToast(e instanceof Error ? e.message : '暂无可回滚版本', 'info');
+                        pushToast(e instanceof Error ? e.message : '暂无可恢复版本', 'info');
                       }
                     }}
                   >
-                    <RotateCcw className="w-3 h-3" /> 回滚上一版规则
+                    <RotateCcw className="w-3 h-3" /> 恢复上次设置
                   </GlassCapsule>
-                  <GlassCapsule size="sm" onClick={() => void refetchHealth()}>刷新健康</GlassCapsule>
                 </div>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                 {sourcesMeta.map((src) => {
-                  const st = SOURCE_STATE_LABEL[src.state] || SOURCE_STATE_LABEL.healthy;
-                  const needReset = src.enabled && src.state !== 'healthy' && src.state !== 'closed' && src.state !== 'ok';
-                  const tierLabel = src.tier === 0 ? 'T0 主源' : src.tier === 1 ? 'T1 备源' : 'T2 专源';
+                  const st = sourceHumanState(src);
+                  const needAttention = src.enabled && st.kind !== 'healthy';
+                  const isEditingDomain = editingDomainId === src.source_id;
+                  const canEditDomain = !src.is_plugin;
                   return (
                     <div
                       key={src.source_id}
                       className={[
-                        'p-3 rounded-xl border flex flex-col justify-between gap-2',
+                        'p-3 rounded-xl border flex flex-col justify-between gap-2.5',
                         src.enabled ? 'bg-white/[0.04] border-[var(--stroke)]' : 'bg-white/[0.015] border-white/10 opacity-65',
                       ].join(' ')}
                     >
@@ -1240,61 +1258,135 @@ export const ScraperCenterPanel: React.FC<{
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <span className={`w-2 h-2 rounded-full shrink-0 ${src.enabled ? st.dot : 'bg-white/30'}`} />
                             <span className="font-semibold text-white">{src.label}</span>
-                            <span className="px-1.5 py-0.5 rounded bg-white/[0.07] text-[10px] text-[var(--text-faint)]">
-                              {tierLabel}
-                            </span>
+                            {src.is_plugin ? (
+                              <span className="px-1.5 py-0.5 rounded bg-[rgba(var(--accent-rgb),0.18)] text-[10px] text-[var(--ink)]">
+                                插件扩展
+                              </span>
+                            ) : null}
                           </div>
-                          <div className="text-[10px] text-[var(--text-faint)] mt-1 truncate">
-                            {src.domains.length > 0 ? src.domains.join(' · ') : '未配置域名（自建插件按需启用）'}
+                          <div className={`text-[11px] mt-1 ${src.enabled ? st.textCls : 'text-[var(--text-faint)]'}`}>
+                            {!src.enabled ? '已停用' : st.text}
                           </div>
+                          {src.domains.length > 0 ? (
+                            <div className="text-[10px] text-[var(--text-faint)] mt-0.5 truncate" title={src.domains.join(' · ')}>
+                              当前网址：{src.domains[0]}
+                              {src.domains.length > 1 ? `（含 ${src.domains.length} 个备用地址）` : ''}
+                            </div>
+                          ) : src.is_plugin ? (
+                            <div className="text-[10px] text-[var(--text-faint)] mt-0.5">由已启用插件提供，停用插件即自动下线</div>
+                          ) : (
+                            <div className="text-[10px] text-[var(--text-faint)] mt-0.5">可选扩展来源，填好网址即可启用</div>
+                          )}
                         </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <span className={`text-[10px] font-semibold ${src.enabled ? st.textCls : 'text-[var(--text-faint)]'}`}>
-                            {!src.enabled
-                              ? '已停用'
-                              : needReset && src.cooldown_remaining_sec > 0
-                                ? `${st.text} (${src.cooldown_remaining_sec}s)`
-                                : st.text}
-                          </span>
-                          {needReset ? (
+                        <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+                          {needAttention ? (
                             <button
                               type="button"
                               onClick={async () => {
                                 await resetScraperSource(src.source_id);
-                                pushToast(`已复位 ${src.label}，立即恢复可用`, 'accent');
+                                pushToast(`已让「${src.label}」重新尝试连接`, 'accent');
                                 await refetchHealth();
                               }}
-                              className="px-2 py-0.5 rounded-lg bg-[rgba(var(--accent-rgb),0.2)] text-[var(--ink)] hover:bg-[rgba(var(--accent-rgb),0.32)] text-[10px] cursor-pointer"
+                              className="px-2 py-1 rounded-lg bg-[rgba(var(--accent-rgb),0.18)] text-[var(--ink)] hover:bg-[rgba(var(--accent-rgb),0.3)] text-[10px] cursor-pointer"
                             >
-                              复位
+                              立即重试
                             </button>
                           ) : null}
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await updateScraperSourceConfig(src.source_id, { enabled: !src.enabled });
-                              pushToast(`${src.label} 已${!src.enabled ? '启用' : '停用'}`, 'accent');
-                              await refetchHealth();
-                            }}
-                            className={`px-2 py-0.5 rounded-lg text-[10px] cursor-pointer border ${
-                              src.enabled
-                                ? 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
-                                : 'bg-white/[0.06] border-white/15 text-[var(--text-dim)]'
-                            }`}
-                          >
-                            {src.enabled ? '开启中' : '已关闭'}
-                          </button>
+                          {canEditDomain ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isEditingDomain) {
+                                  setEditingDomainId(null);
+                                } else {
+                                  setEditingDomainId(src.source_id);
+                                  setDomainDraft(src.domains[0] || '');
+                                }
+                              }}
+                              className="px-2 py-1 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] border border-white/15 text-white/90 text-[10px] cursor-pointer"
+                            >
+                              换个网址
+                            </button>
+                          ) : null}
+                          {!src.is_plugin ? (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await updateScraperSourceConfig(src.source_id, { enabled: !src.enabled });
+                                pushToast(`${src.label} 已${!src.enabled ? '重新启用' : '停用'}`, 'accent');
+                                await refetchHealth();
+                              }}
+                              className={`px-2 py-1 rounded-lg text-[10px] cursor-pointer border ${
+                                src.enabled
+                                  ? 'bg-white/[0.05] border-white/15 text-[var(--text-dim)] hover:text-white'
+                                  : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
+                              }`}
+                            >
+                              {src.enabled ? '先停用' : '重新启用'}
+                            </button>
+                          ) : null}
                         </div>
                       </div>
-                      {src.last_error && needReset ? (
-                        <div className="text-[10px] text-amber-200/85 bg-black/30 px-2 py-1 rounded space-y-0.5" title={src.last_error}>
-                          <div className="truncate">最近报错：{src.last_error}</div>
-                          {/cloudflare/i.test(src.last_error) ? (
-                            <div className="text-[var(--text-faint)]">
-                              该站要求 Cloudflare 人机验证，已暂停访问。其他可用数据源会继续工作。
-                            </div>
-                          ) : null}
+
+                      {isEditingDomain ? (
+                        <form
+                          className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/10"
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            const cleaned = domainDraft.trim().replace(/\/+$/, '');
+                            if (!/^https?:\/\//i.test(cleaned)) {
+                              pushToast('请输入以 https:// 或 http:// 开头的完整网址', 'danger');
+                              return;
+                            }
+                            setSavingDomainId(src.source_id);
+                            try {
+                              const nextDomains = [cleaned, ...src.domains.filter((d) => d.replace(/\/+$/, '') !== cleaned)];
+                              await updateScraperSourceConfig(src.source_id, { domains: nextDomains, enabled: true });
+                              await resetScraperSource(src.source_id);
+                              pushToast(`已将「${src.label}」切换到新网址并恢复使用`, 'accent');
+                              setEditingDomainId(null);
+                              await refetchHealth();
+                            } catch (err) {
+                              pushToast(err instanceof Error ? err.message : '保存网址失败，请重试', 'danger');
+                            } finally {
+                              setSavingDomainId(null);
+                            }
+                          }}
+                        >
+                          <input
+                            autoFocus
+                            value={domainDraft}
+                            onChange={(e) => setDomainDraft(e.target.value)}
+                            placeholder="输入新网址，例如 https://example.com"
+                            className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg bg-black/35 border border-[var(--stroke)] text-white text-[11px] outline-none focus:border-[var(--ink)]"
+                          />
+                          <PrimaryCta
+                            type="submit"
+                            size="sm"
+                            disabled={savingDomainId === src.source_id}
+                          >
+                            {savingDomainId === src.source_id ? '保存中…' : '保存并重试'}
+                          </PrimaryCta>
+                          <button
+                            type="button"
+                            onClick={() => setEditingDomainId(null)}
+                            className="px-2 py-1 rounded-lg text-[10px] text-[var(--text-dim)] hover:text-white cursor-pointer"
+                          >
+                            取消
+                          </button>
+                        </form>
+                      ) : null}
+
+                      {src.last_error && needAttention ? (
+                        <div className="text-[10px] text-amber-200/85 bg-black/25 px-2.5 py-1.5 rounded-lg space-y-0.5" title={src.last_error}>
+                          {st.kind === 'changed' ? (
+                            <div>这个来源最近连续多次查不到其他站点已收录的影片。可以点「换个网址」，或先停用它，不影响其他来源继续刮削。</div>
+                          ) : /cloudflare/i.test(src.last_error) ? (
+                            <div>该站当前触发了人机验证，已自动跳过并用其他来源顶上。</div>
+                          ) : (
+                            <div className="truncate">原因说明：{src.last_error}</div>
+                          )}
                         </div>
                       ) : null}
                     </div>
@@ -1304,8 +1396,32 @@ export const ScraperCenterPanel: React.FC<{
         </div>
       ) : null}
 
-          {/* 3B. 镜像池编辑 + 全源一键测速切源 + 刮削专用代理 */}
-          {activeTab === 'mirrors' ? (
+          {/* 高级设置（备用网址与代理 / 自动处理节奏 / 字段顺序与清洗词），默认折叠，深链自动展开 */}
+          <AdvancedFold
+            key={isAdvancedTab ? `adv-open-${activeTab}` : 'adv-default'}
+            title="高级设置（备用网址、自动节奏与清洗规则）"
+            subtitle="系统会自动切换最快可用网址并采用最佳默认策略，一般无需手动调整"
+            defaultOpen={isAdvancedTab}
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              {([
+                ['mirrors', '备用网址与代理'],
+                ['automation', '自动处理节奏'],
+                ['fields', '字段顺序与清洗词'],
+              ] as const).map(([k, lbl]) => (
+                <GlassCapsule
+                  key={k}
+                  size="sm"
+                  active={advancedSub === k}
+                  onClick={() => setAdvancedSub(k)}
+                >
+                  {lbl}
+                </GlassCapsule>
+              ))}
+            </div>
+
+          {/* 3B. 备用网址池 + 刮削专用代理 */}
+          {advancedSub === 'mirrors' ? (
             <div className="pt-3 border-t border-[var(--stroke)] space-y-4 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -1425,12 +1541,12 @@ export const ScraperCenterPanel: React.FC<{
             </div>
           ) : null}
 
-          {/* 3C. 四阶段自动化策略 + 网盘实时定向通知 Webhook & 子目录快扫 */}
-          {activeTab === 'automation' ? (
+          {/* 3C. 四阶段自动化策略 */}
+          {advancedSub === 'automation' ? (
             <div className="pt-3 border-t border-[var(--stroke)] space-y-4 text-xs">
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5">
                 {([
-                  ['stage1_scrape', '① 自动刮削与核销'],
+                  ['stage1_scrape', '① 自动补全资料'],
                   ['stage2_warmup', '② 封面色卡与本地字幕'],
                   ['stage3_subtitle', '③ 在线自动补中字'],
                   ['stage4_ai', '④ AI 补译与剧情章节'],
@@ -1476,7 +1592,7 @@ export const ScraperCenterPanel: React.FC<{
           ) : null}
 
           {/* 3D. 字段合并优先级 + 文件名广告清洗规则 */}
-          {activeTab === 'fields' ? (
+          {advancedSub === 'fields' ? (
             <div className="pt-3 border-t border-[var(--stroke)] space-y-4 text-xs">
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
@@ -1600,6 +1716,7 @@ export const ScraperCenterPanel: React.FC<{
               </div>
             </div>
           ) : null}
+          </AdvancedFold>
     </section>
   );
 };

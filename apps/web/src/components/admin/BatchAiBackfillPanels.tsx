@@ -144,8 +144,22 @@ export const BatchAiBackfillPanels: React.FC = () => {
             </div>
 
             <p className="text-xs text-[var(--text-dim)] leading-relaxed">
-              为已配字幕的日系正片自动提炼章节与剧情桥段；支持随时暂停，已拆解过的影片不会重复消耗额度。
+              仅针对已入库片源或想看正片自动提炼章节与剧情桥段（不消耗未下载订阅片）；优先处理已有字幕的影片，缺字幕时先尝试自动补字幕。
             </p>
+            {((chapEst?.excluded_unowned ?? 0) > 0 || (chapEst?.no_sub_cooldown ?? 0) > 0) ? (
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-dim)] tabular-nums">
+                {(chapEst?.excluded_unowned ?? 0) > 0 ? (
+                  <span className="px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/[0.06]">
+                    已自动排除 {chapEst?.excluded_unowned} 部未下载订阅片
+                  </span>
+                ) : null}
+                {(chapEst?.no_sub_cooldown ?? 0) > 0 ? (
+                  <span className="px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/[0.06]">
+                    暂缺字幕冷却中 {chapEst?.no_sub_cooldown} 部
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
 
             {/* 批次选择 + 费用预估 */}
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -185,8 +199,17 @@ export const BatchAiBackfillPanels: React.FC = () => {
                     key={opt.id}
                     type="button"
                     onClick={async () => {
-                      await saveChaptersPolicy({ warm_mode: opt.id });
-                      pushToast(`拆解触发策略已设为「${opt.label}」`, 'accent');
+                      const res = await saveChaptersPolicy({ warm_mode: opt.id });
+                      if (opt.id === 'backfill') {
+                        pushToast(
+                          res?.triggered
+                            ? '已开启「后台补齐」，并立即开始推进待拆队列'
+                            : '已开启「后台补齐」，后台巡检将按节奏自动推进',
+                          'accent',
+                        );
+                      } else {
+                        pushToast(`拆解触发策略已设为「${opt.label}」`, 'accent');
+                      }
                       await Promise.all([refetchChapStatus(), refetchChapEst()]);
                     }}
                     className={`px-2 py-0.5 rounded-full border cursor-pointer ${

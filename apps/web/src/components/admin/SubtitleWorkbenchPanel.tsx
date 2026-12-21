@@ -3,12 +3,19 @@ import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
+  AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
   ExternalLink,
   ListChecks,
+  Play,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
+  Sparkles,
   Subtitles,
   Trash2,
   XCircle,
@@ -28,16 +35,51 @@ interface HealthFilmItem {
   status: string;
   detail: string;
   queue_state?: string;
+  cooldown_until?: string;
+  last_miss_reason?: string;
+  last_miss_error?: string;
 }
 
 interface HealthResp {
+  scope?: string;
   total?: number;
   with_sub?: number;
   native_cn?: number;
   missing?: number;
+  excluded_no_source?: number;
+  cooldown_count?: number;
+  actionable_missing?: number;
   matched_total?: number;
   items?: HealthFilmItem[];
   meta?: { total?: number; counts?: { ok?: number; none?: number; foreign?: number } };
+}
+
+interface BatchTaskSummary {
+  hit: number;
+  no_candidates: number;
+  low_score: number;
+  source_blocked: number;
+  error: number;
+  failed_total: number;
+  retryable_keys: string[];
+  has_captcha_block?: boolean;
+}
+
+interface BatchTaskResultRow {
+  canonical_key: string;
+  number?: string;
+  title?: string;
+  ok: boolean;
+  provider?: string;
+  name?: string;
+  score?: number;
+  lang_tag?: string;
+  reason_code?: 'no_candidates' | 'low_score' | 'source_blocked' | 'error' | string;
+  error?: string;
+  next_step?: string;
+  cooldown_days?: number;
+  blocked_providers?: string[];
+  best_candidate?: { name?: string; provider?: string; score?: number; lang?: string } | null;
 }
 
 interface SubAutoTask {
@@ -50,7 +92,28 @@ interface SubAutoTask {
   note?: string;
   error?: string;
   created_at?: string;
+  summary?: BatchTaskSummary;
+  results?: BatchTaskResultRow[];
 }
+
+interface AutopilotResp {
+  enabled: boolean;
+  schedule_mode: 'auto' | 'night_only' | 'manual' | string;
+  last_run_at?: string;
+  last_status?: string;
+  last_summary?: string;
+  running?: boolean;
+  actionable_missing?: number;
+  cooldown_count?: number;
+  excluded_no_source?: number;
+}
+
+const REASON_META: Record<string, { label: string; cls: string }> = {
+  source_blocked: { label: '站点受限', cls: 'bg-amber-500/15 text-amber-200 border-amber-400/30' },
+  low_score: { label: '匹配度偏低', cls: 'bg-sky-500/15 text-sky-200 border-sky-400/30' },
+  no_candidates: { label: '暂未找到字幕', cls: 'bg-white/[0.08] text-[var(--text-dim)] border-[var(--stroke)]' },
+  error: { label: '网络异常', cls: 'bg-rose-500/15 text-rose-200 border-rose-400/30' },
+};
 
 interface OwnedSubItem {
   canonical_key: string;
@@ -64,7 +127,7 @@ interface OwnedSubItem {
 }
 
 const TASK_STATE_LABEL: Record<string, { label: string; cls: string }> = {
-  running: { label: '寻字中…', cls: 'text-[var(--ink)]' },
+  running: { label: '搜索中…', cls: 'text-[var(--ink)]' },
   queued: { label: '排队中', cls: 'text-sky-300' },
   done: { label: '已完成', cls: 'text-emerald-300' },
   cancelled: { label: '已取消', cls: 'text-[var(--text-faint)]' },
@@ -79,10 +142,15 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
   const [tab, setTab] = useState<'none' | 'missing' | 'tasks' | 'owned' | 'sources'>('none');
   const [searchQ, setSearchQ] = useState('');
   const [contentType, setContentType] = useState('');
+  const [healthScope, setHealthScope] = useState<'owned' | 'all'>('owned');
+  const [showCooldown, setShowCooldown] = useState(false);
   const filter = tab === 'missing' ? contentType : '';
   const [ownedQ, setOwnedQ] = useState('');
   const [selectedCks, setSelectedCks] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const [autopilotBusy, setAutopilotBusy] = useState(false);
+  const [expandedTaskId, setExpandedTaskId] = useState<number | null>(null);
+  const [taskDetailFilter, setTaskDetailFilter] = useState<'all' | 'ok' | 'source_blocked' | 'low_score' | 'no_candidates' | 'error'>('all');
 
   // 单部在线搜字幕弹层状态
   const [searchModal, setSearchModal] = useState<{
@@ -114,9 +182,15 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
   const [captchaCode, setCaptchaCode] = useState('');
 
   const { data: health, isError: healthFailed, isLoading: checking, refetch: refetchHealth } = useQuery({
-    queryKey: ['v1-sub-health', filter, tab === 'missing' ? searchQ : ''],
+    queryKey: ['v1-sub-health', filter, tab === 'missing' ? searchQ : '', healthScope, showCooldown],
     queryFn: async () => {
-      const sp = new URLSearchParams({ status: 'none', limit: '60', offset: '0' });
+      const sp = new URLSearchParams({
+        status: 'none',
+        limit: '60',
+        offset: '0',
+        scope: healthScope,
+        include_cooldown: showCooldown ? 'true' : 'false',
+      });
       if (filter) sp.set('content_type', filter);
       if (tab === 'missing' && searchQ.trim()) sp.set('q', searchQ.trim());
       const result = await transport.request<HealthResp>(`/api/v1/subtitles/health?${sp}`);
@@ -129,10 +203,24 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
     },
   });
 
+  const { data: autopilot, refetch: refetchAutopilot } = useQuery({
+    queryKey: ['v1-sub-autopilot'],
+    queryFn: () => transport.request<AutopilotResp>('/api/v1/subtitles/autopilot'),
+    retry: false,
+    refetchInterval: 20000,
+  });
+
   const { data: tasksResp, refetch: refetchTasks } = useQuery({
     queryKey: ['v1-sub-auto-tasks'],
     queryFn: () => transport.request<{ items?: SubAutoTask[]; active?: number }>('/api/v1/subtitles/auto/tasks?limit=20'),
     refetchInterval: tab === 'tasks' ? 3000 : 15000,
+  });
+
+  const { data: expandedTaskDetail, isLoading: loadingTaskDetail } = useQuery({
+    queryKey: ['v1-sub-auto-task-detail', expandedTaskId],
+    queryFn: () => transport.request<SubAutoTask>(`/api/v1/subtitles/auto/task?id=${expandedTaskId}`),
+    enabled: tab === 'tasks' && expandedTaskId !== null,
+    refetchInterval: (q) => (q.state.data?.state === 'running' || q.state.data?.state === 'queued' ? 3000 : false),
   });
 
   const { data: queueResp, refetch: refetchQueue } = useQuery({
@@ -171,12 +259,37 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
   const nativeCn = Number(health?.native_cn ?? 0);
   const withSub = Number(health?.with_sub ?? health?.meta?.counts?.ok ?? 0);
   const missingSub = Number(health?.missing ?? health?.meta?.counts?.none ?? 0);
+  const excludedNoSource = Number(health?.excluded_no_source ?? autopilot?.excluded_no_source ?? 0);
+  const cooldownCount = Number(health?.cooldown_count ?? autopilot?.cooldown_count ?? 0);
+  const actionableMissing = Number(health?.actionable_missing ?? Math.max(0, missingSub - cooldownCount));
   const missingItems = health?.items || [];
   const tasks = tasksResp?.items || [];
   const activeTasks = Number(tasksResp?.active || 0);
   const queueItems = queueResp?.items || [];
   const ownedItems = ownedResp?.items || [];
   const providers = providersResp?.providers || providersResp?.items || [];
+  const isAdmin = authUser?.role === 'admin';
+
+  const updateAutopilot = async (patch: {
+    enabled?: boolean;
+    schedule_mode?: 'auto' | 'night_only' | 'manual';
+    run_now?: boolean;
+    reset_cooldown?: boolean;
+  }, toastMsg: string) => {
+    setAutopilotBusy(true);
+    try {
+      await transport.request('/api/v1/subtitles/autopilot', {
+        method: 'POST',
+        body: JSON.stringify(patch),
+      });
+      pushToast(toastMsg, 'accent');
+      await Promise.all([refetchAutopilot(), refetchHealth(), refetchTasks()]);
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : '更新后台自动补字幕失败', 'danger');
+    } finally {
+      setAutopilotBusy(false);
+    }
+  };
 
   const allMissingSelected =
     missingItems.length > 0 && missingItems.every((it) => selectedCks.includes(it.canonical_key));
@@ -230,16 +343,16 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
           <PrimaryCta
             size="sm"
             disabled={busy || missingItems.length === 0}
-            onClick={() => void startBatchAutoMatch(missingItems.slice(0, 50).map((i) => i.canonical_key))}
+            onClick={() => void startBatchAutoMatch(missingItems.filter((i) => !i.cooldown_until).slice(0, 50).map((i) => i.canonical_key))}
           >
-            <Zap className="w-3.5 h-3.5" /> 一键补全 50 部缺字幕
+            <Zap className="w-3.5 h-3.5" /> 一键补全 50 部新缺字幕
           </PrimaryCta>
           <GlassCapsule
             size="sm"
             active={tab === 'missing'}
             onClick={() => setTab((v) => (v === 'missing' ? 'none' : 'missing'))}
           >
-            缺字幕影片 ({missingSub.toLocaleString()})
+            缺字幕影片 ({actionableMissing.toLocaleString()})
           </GlassCapsule>
           <GlassCapsule
             size="sm"
@@ -262,28 +375,130 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
           >
             <ShieldCheck className="w-3.5 h-3.5" /> 字幕源
           </GlassCapsule>
-          <GlassCapsule size="sm" title="刷新字幕体检" onClick={() => { void refetchHealth(); void refetchTasks(); }}>
+          <GlassCapsule size="sm" title="刷新字幕体检" onClick={() => { void refetchHealth(); void refetchTasks(); void refetchAutopilot(); }}>
             <RefreshCw className="w-3.5 h-3.5" />
           </GlassCapsule>
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-3 text-xs tabular-nums">
+      {/* 后台自动补字幕控制条 */}
+      {autopilot ? (
+        <div className="rounded-2xl border border-[var(--stroke)] bg-white/[0.03] px-3.5 py-3 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+          <div className="space-y-1 min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Sparkles className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+              <span className="font-semibold text-white">后台自动补字幕</span>
+              <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                autopilot.enabled
+                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-400/30'
+                  : 'bg-white/[0.06] text-[var(--text-dim)] border border-[var(--stroke)]'
+              }`}>
+                {autopilot.enabled
+                  ? (autopilot.schedule_mode === 'auto' ? '开启中 · 全天静默分批' : '开启中 · 仅夜间巡检')
+                  : '已暂停'}
+              </span>
+              {autopilot.running ? (
+                <span className="text-[11px] text-[var(--ink)]">正在后台巡检…</span>
+              ) : null}
+            </div>
+            <div className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+              仅处理有片源或想看的非中文影片，单轮最多在线补齐 25 部，全网暂无合格中字的影片自动冷却 14 天不重复抓取。
+              {autopilot.last_summary ? ` 上次巡检：${autopilot.last_summary}` : ''}
+            </div>
+          </div>
+          {isAdmin ? (
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <GlassCapsule
+                size="sm"
+                active={autopilot.enabled}
+                disabled={autopilotBusy}
+                onClick={() => void updateAutopilot(
+                  { enabled: !autopilot.enabled },
+                  autopilot.enabled ? '已暂停后台自动补字幕' : '已开启后台自动补字幕',
+                )}
+              >
+                {autopilot.enabled ? '暂停自动' : '开启自动'}
+              </GlassCapsule>
+              {autopilot.enabled ? (
+                <GlassCapsule
+                  size="sm"
+                  disabled={autopilotBusy}
+                  onClick={() => void updateAutopilot(
+                    { schedule_mode: autopilot.schedule_mode === 'auto' ? 'night_only' : 'auto' },
+                    autopilot.schedule_mode === 'auto' ? '已切换为仅夜间自动补字幕' : '已切换为全天分批静默补字幕',
+                  )}
+                >
+                  <Clock className="w-3 h-3" />
+                  {autopilot.schedule_mode === 'auto' ? '切为仅夜间' : '切为全天静默'}
+                </GlassCapsule>
+              ) : null}
+              <GlassCapsule
+                size="sm"
+                disabled={autopilotBusy || Boolean(autopilot.running)}
+                onClick={() => void updateAutopilot({ run_now: true }, '已启动一轮后台自动补字幕巡检')}
+              >
+                <Play className="w-3 h-3" /> 立即巡检一轮
+              </GlassCapsule>
+              {cooldownCount > 0 ? (
+                <GlassCapsule
+                  size="sm"
+                  disabled={autopilotBusy}
+                  title="清空 14 天冷却记录，让之前未找到字幕的影片重新参与检索"
+                  onClick={() => void updateAutopilot({ reset_cooldown: true }, `已清空 ${cooldownCount} 部影片的寻字冷却`)}
+                >
+                  <RotateCcw className="w-3 h-3" /> 清空冷却 ({cooldownCount})
+                </GlassCapsule>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div className="flex flex-wrap items-center gap-2.5 text-xs tabular-nums">
         {health ? <>
           <span className="rounded-xl bg-white/5 px-3 py-2">已有字幕 <b className="ml-1 text-emerald-300">{withSub.toLocaleString()}</b></span>
-          <span className="rounded-xl bg-white/5 px-3 py-2">真正缺字幕 <b className="ml-1 text-amber-200">{missingSub.toLocaleString()}</b></span>
-          {nativeCn > 0 && <span className="rounded-full bg-white/5 px-3 py-1 text-[var(--text-dim)]">已自动排除 {nativeCn} 部原生中文（国产/网黄/漫剧）免补字</span>}
+          <span className="rounded-xl bg-white/5 px-3 py-2">
+            {healthScope === 'owned' ? '待补字幕（有片源/想看）' : '全部缺字幕'}
+            <b className="ml-1 text-amber-200">{actionableMissing.toLocaleString()}</b>
+            {cooldownCount > 0 ? <span className="ml-1.5 text-[11px] text-[var(--text-dim)]">（另有 {cooldownCount.toLocaleString()} 部冷却中）</span> : null}
+          </span>
+          {healthScope === 'owned' && excludedNoSource > 0 && (
+            <span className="rounded-full bg-white/5 px-3 py-1 text-[var(--text-dim)]">已自动排除 {excludedNoSource.toLocaleString()} 部无片源作品</span>
+          )}
+          {nativeCn > 0 && <span className="rounded-full bg-white/5 px-3 py-1 text-[var(--text-dim)]">已排除 {nativeCn.toLocaleString()} 部原生中文免补字</span>}
         </> : healthFailed ? '无法读取字幕状态，请刷新重试' : '正在读取字幕状态…'}
       </div>
 
       {/* Tab 1: 缺字幕影片列表（搜索 + 勾选批量寻字 + 单部在线挑字） */}
       {tab === 'missing' ? (
         <div className="pt-3 border-t border-[var(--stroke)] space-y-3 text-xs">
-          <div className="flex flex-wrap gap-2">
-            {[['', '全部需补字'], ['jav', '日本影片 (JAV/FC2)'], ['anime', '里番动漫'], ['western', '欧美影片']].map(([value, label]) => (
-              <GlassCapsule key={value} size="sm" active={filter === value}
-                onClick={() => { setContentType(value); setSelectedCks([]); }}>{label}</GlassCapsule>
-            ))}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap gap-1.5">
+              {[['', '全部需补字'], ['jav', '日本影片 (JAV/FC2)'], ['anime', '里番动漫'], ['western', '欧美影片']].map(([value, label]) => (
+                <GlassCapsule key={value} size="sm" active={filter === value}
+                  onClick={() => { setContentType(value); setSelectedCks([]); }}>{label}</GlassCapsule>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <GlassCapsule
+                size="sm"
+                active={healthScope === 'owned'}
+                onClick={() => { setHealthScope((s) => (s === 'owned' ? 'all' : 'owned')); setSelectedCks([]); }}
+              >
+                {healthScope === 'owned' ? '仅看有片源/想看' : '已含无片源作品'}
+              </GlassCapsule>
+              {cooldownCount > 0 ? (
+                <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--text-dim)]">
+                  <input
+                    type="checkbox"
+                    checked={showCooldown}
+                    onChange={(e) => { setShowCooldown(e.target.checked); setSelectedCks([]); }}
+                    className="accent-[var(--accent)]"
+                  />
+                  <span>显示冷却中 ({cooldownCount})</span>
+                </label>
+              ) : null}
+            </div>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="relative flex-1 min-w-[200px] max-w-md">
@@ -360,7 +575,14 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
                     />
                     <span className="font-mono font-semibold text-[var(--ink)] shrink-0">{it.number}</span>
                     <span className="text-white/90 truncate">{it.title || it.number}</span>
-                    {it.queue_state ? (
+                    {it.cooldown_until ? (
+                      <span
+                        title={it.last_miss_error || '上次未找到合格字幕，14 天内自动跳过'}
+                        className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/30 text-[10px] text-amber-200 shrink-0"
+                      >
+                        冷却中 · {REASON_META[it.last_miss_reason || '']?.label || '暂无合格中字'}
+                      </span>
+                    ) : it.queue_state ? (
                       <span className="px-1.5 py-0.5 rounded bg-white/[0.08] text-[10px] text-[var(--text-dim)] shrink-0">
                         队列：{it.queue_state}
                       </span>
@@ -390,37 +612,74 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
           <div className="space-y-2">
             <div className="font-semibold text-white">批量自动寻字任务 ({tasks.length})</div>
             {tasks.length === 0 ? (
-              <div className="py-4 text-center text-[var(--text-dim)]">暂无后台寻字记录，可在上方点击「一键补全 50 部缺字幕」启动。</div>
+              <div className="py-4 text-center text-[var(--text-dim)]">暂无后台寻字记录，可在上方点击「一键补全 50 部新缺字幕」启动。</div>
             ) : (
-              <div className="space-y-2 max-h-[260px] overflow-y-auto pr-1">
+              <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
                 {tasks.map((t) => {
                   const st = TASK_STATE_LABEL[t.state] || { label: t.state, cls: 'text-[var(--text-dim)]' };
                   const pct = t.total > 0 ? Math.min(100, Math.round((t.done / t.total) * 100)) : 0;
+                  const summary = t.summary;
+                  const isExpanded = expandedTaskId === t.id;
+                  const detailRows = isExpanded ? (expandedTaskDetail?.results || []) : [];
+                  const filteredRows = detailRows.filter((row) => {
+                    if (taskDetailFilter === 'all') return true;
+                    if (taskDetailFilter === 'ok') return row.ok;
+                    return !row.ok && (row.reason_code || 'error') === taskDetailFilter;
+                  });
                   return (
-                    <div key={t.id} className="p-3 rounded-xl bg-black/30 border border-[var(--stroke)] space-y-2">
+                    <div key={t.id} className="p-3.5 rounded-xl bg-black/30 border border-[var(--stroke)] space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="font-semibold text-white">任务 #{t.id}（{t.scope}）</span>
                           <span className={`font-semibold ${st.cls}`}>{st.label}</span>
                           <span className="text-[var(--text-dim)] tabular-nums">
                             进度 {t.done}/{t.total} · 成功命中 {t.ok_count} 部
                           </span>
                         </div>
-                        {(t.state === 'running' || t.state === 'queued') ? (
-                          <GlassCapsule
-                            size="sm"
-                            onClick={async () => {
-                              await transport.request('/api/v1/subtitles/auto/task/cancel', {
-                                method: 'POST',
-                                body: JSON.stringify({ id: t.id }),
-                              });
-                              pushToast(`已取消任务 #${t.id}`, 'info');
-                              await refetchTasks();
-                            }}
-                          >
-                            <XCircle className="w-3.5 h-3.5" /> 取消任务
-                          </GlassCapsule>
-                        ) : null}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {summary && summary.has_captcha_block ? (
+                            <GlassCapsule size="sm" onClick={() => setTab('sources')}>
+                              <AlertTriangle className="w-3 h-3 text-amber-300" /> 去完成验证
+                            </GlassCapsule>
+                          ) : null}
+                          {summary && summary.retryable_keys.length > 0 && t.state !== 'running' && t.state !== 'queued' ? (
+                            <GlassCapsule
+                              size="sm"
+                              disabled={busy}
+                              onClick={() => void startBatchAutoMatch(summary.retryable_keys)}
+                            >
+                              <RotateCcw className="w-3 h-3" /> 重试受限项 ({summary.retryable_keys.length})
+                            </GlassCapsule>
+                          ) : null}
+                          {t.done > 0 ? (
+                            <GlassCapsule
+                              size="sm"
+                              active={isExpanded}
+                              onClick={() => {
+                                setTaskDetailFilter('all');
+                                setExpandedTaskId((cur) => (cur === t.id ? null : t.id));
+                              }}
+                            >
+                              {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                              {isExpanded ? '收起明细' : `查看明细 (${t.done})`}
+                            </GlassCapsule>
+                          ) : null}
+                          {(t.state === 'running' || t.state === 'queued') ? (
+                            <GlassCapsule
+                              size="sm"
+                              onClick={async () => {
+                                await transport.request('/api/v1/subtitles/auto/task/cancel', {
+                                  method: 'POST',
+                                  body: JSON.stringify({ id: t.id }),
+                                });
+                                pushToast(`已取消任务 #${t.id}`, 'info');
+                                await refetchTasks();
+                              }}
+                            >
+                              <XCircle className="w-3.5 h-3.5" /> 取消任务
+                            </GlassCapsule>
+                          ) : null}
+                        </div>
                       </div>
                       <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
                         <div
@@ -428,7 +687,111 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
                           style={{ width: `${pct}%` }}
                         />
                       </div>
-                      {t.note ? <div className="text-[11px] text-[var(--text-faint)]">{t.note}</div> : null}
+                      {summary ? (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-400/25">
+                            已命中 {summary.hit}
+                          </span>
+                          {summary.source_blocked > 0 ? (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-200 border border-amber-400/25">
+                              站点受限 {summary.source_blocked}（未冷却，可重试）
+                            </span>
+                          ) : null}
+                          {summary.low_score > 0 ? (
+                            <span className="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-200 border border-sky-400/25">
+                              评分/语种未达标 {summary.low_score}（冷却14天）
+                            </span>
+                          ) : null}
+                          {summary.no_candidates > 0 ? (
+                            <span className="px-2 py-0.5 rounded-full bg-white/[0.06] text-[var(--text-dim)] border border-[var(--stroke)]">
+                              全网无源 {summary.no_candidates}（冷却14天）
+                            </span>
+                          ) : null}
+                          {summary.error > 0 ? (
+                            <span className="px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-200 border border-rose-400/25">
+                              网络异常 {summary.error}（未冷却）
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : t.note ? (
+                        <div className="text-[11px] text-[var(--text-faint)]">{t.note}</div>
+                      ) : null}
+
+                      {isExpanded ? (
+                        <div className="pt-2.5 border-t border-[var(--stroke)] space-y-2.5">
+                          <div className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+                            说明：「全网无源」与「评分/语种未达标」已自动进入 14 天冷却，后续批量与后台自动补字幕会直接跳过、往后推进新片（随时可点右侧「挑字」手动选用）；「站点受限 / 网络异常」未冷却，完成验证或稍后可直接一键重试。
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {[
+                              ['all', `全部 (${detailRows.length})`],
+                              ['ok', `已命中 (${detailRows.filter((r) => r.ok).length})`],
+                              ['source_blocked', `站点受限 (${detailRows.filter((r) => !r.ok && r.reason_code === 'source_blocked').length})`],
+                              ['low_score', `未达标 (${detailRows.filter((r) => !r.ok && r.reason_code === 'low_score').length})`],
+                              ['no_candidates', `全网无源 (${detailRows.filter((r) => !r.ok && r.reason_code === 'no_candidates').length})`],
+                            ].map(([key, label]) => (
+                              <GlassCapsule
+                                key={key}
+                                size="sm"
+                                active={taskDetailFilter === key}
+                                onClick={() => setTaskDetailFilter(key as typeof taskDetailFilter)}
+                              >
+                                {label}
+                              </GlassCapsule>
+                            ))}
+                          </div>
+                          {loadingTaskDetail ? (
+                            <div className="py-4 text-center text-[var(--text-dim)]">正在读取任务明细…</div>
+                          ) : filteredRows.length === 0 ? (
+                            <div className="py-3 text-center text-[var(--text-dim)]">当前分类下暂无记录</div>
+                          ) : (
+                            <div className="space-y-1.5 max-h-[300px] overflow-y-auto pr-1">
+                              {filteredRows.map((row, idx) => {
+                                const rm = REASON_META[row.reason_code || 'error'] || REASON_META.error;
+                                const displayNum = row.number || row.canonical_key;
+                                return (
+                                  <div
+                                    key={`${row.canonical_key}-${idx}`}
+                                    className="px-3 py-2 rounded-lg bg-white/[0.03] border border-[var(--stroke)] flex flex-wrap items-start justify-between gap-2"
+                                  >
+                                    <div className="min-w-0 flex-1 space-y-0.5">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="font-mono font-semibold text-[var(--ink)]">{displayNum}</span>
+                                        {row.title ? <span className="text-white/85 truncate max-w-[260px]">{row.title}</span> : null}
+                                        {row.ok ? (
+                                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-400/25 text-[10px]">
+                                            已命中 · {row.provider || '在线源'}{row.score ? ` · ${row.score}分` : ''}
+                                          </span>
+                                        ) : (
+                                          <span className={`px-1.5 py-0.5 rounded border text-[10px] ${rm.cls}`}>
+                                            {rm.label}
+                                          </span>
+                                        )}
+                                      </div>
+                                      {!row.ok ? (
+                                        <div className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+                                          {row.error || '未找到合格字幕'}
+                                          {row.next_step ? <span className="text-[var(--text-faint)]"> · {row.next_step}</span> : null}
+                                        </div>
+                                      ) : row.name ? (
+                                        <div className="text-[11px] text-[var(--text-faint)] truncate">{row.name}</div>
+                                      ) : null}
+                                    </div>
+                                    {!row.ok ? (
+                                      <GlassCapsule
+                                        size="sm"
+                                        onClick={() => openSingleSearch(row.canonical_key, displayNum)}
+                                      >
+                                        <Search className="w-3 h-3" /> 手动挑字
+                                      </GlassCapsule>
+                                    ) : null}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      ) : null}
                     </div>
                   );
                 })}

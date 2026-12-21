@@ -248,10 +248,6 @@ export const UsersAndSessionsPanel: React.FC = () => {
 
             <div className="flex flex-wrap items-center gap-4 pt-1">
               <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--text-dim)]">
-                <input type="checkbox" checked={newCanCast} onChange={(e) => setNewCanCast(e.target.checked)} className="accent-[var(--accent)]" />
-                允许投屏
-              </label>
-              <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--text-dim)]">
                 <input type="checkbox" checked={newCanDownload} onChange={(e) => setNewCanDownload(e.target.checked)} className="accent-[var(--accent)]" />
                 允许下载
               </label>
@@ -381,7 +377,6 @@ export const UsersAndSessionsPanel: React.FC = () => {
                         </span>
                         <span>·</span>
                         <span>在线 {u.active_sessions} 台{u.max_concurrent_sessions > 0 ? ` / 上限 ${u.max_concurrent_sessions}` : ''}</span>
-                        {!u.can_cast ? <span>· 禁投屏</span> : null}
                         {!u.can_use_ai ? <span>· 禁 AI</span> : null}
                         {u.can_edit_meta && u.role !== 'admin' ? <span>· 可改信息</span> : null}
                       </div>
@@ -530,15 +525,6 @@ export const UsersAndSessionsPanel: React.FC = () => {
                     </div>
 
                     <div className="flex flex-wrap gap-4">
-                      <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--text-dim)]">
-                        <input
-                          type="checkbox"
-                          checked={editDraft.can_cast}
-                          onChange={(e) => setEditDraft({ ...editDraft, can_cast: e.target.checked })}
-                          className="accent-[var(--accent)]"
-                        />
-                        允许投屏
-                      </label>
                       <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--text-dim)]">
                         <input
                           type="checkbox"
