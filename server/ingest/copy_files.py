@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import unquote, urlsplit
 
+from server.ingest import probe_worker
 from server.scraper.organizer import find_companion_subtitles, sanitize_segment
 
 BLOCK = 4 * 1024 * 1024
@@ -374,7 +375,7 @@ def verify_video(path: Path) -> dict:
     limits = ["-protocol_whitelist", "file", "-format_whitelist", DEMUXERS]
     opts = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=40)
     try:
-        probe = subprocess.run([ffprobe, "-v", "error", *limits, "-select_streams", "V:0",
+        probe = probe_worker.run([ffprobe, "-v", "error", *limits, "-select_streams", "V:0",
                                 "-show_entries", "stream=width,height,duration,codec_name:format=duration",
                                 "-of", "json", str(path)], **opts)
         if probe.returncode:
@@ -386,13 +387,15 @@ def verify_video(path: Path) -> dict:
         if not (width > 0 and height > 0 and 0 < duration < 1_000_000):
             raise CopyIssue("invalid")
         for at in (0, max(0, duration - min(2.0, duration * .2))):
-            frame = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-threads", "1", *limits,
+            frame = probe_worker.run([ffmpeg, "-v", "error", "-nostdin", "-threads", "1", *limits,
                                     "-ss", f"{at:.3f}", "-i", str(path), "-map", "0:V:0",
                                     "-frames:v", "1", "-vf", "scale=8:8", "-pix_fmt", "rgb24",
                                     "-f", "rawvideo", "pipe:1"], **opts)
             if frame.returncode or len(frame.stdout) != 8 * 8 * 3:
                 raise CopyIssue("invalid")
-    except (OSError, ValueError, IndexError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise CopyIssue("probe_wait") from exc
+    except (ValueError, IndexError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         raise CopyIssue("invalid") from exc
     return {"video_width": width, "video_height": height, "duration_sec": max(1, round(duration)),
             "media_info": {"codec": str(video.get("codec_name") or ""), "container": path.suffix[1:]}}

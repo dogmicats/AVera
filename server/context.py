@@ -211,6 +211,7 @@ class AppContext:
         self.caretaker.event_emitter = self.plugins.emit_event
         self.plugins.reload_all()
         self.local_copies = LocalCopyService(self)
+        self.plugins.local_copy_service = self.local_copies
         self.ingest_pipeline = AutoIngestPipeline(
             self.db,
             assets_dir=settings.assets_dir,

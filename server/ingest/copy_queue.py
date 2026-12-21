@@ -160,3 +160,51 @@ def submit_batch(service, owner, selections):
     if jobs:
         service._wake()
     return {"batch_id": batch_id, "submitted": len(jobs), "existing": skipped, "rejected": invalid, "jobs": jobs}
+
+
+def actor_handoff(service, owner, *, batch_id=None, actor_id=0, source_ids=(), target="", reserve=0):
+    """Compatibility for explicit legacy selections. Never reopen the old mounted source."""
+    from types import SimpleNamespace
+    from server.ingest.copy_history import history
+    from server.ingest.mounted_exports import CHOICE_PREFIX
+    from pathlib import Path
+    import shutil
+    service._authorise(owner)
+    if batch_id is not None:
+        if type(batch_id) is not int or batch_id < 1:
+            raise CopyIssue("changed")
+        b = history(service, owner, batch_id, 0, None)["batch"]
+        return {k: b[k] for k in ("id", "total", "outcomes")} if b else {}
+    if (type(actor_id) is not int or actor_id <= 0 or not 1 <= len(source_ids) <= MAX_PLANNED
+            or len(set(source_ids)) != len(source_ids) or type(reserve) is not int or reserve < 0):
+        raise CopyIssue("changed")
+    libs = service._libraries()
+    targets = service._targets(libs)
+    matches = [k for k, v in targets.items() if Path(v["root_path"]) == Path(target)]
+    if len(matches) != 1:
+        raise CopyIssue("target")
+    key, = matches
+    rows = _rows(service, actor_id=actor_id)
+    picks = []
+    size = 0
+    for item in _proposed(service, rows, libs, targets, key, owner):
+        if item["has_local"]:
+            continue
+        for src in item["sources"]:
+            if src["source_id"] not in source_ids:
+                continue
+            if not src["choice"].startswith(CHOICE_PREFIX):
+                raise CopyIssue("export_unavailable")
+            picks.append(SimpleNamespace(item_id=item["item_id"], source_id=src["source_id"],
+                                         target_library_key=key, choice=src["choice"]))
+            size += src["size_bytes"]
+    if len(picks) != len(source_ids):
+        raise CopyIssue("changed")
+    if shutil.disk_usage(service._root(targets[key])).free < reserve + size:
+        raise CopyIssue("space")
+    order = {sid: i for i, sid in enumerate(source_ids)}
+    try:
+        result = submit_batch(service, owner, sorted(picks, key=lambda p: order[p.source_id]))
+    except CopyIssue as exc:
+        raise ValueError("请核对本地保存任务与目标目录。") from exc
+    return {k: result[k] for k in ("batch_id", "submitted", "existing", "rejected")}

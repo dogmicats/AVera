@@ -7,6 +7,8 @@ import json
 import logging
 import os
 import shutil
+import sys
+from server.ingest.probe_worker import ProbeWorker
 import threading
 import time
 import uuid
@@ -41,6 +43,8 @@ LABELS = {
     "ready": "本地已有副本", "failed": "未完成", "paused": "已暂停", "cancelled": "已取消保存",
 }
 ISSUES = {
+    "legacy_copy": "该版本有旧转存文件。先核对原任务和本地目录，避免重复保存。",
+    "probe_wait": "本地媒体检查超时或工具不可用。文件已保留，请核对本地文件，无需再次下载。",
     "export_review": "取回结果待核对。请检查原任务，确认前不要重复提交。",
     "export_unavailable": "已配对的取回服务不可用。请本人检查授权和插件后重试，未改用网盘直读。",
     "export_wait": "取回服务还未就绪。请检查原任务，准备好后继续。",
@@ -139,6 +143,7 @@ class LocalCopyService:
     def __init__(self, ctx):
         self.ctx = ctx
         self.db = ctx.db
+        self._probe_worker = ProbeWorker() if sys.platform == "linux" else None
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._pausing: set[str] = set()
@@ -154,6 +159,8 @@ class LocalCopyService:
 
     def start(self):
         """A restart never replays pending writes, especially legacy imports."""
+        if self._probe_worker:
+            self._probe_worker.warm()
         self._stop.clear()
         with self.db.user_db() as conn:
             conn.execute(
@@ -172,6 +179,8 @@ class LocalCopyService:
 
     def close(self):
         self._stop.set()
+        if self._probe_worker:
+            self._probe_worker.close()
         with self._lock:
             thread = self._thread
         if thread:
@@ -815,6 +824,25 @@ class LocalCopyService:
                 raise CopyIssue("index")
             # A changed origin needs fresh consent and a fresh job, not a replay.
             conn.execute("UPDATE local_copy_jobs SET identity=job_id WHERE job_id=?", (row["job_id"],))
+        if choice.startswith(mounted.CHOICE_PREFIX):
+            # Only check the explicit target. Never stat the remote pathname.
+            folder = src["number"] or src["canonical_key"]
+            name = Path(src["file_path"]).name
+            if folder and name and Path(folder).name == folder and folder not in (".", ".."):
+                root = self._root(target)
+                previous = root / folder
+                try:
+                    previous.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    files.confined(root, previous, directory=True)
+                    for old in (previous / name, previous / ("." + name + ".avera_transfer.part")):
+                        try:
+                            old.lstat()
+                        except FileNotFoundError:
+                            continue
+                        raise CopyIssue("legacy_copy")
         queue = self._queue_slot(conn, batch)
         number, title = _display(src["number"]), _display(src["title"])
         if number and number.lower() not in title.lower():
@@ -1089,6 +1117,11 @@ class LocalCopyService:
             raise CopyIssue("target")
         return root
 
+    def _inspect(self, movie):
+        if self._probe_worker:
+            return self._probe_worker.verify(files.verify_video, movie)
+        return files.verify_video(movie)
+
     def _run(self, job: dict) -> None:
         record = _json(job["manifest_json"])
         verified = bool(record.get("verified"))
@@ -1160,7 +1193,15 @@ class LocalCopyService:
             if not final.exists():
                 if not stage.exists():
                     raise CopyIssue("missing")
-                _, prior = checked_folder(files.confined(root, stage, directory=True))
+                staged, prior = checked_folder(files.confined(root, stage, directory=True))
+                if record.get("probe_pending"):
+                    started = time.monotonic()
+                    job["_probe"] = self._inspect(staged)
+                    if files.stable_identity(staged) != prior:
+                        raise CopyIssue("changed")
+                    if "_timing" in job:
+                        job["_timing"].measured("index_probe_ms", started)
+                    record.pop("probe_pending")
                 check(True)
                 if final.exists():
                     raise CopyIssue("conflict")
@@ -1266,7 +1307,18 @@ class LocalCopyService:
                 state = _json(job["manifest_json"])
                 self._update(job, manifest_json=json.dumps(dict(state, stage="probe")))
                 start = time.monotonic()
-                info = files.verify_video(movie)
+                try:
+                    info = self._inspect(movie)
+                except CopyIssue as exc:
+                    if str(exc) == "probe_wait" and paired and files.stable_identity(movie) == prior:
+                        check(True)
+                        job["_timing"].measured("probe_ms", start)
+                        # The bytes have passed a full independent readback. They
+                        # remain hidden until a fresh readback AND decode succeed.
+                        record.update(origin_revision=_revision(src), verified=True, mounted_request=True,
+                                      probe_pending=True, stage="probe")
+                        self._update(job, manifest_json=json.dumps(record))
+                    raise
                 if files.stable_identity(movie) != prior:
                     raise CopyIssue("changed")
                 # Ephemeral only. A new attempt must read back and probe its own file.
@@ -1327,7 +1379,7 @@ class LocalCopyService:
         info = job.get("_probe")
         if not info or not expected[1]:
             start = time.monotonic()
-            info = files.verify_video(movie)
+            info = self._inspect(movie)
             if timing:
                 timing.measured("index_probe_ms", start)
         size, mtime = files.evidence(movie)

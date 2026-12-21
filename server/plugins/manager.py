@@ -340,6 +340,13 @@ class PluginManager:
                 **({"drivers": list(drivers), "instructions": str(instructions)[:300]} if authorization == "account" else {}),
             }
 
+        def register_save_action(action_id, fn):
+            if not any(isinstance(s, dict) and s.get("id") == action_id and s.get("requires_admin") is True
+                       for s in declarations or []):
+                raise PermissionError("本地保存只接受已声明的管理员操作。")
+            register_action(action_id, fn)
+            self._action_handlers[f"{plugin_id}:{action_id}"]["local_save"] = True
+
         def register_action(action_id: str, fn: Any) -> None:
             spec = next((entry for entry in declarations or [] if isinstance(entry, dict)
                          and entry.get("id") == action_id), {})
@@ -794,6 +801,7 @@ class PluginManager:
             fetch_rss_items=fetch_rss_items,
             query_catalog_status=query_catalog_status,
             register_action=register_action,
+            register_save_action=register_save_action,
             register_download_provider=register_download_provider,
             register_upgrade_target=register_upgrade_target,
             enqueue_upgrade=enqueue_upgrade,
@@ -1236,6 +1244,7 @@ class PluginManager:
             fetch_rss_items=host_proto.fetch_rss_items,
             query_catalog_status=host_proto.query_catalog_status,
             register_action=_sb_register_action,
+            register_save_action=_sb_register_action,
             register_download_provider=lambda provider_id, handler, *, authorization="qr", protocols=None: None,
             register_upgrade_target=lambda mark, verify, *, owner, refresh=None, batch_routes=False: None,
             upgrade_route=host_proto.upgrade_route,
@@ -1553,7 +1562,31 @@ class PluginManager:
             raise ValueError("插件版本已经变化，请回到原页面重新打开。")
         try:
             with action_scope(plugin_id, payload.get("user_id")):
-                res = entry["fn"](payload)
+                if entry.get("local_save"):
+                    from server.ingest.copy_queue import actor_handoff
+                    service = getattr(self, "local_copy_service", None)
+                    owner = action_user(None)
+                    if service is None or is_admin is not True or not owner:
+                        raise PermissionError("请由当前管理员打开本地保存。")
+                    service._authorise(owner)
+                    selected = payload.get("item_ids")
+                    permitted = (frozenset(str(x) for x in selected)
+                                 if payload.get("mode") == "execute" and isinstance(selected, list) else frozenset())
+                    current = True
+                    def save(**kw):
+                        nonlocal current
+                        if not current or action_user(None) != owner:
+                            raise PermissionError("操作已过期。")
+                        if kw.get("batch_id") is None:
+                            if not permitted or frozenset(map(str, kw.get("source_ids", ()))) != permitted:
+                                raise PermissionError("请先明确选择需要保存的版本。")
+                        return actor_handoff(service, owner, **kw)
+                    try:
+                        res = entry["fn"](payload, save)
+                    finally:
+                        current = False
+                else:
+                    res = entry["fn"](payload)
             return {"ok": True, "plugin_id": plugin_id, "action_id": action_id, "result": res}
         except Exception as exc:
             return {"ok": False, "plugin_id": plugin_id, "action_id": action_id, "error": f"{type(exc).__name__}: {exc}"}
