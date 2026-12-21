@@ -157,11 +157,12 @@ class AveraAppState extends ChangeNotifier {
       notifyListeners();
       return connected;
     } catch (e) {
-      // Self-healing step 1: If we know permanent server_id, try fast UDP 8781 discovery to find new LAN IP!
-      if (api.mode != 'wan' && lastServerId.isNotEmpty) {
+      // A public server ID cannot authorize moving credentials to a new address.
+      if (!api.hasAuth && api.mode != 'wan' && lastServerId.isNotEmpty) {
         try {
           final found = await LanDiscoveryScanner.scan(
             timeout: const Duration(milliseconds: 900),
+            automatic: true,
           );
           for (final srv in found) {
             if (srv.serverId == lastServerId && srv.baseUrl != api.lanUrl) {
@@ -176,11 +177,6 @@ class AveraAppState extends ChangeNotifier {
               api.activeBase = api.lanUrl;
               api.onWan = false;
               capabilities = await api.capabilities();
-              if (api.hasAuth) {
-                await refreshMe();
-                connected = true;
-                await _syncAfterLogin();
-              }
               connecting = false;
               notifyListeners();
               return connected;
@@ -263,6 +259,11 @@ class AveraAppState extends ChangeNotifier {
     required String mode,
     String? serverId,
   }) async {
+    String clean(String url) => url.trim().replaceAll(RegExp(r'/+$'), '');
+    if (api.hasAuth && (clean(lanUrl) != clean(api.lanUrl) ||
+        clean(wanUrl) != clean(api.wanUrl))) {
+      await _clearLocalSession();
+    }
     await storage.saveConnection(lanUrl: lanUrl, wanUrl: wanUrl, mode: mode, serverId: serverId);
     api.lanUrl = storage.lanUrl;
     api.wanUrl = storage.wanUrl;
@@ -320,6 +321,10 @@ class AveraAppState extends ChangeNotifier {
     try {
       await api.postJson('/api/v1/auth/logout');
     } catch (_) {}
+    await _clearLocalSession();
+  }
+
+  Future<void> _clearLocalSession() async {
     api.token = '';
     connected = false;
     username = '';

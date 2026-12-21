@@ -192,7 +192,7 @@ def browser_notices(root: Path) -> dict[str, bytes]:
         name = pending.pop()
         if name in seen:
             continue
-        if not re.fullmatch(r"(?:@[a-z0-9_-]+/)?[a-z0-9_-]+", name):
+        if not re.fullmatch(r"(?:@[a-z0-9_-]+/)?[a-z0-9_-]+(?:\.[a-z0-9_-]+)*", name):
             raise ValueError("Invalid browser package")
         seen.add(name)
         key = "node_modules/" + name

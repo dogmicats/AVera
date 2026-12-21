@@ -76,7 +76,7 @@ def local_server(app, settings):
     # including the copy worker and database cleanup, before returning.
     return uvicorn.Server(uvicorn.Config(
         app, host=settings.host, port=settings.port,
-        access_log=False, log_level="warning", log_config=None, server_header=False,
+        proxy_headers=False, access_log=False, log_level="warning", log_config=None, server_header=False,
         timeout_graceful_shutdown=8,
     ))
 

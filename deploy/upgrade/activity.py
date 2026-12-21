@@ -131,6 +131,8 @@ class Admission:
 
     def bind(self):
         ctx = self.ctx
+        if getattr(getattr(ctx, "lan_discovery", None), "home", None):
+            ctx.home_admission = self
         for service, names in (
             (ctx.caretaker, ("evaluate_sla_watchdog", "run_due_scheduled_jobs", "run_job")),
             (ctx.ingest_pipeline, ("run_incremental_local_scans", "process_next_pending")),

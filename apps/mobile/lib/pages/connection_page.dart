@@ -41,6 +41,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
 
   // Emby-grade public user picker state (GET /api/v1/auth/public-users)
   bool _loadingUsers = false;
+  int _previewRequest = 0;
   bool _setupRequired = false;
   bool _manualAccount = false;
   String _usersHiddenReason = '';
@@ -56,11 +57,14 @@ class _ConnectionPageState extends State<ConnectionPage> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
       final app = AveraAppScope.of(context);
       _lanCtrl.text = app.api.lanUrl.isNotEmpty ? app.api.lanUrl : 'http://127.0.0.1:8780';
       _wanCtrl.text = app.api.wanUrl;
       _selectedServerId = app.lastServerId;
       setState(() => _mode = app.api.mode);
+      // Discover on entry. Never change the selected host or send credentials on discovery.
+      if (_mode != 'wan') unawaited(_scanLan(automatic: true));
       await _loadPublicUsersForBase(
         app.api.activeBase.isNotEmpty ? app.api.activeBase : _lanCtrl.text.trim(),
       );
@@ -78,7 +82,8 @@ class _ConnectionPageState extends State<ConnectionPage> {
     super.dispose();
   }
 
-  Future<void> _scanLan({bool subnetFallback = false}) async {
+  Future<void> _scanLan({bool subnetFallback = false, bool automatic = false}) async {
+    if (_scanningLan) return;
     final app = AveraAppScope.of(context);
     setState(() {
       _scanningLan = true;
@@ -94,16 +99,18 @@ class _ConnectionPageState extends State<ConnectionPage> {
         timeout: const Duration(milliseconds: 1400),
         extraHttpCandidates: extra,
         enableSubnetFallback: subnetFallback,
+        automatic: automatic,
       );
       if (!mounted) return;
       setState(() {
         _discovered = found;
         _scanningLan = false;
         _scannedOnce = true;
+        if (_busy) return;
         _statusOk = found.isNotEmpty;
         _statusMsg = found.isNotEmpty
             ? '发现 ${found.length} 台局域网服务器，轻点卡片一键填充地址'
-            : '未收到 UDP 8781 回应；若部署在 Docker 桥接模式可点「深度网段扫描」或手动填地址';
+            : '未发现服务器。请检查同一 Wi-Fi、手机本地网络权限和电脑的局域网共享，或手动填入地址。';
       });
     } catch (e) {
       if (!mounted) return;
@@ -117,6 +124,8 @@ class _ConnectionPageState extends State<ConnectionPage> {
   }
 
   Future<void> _pickDiscoveredServer(DiscoveredServer srv) async {
+    if (_busy) return;
+    if (_mode == 'wan') _mode = 'lan';
     _lanCtrl.text = srv.baseUrl;
     if (srv.wanUrl.isNotEmpty && _wanCtrl.text.trim().isEmpty) {
       _wanCtrl.text = srv.wanUrl;
@@ -134,20 +143,18 @@ class _ConnectionPageState extends State<ConnectionPage> {
     final clean = baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
     if (clean.isEmpty) return;
     final app = AveraAppScope.of(context);
+    final request = ++_previewRequest;
     setState(() => _loadingUsers = true);
     try {
-      // Check setup_required from capabilities if reachable
+      // Preview must not switch the active endpoint or forward a session.
       bool needSetup = _setupRequired;
       try {
-        final prevActive = app.api.activeBase;
-        app.api.activeBase = clean;
-        final cap = await app.api.capabilities();
-        needSetup = cap.setupRequired;
-        if (prevActive.isNotEmpty) app.api.activeBase = prevActive;
+        final info = await app.api.discoverPublic(baseOverride: clean);
+        needSetup = info['setup_required'] == true;
       } catch (_) {}
 
       final res = await app.api.getPublicUsers(baseOverride: clean);
-      if (!mounted) return;
+      if (!mounted || request != _previewRequest) return;
       setState(() {
         _setupRequired = needSetup;
         _publicUsers = res.users;
@@ -159,7 +166,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
         }
       });
     } catch (_) {
-      if (mounted) setState(() => _loadingUsers = false);
+      if (mounted && request == _previewRequest) setState(() => _loadingUsers = false);
     }
   }
 

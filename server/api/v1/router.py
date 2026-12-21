@@ -21,6 +21,7 @@ from server.domains.catalog_origin import attach_origins
 from server.domains.library_art import apply_detail_art, stills_pending
 from server.domains.catalog_removal import MetadataRemoval, removal_revision
 from server.domains.source_parts import order_parts, part_fields
+from server.network.windows_home import local_control
 from server.auth import AuthPrincipal, is_lan_ip
 from server.config import DEFAULT_PORT, FINISH_RATIO, MDNS_SERVICE_TYPE, VERSION, ProxyChannelsConfig
 from server.context import AppContext
@@ -283,6 +284,11 @@ class ProxyUpdatePayload(BaseModel):
 class ProxyTestPayload(BaseModel):
     channel: str = "local_direct"
     target_url: str
+
+
+class HomeNetworkPayload(BaseModel):
+    # Empty string is an explicit shutdown. Missing and malformed fields never enable sharing.
+    network: str = Field(pattern=r"^(?:[a-f0-9]{64})?$")
 
 
 class LanDiscoveryUpdatePayload(BaseModel):
@@ -872,19 +878,47 @@ def build_v1_router() -> APIRouter:
             }
 
     @router.get("/network/discovery")
-    def get_lan_discovery_config(
+    async def get_lan_discovery_config(
+        request: Request,
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.lan_discovery.get_admin_status()
+        home = ctx.lan_discovery.home
+        local = local_control(request) and _admin.auth_mode in ("cookie", "bearer")
+        if home and local:
+            await home.refresh()
+        result = ctx.lan_discovery.get_admin_status()
+        if home:
+            result["home"] = home.snapshot(local)
+        return result
+
+    @router.put("/network/home")
+    async def set_home_network(
+        request: Request, payload: HomeNetworkPayload,
+        admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ):
+        home = ctx.lan_discovery.home
+        if (not home or not local_control(request) or admin.auth_mode not in ("cookie", "bearer")
+                or request.headers.get("x-avera-home") != "1"):
+            raise HTTPException(403, "请在这台电脑的本机浏览器内操作。")
+        try:
+            await home.change(payload.network)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return home.snapshot(True)
 
     @router.put("/network/discovery")
     def update_lan_discovery_config(
+        request: Request,
         payload: LanDiscoveryUpdatePayload,
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         patch = {k: v for k, v in payload.model_dump().items() if v is not None}
+        if ctx.lan_discovery.home and (not local_control(request) or set(patch) != {"server_name"}
+                                      or _admin.auth_mode not in ("cookie", "bearer")):
+            raise HTTPException(403, "请在本机的家庭影音服务器设置中管理共享。")
         try:
             return ctx.lan_discovery.update_config(patch)
         except ValueError as exc:

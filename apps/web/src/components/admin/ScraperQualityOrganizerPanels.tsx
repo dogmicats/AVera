@@ -1,3 +1,4 @@
+import { WindowsHomeSharing } from './WindowsHomeSharing';
 import { Link } from 'react-router-dom';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -718,7 +719,10 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
   const { pushToast } = useApp();
   const { data: proxies, refetch: refetchProxies } = useQuery({ queryKey: ['v1-proxies'], queryFn: fetchProxies });
   const { data: health, refetch: refetchHealth } = useQuery({ queryKey: ['v1-scraper-health'], queryFn: fetchScraperSourcesHealth });
-  const { data: lanCfg, refetch: refetchLanCfg } = useQuery({ queryKey: ['v1-lan-discovery-cfg'], queryFn: fetchLanDiscoveryConfig });
+  const { data: lanCfg, refetch: refetchLanCfg, isError: networkError } = useQuery({
+    queryKey: ['v1-lan-discovery-cfg'], queryFn: fetchLanDiscoveryConfig,
+    refetchInterval: query => query.state.data?.home?.enabled ? 20000 : false,
+  });
 
   const [lanName, setLanName] = useState('');
   const [lanAdvUrl, setLanAdvUrl] = useState('');
@@ -753,6 +757,10 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
 
   return (
     <div className="space-y-5 text-xs">
+      {networkError && <button onClick={() => refetchLanCfg()}>无法确认网络状态，点击重试</button>}
+      {!networkError && !lanCfg && <p role="status">正在检查网络设置…</p>}
+      {lanCfg?.home && <WindowsHomeSharing home={lanCfg.home} name={lanCfg.server_name}
+        reload={() => refetchLanCfg({ throwOnError: true })} />}
       <div className="space-y-3">
         <div className="font-semibold text-white flex items-center gap-1.5">
           <Globe className="w-3.5 h-3.5 text-[var(--ink)]" /> 网络代理（局域网默认直连）
@@ -795,7 +803,7 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
         </div>
       </div>
 
-      <div className="pt-3 border-t border-[var(--stroke)] space-y-3">
+      {lanCfg && !lanCfg.home && <div className="pt-3 border-t border-[var(--stroke)] space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <span className="font-semibold text-white">局域网自动发现</span>
@@ -862,7 +870,7 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
             保存设置
           </PrimaryCta>
         </div>
-      </div>
+      </div>}
     </div>
   );
 };

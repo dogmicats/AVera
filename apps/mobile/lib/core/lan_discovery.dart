@@ -68,17 +68,43 @@ class LanDiscoveryScanner {
   static const int udpPort = 8781;
   static const String magic = 'AVERA_DISCOVER_V1';
 
+  // Automatic discovery may suggest only the private endpoint that replied.
+  static DiscoveredServer? localReply(Map<String, dynamic> obj,
+      String sender, String nonce, double latencyMs) {
+    if (obj['nonce'] != nonce || obj['protocol'] != magic ||
+        obj['server_id'] is! String || (obj['server_id'] as String).isEmpty) {
+      return null;
+    }
+    final port = obj['port'];
+    final bytes = InternetAddress.tryParse(sender)?.rawAddress;
+    if (port is! int || port < 1 || port > 65535 || bytes == null ||
+        bytes.length != 4 || !(bytes[0] == 10 ||
+          (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
+          (bytes[0] == 192 && bytes[1] == 168))) {
+      return null;
+    }
+    final origin = 'http://$sender:$port';
+    final advertised = obj['advertise_url'];
+    if (advertised != null && advertised != '' && advertised != origin) {
+      return null;
+    }
+    return DiscoveredServer.fromPayload({...obj, 'wan_url': ''},
+        senderIp: sender, latencyMs: latencyMs, via: 'udp');
+  }
+
   /// Run UDP 8781 broadcast + interface directed broadcast + optional HTTP fallback.
   static Future<List<DiscoveredServer>> scan({
     Duration timeout = const Duration(milliseconds: 1400),
     List<String> extraHttpCandidates = const [],
     bool enableSubnetFallback = false,
+    bool automatic = false,
     http.Client? httpClient,
   }) async {
     final found = <String, DiscoveredServer>{};
 
     // 1. UDP 8781 Broadcast + Directed Broadcast + Loopback
-    await _scanUdp(found, timeout: timeout);
+    await _scanUdp(found, timeout: timeout, automatic: automatic);
+    if (automatic) return found.values.toList();
 
     // 2. Direct HTTP `/api/v1/discover` probes (saved LAN URL / loopback / emulator host)
     final client = httpClient ?? http.Client();
@@ -109,14 +135,15 @@ class LanDiscoveryScanner {
   static Future<void> _scanUdp(
     Map<String, DiscoveredServer> found, {
     required Duration timeout,
+    required bool automatic,
   }) async {
     RawDatagramSocket? sock;
     try {
       sock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
       sock.broadcastEnabled = true;
 
-      final rng = math.Random();
-      final nonce = List.generate(8, (_) => rng.nextInt(16).toRadixString(16)).join();
+      final rng = math.Random.secure();
+      final nonce = List.generate(24, (_) => rng.nextInt(16).toRadixString(16)).join();
       final payload = utf8.encode(jsonEncode({'magic': magic, 'nonce': nonce}));
       final sw = Stopwatch()..start();
 
@@ -148,7 +175,11 @@ class LanDiscoveryScanner {
             final text = utf8.decode(dg!.data);
             final decoded = jsonDecode(text);
             if (decoded is Map<String, dynamic>) {
-              final srv = DiscoveredServer.fromPayload(
+              if (decoded['nonce'] != nonce) continue;
+              final srv = automatic
+                  ? localReply(decoded, dg.address.address, nonce,
+                      sw.elapsedMicroseconds / 1000.0)
+                  : DiscoveredServer.fromPayload(
                 decoded,
                 senderIp: dg.address.address,
                 latencyMs: sw.elapsedMicroseconds / 1000.0,

@@ -2654,7 +2654,25 @@ export async function fetchItemSiblingsV1(canonicalKey: string): Promise<Array<R
 }
 
 // --- 14. LAN Discovery Admin Hot-Config (`GET/PUT /api/v1/network/discovery`) ---
+export interface HomeNetwork {
+  local: boolean;
+  enabled: boolean;
+  active: boolean;
+  discovery: boolean;
+  address: string;
+  issue: string;
+  selected: string;
+  networks: Array<{ key: string; name: string; ip: string }>;
+}
+
+export function setHomeNetwork(network: string): Promise<HomeNetwork> {
+  return transport.request<HomeNetwork>('/api/v1/network/home', {
+    method: 'PUT', headers: { 'X-AVera-Home': '1' }, body: JSON.stringify({ network }),
+  });
+}
+
 export interface LanDiscoveryAdminStatus {
+  home?: HomeNetwork;
   enabled: boolean;
   server_id: string;
   server_name: string;
@@ -2671,6 +2689,7 @@ function normalizeLanDiscoveryStatus(raw: Record<string, unknown>): LanDiscovery
   const cfg = (raw.config && typeof raw.config === 'object' ? raw.config : raw) as Record<string, unknown>;
   const rt = (raw.runtime && typeof raw.runtime === 'object' ? raw.runtime : {}) as Record<string, unknown>;
   return {
+    home: raw.home as HomeNetwork | undefined,
     enabled: cfg.enabled !== false,
     server_id: String(cfg.server_id || ''),
     server_name: String(cfg.server_name || 'AVera Server'),

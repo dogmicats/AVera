@@ -202,6 +202,26 @@ void main() {
   });
 
   group('LAN Auto-Discovery, Subscription Pool Buckets & Emby Multi-User RBAC', () {
+    test('automatic LAN discovery accepts only a correlated local reply', () {
+      const ip = '192.168.1.9';
+      const base = <String, dynamic>{
+        'protocol': LanDiscoveryScanner.magic, 'service': 'AVera',
+        'server_id': 'lab', 'port': 8780, 'nonce': 'probe',
+        'advertise_url': 'http://192.168.1.9:8780',
+        'wan_url': 'https://example.invalid',
+      };
+      DiscoveredServer? reply(Map<String, dynamic> change) =>
+          LanDiscoveryScanner.localReply({...base, ...change}, ip, 'probe', 1);
+      expect(reply({})!.baseUrl, base['advertise_url']);
+      expect(reply({})!.wanUrl, isEmpty);
+      expect(reply({'nonce': 'stale'}), isNull);
+      expect(reply({'advertise_url': 'http://192.168.1.10:8780'}), isNull);
+      expect(reply({'port': 0}), isNull);
+      expect(reply({'server_id': ''}), isNull);
+      expect(LanDiscoveryScanner.localReply(
+          {...base, 'advertise_url': ''}, '203.0.113.5', 'probe', 1), isNull);
+    });
+
     test('DiscoveredServer parses UDP/HTTP discovery payloads & falls back to sender IP', () {
       final s1 = DiscoveredServer.fromPayload(
         {

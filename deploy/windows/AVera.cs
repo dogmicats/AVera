@@ -61,10 +61,10 @@ internal static class AVera {
         }
     }
 
-    static void Open() {
+    static void Open(string route = "") {
         if ((stopping && phase != "AVERA_EXIT_WAIT") || !ready ||
             phase == "AVERA_PORT_WAIT" || phase == "AVERA_SPACE_WAIT") return;
-        try { Process.Start(new ProcessStartInfo(Home) { UseShellExecute = true }); }
+        try { Process.Start(new ProcessStartInfo(Home + route) { UseShellExecute = true }); }
         catch { MessageBox.Show("请在浏览器中打开 " + Home, "AVera"); }
     }
 
@@ -199,6 +199,11 @@ internal static class AVera {
                     tray.Text = source == null ? "AVera 正在启动" : "AVera 正在复制并检查备份";
                     var open = menu.Items.Add("打开 AVera", null, (s,e) => Open());
                     open.Enabled = false;
+                    if (!isolated) {
+                        var network = menu.Items.Add("家庭影音服务器…", null, (s,e) => Open("#/admin?tab=network"));
+                        network.Enabled = false;
+                        open.EnabledChanged += (s,e) => network.Enabled = open.Enabled;
+                    }
                     menu.Items.Add(new ToolStripSeparator());
                     var exit = menu.Items.Add("退出 AVera", null, (s,e) => quit.Set());
                     var stay = menu.Items.Add("取消等待退出", null, (s,e) => {

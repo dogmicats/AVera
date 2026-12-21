@@ -165,7 +165,7 @@ export const WORKBENCH_GROUPS: WorkbenchNavGroup[] = [
     group: '系统',
     adminOnly: true,
     tabs: [
-      { key: 'network', label: '网络代理', icon: Network },
+      { key: 'network', label: '网络与共享', icon: Network },
       { key: 'members', label: '多成员管理', icon: Users },
       { key: 'updates', label: '版本更新', icon: RefreshCw },
       { key: 'backup', label: '备份与维护', icon: Database },

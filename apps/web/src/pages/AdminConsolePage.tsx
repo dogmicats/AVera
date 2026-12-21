@@ -143,7 +143,7 @@ const ADMIN_SETTINGS_INDEX: SettingSearchEntry[] = [
   { id: 'plugins-mcp', title: 'MCP 助手授权与接入', desc: '配置只读 / 整理 / 插件写入三级授权，生成 MCP 地址与令牌', section: '扩展 · MCP 助手', keywords: ['mcp', 'token', '令牌', 'claude', 'cursor', '助手', '授权', '分级'], action: { kind: 'tab', tab: 'mcp' } },
   { id: 'plugins-userscript', title: '油猴浏览器伴侣脚本', desc: '安装油猴脚本，在浏览网页时一键查库、标记想看与推送编号', section: '扩展 · 油猴脚本', keywords: ['油猴', '脚本', '浏览器', '伴侣', 'tampermonkey', 'userscript'], action: { kind: 'tab', tab: 'userscript' } },
   { id: 'system-users', title: '多成员管理与权限', desc: '新建/停用其他成员、分配可见片库、查看全服在线设备并踢下线', section: '系统 · 多成员管理', keywords: ['成员', '多成员', '用户', '账号', '密码', '权限', '分库', '设备', '踢下线', '登录', '外网', '隐藏', 'user', 'session', 'auth'], action: { kind: 'tab', tab: 'members' } },
-  { id: 'system-proxy', title: '网络代理与局域网发现', desc: '配置 HTTP / SOCKS5 代理地址与局域网自动发现设置', section: '系统 · 网络代理', keywords: ['网络', '代理', 'http', 'socks', 'proxy', 'clash', 'vpn', '端口', '局域网'], action: { kind: 'tab', tab: 'network' } },
+  { id: 'system-proxy', title: '网络与局域网共享', desc: '家庭影音服务器、手机连接、局域网发现与网络代理', section: '系统 · 网络代理', keywords: ['网络', '代理', 'http', 'socks', 'proxy', 'clash', 'vpn', '端口', '局域网', '共享', '家庭', '手机', '扫码'], action: { kind: 'tab', tab: 'network' } },
   { id: 'system-updates', title: '服务器版本与自动更新', desc: '查看新版、安排空闲升级或恢复上一版本', section: '系统 · 版本更新', keywords: ['版本', '更新', '升级', '回退', '预约', 'update'], action: { kind: 'tab', tab: 'updates' } },
   { id: 'system-backup', title: '备份存储与演员合并', desc: '手动/自动备份数据库、查看缓存空间与合并演员曾用名', section: '系统 · 备份存储', keywords: ['备份', '恢复', '数据库', '存储', '缓存', '清理缓存', '空间', '合并', '演员', 'backup', 'storage'], action: { kind: 'tab', tab: 'backup' } },
   { id: 'connect', title: '服务器地址与账号切换', desc: '修改局域网/公网连接地址或切换当前登录账号', section: '个人 · 连接切换', keywords: ['服务器', '地址', '切号', '切换账号', '局域网', '公网', 'connect', 'server'], action: { kind: 'connect' } },
@@ -463,7 +463,7 @@ export const AdminConsolePage: React.FC = () => {
         {tab === 'members' ? <UsersAndSessionsPanel /> : null}
         {tab === 'network' ? (
           <div className="glass-card p-5 space-y-4">
-            <SectionHeader title="网络代理与局域网发现" subtitle="配置全局代理通道与局域网客户端自动发现" />
+            <SectionHeader title="网络与局域网共享" subtitle="管理手机连接、自动发现和网络代理" />
             <NetworkAndScraperAdvanced />
           </div>
         ) : null}

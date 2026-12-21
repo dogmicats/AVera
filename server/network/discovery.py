@@ -262,6 +262,7 @@ class LanDiscoveryService:
         self.db = db
         self.settings = settings
         self.auth = auth
+        self.home = None
 
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
@@ -323,6 +324,8 @@ class LanDiscoveryService:
     def _default_server_name(self) -> str:
         if self.settings.server_name.strip():
             return self.settings.server_name.strip()[:64]
+        if self.home:
+            return "AVera 家庭影院"
         host = socket.gethostname().strip() or "Home"
         return f"AVera ({host})"[:64]
 
@@ -334,7 +337,7 @@ class LanDiscoveryService:
             saved = {}
 
         # Environment kill-switch AVERA_DISCOVERY_ENABLED=0 always overrides to disabled
-        env_enabled = bool(self.settings.discovery_enabled)
+        env_enabled = bool(self.settings.discovery_enabled) and not self.home
         enabled = env_enabled and bool(saved.get("enabled", True))
         server_name = str(saved.get("server_name") or "").strip() or self._default_server_name()
         advertise_url = str(saved.get("advertise_url") if "advertise_url" in saved else self.settings.advertise_url).strip()
@@ -342,16 +345,16 @@ class LanDiscoveryService:
         share_wan_url = bool(saved.get("share_wan_url", self.settings.discovery_share_wan))
 
         return {
-            "enabled": enabled,
+            "enabled": bool(self.home.active) if self.home else enabled,
             "env_enabled": env_enabled,
             "server_id": self._server_id,
             "server_name": server_name,
             "port": int(self.settings.port),
             "udp_port": int(self.settings.discovery_udp_port),
             "mdns_enabled": bool(self.settings.discovery_mdns_enabled),
-            "advertise_url": advertise_url,
-            "wan_url": wan_url,
-            "share_wan_url": share_wan_url,
+            "advertise_url": self.home.url if self.home else advertise_url,
+            "wan_url": "" if self.home else wan_url,
+            "share_wan_url": False if self.home else share_wan_url,
         }
 
     def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -381,6 +384,8 @@ class LanDiscoveryService:
             )
 
         cfg = self.get_config()
+        if self.home:
+            return self.get_admin_status()
         # Live reconfigure listeners cleanly without requiring server restart
         self.stop()
         if cfg["enabled"]:
@@ -415,8 +420,8 @@ class LanDiscoveryService:
             "ok": True,
             "config": cfg,
             "runtime": {
-                "udp_running": bool(self._udp_thread and self._udp_thread.is_alive()),
-                "udp_bound_port": self._udp_bound_port,
+                "udp_running": bool(self.home.udp) if self.home else bool(self._udp_thread and self._udp_thread.is_alive()),
+                "udp_bound_port": cfg["udp_port"] if self.home and self.home.udp else self._udp_bound_port,
                 "udp_error": self._udp_error,
                 "mdns_running": bool(
                     self._zeroconf_obj is not None or (self._mdns_thread and self._mdns_thread.is_alive())
@@ -424,7 +429,7 @@ class LanDiscoveryService:
                 "mdns_backend": self._mdns_backend,
                 "mdns_service_type": MDNS_SERVICE_TYPE,
                 "mdns_error": self._mdns_error,
-                "local_ips": detect_local_ipv4s(),
+                "local_ips": [] if self.home else detect_local_ipv4s(),
             },
             "public_payload_preview": self.build_public_payload() if cfg["enabled"] else None,
         }
@@ -432,6 +437,8 @@ class LanDiscoveryService:
     # --- Lifecycle: Start / Stop UDP 8781 + mDNS `_avera._tcp.local.` ---
 
     def start(self) -> None:
+        if self.home:
+            return
         cfg = self.get_config()
         if not cfg["enabled"]:
             return

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 import threading
 from contextlib import asynccontextmanager
 from functools import lru_cache
@@ -119,7 +120,11 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
         ctx.pool.interrupt_deliveries()
         ctx.downloads.start()
         ctx.ingest_pipeline.start_worker()
-        ctx.lan_discovery.start()
+        home = ctx.lan_discovery.home
+        if home:
+            await home.start()
+        else:
+            ctx.lan_discovery.start()
         ctx.discovery.warmup.resume(allow_automatic=interval >= 1.0 and ctx.discovery.background_allowed())
         if interval >= 1.0:
             ctx.discovery.start_gallery_prewarm()
@@ -129,6 +134,8 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
             yield
         finally:
             stop_evt.set()
+            if home:
+                await home.stop()
             # Cancelling to_thread alone still leaves the executor running a full batch.
             finish_jobs.set()
             await asyncio.to_thread(ctx.gallery_maintenance.close)
@@ -161,6 +168,11 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.ctx = ctx
+    if os.name == "nt" and os.getenv("AVERA_DEPLOYMENT") == "windows":
+        from server.network.windows_home import HomeSharing
+        # Offline rehearsals and Shift-launch copies never acquire a LAN socket.
+        if cfg.host == "127.0.0.1" and not cfg.sandbox_mode:
+            ctx.lan_discovery.home = HomeSharing(app)
 
     @app.exception_handler(ConcurrentMemoryEdit)
     async def memory_conflict(_request: Request, exc: ConcurrentMemoryEdit) -> JSONResponse:
