@@ -2608,7 +2608,6 @@ def _source_facts(conn, cards, allowed):
 
 def _local_previews(conn: sqlite3.Connection, page: list[dict], *, wall: bool = False,
                     cloud_roots: list[str] | None = None, personal=None) -> None:
-    from server.media.cloud_guard import is_path_on_cloud_mount
     from server.media.scene_art import still_refs
     # These IDs have already passed the same library visibility check as owned_count.
     ids = {iid for item in page for iid in item["_works"]}
@@ -2632,14 +2631,7 @@ def _local_previews(conn: sqlite3.Connection, page: list[dict], *, wall: bool = 
                                       if ref and not ref.startswith(("//", "\\", "http:", "https:"))]
             else:
                 posters[row["id"]] = [row["poster_path"], row["fanart_path"], *_parse_aliases_json(row["extrafanart_json"])]
-    def usable(ref):
-        try:
-            path = Path(ref)
-            return (path.is_absolute() and not is_path_on_cloud_mount(ref, cloud_roots or [])
-                    and not is_path_on_cloud_mount(path.resolve(), cloud_roots or [])
-                    and path.is_file() and path.stat().st_size > 0)
-        except (OSError, RuntimeError, ValueError):
-            return False
+    from server.domains.visual_assets import usable
 
     for item in page:
         works = sorted(item.pop("_works"), reverse=True)
@@ -2652,7 +2644,7 @@ def _local_previews(conn: sqlite3.Connection, page: list[dict], *, wall: bool = 
                     if checked >= 24 or (picked and len(extra) >= 3):
                         break
                     checked += 1
-                    if ref not in reader_refs and not usable(ref):
+                    if ref not in reader_refs and not usable(ref, cloud_roots or []):
                         continue
                 if ref and ref not in local and not ref.lower().startswith(("http:", "https:", "//")):
                     if not picked:
@@ -2770,17 +2762,19 @@ def discover_popular_creators(
         if any(p["_works"] for p in page):
             from server.media.cloud_guard import get_cloud_mount_scope
             _, roots = get_cloud_mount_scope(db)
-            _local_previews(conn, page, wall=True, cloud_roots=roots, personal=reader_art(db, user_id))
+            from server.domains.visual_assets import creator_art
+            personal = creator_art(db, conn, user_id, allowed_library_keys, page)
+            _local_previews(conn, page, wall=True, cloud_roots=roots, personal=personal)
         else:
             for item in page:
                 item.pop("_works", None)
     for item in page:
         fallback = secondary.get(item["canonical_key"])
-        if fallback and not item["avatar_url"] and not item["preview_images"]:
+        if fallback:
             kind, image = fallback
-            if kind == "avatar":
+            if kind == "avatar" and not item["avatar_url"]:
                 item["avatar_url"] = image
-            else:
+            elif kind == "cover" and not item["preview_images"] and image != item["avatar_url"]:
                 item["preview_images"] = [image]
     if visuals:
         missing = [p["canonical_key"] for p in page if not p["owned_count"] and

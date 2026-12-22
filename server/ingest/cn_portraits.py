@@ -17,8 +17,7 @@ from server.ingest.cn_directory import eligible, get, put
 ENABLED = "cn_public_portraits_enabled"
 INDEX = "cn_public_portraits_v1"
 DAY = 86400
-# Only editorially reviewed tags of bundled subjects. Never interpolate a library
-# name, a user alias, or a search term into a request to a gallery.
+# Legacy mappings remain usable during directory outages. New accounts use the public index.
 TAGS = frozenset(("小桃酱", "白菜妹妹", "米胡桃", "鸡教练", "小鸟酱", "冉冉学姐", "Cola酱",
                   "柚子猫", "nana_taipei", "锅锅酱"))
 GALLERY = {
@@ -80,9 +79,9 @@ class _Tags(HTMLParser):
                 nodes.extend(obj.get(k) for k in ("@graph", "mainEntity"))
 
 
-def _catalog(raw, name):
+def _catalog(raw, name, *, indexed=False, subjects=()):
     """Only a repeated, single-subject editorial cover, never a cast credit."""
-    if name not in TAGS or b"<!DOCTYPE" in raw.upper() or b"\x00" in raw:
+    if (not indexed and name not in TAGS) or b"<!DOCTYPE" in raw.upper() or b"\x00" in raw:
         return ""
     root = ET.fromstring(raw)
     uses = defaultdict(set)
@@ -92,7 +91,7 @@ def _catalog(raw, name):
         categories = {node.text or "" for node in item.findall("category")}
         if (not link.startswith(SITE) or name not in categories or name not in title or not eligible(title)
                 or re.search(r"多人|多位|合集群|联动|合拍|合作|同框|[、&＋+]|私购|换脸|未成年|偷拍|泄露", title)
-                or any(s != name and (s in categories or s in title) for s in TAGS)):
+                or any(s != name and (s in categories or s in title) for s in set(TAGS).union(subjects))):
             continue
         page = _Tags()
         page.feed(item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded") or "")
@@ -167,24 +166,59 @@ def _same_picture(a, b):
                 and max(ImageStat.Stat(ImageChops.difference(left, right)).mean) <= 6)
 
 
+def _public_tags(raw):
+    """Only exact links from the fixed public index. No local names go into URLs."""
+    indexed = {}
+    for slug, label, count in re.findall(
+            r'href="https://gdemot\.com/tag/([^"/?#]{1,240})/">([^<>]{2,40}) \((\d{1,6})\)',
+            raw.decode("utf-8")):
+        label = html.unescape(label)
+        if (int(count) < 2 or not re.fullmatch(r"[\w-]{3,36}", label)
+                or slug.lower() != quote(label).lower() or not eligible(label)):
+            continue
+        indexed[label] = SITE + "tag/" + slug + "/feed/"
+    return indexed
+
+
+def _release_authors(conn):
+    from server.domains.creator_trends_live import _extract_creator_from_release
+    from server.ingest.creator_public import recent
+    evidence = defaultdict(set)
+    for item in recent(conn):
+        title = item["title"]
+        if not eligible(title) or re.search(r"多人|合集|联动|同框|[、&＋+]", title):
+            continue
+        name, _, kind, _ = _extract_creator_from_release(title, "cn_selfie", "")
+        if (kind == "cn_selfie" and name and len(name) >= 3
+                and re.findall(r"【([^】]+)】", title) == [name]):
+            evidence[name].add(item["hash"].lower())
+    return {name for name, hashes in evidence.items() if len(hashes) >= 2}
+
+
 def _targets(conn):
     from server.domains.creators import load_cn_creators_seed
-    seeds = {s["canonical_name"]: s for s in load_cn_creators_seed() if s["canonical_name"] in TAGS or s["canonical_name"] in GALLERY}
-    for row in conn.execute("SELECT * FROM creator_discover_entries WHERE source_kind='curated' "
-                            "AND source_plugin='' AND dismissed=0 AND kind!='cn_studio'"):
-        seed = seeds.get(row["canonical_name"])
-        if (seed and row["platform"] == seed["platform"] and row["kind"] == seed["kind"]
+    seeds = {s["canonical_name"]: s for s in load_cn_creators_seed() if s["kind"] != "cn_studio"}
+    authors = _release_authors(conn)
+    for row in conn.execute("SELECT * FROM creator_discover_entries WHERE dismissed=0 "
+                            "AND source_kind IN ('curated','live_trend') AND kind!='cn_studio'"):
+        name = row["canonical_name"]
+        seed = seeds.get(name)
+        if (row["source_kind"] == "curated" and not row["source_plugin"]
+                and seed and row["platform"] == seed["platform"] and row["kind"] == seed["kind"]
                 and json.loads(row["handles_json"]) == seed["handles"]):
-            name = seed["canonical_name"]
             if name in GALLERY and GALLERY[name][1] not in {v.casefold() for v in (name, *seed["aliases"])}:
                 continue
             yield row, "cover", name
+        elif (row["source_kind"] == "live_trend" and row["source_plugin"] == "builtin_live_trends"
+              and row["kind"] == "cn_selfie" and name in authors and not seed
+              and not json.loads(row["handles_json"])):
+            yield row, "indexed", name
     for row, (handle, xid, fan, _) in cn_identity._candidates(conn):
         if not xid and not fan:
             yield row, "avatar", handle
 
 
-def _resolve(service, kind, subject, owner, check):
+def _resolve(service, kind, subject, owner, check, index, subjects):
     def body(url):
         check()
         status, _, raw = service._fetch(url, 1024 * 1024)
@@ -196,9 +230,14 @@ def _resolve(service, kind, subject, owner, check):
 
     if kind == "cover" and subject in GALLERY:
         urls = [_album(body(ALBUM + GALLERY[subject][0] + "/"), subject)]
-    elif kind == "cover":
-        raw = body(SITE + "tag/" + quote(subject).lower() + "/feed/")
-        urls = [_catalog(raw, subject) if raw else ""]
+    elif kind in ("cover", "indexed"):
+        link = index.get(subject)
+        if not link and kind == "cover" and subject in TAGS:
+            link = SITE + "tag/" + quote(subject).lower() + "/feed/"
+        if not link:
+            return ""
+        raw = body(link)
+        urls = [_catalog(raw, subject, indexed=subject in index, subjects=subjects) if raw else ""]
     else:
         urls = []
         for site, template in DIRECTORIES:
@@ -259,19 +298,45 @@ def refresh(db, service, *, clock=time.time, stop=lambda: False):
     cached = {e["key"]: e for e in old.get("entries", []) if e["key"] in targets
               and cn_identity._rev(targets[e["key"]][0]) == e["revision"] and e["checked"] >= now - 7 * DAY}
     attempts = {k: v for k, v in old.get("checks", {}).items() if k in targets}
+    blocked = {digest: expiry for digest, expiry in old.get("conflicts", {}).items() if expiry > now}
+    index = {}
+    subjects = {s for _, k, s in targets.values() if k != "avatar"}
+    if any(s not in TAGS and s not in GALLERY and k not in primary
+           and attempts.get(k, 0) <= now - DAY for k, (_, kind, s) in targets.items() if kind != "avatar"):
+        try:
+            check()
+            status, _, raw = service._fetch(SITE + "tags/", 1024 * 1024)
+            if status == 200:
+                index = _public_tags(raw)
+        except InterruptedError:
+            return {"state": "paused"}
+        except (ValueError, OSError, httpx.HTTPError):
+            pass  # independent directories and previously qualified sources still run
     budget = 14
-    for key in sorted(targets, key=lambda k: attempts.get(k, 0)):
+    # Previously supported accounts keep their first pass when the index is large.
+    def order(key):
+        _, kind, name = targets[key]
+        return attempts.get(key, 0), kind != "avatar" and name not in TAGS and name not in GALLERY
+
+    for key in sorted(targets, key=order):
         if not budget:
             break
         if key in primary or attempts.get(key, 0) > now - DAY:
             continue
         row, kind, subject = targets[key]
+        if kind != "avatar" and subject not in index and (
+                kind == "indexed" or (subject not in TAGS and subject not in GALLERY)):
+            if index:
+                attempts[key] = now
+                cached.pop(key, None)
+            continue
         budget -= 1
         attempts[key] = now
         try:
-            url = _resolve(service, kind, subject, "directory:" + key, check)
+            url = _resolve(service, kind, subject, "directory:" + key, check, index, subjects)
             if url:
-                cached[key] = dict(key=key, revision=cn_identity._rev(row), kind=kind, image=url, checked=now)
+                cached[key] = dict(key=key, revision=cn_identity._rev(row),
+                                   kind="avatar" if kind == "avatar" else "cover", image=url, checked=now)
             else:
                 cached.pop(key, None)
         except InterruptedError:
@@ -285,6 +350,13 @@ def refresh(db, service, *, clock=time.time, stop=lambda: False):
         if not get(conn, ENABLED, False) or get(conn, INDEX, {}) != old:
             return {"state": "superseded"}
         current = {r["canonical_key"]: cn_identity._rev(r) for r, _, _ in _targets(conn) if not service._locked(r)}
-        entries = [e for k, e in cached.items() if current.get(k) == e["revision"]][:200]
-        put(conn, INDEX, dict(attempt=now, checks=attempts, entries=entries))
+        # A repeated site logo must not become the portrait of several different accounts.
+        owners = defaultdict(set)
+        for k, e in cached.items():
+            owners[e["image"][-29:]].add(k)
+        blocked.update({digest: now + 7 * DAY for digest, keys in owners.items() if len(keys) > 1})
+        entries = [e for k, e in cached.items() if current.get(k) == e["revision"]
+                   and e["image"][-29:] not in blocked][:200]
+        put(conn, INDEX, dict(attempt=now, checks=attempts, entries=entries,
+                              conflicts=dict(list(blocked.items())[-200:])))
     return {"state": "updated", "confirmed": len(entries)}
