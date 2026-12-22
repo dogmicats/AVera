@@ -162,6 +162,7 @@ def profiles(state, visuals):
                  role=row["role"], url="https://bsky.app/profile/" + row["id"], heat=row["first"])
         if visuals and qualified_image(row["image"], row["id"]) and visuals.cached_path(row["image"]):
             c["images"] = [row["image"]]
+            c["avatar_index"] = 0
         yield c
 
 
@@ -205,12 +206,19 @@ def read(db, user_id, allowed, visuals, *, admin=False):
             if not directory.eligible(" ".join((p["canonical_name"], p["bio"], p["recent_highlights_json"]))):
                 continue
             entry = card("person", uid("person", p["canonical_key"]), p["canonical_name"], "创作者", heat=0)
-            if qualified_image(p["avatar_url"], p["canonical_key"]) and visuals and visuals.cached_path(p["avatar_url"]):
-                entry["images"] = [p["avatar_url"]]
-            elif p["canonical_key"] in verified_images:
-                entry["images"] = [verified_images[p["canonical_key"]]]
-            elif p["canonical_key"] in secondary:
-                entry["images"] = [secondary[p["canonical_key"]][1]]
+            key = p["canonical_key"]
+            avatar = verified_images.get(key)
+            if qualified_image(p["avatar_url"], key) and visuals and visuals.cached_path(p["avatar_url"]):
+                avatar = p["avatar_url"]
+            kind, image = secondary.get(key, ("", ""))
+            if not avatar and kind == "avatar":
+                avatar = image
+            if avatar:
+                # Mark its position before the router signs references. Never duplicate a raw path.
+                entry["images"] = [avatar]
+                entry["avatar_index"] = 0
+            if kind == "cover" and image != avatar:
+                entry["images"].append(image)
             people.append(entry)
         digests = directory.get(conn, "cn_equality_v1", {})
         report = directory.get(conn, "cn_frame_progress", {}) if admin else {}
@@ -235,6 +243,7 @@ def read(db, user_id, allowed, visuals, *, admin=False):
                              "X 归档 · @" + record["handle"], heat=0, role=False,
                              url="https://x.com/i/user/" + record["id"][2:])
                 entry["images"] = [record["image"]]
+                entry["avatar_index"] = 0
                 data.append(entry)
     data.extend(local_cards(rows, lambda group: verified_group(group, digests), hints, pins))
     # Local rows are reconstructed on every read: never persist their titles or art in user settings.

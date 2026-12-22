@@ -48,6 +48,9 @@ def test_unknown_author_public_index_and_private_boundary(api, monkeypatch):
     assert len(links) == 3
     row = client.get(BASE, params={"q": name}).json()["items"][0]
     assert not row["avatar_url"] and client.get(row["preview_images"][0]).is_success
+    people = cn_discovery.read(ctx.db, 1, None, service)[0]
+    entry = next(e for e in people if e["kind"] == "person" and e["title"] == name)
+    assert "avatar_index" not in entry and entry["images"] == row["preview_images"]
     with ctx.db.user_db() as conn:
         assert conn.execute("SELECT count(*) FROM download_tasks").fetchone()[0] == 0
         conn.execute("UPDATE creator_discover_entries SET handles_json='[\"changed\"]' WHERE canonical_name=?", (name,))
