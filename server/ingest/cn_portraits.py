@@ -79,19 +79,22 @@ class _Tags(HTMLParser):
                 nodes.extend(obj.get(k) for k in ("@graph", "mainEntity"))
 
 
-def _catalog(raw, name, *, indexed=False, subjects=()):
+def _catalog(raw, name, *, indexed=False, subjects=(), require_distinct=False):
     """Only a repeated, single-subject editorial cover, never a cast credit."""
     if (not indexed and name not in TAGS) or b"<!DOCTYPE" in raw.upper() or b"\x00" in raw:
         return ""
     root = ET.fromstring(raw)
-    uses = defaultdict(set)
+    uses = defaultdict(dict)
+    other_subjects = set(TAGS).union(subjects) - {name}
     for item in root.findall("./channel/item")[:12]:
         title = html.unescape(item.findtext("title") or "")
         link = item.findtext("link") or ""
         categories = {node.text or "" for node in item.findall("category")}
         if (not link.startswith(SITE) or name not in categories or name not in title or not eligible(title)
                 or re.search(r"多人|多位|合集群|联动|合拍|合作|同框|[、&＋+]|私购|换脸|未成年|偷拍|泄露", title)
-                or any(s != name and (s in categories or s in title) for s in set(TAGS).union(subjects))):
+                or any(s in categories or s in title for s in other_subjects)
+                or (require_distinct and (not re.search(r"(?<![\w])" + re.escape(name) + r"(?![\w])", title)
+                                          or re.search(r"双人|雙人|搭档|同演|合影|[＆×@]|\b(?:duo|collab)\b", title, re.I)))):
             continue
         page = _Tags()
         page.feed(item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded") or "")
@@ -101,8 +104,11 @@ def _catalog(raw, name, *, indexed=False, subjects=()):
             path = unquote(src[len(MEDIA):])
             match = re.fullmatch(r"([^/]+)/([A-Za-z0-9_-]{1,100}\.(?:webp|jpe?g|png))", path, re.I)
             if match and match[1].casefold() == name.casefold():
-                uses[MEDIA + quote(path)].add(link.split("?")[0])
-    return next((url for url in sorted(uses) if len(uses[url]) >= 2), "")
+                article = urlsplit(link).path.rstrip("/")
+                if article:
+                    uses[MEDIA + quote(path)][article] = _title_key(title)
+    return next((url for url, pages in sorted(uses.items()) if len(pages) >= 2
+                 and (not require_distinct or len(set(pages.values())) >= 2)), "")
 
 
 def _album(raw, subject):
@@ -180,10 +186,14 @@ def _public_tags(raw):
     return indexed
 
 
+def _title_key(title):
+    return re.sub(r"[\W_]+", "", title.casefold())
+
+
 def _release_authors(conn):
     from server.domains.creator_trends_live import _extract_creator_from_release
     from server.ingest.creator_public import recent
-    evidence = defaultdict(set)
+    evidence = defaultdict(dict)
     for item in recent(conn):
         title = item["title"]
         if not eligible(title) or re.search(r"多人|合集|联动|同框|[、&＋+]", title):
@@ -191,8 +201,8 @@ def _release_authors(conn):
         name, _, kind, _ = _extract_creator_from_release(title, "cn_selfie", "")
         if (kind == "cn_selfie" and name and len(name) >= 3
                 and re.findall(r"【([^】]+)】", title) == [name]):
-            evidence[name].add(item["hash"].lower())
-    return {name for name, hashes in evidence.items() if len(hashes) >= 2}
+            evidence[name][item["hash"].lower()] = _title_key(title)
+    return {name for name, works in evidence.items() if len(set(works.values())) >= 2}
 
 
 def _targets(conn):
@@ -237,7 +247,8 @@ def _resolve(service, kind, subject, owner, check, index, subjects):
         if not link:
             return ""
         raw = body(link)
-        urls = [_catalog(raw, subject, indexed=subject in index, subjects=subjects) if raw else ""]
+        urls = [_catalog(raw, subject, indexed=subject in index, subjects=subjects,
+                         require_distinct=kind == "indexed") if raw else ""]
     else:
         urls = []
         for site, template in DIRECTORIES:
@@ -265,12 +276,18 @@ def pictures(conn, service, profiles):
         return {}
     allowed = {p["canonical_key"] for p in profiles}
     results = {}
+    authors = None
     for entry in get(conn, INDEX, {}).get("entries", []):
         key = entry["key"]
         if key not in allowed or entry["checked"] < time.time() - 7 * DAY:
             continue
         row = conn.execute("SELECT * FROM creator_discover_entries WHERE canonical_key=? AND dismissed=0",
                            (key,)).fetchone()
+        if row and row["source_kind"] == "live_trend" and entry["kind"] == "cover":
+            if authors is None:
+                authors = _release_authors(conn)
+            if row["canonical_name"] not in authors or not entry.get("distinct"):
+                continue
         if (row and not service._locked(row) and cn_identity._rev(row) == entry["revision"]
                 and qualified_image(entry["image"], "directory:" + key) and service.cached_path(entry["image"])):
             results[key] = (entry["kind"], entry["image"])
@@ -336,7 +353,8 @@ def refresh(db, service, *, clock=time.time, stop=lambda: False):
             url = _resolve(service, kind, subject, "directory:" + key, check, index, subjects)
             if url:
                 cached[key] = dict(key=key, revision=cn_identity._rev(row),
-                                   kind="avatar" if kind == "avatar" else "cover", image=url, checked=now)
+                                   kind="avatar" if kind == "avatar" else "cover", image=url, checked=now,
+                                   distinct=kind == "indexed")
             else:
                 cached.pop(key, None)
         except InterruptedError:

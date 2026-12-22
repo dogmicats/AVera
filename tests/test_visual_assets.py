@@ -12,6 +12,11 @@ from server.domains.creators import ingest_creator_trends
 from server.ingest import cn_directory, cn_portraits, creator_public
 
 
+def distinct_feed(name):
+    head, second = feed(name).decode().split("</item>", 1)
+    return (head + "</item>" + second.replace("摄影集", "画册")).encode()
+
+
 def test_unknown_author_public_index_and_private_boundary(api, monkeypatch):
     client, ctx = api
     service = ctx.creator_visuals
@@ -30,7 +35,7 @@ def test_unknown_author_public_index_and_private_boundary(api, monkeypatch):
         if link == site + "tags/":
             return 200, {}, f'<a href="{url}">{name} (4)</a>'.encode()
         if link == url + "feed/":
-            return 200, {}, feed(name)
+            return 200, {}, distinct_feed(name)
         if link == cn_portraits.MEDIA + quote(name) + "/1.jpg":
             return 200, {"content-type": "image/jpeg"}, jpeg()
         raise AssertionError(link)
@@ -53,6 +58,11 @@ def test_unknown_author_public_index_and_private_boundary(api, monkeypatch):
     assert "avatar_index" not in entry and entry["images"] == row["preview_images"]
     with ctx.db.user_db() as conn:
         assert conn.execute("SELECT count(*) FROM download_tasks").fetchone()[0] == 0
+        original = cn_directory.get(conn, creator_public.CACHE, [])
+        cn_directory.put(conn, creator_public.CACHE, original[:1])
+    assert not client.get(BASE, params={"q": name}).json()["items"][0]["preview_images"]
+    with ctx.db.user_db() as conn:
+        cn_directory.put(conn, creator_public.CACHE, original)
         conn.execute("UPDATE creator_discover_entries SET handles_json='[\"changed\"]' WHERE canonical_name=?", (name,))
     assert not client.get(BASE, params={"q": name}).json()["items"][0]["preview_images"]
 
@@ -111,3 +121,15 @@ def test_reassigned_capture_defers_to_sibling(api, tmp_path):
     with ctx.db.catalog_db() as c:
         c.execute("UPDATE catalog_items SET title='新名称' WHERE id=?", (b,))
     assert ctx.cloud_cover_drip._install(rows[0], tmp_path/"x", tmp_path) == "changed"
+
+
+def test_unknown_reposts_and_group_credits_are_insufficient(api):
+    _, ctx = api
+    name = "青山里的风"
+    creator_public.remember(ctx.db, [dict(hash=str(i)*40, title=f"【{name}】 相同作品", size_text="", pub_date="")
+                                     for i in (1, 2)])
+    with ctx.db.user_db() as conn:
+        assert name not in cn_portraits._release_authors(conn)
+    for raw in (feed(name), distinct_feed(name).decode().replace("摄影集", "双人合作").encode(),
+                distinct_feed(name).decode().replace("画册", "同演").encode()):
+        assert not cn_portraits._catalog(raw, name, indexed=True, require_distinct=True)
