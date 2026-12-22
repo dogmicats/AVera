@@ -11,7 +11,7 @@ const tabs = [
   ['saved','已收藏'], ['match','查重复'], ['cn_studio','国产厂牌'],
 ];
 const pill = 'inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-full text-xs border border-[var(--stroke)] hover:border-[var(--accent)] transition-colors';
-type Entry = { key:string; kind:string; title:string; detail:string; images:string[]; members:number[];
+type Entry = { key:string; kind:string; title:string; detail:string; images:string[]; preview_images?:string[]; avatar_url?:string; members:number[];
   pinned:boolean; url?:string; role?:boolean };
 type Stream = { items:Entry[]; total:number; enabled:boolean; archive:boolean; identity:boolean; portraits?:boolean; deferred:boolean; failed:boolean; updating:boolean; progress:{filled?:number} };
 
@@ -165,7 +165,7 @@ export function IndependentFeed({admin, viewer, children}: {
                 onClick={()=>config.mutate('portraits')}>{data.portraits?'关闭':'开启'}第三方头像与封面</button>
             </div>
             <p className="text-[var(--text-dim)] leading-relaxed">
-              来源：用公开榜单账号核对 OnlyFinds 和 OnlySeeka，用内置名单在白露 COS 社、图鉴社查作品封面。不会发送私人搜索。作品封面不会当作头像使用。
+              来源：用公开榜单账号核对 OnlyFinds 和 OnlySeeka；将公开榜单重复署名及内置创作者与白露 COS 社、图鉴社公开标签匹配以查作品封面，仅请求已公开的标签链接。私人搜索和片库不出站，作品封面不会作为头像。
             </p>
           </div>}
           {config.isError&&<p role="alert" className="md:col-span-2 text-[var(--accent)]">保存失败，请稍后重试</p>}
@@ -197,26 +197,67 @@ export function IndependentFeed({admin, viewer, children}: {
                 ?<button type="button" className={pill} onClick={()=>{setRole(false);setOffset(0)}}>取消筛选</button>
                 :null}
         </div>:<>
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3 items-start">
           {data.items.map(item=>{
-            const validImages:string[]=[];
-            for(const raw of item.images||[]) {
-              const resolved=transport.resolveMediaUrl(raw);
-              if(resolved && !brokenUrls.has(resolved) && !validImages.includes(resolved)) validImages.push(resolved);
+            const rawAvatar=String(item.avatar_url||'').trim();
+            const resolvedAvatarRaw=rawAvatar?transport.resolveMediaUrl(rawAvatar):'';
+            const avatarUrl=resolvedAvatarRaw&&!brokenUrls.has(resolvedAvatarRaw)?resolvedAvatarRaw:'';
+            const workImages:string[]=[];
+            const seenImages=new Set<string>();
+            for(const raw of [...(item.preview_images||[]),...(item.images||[])]) {
+              const trimmed=String(raw||'').trim();
+              if(!trimmed) continue;
+              const resolved=transport.resolveMediaUrl(trimmed);
+              if(!resolved || brokenUrls.has(resolved) || seenImages.has(resolved)) continue;
+              if(avatarUrl && resolved===avatarUrl) continue;
+              seenImages.add(resolved);
+              workImages.push(resolved);
+              if(workImages.length>=3) break;
             }
             return <article key={item.key} className="glass-card overflow-hidden flex flex-col min-w-0">
-              {validImages.length>0?<div className="flex aspect-[2/1] overflow-hidden bg-[var(--soft)]">
-                {validImages.map(src=><img key={src} src={src} alt="" loading="lazy"
-                  className="flex-1 min-w-0 object-cover" onError={()=>markBroken(src)}/>)}
-              </div>:<div aria-hidden="true" className="flex items-center gap-2 px-4 py-3 border-b border-[var(--stroke)] bg-[var(--soft)] text-xs text-[var(--text-dim)]">
-                <span className="inline-flex items-center justify-center w-7 h-7 rounded-full border border-[var(--stroke)] shrink-0">
-                  {tab==='account'||item.kind==='person'?<Users size={14}/>:<FolderOpen size={14}/>}
+              {workImages.length>0?<div className="aspect-[16/10] overflow-hidden bg-[var(--soft)]">
+                {workImages.length>=3?<div className="grid grid-cols-12 gap-0.5 w-full h-full">
+                  <div className="col-span-7 h-full overflow-hidden">
+                    <img key={workImages[0]} src={workImages[0]} alt="" loading="lazy"
+                      className="w-full h-full object-cover object-[50%_18%]" onError={()=>markBroken(workImages[0])}/>
+                  </div>
+                  <div className="col-span-5 grid grid-rows-2 gap-0.5 h-full">
+                    <div className="overflow-hidden">
+                      <img key={workImages[1]} src={workImages[1]} alt="" loading="lazy"
+                        className="w-full h-full object-cover object-[50%_18%]" onError={()=>markBroken(workImages[1])}/>
+                    </div>
+                    <div className="overflow-hidden">
+                      <img key={workImages[2]} src={workImages[2]} alt="" loading="lazy"
+                        className="w-full h-full object-cover object-[50%_18%]" onError={()=>markBroken(workImages[2])}/>
+                    </div>
+                  </div>
+                </div>:workImages.length===2?<div className="grid grid-cols-12 gap-0.5 w-full h-full">
+                  <div className="col-span-7 h-full overflow-hidden">
+                    <img key={workImages[0]} src={workImages[0]} alt="" loading="lazy"
+                      className="w-full h-full object-cover object-[50%_18%]" onError={()=>markBroken(workImages[0])}/>
+                  </div>
+                  <div className="col-span-5 h-full overflow-hidden">
+                    <img key={workImages[1]} src={workImages[1]} alt="" loading="lazy"
+                      className="w-full h-full object-cover object-[50%_18%]" onError={()=>markBroken(workImages[1])}/>
+                  </div>
+                </div>:<img key={workImages[0]} src={workImages[0]} alt="" loading="lazy"
+                  className="w-full h-full object-cover object-[50%_18%]" onError={()=>markBroken(workImages[0])}/>}
+              </div>:!avatarUrl?<div aria-hidden="true" className="flex items-center gap-2 px-3.5 py-2.5 border-b border-[var(--stroke)] bg-[var(--soft)] text-xs text-[var(--text-dim)]">
+                <span className="inline-flex items-center justify-center w-6 h-6 rounded-full border border-[var(--stroke)] shrink-0">
+                  {tab==='account'||item.kind==='person'?<Users size={13}/>:<FolderOpen size={13}/>}
                 </span>
                 <span className="truncate">暂无预览图</span>
-              </div>}
-              <div className="flex flex-col gap-2 p-4 flex-1">
-                <h3 className="font-semibold text-sm [overflow-wrap:anywhere] line-clamp-2" title={item.title}>{item.title}</h3>
-                <p className="text-xs text-[var(--text-dim)] break-all">{item.detail}</p>
+              </div>:null}
+              <div className="flex flex-col gap-2 p-3.5 sm:p-4 flex-1 min-w-0">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  {avatarUrl&&<img key={avatarUrl} src={avatarUrl} alt="" loading="lazy"
+                    className={(workImages.length>0?'w-9 h-9':'w-11 h-11')+' rounded-full object-cover object-top border border-[var(--stroke)] bg-[var(--soft)] shrink-0 mt-0.5'}
+                    onError={()=>markBroken(avatarUrl)}/>}
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <h3 className="font-semibold text-sm [overflow-wrap:anywhere] line-clamp-2" title={item.title}>{item.title}</h3>
+                    <p className="text-xs text-[var(--text-dim)] break-all line-clamp-2">{item.detail}</p>
+                  </div>
+                </div>
                 <div className="mt-auto pt-2 flex items-center justify-between gap-2 flex-wrap">
                   {item.kind==='person'?<button type="button" className={pill} onClick={()=>switchTab('people',item.title)}><Users size={14}/>查看创作者</button>:
                    item.url?<a className={pill} href={item.url} target="_blank" rel="noopener noreferrer">公开主页 ↗</a>:
