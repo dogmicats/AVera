@@ -1215,12 +1215,14 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
       {/* 顶部极简书房栏：纤细章节进度线 + 返回与书名 + 目录 / Aa / 更多 ⋯（告别胶囊堆砌） */}
       <header
         ref={readingHeader}
-        className="sticky top-0 z-30 backdrop-blur-xl transition-colors duration-300"
-        style={{
-          backgroundColor: readerTheme.headerBg,
-          borderBottom: `1px solid ${readerTheme.border}`,
-        }}
+        className="sticky top-0 z-30 transition-colors duration-300"
+        style={{ borderBottom: `1px solid ${readerTheme.border}` }}
       >
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 -z-10 backdrop-blur-xl transition-colors duration-300"
+          style={{ backgroundColor: readerTheme.headerBg }}
+        />
         {pages.length > 0 ? (
           <div className="flex gap-[3px] px-3 sm:px-6 pt-1">
             {pages.map((pg, i) => (
