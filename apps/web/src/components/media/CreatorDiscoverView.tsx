@@ -397,14 +397,22 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
     });
   };
 
-  const resolvePreviewUrls = (c: CreatorDiscoverProfile): string[] => {
+  const resolveAvatarUrl = (c: CreatorDiscoverProfile): string => {
+    const trimmed = String(c.avatar_url || '').trim();
+    if (!trimmed) return '';
+    const resolved = transport.resolveMediaUrl(trimmed);
+    return resolved && !failedUrls.has(resolved) ? resolved : '';
+  };
+
+  const resolveWorkPreviews = (c: CreatorDiscoverProfile, avatarUrl = ''): string[] => {
     const seen = new Set<string>();
     const out: string[] = [];
-    for (const raw of [c.avatar_url, ...(c.preview_images || [])]) {
+    for (const raw of c.preview_images || []) {
       const trimmed = String(raw || '').trim();
       if (!trimmed) continue;
       const resolved = transport.resolveMediaUrl(trimmed);
       if (!resolved || seen.has(resolved) || failedUrls.has(resolved)) continue;
+      if (avatarUrl && resolved === avatarUrl) continue;
       seen.add(resolved);
       out.push(resolved);
       if (out.length >= 3) break;
@@ -540,7 +548,8 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
   const activeDisplayName = currentProfile
     ? (currentProfile.display_name || currentProfile.canonical_name || '').trim() || '未命名创作者'
     : '';
-  const activePreviews = currentProfile ? resolvePreviewUrls(currentProfile) : [];
+  const activeAvatarUrl = currentProfile ? resolveAvatarUrl(currentProfile) : '';
+  const activePreviews = currentProfile ? resolveWorkPreviews(currentProfile, activeAvatarUrl) : [];
   const activeBio = currentProfile ? (currentProfile.display_bio || currentProfile.bio || '').trim() : '';
   const activePlatform = currentProfile ? resolveCleanPlatform(currentProfile) : '';
   const activeAliases = currentProfile
@@ -813,7 +822,10 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
                 </div>
                 {isAdmin ? (
                   <div className="flex flex-wrap items-center gap-2">
-                    <CoverReview key={authKey} missing={items.filter(it=>!resolvePreviewUrls(it).length)} />
+                    <CoverReview key={authKey} missing={items.filter(it => {
+                      const ava = resolveAvatarUrl(it);
+                      return !resolveWorkPreviews(it, ava).length && !ava;
+                    })} />
                     <PublicSources value={publicSources} onChange={setPublicSources} />
                     <GlassCapsule
                       size="sm"
@@ -879,8 +891,9 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
             {items.map((c) => {
               const cardKey = c.canonical_key || c.canonical_name;
               const isOwned = c.owned_count > 0;
-              const previews = resolvePreviewUrls(c);
-              const hasVisual = previews.length > 0;
+              const avatarUrl = resolveAvatarUrl(c);
+              const previews = resolveWorkPreviews(c, avatarUrl);
+              const hasWorkVisual = previews.length > 0;
               const displayName = (c.display_name || c.canonical_name || '').trim() || '未命名创作者';
               const platformText = resolveCleanPlatform(c);
               const primaryHandle = (c.handles?.[0] || '').trim();
@@ -899,15 +912,15 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
                   key={cardKey}
                   className={[
                     'group rounded-3xl overflow-hidden flex flex-col transition-all shadow-lg bg-[var(--card)] border min-w-0',
-                    hasVisual ? 'md:row-span-3' : '',
+                    hasWorkVisual ? 'md:row-span-3' : '',
                     isOwned
                       ? 'border-emerald-400/35 hover:border-emerald-400/70'
                       : 'border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)]',
                   ].join(' ')}
                 >
-                  {hasVisual ? (
+                  {hasWorkVisual ? (
                     <>
-                      {/* 有图卡片：以图为主，保持清晰画面与低干扰角标 */}
+                      {/* 优先作品预览图：多图主次分明，作品图不充当头像或误标本人 */}
                       <div
                         onClick={() => setActiveProfile(c)}
                         className="relative aspect-[4/3] bg-[var(--card-hi)] overflow-hidden cursor-pointer"
@@ -918,7 +931,7 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
                               <img
                                 key={previews[0]}
                                 src={previews[0]}
-                                alt={displayName}
+                                alt=""
                                 loading="lazy"
                                 onError={() => markImageFailed(previews[0])}
                                 className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
@@ -948,23 +961,33 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
                             </div>
                           </div>
                         ) : previews.length === 2 ? (
-                          <div className="grid grid-cols-2 gap-0.5 w-full h-full">
-                            {previews.map((u) => (
+                          <div className="grid grid-cols-12 gap-0.5 w-full h-full">
+                            <div className="col-span-7 h-full overflow-hidden">
                               <img
-                                key={u}
-                                src={u}
+                                key={previews[0]}
+                                src={previews[0]}
                                 alt=""
                                 loading="lazy"
-                                onError={() => markImageFailed(u)}
+                                onError={() => markImageFailed(previews[0])}
                                 className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
                               />
-                            ))}
+                            </div>
+                            <div className="col-span-5 h-full overflow-hidden">
+                              <img
+                                key={previews[1]}
+                                src={previews[1]}
+                                alt=""
+                                loading="lazy"
+                                onError={() => markImageFailed(previews[1])}
+                                className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
+                              />
+                            </div>
                           </div>
                         ) : (
                           <img
                             key={previews[0]}
                             src={previews[0]}
-                            alt={displayName}
+                            alt=""
                             loading="lazy"
                             onError={() => markImageFailed(previews[0])}
                             className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
@@ -998,24 +1021,36 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
                         ) : null}
                       </div>
 
-                      {/* 图下清晰人名与精简信息 */}
+                      {/* 图下清晰人名、独立头像与精简信息 */}
                       <div className="px-4 pt-3 pb-2.5 space-y-2 min-w-0">
                         <div
                           onClick={() => setActiveProfile(c)}
-                          className="space-y-0.5 min-w-0 cursor-pointer"
+                          className="flex items-start gap-2.5 min-w-0 cursor-pointer"
                         >
-                          <h3 className="text-sm font-bold text-white leading-snug line-clamp-2 break-words group-hover:text-[var(--ink)] transition-colors">
-                            {displayName}
-                          </h3>
-                          {platformText || primaryHandle ? (
-                            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--text-dim)] min-w-0">
-                              {platformText ? <span className="truncate max-w-full">{platformText}</span> : null}
-                              {platformText && primaryHandle ? <span className="opacity-40">·</span> : null}
-                              {primaryHandle ? (
-                                <span className="font-mono text-white/75 break-all line-clamp-1">{primaryHandle}</span>
-                              ) : null}
-                            </div>
+                          {avatarUrl ? (
+                            <img
+                              key={avatarUrl}
+                              src={avatarUrl}
+                              alt=""
+                              loading="lazy"
+                              onError={() => markImageFailed(avatarUrl)}
+                              className="w-9 h-9 rounded-full object-cover object-top border border-[var(--stroke)] bg-[var(--card-hi)] shrink-0 mt-0.5"
+                            />
                           ) : null}
+                          <div className="space-y-0.5 min-w-0 flex-1">
+                            <h3 className="text-sm font-bold text-white leading-snug line-clamp-2 break-words group-hover:text-[var(--ink)] transition-colors">
+                              {displayName}
+                            </h3>
+                            {platformText || primaryHandle ? (
+                              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--text-dim)] min-w-0">
+                                {platformText ? <span className="truncate max-w-full">{platformText}</span> : null}
+                                {platformText && primaryHandle ? <span className="opacity-40">·</span> : null}
+                                {primaryHandle ? (
+                                  <span className="font-mono text-white/75 break-all line-clamp-1">{primaryHandle}</span>
+                                ) : null}
+                              </div>
+                            ) : null}
+                          </div>
                         </div>
 
                         {visibleTags.length > 0 ? (
@@ -1040,40 +1075,52 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
                       </div>
                     </>
                   ) : (
-                    /* 缺图卡片：紧凑排版，保留清晰人名与隐藏入口 */
+                    /* 无作品预览图：其次展示独立头像，缺图/坏图时紧凑有序 */
                     <div className="px-4 pt-3.5 pb-2.5 space-y-2 min-w-0">
                       <div className="flex items-start justify-between gap-2 min-w-0">
                         <div
                           onClick={() => setActiveProfile(c)}
-                          className="space-y-1 min-w-0 flex-1 cursor-pointer"
+                          className="flex items-start gap-2.5 min-w-0 flex-1 cursor-pointer"
                         >
-                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                            <h3 className="text-[15px] font-bold text-white leading-snug line-clamp-2 break-words group-hover:text-[var(--ink)] transition-colors">
-                              {displayName}
-                            </h3>
-                            {isOwned ? (
-                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-200 border border-emerald-400/35 tabular-nums shrink-0">
-                                已入库 · {c.owned_count} 部
-                              </span>
-                            ) : null}
-                          </div>
-                          {platformText || primaryHandle || visibleAliases.length > 0 ? (
-                            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--text-dim)] min-w-0">
-                              {platformText ? <span className="text-white/80">{platformText}</span> : null}
-                              {primaryHandle ? (
-                                <>
-                                  {platformText ? <span className="opacity-40">·</span> : null}
-                                  <span className="font-mono text-white/75 break-all line-clamp-1">{primaryHandle}</span>
-                                </>
-                              ) : null}
-                              {visibleAliases.length > 0 ? (
-                                <>
-                                  {platformText || primaryHandle ? <span className="opacity-40">·</span> : null}
-                                  <span className="break-words line-clamp-1">{visibleAliases.join(' / ')}</span>
-                                </>
+                          {avatarUrl ? (
+                            <img
+                              key={avatarUrl}
+                              src={avatarUrl}
+                              alt=""
+                              loading="lazy"
+                              onError={() => markImageFailed(avatarUrl)}
+                              className="w-11 h-11 rounded-full object-cover object-top border border-[var(--stroke)] bg-[var(--card-hi)] shrink-0 mt-0.5"
+                            />
+                          ) : null}
+                          <div className="space-y-1 min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                              <h3 className="text-[15px] font-bold text-white leading-snug line-clamp-2 break-words group-hover:text-[var(--ink)] transition-colors">
+                                {displayName}
+                              </h3>
+                              {isOwned ? (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-200 border border-emerald-400/35 tabular-nums shrink-0">
+                                  已入库 · {c.owned_count} 部
+                                </span>
                               ) : null}
                             </div>
-                          ) : null}
+                            {platformText || primaryHandle || visibleAliases.length > 0 ? (
+                              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--text-dim)] min-w-0">
+                                {platformText ? <span className="text-white/80">{platformText}</span> : null}
+                                {primaryHandle ? (
+                                  <>
+                                    {platformText ? <span className="opacity-40">·</span> : null}
+                                    <span className="font-mono text-white/75 break-all line-clamp-1">{primaryHandle}</span>
+                                  </>
+                                ) : null}
+                                {visibleAliases.length > 0 ? (
+                                  <>
+                                    {platformText || primaryHandle ? <span className="opacity-40">·</span> : null}
+                                    <span className="break-words line-clamp-1">{visibleAliases.join(' / ')}</span>
+                                  </>
+                                ) : null}
+                              </div>
+                            ) : null}
+                          </div>
                         </div>
                         {showDismiss ? (
                           <button
@@ -1190,36 +1237,55 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
-              <div className="space-y-1 min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-lg font-bold text-white leading-snug break-words">
-                    {activeDisplayName}
-                  </h3>
-                  {currentProfile.owned_count > 0 ? (
-                    <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/25 text-emerald-200 border border-emerald-400/40 shrink-0 tabular-nums">
-                      已入库 · {currentProfile.owned_count} 部
-                    </span>
-                  ) : null}
-                </div>
-                {activePlatform || activeAliases.length > 0 || currentProfile.handles?.length ? (
-                  <div className="text-xs text-[var(--text-dim)] flex flex-wrap items-center gap-x-2 gap-y-1">
-                    {activePlatform ? <span>{activePlatform}</span> : null}
-                    {activeAliases.length > 0 ? (
-                      <>
-                        {activePlatform ? <span className="opacity-40">·</span> : null}
-                        <span className="break-words">别名：{activeAliases.join(' / ')}</span>
-                      </>
-                    ) : null}
-                    {currentProfile.handles?.length ? (
-                      <>
-                        {activePlatform || activeAliases.length > 0 ? (
-                          <span className="opacity-40">·</span>
-                        ) : null}
-                        <span className="font-mono text-white/85 break-all">{currentProfile.handles.join(' ')}</span>
-                      </>
+              <div className="flex items-start gap-3 min-w-0 flex-1">
+                {activeAvatarUrl ? (
+                  <button
+                    type="button"
+                    aria-label="放大头像"
+                    onClick={() =>
+                      openLightbox([{ url: activeAvatarUrl, title: activeDisplayName }], 0)
+                    }
+                    className="w-12 h-12 sm:w-14 sm:h-14 rounded-full overflow-hidden border border-[var(--stroke)] hover:border-[var(--ink)] bg-[var(--card-hi)] shrink-0 cursor-pointer"
+                  >
+                    <img
+                      src={activeAvatarUrl}
+                      alt=""
+                      onError={() => markImageFailed(activeAvatarUrl)}
+                      className="w-full h-full object-cover object-top"
+                    />
+                  </button>
+                ) : null}
+                <div className="space-y-1 min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-lg font-bold text-white leading-snug break-words">
+                      {activeDisplayName}
+                    </h3>
+                    {currentProfile.owned_count > 0 ? (
+                      <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/25 text-emerald-200 border border-emerald-400/40 shrink-0 tabular-nums">
+                        已入库 · {currentProfile.owned_count} 部
+                      </span>
                     ) : null}
                   </div>
-                ) : null}
+                  {activePlatform || activeAliases.length > 0 || currentProfile.handles?.length ? (
+                    <div className="text-xs text-[var(--text-dim)] flex flex-wrap items-center gap-x-2 gap-y-1">
+                      {activePlatform ? <span>{activePlatform}</span> : null}
+                      {activeAliases.length > 0 ? (
+                        <>
+                          {activePlatform ? <span className="opacity-40">·</span> : null}
+                          <span className="break-words">别名：{activeAliases.join(' / ')}</span>
+                        </>
+                      ) : null}
+                      {currentProfile.handles?.length ? (
+                        <>
+                          {activePlatform || activeAliases.length > 0 ? (
+                            <span className="opacity-40">·</span>
+                          ) : null}
+                          <span className="font-mono text-white/85 break-all">{currentProfile.handles.join(' ')}</span>
+                        </>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
               </div>
               <button
                 type="button"
@@ -1231,7 +1297,7 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
               </button>
             </div>
 
-            {/* 优先展示内容图（加载失败自动剔除，点击放大灯箱） */}
+            {/* 优先展示作品预览图（加载失败自动剔除，不与独立头像混淆） */}
             {activePreviews.length > 0 ? (
               <div
                 className={[
@@ -1251,12 +1317,12 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
                       openLightbox(
                         activePreviews.map((u) => ({
                           url: u,
-                          title: currentProfile.display_name || currentProfile.canonical_name,
+                          title: `${activeDisplayName} · 作品预览`,
                         })),
                         idx,
                       )
                     }
-                    aria-label={`放大第 ${idx + 1} 张预览图`}
+                    aria-label={`放大第 ${idx + 1} 张作品预览图`}
                     className="aspect-[3/4] rounded-2xl overflow-hidden bg-black/50 border border-white/15 hover:border-[var(--ink)] cursor-pointer group"
                   >
                     <img
