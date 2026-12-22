@@ -7,6 +7,7 @@ import time
 import unicodedata
 from pathlib import PurePosixPath
 
+from server.domains import visual_assets
 from server.domains.creator_visuals import qualified_image
 from server.ingest import cn_archive, cn_identity, cn_portraits, cn_directory as directory
 from server.ingest.creator_public import recent
@@ -29,9 +30,10 @@ def load_rows(conn, allowed):
     sql, args = source_condition(allowed)
     # Scope first, including before forming a duplicate or a set.
     return [dict(r) for r in conn.execute(
-        "SELECT ci.id,ci.canonical_key,ci.title,ci.poster_path,ci.fanart_path,ci.locked_fields_json,"
+        "SELECT ci.id,ci.canonical_key,ci.title,ci.poster_path,ci.fanart_path,ci.extrafanart_json,ci.locked_fields_json,"
         "ci.actors_json,ci.updated_at,cs.library_key,cs.file_path,cs.file_size,cs.rel_path,cs.id sid,cs.duration_sec,"
         "cs.is_online,cs.provider,cs.is_strm,cs.updated_at source_version,cs.oshash,"
+        "(SELECT COUNT(*) FROM item_actors ia WHERE ia.item_id=ci.id)=1 solo,"
         "NOT EXISTS(SELECT 1 FROM item_actors ia WHERE ia.item_id=ci.id) unassigned "
         "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id=ci.id "
         f"WHERE ci.content_type='cn_selfie' AND {_NOT_PRIVATE} AND {sql} ORDER BY ci.id DESC, cs.id",
@@ -98,8 +100,7 @@ def local_cards(rows, verified=None, hints=None, pins=None):
     def build(kind, name, detail, members, *identifiers):
         item = card(kind, uid(kind, *identifiers), name, detail, heat=0)
         item["members"] = [m["id"] for m in members]
-        item["images"] = list(dict.fromkeys(m["poster_path"] or m["fanart_path"]
-                                             for m in members if m["poster_path"] or m["fanart_path"]))[:3]
+        item["images"] = visual_assets.montage(members)
         return item
 
     for group, records in packs.items():
@@ -183,20 +184,9 @@ def read(db, user_id, allowed, visuals, *, admin=False):
                 "AND NOT EXISTS (SELECT 1 FROM creator_blocklist WHERE token_norm=lower(a.canonical_name))",
                 (json.dumps(ids),))
             hints = suggest_handles(rows, accounts)
-    from server.domains.library_art import reader_art
-    additions = reader_art(db, user_id)
-    # A ready flag alone is insufficient after a source is moved or reassigned.
-    with db.user_db() as conn:
-        temp = {ck: sid if ready else None for ck, sid, ready in conn.execute(
-            "SELECT canonical_key,file_id,ready FROM temp_cover WHERE user_id IN (1,?) "
-            "ORDER BY CASE WHEN user_id=? THEN 1 ELSE 0 END", (user_id, user_id))}
-    for r in rows:
-        art = additions.get(r["canonical_key"])
-        if art and not art[2] and temp.get(r["canonical_key"]) != r["sid"]:
-            continue
-        if art and (art[2] or not (r["fanart_path"] or r["poster_path"])):
-            r["poster_path"] = art[0]
-            r["manual_art"] = art[2]
+    from server.media.cloud_guard import get_cloud_mount_scope
+    _, roots = get_cloud_mount_scope(db)
+    visual_assets.decorate(rows, visual_assets.additions(db, user_id, rows), roots)
     with db.user_db() as conn:
         pins = directory.get(conn, pin_key(user_id), {})
         sources = list(publications(recent(conn)))
@@ -205,8 +195,8 @@ def read(db, user_id, allowed, visuals, *, admin=False):
         archive_on = directory.get(conn, cn_archive.ENABLED, False)
         archive = directory.get(conn, cn_archive.INDEX, {}) if archive_on else {}
         people = []
-        profiles_db = conn.execute("SELECT canonical_key, canonical_name, avatar_url, kind, bio, recent_highlights_json "
-                              "FROM creator_discover_entries WHERE dismissed=0 AND kind!='cn_studio'").fetchall()
+        profiles_db = conn.execute("SELECT * FROM creator_discover_entries "
+                                   "WHERE dismissed=0 AND kind!='cn_studio'").fetchall()
         identity_on = directory.get(conn, cn_identity.ENABLED, False)
         verified_images = cn_identity.image_map(conn, visuals, profiles_db)
         portraits_on = directory.get(conn, cn_portraits.ENABLED, False)
@@ -224,6 +214,19 @@ def read(db, user_id, allowed, visuals, *, admin=False):
             people.append(entry)
         digests = directory.get(conn, "cn_equality_v1", {})
         report = directory.get(conn, "cn_frame_progress", {}) if admin else {}
+    by_key = {person["key"]: person for person in people}
+    art = {r["id"]: r["art"] for r in rows if r["art"] and r["solo"]}
+    if art:
+        from server.domains.creators import _profile_actors, _discovery_row
+        candidates = [_discovery_row(row) for row in profiles_db]
+        with db.catalog_for_user(user_id) as conn:
+            for profile, actor, works, ids in _profile_actors(conn, candidates, allowed):
+                if not actor or len(ids) != 1:
+                    continue
+                person = by_key.get(uid("person", profile["canonical_key"]))
+                if person:
+                    previews = [art[i][0] for i in sorted(works & art.keys(), reverse=True)]
+                    person["images"] = list(dict.fromkeys(person["images"] + previews))[:3]
     data = list(profiles(state, visuals)) + sources + people
     if archive.get("success", 0) >= time.time() - 7 * 86400 and visuals:
         for record in archive.get("entries", []):
