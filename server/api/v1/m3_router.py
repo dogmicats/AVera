@@ -1991,7 +1991,13 @@ def build_m3_router() -> APIRouter:
                 return ctx.public_image_url(str(path)) if path else ""
             return ref if is_asset_url(ref) else ctx.public_image_url(ref)
         for item in result["items"]:
-            item["images"] = [url for ref in item["images"] if (url := picture(ref))]
+            # Use the original slot before filtering expired or unavailable images.
+            index = item.pop("avatar_index", None)
+            signed = [picture(ref) for ref in item["images"]]
+            avatar = signed[index] if type(index) is int and 0 <= index < len(signed) else ""
+            item["images"] = [url for url in signed if url]
+            item["avatar_url"] = avatar
+            item["preview_images"] = [url for url in item["images"] if url != avatar]
         return {**result, **status, "updating": ctx.creator_visuals.discovery_running(),
                 "deferred": principal.is_admin and ctx.creator_visuals.discovery_deferred}
 

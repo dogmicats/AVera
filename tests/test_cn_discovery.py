@@ -484,3 +484,20 @@ def test_verified_fallback_requires_fresh_stable_account(api, monkeypatch):
     fallback.update(fetched_on=now - 8*86400)
     with pytest.raises(ValueError):
         identity._twitter(svc, "SpringLight", "123456", "SpringLight", backup=True)
+
+
+def test_stream_uses_explicit_avatar_slot_before_filtering(api, monkeypatch):
+    client, ctx = api
+    urls = {"face": "/signed/portrait", "art": "/signed/cover"}
+    monkeypatch.setattr(type(ctx), "public_image_url", lambda self, ref: urls.get(ref, ""))
+    rows = [
+        {"images": ["gone", "face", "art", "face"], "avatar_index": 1},
+        {"images": ["gone", "art"], "avatar_index": 0},
+        {"images": ["art"]},
+        {"images": ["art"], "avatar_index": -1},
+    ]
+    monkeypatch.setattr(feed, "page", lambda *args: {"items": rows})
+    cards = client.get(BASE + "stream?tab=account").json()["items"]
+    assert cards[0]["images"] == [urls["face"], urls["art"], urls["face"]]
+    assert [c["avatar_url"] for c in cards] == [urls["face"], "", "", ""]
+    assert all(c["preview_images"] == [urls["art"]] and "avatar_index" not in c for c in cards)
