@@ -542,7 +542,11 @@ export const PluginsAndMcpPanel: React.FC<{ section?: PluginSection }> = ({ sect
                 ? `${filteredExtensionPlugins.length} / ${extensionPlugins.length} 款`
                 : `${extensionPlugins.length} 款`
           }
-          subtitle={download ? '接收方式由你选择。' : '管理已安装的功能与内容来源。'}
+          subtitle={
+            download
+              ? '网盘账号与保存目录请前往下载中心右上角配置；本页用于管理下载插件与自建接收脚本。'
+              : '管理已安装的功能与内容来源。'
+          }
           action={
             <div className="flex flex-wrap items-center gap-1.5">
               {!download && extensionPlugins.length > 0 && isSmallCollection ? (
@@ -1338,29 +1342,29 @@ export const LlmDualPoolPanel: React.FC = () => {
     <div className="space-y-6">
       <div className="grid grid-cols-1 md:grid-cols-4 gap-3.5">
         <div className="glass-card p-4">
-          <div className="text-xs text-[var(--text-dim)]">今日轻交互池（搜索/即时）</div>
-          <div className="text-xl font-bold text-white mt-1 tabular-nums">{(lightPool.tokens ?? 0).toLocaleString()} tok</div>
-          <div className="text-[11px] text-[var(--ink)]">费用 ¥{(lightPool.cost ?? 0).toFixed(4)}</div>
+          <div className="text-xs text-[var(--text-dim)]">今日日常搜索与互动</div>
+          <div className="text-xl font-bold text-white mt-1 tabular-nums">{(lightPool.tokens ?? 0).toLocaleString()} 字符</div>
+          <div className="text-[11px] text-[var(--ink)]">估算约 ¥{((lightPool.cost ?? 0) * 7.2).toFixed(3)}</div>
         </div>
         <div className="glass-card p-4">
-          <div className="text-xs text-[var(--text-dim)]">今日后台回填池（拆解/补译）</div>
-          <div className="text-xl font-bold text-white mt-1 tabular-nums">{(backPool.tokens ?? 0).toLocaleString()} tok</div>
-          <div className="text-[11px] text-[var(--ink)]">影片 {backPool.films ?? 0} 部 · ¥{(backPool.cost ?? 0).toFixed(4)}</div>
+          <div className="text-xs text-[var(--text-dim)]">今日后台整理（拆解/补译）</div>
+          <div className="text-xl font-bold text-white mt-1 tabular-nums">{(backPool.tokens ?? 0).toLocaleString()} 字符</div>
+          <div className="text-[11px] text-[var(--ink)]">影片 {backPool.films ?? 0} 部 · 约 ¥{((backPool.cost ?? 0) * 7.2).toFixed(3)}</div>
         </div>
         <div className="glass-card p-4">
           <div className="text-xs text-[var(--text-dim)]">待补译影片候选</div>
           <div className="text-xl font-bold text-white mt-1 tabular-nums">{String(transPlan?.total ?? 0)} 部</div>
-          <div className="text-[11px] text-[var(--text-dim)]">已复刻旧翻译缓存零重复扣费</div>
+          <div className="text-[11px] text-[var(--text-dim)]">已译内容自动复用，不重复计费</div>
         </div>
         <div className="glass-card p-4 flex flex-col justify-between">
-          <div className="text-xs text-[var(--text-dim)]">7 道保险丝与熔断状态</div>
+          <div className="text-xs text-[var(--text-dim)]">调用保护状态</div>
           <div className="flex flex-wrap gap-1.5 mt-2">
             <GlassCapsule
               size="sm"
               active={paused}
               onClick={async () => {
                 await toggleV1LlmPause(!paused);
-                pushToast(paused ? '已恢复 LLM 调用' : '已全局暂停 LLM', 'accent');
+                pushToast(paused ? '已恢复 AI 调用' : '已暂停 AI 调用', 'accent');
                 await refetchUsage();
               }}
             >
@@ -1371,11 +1375,11 @@ export const LlmDualPoolPanel: React.FC = () => {
               size="sm"
               onClick={async () => {
                 await resetV1LlmBreaker();
-                pushToast('已复位 LLM 熔断器', 'accent');
+                pushToast('已解除调用保护暂停', 'accent');
                 await refetchUsage();
               }}
             >
-              复位熔断
+              恢复调用
             </GlassCapsule>
           </div>
         </div>
@@ -1406,7 +1410,7 @@ export const LlmDualPoolPanel: React.FC = () => {
             </select>
           </div>
           <div>
-            <label className="block text-[var(--text-dim)] mb-1">OpenAI 兼容 Base URL</label>
+            <label className="block text-[var(--text-dim)] mb-1">模型接口地址</label>
             <input
               value={baseUrl}
               onChange={(e) => {
@@ -1459,7 +1463,7 @@ export const LlmDualPoolPanel: React.FC = () => {
                   daily_backfill_item_limit: Number(backfillItems) || 30,
                 });
                 setApiKey('');
-                pushToast('LLM 分池配置已保存', 'accent');
+                pushToast('模型设置已保存', 'accent');
                 await refetchCfg();
               }}
             >
@@ -1507,43 +1511,38 @@ export const LlmDualPoolPanel: React.FC = () => {
  * ========================================================================= */
 export const BackupAndStoragePanel: React.FC = () => {
   const { pushToast } = useApp();
-  const { data: storage, refetch: refetchStorage } = useQuery({ queryKey: ['v1-storage'], queryFn: () => fetchStorageReport() });
+  const [showAllBackups, setShowAllBackups] = useState(false);
+  const { data: storage } = useQuery({ queryKey: ['v1-storage'], queryFn: () => fetchStorageReport() });
   const { data: backups = [], refetch: refetchBackups } = useQuery({ queryKey: ['v1-backups'], queryFn: fetchBackupList });
   const { data: rbInfo, refetch: refetchRb } = useQuery({ queryKey: ['v1-rb-info'], queryFn: fetchBackupRollbackInfo });
   const { data: manifest } = useQuery({ queryKey: ['v1-update-manifest'], queryFn: fetchUpdateManifest });
 
+  const formatMb = (mb?: number) => {
+    const v = Number(mb || 0);
+    return v >= 1024 ? `${(v / 1024).toFixed(2)} GB` : `${v.toFixed(1)} MB`;
+  };
+  const visibleBackups = showAllBackups ? backups : backups.slice(0, 5);
+
   return (
     <div className="space-y-6">
-      <div className="glass-card p-6 space-y-4">
-        <SectionHeader
-          title="存储与缓存清理"
-          subtitle={`总占用 ${storage?.total_mb?.toFixed(1) ?? 0} MB · 清理缓存绝不影响影片原文件与个人记录`}
-        />
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-          {(storage?.blocks || []).map((b) => (
-            <div key={b.key} className="p-4 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] flex flex-col justify-between gap-3">
-              <div>
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold text-white">{b.label}</span>
-                  <span className="text-xs font-bold text-[var(--ink)] tabular-nums">{(b.used_mb || 0).toFixed(1)} MB</span>
-                </div>
-                {b.desc ? <p className="text-[11px] text-[var(--text-dim)] mt-1">{b.desc}</p> : null}
-              </div>
-              {b.cleanable ? (
-                <GlassCapsule
-                  size="sm"
-                  onClick={async () => {
-                    const r = await cleanStorageBlock(b.key);
-                    pushToast(`已清理「${b.label}」，释放 ${(r.freed_mb ?? 0).toFixed(1)} MB`, 'accent');
-                    await refetchStorage();
-                  }}
-                >
-                  <Trash2 className="w-3.5 h-3.5" /> 清理缓存
-                </GlassCapsule>
-              ) : null}
-            </div>
-          ))}
+      <div className="glass-card p-5 flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-1 min-w-0">
+          <div className="text-sm font-semibold text-white flex items-center gap-2">
+            <HardDrive className="w-4 h-4 text-[var(--ink)] shrink-0" />
+            <span>空间占用与缓存清理已升级为独立页面</span>
+          </div>
+          <p className="text-xs text-[var(--text-dim)]">
+            {storage
+              ? `当前总占用 ${formatMb(storage.total_mb)}${storage.reclaimable_mb ? ` · 可安全释放约 ${formatMb(storage.reclaimable_mb)}` : ''}，可查看数据库内部占用、无损瘦身与清理旧备份。`
+              : '可查看数据库各表占用、海报剧照无损瘦身，并按项安全清理缓存与旧备份。'}
+          </p>
         </div>
+        <Link
+          to="/admin?tab=storage"
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-[var(--accent)] bg-[var(--soft)] text-xs font-medium text-[var(--ink)] hover:bg-[var(--hover)] transition-colors shrink-0"
+        >
+          前往空间占用 →
+        </Link>
       </div>
 
       <div className="glass-card p-6 space-y-4">
@@ -1618,6 +1617,50 @@ export const BackupAndStoragePanel: React.FC = () => {
             </GlassCapsule>
           ) : null}
         </div>
+
+        {backups.length > 0 ? (
+          <div className="pt-3 border-t border-[var(--stroke)] space-y-2 text-xs">
+            <div className="flex items-center justify-between text-[var(--text-dim)]">
+              <span>本地已留存备份（按时间倒序）</span>
+              {backups.length > 5 ? (
+                <button
+                  type="button"
+                  onClick={() => setShowAllBackups((v) => !v)}
+                  className="text-[var(--ink)] hover:underline cursor-pointer"
+                >
+                  {showAllBackups ? '收起' : `展开全部 ${backups.length} 份`}
+                </button>
+              ) : null}
+            </div>
+            <div className="space-y-1.5">
+              {visibleBackups.map((bk, idx) => {
+                const row = bk as Record<string, unknown>;
+                const name = String(row.filename || row.name || row.file || `备份 #${idx + 1}`);
+                const ts = String(row.created_at || row.mtime || '');
+                const sizeMb =
+                  typeof row.size_mb === 'number'
+                    ? row.size_mb
+                    : typeof row.size_bytes === 'number'
+                      ? row.size_bytes / 1048576
+                      : typeof row.size === 'number'
+                        ? row.size / 1048576
+                        : null;
+                return (
+                  <div
+                    key={`${name}-${idx}`}
+                    className="px-3 py-2 rounded-xl bg-white/[0.03] border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <span className="font-mono text-white/90 truncate max-w-md">{name}</span>
+                    <div className="flex items-center gap-3 text-[11px] text-[var(--text-dim)] tabular-nums shrink-0">
+                      {sizeMb !== null ? <span>{formatMb(sizeMb)}</span> : null}
+                      {ts ? <span>{ts.replace('T', ' ').slice(0, 16)}</span> : null}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
 
         {manifest ? (
           <div className="pt-3 border-t border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-dim)]">

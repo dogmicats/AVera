@@ -147,7 +147,7 @@ function CloudWatch({ lib }: { lib: LibraryMonitorEntry }) {
             onChange={e => { setDraft(e.target.value); save.reset(); }} />
           <PrimaryCta type="submit" size="sm" disabled={save.isPending}>{save.isPending ? '保存中…' : '保存'}</PrimaryCta>
         </div>
-        <p className="mt-1.5 text-[var(--text-faint)]">最多 5 个相对路径，用逗号分隔。留空取消全部重点目录，其他目录仍会轮巡。</p>
+        <p className="mt-1.5 text-[var(--text-faint)]">最多 5 个相对路径，用逗号分隔。留空取消全部重点目录，其他目录仍会定时巡检。</p>
         {save.isError && <p role="alert" className="mt-1 text-rose-300">
           {/[\u4e00-\u9fff]/.test(save.error.message) ? save.error.message : '重点目录未保存，请检查管理员权限和服务版本后重试'}
         </p>}
@@ -1115,7 +1115,7 @@ export const ScraperCenterPanel: React.FC<{
 
             {expanded && libs.length > 0 ? (
               <details className="border-t border-[var(--stroke)] pt-2.5 text-[var(--text-dim)] space-y-2.5">
-                <summary className="cursor-pointer">高级联动（下载器 Webhook 通知）</summary>
+                <summary className="cursor-pointer">高级联动（下载完成后自动通知扫描）</summary>
                 <div className="flex flex-wrap gap-2">
                   <select aria-label="通知媒体库" value={webhookLibKey} onChange={e => { setWebhookLibKey(e.target.value); setNotifySubpath(''); }}
                     className="rounded-xl bg-[var(--card)] border border-[var(--stroke)] px-3 py-1.5">

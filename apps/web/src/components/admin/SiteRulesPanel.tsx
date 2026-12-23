@@ -451,6 +451,10 @@ function Channels({ data, busy, send, setError }: {
 }
 
 const groups = ['全部', '短剧', '追更查缺', '资源嗅探', '刮削', '演员', '站外网红', '字幕', '预告', '已调整'];
+const GROUP_LABELS: Record<string, string> = {
+  资源嗅探: '找片源',
+  站外网红: '国产/网黄',
+};
 
 function Manager({ compact, focus, onChanged }: Props) {
   const [params] = useSearchParams();
@@ -594,7 +598,7 @@ function Manager({ compact, focus, onChanged }: Props) {
         </div>
         <nav className="flex flex-wrap gap-1.5" aria-label="筛选站点">
           {groups.map(groupName => <button type="button" key={groupName} className={groupName === kind ? accept : btn}
-            aria-pressed={groupName === kind} onClick={() => setKind(groupName)}>{groupName}</button>)}
+            aria-pressed={groupName === kind} onClick={() => setKind(groupName)}>{GROUP_LABELS[groupName] || groupName}</button>)}
         </nav>
       </>}
       <div className={`${line} divide-y divide-[var(--stroke)]`}>

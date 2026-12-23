@@ -22,8 +22,8 @@ type Plan = {
 type Outcome = { ok: boolean; executed: number; failed: number; remaining: number;
   results: Array<{ source_id: number; status: string; reason?: string; note?: string }> };
 const actions: Record<string, string> = {
-  keep: '保持原样', rename: '只改文件名', move: '移动归档', hardlink: '同盘硬链接',
-  copy: '复制归档', symlink: '软链接', metadata: '仅写资料', already_organized: '无需改动',
+  keep: '保持原样', rename: '只改文件名', move: '移动归档', hardlink: '同盘硬链接（省空间）',
+  copy: '复制归档', symlink: '快捷方式（软链接）', metadata: '仅写资料', already_organized: '无需改动',
   conflict: '有冲突', skipped: '跳过',
 };
 const attachmentFields = [

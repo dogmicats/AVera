@@ -18,9 +18,95 @@ LABELS = {
     "scrape_raw_cache": "刮削原始网页缓存", "plot_tags": "剧情标签词库", "media_plot_tags": "剧情标签索引",
     "media_chapters": "影片章节拆解", "still_embeddings": "剧照视觉向量", "still_attrs": "剧照视觉属性",
     "catalog_items": "影片主目录", "catalog_fts": "全文搜索索引", "translation_cache": "中文翻译缓存",
-    "catalog_sources": "片源路径记录", "actors": "演员资料", "item_actors": "影片演员关联",
-    "subtitle_item": "字幕关联", "subtitle_owned": "本地字幕记录", "history": "观看历史",
-    "story_scripts": "故事脚本", "app_settings": "系统设置", "media_palettes": "影片配色",
+    "catalog_sources": "片源路径记录", "actors": "演员资料库", "item_actors": "影片演员关联",
+    "subtitle_item": "字幕关联", "subtitle_owned": "已保存字幕索引", "history": "观看历史",
+    "story_scripts": "视觉小说成稿", "app_settings": "系统设置", "media_palettes": "影片氛围色卡",
+
+    # 片库、片源与刮削
+    "catalog_comments": "影片评论缓存", "item_completeness": "资料完整度索引", "libraries": "媒体库设置",
+    "video_fingerprints": "视频指纹索引", "duplicate_candidates": "疑似重复影片", "path_mappings": "路径映射",
+    "catalog_metadata_changes": "影片资料变更记录", "retired_catalog_ids": "已停用的影片编号",
+    "source_observations": "片源参数检测记录", "source_locations": "片源位置索引", "inventory_changes": "片库变更记录",
+    "source_correction_ops": "片源纠错记录", "removed_review_sources": "已移除的待核对片源",
+    "smart_groups": "智能分组", "group_members": "分组内影片", "local_copy_proofs": "本地副本校验记录",
+    "learned_affix_rules": "已学习的文件名规则", "affix_rule_tombstones": "已停用的文件名规则",
+    "scrape_triage_inbox": "刮削待核对条目", "scraper_source_health": "刮削源可用性记录",
+    "rule_pack_versions": "规则包版本", "recycle_bin_records": "回收站记录", "task_logs": "任务日志",
+    "pending_key_migrations": "待更新的影片编号", "schema_migrations": "数据库升级记录",
+
+    # 演员与创作者
+    "actor_name_keys": "演员姓名索引", "actor_credit_evidence": "参演资料来源", "actor_name_changes": "演员改名记录",
+    "actor_identity_review": "待核对的演员身份", "actor_identity_merges": "演员合并记录",
+    "actor_favorites": "收藏的演员", "actor_gallery": "演员相册", "actor_photos": "演员照片索引",
+    "actor_photo_fingerprints": "演员照片指纹", "actor_photo_prewarm": "演员照片预加载记录",
+    "actor_sns_links": "演员社交账号", "actor_source_ids": "演员站外编号", "creator_packs": "创作者资料包",
+    "creator_blocklist": "已屏蔽的创作者", "creator_claim_batches": "创作者认领批次",
+    "creator_exact_rules": "创作者匹配规则", "creator_discover_entries": "创作者发现记录",
+
+    # 观看、收藏与搜索
+    "favorites": "收藏的影片", "play_progress": "播放进度", "watch_later": "稍后观看",
+    "history_versions": "观看历史版本", "stream_choice": "片源选择记录", "annotations": "影片批注",
+    "user_ratings": "个人评分", "user_comments": "个人影评", "collections": "收藏夹",
+    "collection_items": "收藏夹条目", "smart_collections": "智能收藏夹", "shorts_feedback": "短视频反馈",
+    "moment_playlists": "片段播放列表", "moment_playlist_items": "播放列表片段",
+    "search_history": "搜索历史", "search_alias": "搜索别名", "search_miss": "无结果的搜索记录",
+    "name_variant": "名称变体", "name_pinyin": "名称拼音索引", "tier_snapshot": "榜单快照",
+    "stats_daily": "每日观看统计", "stats_hour": "分时观看统计", "stats_heat": "观看热度统计",
+    "stats_meta": "统计更新记录", "meta_override": "手动修改的影片资料", "cover_override": "自定义封面",
+    "temp_cover": "临时封面", "facet_hidden": "隐藏的分类", "facet_rating": "分类评分", "self_facets": "自定义分类",
+
+    # 画廊、字幕与视觉小说
+    "visual_channels": "视觉主题频道", "gallery_runs": "画廊更新记录", "gallery_links": "画廊图片关联",
+    "still_likes": "喜欢的剧照", "frame_picks": "精选画面", "highlight_scores": "精彩片段评分",
+    "banner_ok": "可用横幅图缓存", "img_dims": "图片尺寸缓存", "plot_tag_aliases": "剧情标签别名",
+    "subtitle_choice": "字幕选择记录", "subtitle_version": "字幕版本", "subtitle_sidecars": "外挂字幕索引",
+    "subtitle_queue": "字幕处理队列", "subtitle_auto_tasks": "自动字幕任务", "subtitle_auto_plans": "自动字幕计划",
+    "subtitle_progress": "字幕翻译进度", "story_chapter_voices": "章节配音", "reading_jobs": "视觉小说写作任务",
+    "ai_stage_snapshots": "AI 展示快照", "llm_usage_log": "AI 调用记录",
+
+    # 追更与订阅
+    "radar_catalogue": "追更作品目录", "radar_card_media": "追更封面缓存", "radar_follows": "追更的演员",
+    "radar_items": "追更条目", "radar_checks": "追更检查记录", "radar_subscriptions": "追更订阅",
+    "radar_provider_health": "追更源可用性记录", "pq_titles": "订阅片名索引",
+    "subscription_pool_items": "订阅池待选条目", "pool_channels": "订阅频道", "pool_deliveries": "订阅推送记录",
+    "pool_sniff_checks": "订阅资源检查记录", "sniff_resources": "发现的资源链接", "sniff_scoped": "个人资源链接",
+    "tombstone_ledger": "已跳过的作品", "short_drama_sources": "短剧来源", "short_drama_follows": "追更的短剧",
+    "drama_boards": "剧集榜单", "drama_tracking": "追剧进度", "drama_library_follows": "片库追剧记录",
+
+    # 个人作品与同步
+    "personal_works": "个人作品记录", "personal_cast": "个人作品演员表", "personal_tags": "个人标签",
+    "personal_updates": "个人资料更新记录", "personal_hidden_metadata": "个人隐藏的资料",
+    "personal_source_checks": "个人片源检查记录", "work_origins": "作品来源", "work_decisions": "作品确认记录",
+    "work_prior_choices": "作品历史选择", "work_review_cache": "作品核对缓存", "work_review_options": "作品核对选项",
+    "work_unresolved": "待核对的作品", "work_issue_details": "作品问题详情", "work_sync_sources": "作品同步来源",
+    "work_sync_entries": "作品同步条目", "work_sync_pending": "待同步的作品", "work_sync_undo": "作品同步撤销记录",
+
+    # 入库与整理
+    "ingest_pipeline_jobs": "入库任务记录", "ingest_flywheel_daily": "每日入库统计",
+    "library_dir_mtimes": "媒体库目录更新时间", "cloud_dir_index": "云盘目录索引",
+    "organize_policies": "整理规则", "organize_ledger": "整理记录", "local_copy_jobs": "本地复制任务",
+    "local_copy_batches": "本地复制批次", "local_copy_interruptions": "本地复制中断记录",
+
+    # 下载与取回
+    "download_tasks": "下载任务记录", "download_accounts": "下载账号", "download_destinations": "下载目标目录",
+    "download_routes": "下载分流规则", "download_receipts": "下载回执", "download_upgrade_permissions": "版本升级下载授权",
+    "download_selection_permissions": "订阅池下载授权", "download_confirmations": "下载确认记录",
+    "download_saved_links": "已保存的下载链接", "download_places": "下载位置名称", "download_folder_rules": "下载目录规则",
+    "download_intents": "下载请求", "download_receiver_pins": "下载接收端绑定", "download_inboxes": "下载接收目录",
+    "download_matches": "下载匹配记录", "download_order_routes": "下载订单去向", "download_batch_choices": "批量下载选择",
+    "download_target_changes": "下载目标变更记录", "download_recoveries": "下载恢复记录",
+    "download_observations": "下载状态记录", "download_queue_evidence": "下载队列核对记录",
+    "download_cancel_requests": "下载取消请求", "download_inventory_reviews": "下载清单核对记录",
+    "download_inventory_cursor": "下载清单检查进度", "download_rotation_rules": "下载轮换规则",
+    "download_lane_samples": "下载通道状态记录", "download_rotations": "下载轮换记录",
+    "download_stop_evidence": "下载停止核对记录",
+
+    # 账号与系统
+    "users": "用户账号", "user_preferences": "个人偏好", "device_sessions": "设备登录记录",
+    "scoped_tokens": "访问授权记录", "cast_tokens": "投屏授权记录", "login_attempts": "登录尝试记录",
+    "qr_login_sessions": "扫码登录记录", "backup_history": "备份历史", "legacy_ext_records": "旧版扩展资料",
+    "caretaker_jobs": "管家任务", "caretaker_runs": "管家运行记录", "caretaker_incidents": "管家异常记录",
+    "assistant_changes": "助手更改记录", "plugin_registry": "插件列表",
 }
 
 
