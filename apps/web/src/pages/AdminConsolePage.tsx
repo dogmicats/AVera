@@ -127,17 +127,17 @@ const ADMIN_SETTINGS_INDEX: SettingSearchEntry[] = [
   { id: 'organizer', title: '文件整理与元数据导出', desc: '预览归档、重命名与随片保存资料', section: '片库 · 文件整理', keywords: ['整理', '命名', '重命名', 'NFO', '海报', '写回', '元数据', 'organizer'], action: { kind: 'tab', tab: 'organizer' } },
   { id: 'cleanup', title: '洗版整理与多版本清理', desc: '排查同号多版本冗余文件和低画质旧版', section: '片库 · 洗版整理', keywords: ['洗版', '清理', '去重', '重复', '多版本', '删除', '整理', '命名', '重命名', 'cleanup', 'quality', 'organizer'], action: { kind: 'tab', tab: 'cleanup' } },
   { id: 'copies', title: '本地保存与离线副本', desc: '管理按片或按演员保存到本地硬盘的离线副本队列', section: '片库 · 本地保存', keywords: ['本地保存', '离线', '下载', '副本', '转存', '网盘保存', 'copy', 'local'], action: { kind: 'tab', tab: 'copies' } },
-  { id: 'warmup', title: '图片与章节（预热缓存）', desc: '设置哪些缩略图、动图肖像和章节需要提前生成', section: '片库 · 图片与章节', keywords: ['预热', '动图', '肖像', '缩略图', '雪碧图', '剧照', '图片与章节', 'warmup', 'portrait', 'sprite'], action: { kind: 'tab', tab: 'warmup' } },
+  { id: 'warmup', title: '封面与流畅度（预热缓存）', desc: '设置哪些封面缩略图、动图肖像和进度条预览图需要提前生成', section: '资料与 AI · 封面与流畅度', keywords: ['预热', '动图', '肖像', '缩略图', '雪碧图', '剧照', '图片与章节', '封面与流畅度', 'warmup', 'portrait', 'sprite'], action: { kind: 'tab', tab: 'warmup' } },
   { id: 'migration', title: '旧片库三步数据搬家向导', desc: '从旧版 Amane / Emby / Jvedio 只读迁入收藏、评分与进度', section: '片库 · 数据搬家', keywords: ['搬家', '迁移', '导入', '旧库', 'amane', 'emby', 'jvedio', 'migration'], action: { kind: 'migration' } },
   { id: 'scraper-timeline', title: '刮削入库实况与单号试刮', desc: '查看最近刮削流水，输入单个番号立即测试拉取资料', section: '资料与 AI · 刮削', keywords: ['刮削', '试刮', '番号', '元数据', '入库', 'scrape', 'metadata'], action: { kind: 'tab', tab: 'scraper', sub: 'timeline' } },
   { id: 'scraper-triage', title: '待确认收件箱（刮削异常）', desc: '集中处理未识别番号、线上未收录与异常待确认影片', section: '资料与 AI · 刮削', keywords: ['异常', '收件箱', '待确认', '未识别', '失败', 'triage', 'inbox'], action: { kind: 'tab', tab: 'scraper', sub: 'triage' } },
   { id: 'scraper-sources', title: '刮削数据源与 R18 离线库', desc: '开关和排序数据源，导入或更新公开 R18 离线索引包', section: '资料与 AI · 刮削', keywords: ['数据源', '源', 'r18', '离线', 'javdb', 'javbus', 'dmm', 'fanza', 'stash', 'tpdb', 'source'], action: { kind: 'tab', tab: 'scraper', sub: 'sources' } },
   { id: 'scraper-mirrors', title: '刮削镜像站与测速', desc: '配置数据源备用域名、镜像站地址与连接测速', section: '资料与 AI · 刮削', keywords: ['镜像', '域名', '备用', '代理', 'proxy', 'mirror', '超时', '连接'], action: { kind: 'tab', tab: 'scraper', sub: 'mirrors' } },
-  { id: 'scraper-automation', title: '自动入库与轮巡策略', desc: '控制新片监听、定时巡检频率与自动刮削开关', section: '资料与 AI · 刮削', keywords: ['自动入库', '轮巡', '监听', '飞轮', '定时扫描', 'auto', 'watch'], action: { kind: 'tab', tab: 'scraper', sub: 'automation' } },
+  { id: 'scraper-automation', title: '自动入库与定时巡检策略', desc: '控制新片监听、定时巡检频率与自动刮削开关', section: '资料与 AI · 刮削与来源', keywords: ['自动入库', '轮巡', '巡检', '监听', '飞轮', '定时扫描', 'auto', 'watch'], action: { kind: 'tab', tab: 'scraper', sub: 'automation' } },
   { id: 'scraper-fields', title: '字段优先级与广告词清洗规则', desc: '设置标题/封面/演员来源优先级，过滤文件名推广前后缀', section: '资料与 AI · 刮削', keywords: ['清洗', '广告', '前缀', '后缀', '字段', '优先级', '规则', 'clean', 'field'], action: { kind: 'tab', tab: 'scraper', sub: 'fields' } },
   { id: 'subtitles', title: '字幕自动寻字与 AI 翻译', desc: '管理字幕来源优先级、自动匹配评分、日语原轴与中字翻译', section: '资料与 AI · 字幕', keywords: ['字幕', '寻字', '翻译', '中字', '日语', '双语', 'ass', 'srt', 'subtitle'], action: { kind: 'tab', tab: 'subtitles' } },
-  { id: 'ai-models', title: 'AI 模型与多方案路由', desc: '配置 OpenAI / Gemini / DeepSeek / Ollama 等接口与分场景模型', section: '资料与 AI · AI 模型', keywords: ['ai', 'llm', '模型', 'api', 'key', 'apikey', 'openai', 'gemini', 'deepseek', 'claude', 'ollama', '翻译模型', '小说模型'], action: { kind: 'tab', tab: 'ai' } },
-  { id: 'ai-backfill', title: 'AI 批量剧情拆解与视觉索引', desc: '批量分析影片剧情章节、提取桥段标签与剧照视觉特征', section: '资料与 AI · AI 模型', keywords: ['剧情', '拆解', '章节', '视觉', '向量', '以图搜图', '衣橱', '批量', 'backfill'], action: { kind: 'tab', tab: 'ai' } },
+  { id: 'ai-models', title: 'AI 模型与每日限额', desc: '配置 DeepSeek / Gemini / OpenAI / Ollama 等模型与每日预算节奏', section: '资料与 AI · AI 助手', keywords: ['ai', 'llm', '模型', 'api', 'key', 'apikey', 'openai', 'gemini', 'deepseek', 'claude', 'ollama', '翻译模型', '小说模型', '限额'], action: { kind: 'tab', tab: 'ai' } },
+  { id: 'ai-backfill', title: 'AI 自动补齐与剧情标签', desc: '批量分析影片剧情章节、中文补译、剧照视觉理解与剧情标签', section: '资料与 AI · AI 助手', keywords: ['剧情', '拆解', '章节', '视觉', '向量', '以图搜图', '衣橱', '批量', '补译', 'backfill'], action: { kind: 'tab', tab: 'ai' } },
   { id: 'plugins-ext', title: '插件管理与卸载', desc: '启用、停用、配置或卸载已安装的功能插件与内容来源', section: '扩展 · 插件', keywords: ['插件', '扩展', '卸载', '删除插件', '安装', 'plugin', 'extension'], action: { kind: 'tab', tab: 'plugins' } },
   { id: 'plugins-sites', title: '站点规则与域名修复', desc: '检查各站点连通性、更换有效域名与维护创作者/短剧来源', section: '扩展 · 站点规则', keywords: ['站点', '规则', '适配', '短剧', '网黄', '创作者', '换址', '修复', 'site', 'rule'], action: { kind: 'tab', tab: 'sites' } },
   { id: 'plugins-dl', title: '下载服务与接收配置', desc: '连接下载工具账号、选择保存目录与可选自建脚本', section: '扩展 · 下载服务', keywords: ['脚本', '下载', '磁力', '115', 'pikpak', 'qb', 'aria2', '下载器', '接收端', 'download', 'magnet'], action: { kind: 'tab', tab: 'downloads' } },
@@ -669,7 +669,7 @@ const OverviewTab: React.FC<{
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <GlassCapsule size="sm" onClick={onGoWarmup}>
-            <Zap className="w-3.5 h-3.5 text-[var(--ink)]" /> 图片与章节
+            <Zap className="w-3.5 h-3.5 text-[var(--ink)]" /> 封面与流畅度
           </GlassCapsule>
           <GlassCapsule size="sm" disabled={refreshing} onClick={() => void refresh()}>
             <RefreshCw className="w-3.5 h-3.5" /> {refreshing ? '刷新中' : '刷新'}
@@ -833,8 +833,23 @@ const OverviewTab: React.FC<{
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setDiagModal(null)}>
           <div className="w-full max-w-2xl rounded-3xl glass-bar edge-light p-6 space-y-4" onClick={(e) => e.stopPropagation()}>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-sm font-bold text-white">错误详情 · {diagModal.title}</div>
+              <div className="text-sm font-bold text-white">排障报告（已隐藏隐私） · {diagModal.title}</div>
               <div className="flex flex-wrap items-center gap-1.5">
+                <GlassCapsule
+                  size="sm"
+                  onClick={async () => {
+                    const ok = await copyToClipboard(diagModal.json);
+                    pushToast(ok ? '已复制排障报告（不含隐私信息）' : '浏览器限制自动复制，请手动选中复制', ok ? 'accent' : 'info');
+                  }}
+                >
+                  <ClipboardCopy className="w-3.5 h-3.5" /> 复制报告
+                </GlassCapsule>
+              </div>
+            </div>
+            <pre className="p-4 rounded-xl bg-black/50 text-[11px] text-[var(--text-dim)] max-h-[50vh] overflow-auto">{diagModal.json}</pre>
+            <details className="text-xs text-[var(--text-dim)] pt-1 border-t border-[var(--stroke)]">
+              <summary className="cursor-pointer hover:text-white transition-colors">发送到本地开发工具（高级）</summary>
+              <div className="mt-2.5 flex flex-wrap items-center gap-2">
                 <select
                   value={harnessCfg.preset}
                   onChange={(e) => {
@@ -845,7 +860,7 @@ const OverviewTab: React.FC<{
                     setHarnessCfg(next);
                     saveExternalHarnessConfig(next);
                   }}
-                  className="px-2 py-1 rounded-lg bg-white/10 border border-[var(--stroke)] text-[11px] text-white focus:outline-none"
+                  className="px-2.5 py-1.5 rounded-lg bg-white/10 border border-[var(--stroke)] text-xs text-white focus:outline-none"
                 >
                   {EXTERNAL_HARNESS_OPTIONS.map((opt) => (
                     <option key={opt.id} value={opt.id} className="bg-[#161215]">
@@ -865,28 +880,18 @@ const OverviewTab: React.FC<{
                       harnessCfg,
                     );
                     if (res.launched) {
-                      pushToast(`已复制错误信息并打开 ${res.label}`, 'accent');
+                      pushToast(`已复制排障报告并打开 ${res.label}`, 'accent');
                     } else if (res.copied) {
-                      pushToast('已复制错误信息，可粘贴给 AI 助手', 'accent');
+                      pushToast('已复制排障报告，可粘贴给 AI 助手', 'accent');
                     } else {
                       pushToast('复制失败，请手动选中复制', 'danger');
                     }
                   }}
                 >
-                  <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 交给 AI 助手 ↗
-                </GlassCapsule>
-                <GlassCapsule
-                  size="sm"
-                  onClick={async () => {
-                    const ok = await copyToClipboard(diagModal.json);
-                    pushToast(ok ? '已复制诊断信息' : '浏览器限制自动复制，请手动选中复制', ok ? 'accent' : 'info');
-                  }}
-                >
-                  <ClipboardCopy className="w-3.5 h-3.5" /> 复制
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 交给本地开发工具 ↗
                 </GlassCapsule>
               </div>
-            </div>
-            <pre className="p-4 rounded-xl bg-black/50 text-[11px] text-[var(--text-dim)] max-h-[50vh] overflow-auto">{diagModal.json}</pre>
+            </details>
           </div>
         </div>
       ) : null}
@@ -898,8 +903,8 @@ const OverviewTab: React.FC<{
  * AI 模型
  * ========================================================================= */
 const taskNames: Record<string, string> = {
-  metadata_translate: '补译', translate_meta: '补译', plot_split: '剧情拆解', story_novel: '小说正文', story_plan: '小说大纲',
-  smart_search: '智能搜索', translate_subtitle: '字幕翻译', creator_norm: '创作者归一',
+  metadata_translate: '中文补译', translate_meta: '中文补译', plot_split: '剧情拆解', story_novel: '小说正文', story_plan: '小说大纲',
+  smart_search: '智能搜索', translate_subtitle: '字幕翻译', creator_norm: '国产/网黄归类',
 };
 
 const defaultLimits = {
@@ -914,7 +919,7 @@ const QuotaBar: React.FC<{ label: string; used: number; limit: number; items?: b
   const unlimited = items && limit >= 99999;
   const reached = used >= limit;
   const percent = reached ? 100 : Math.max(0, used / limit * 100);
-  const amount = unlimited ? '不限' : `${limit.toLocaleString()} ${items ? '部' : 'tok'}`;
+  const amount = unlimited ? '不限' : `${limit.toLocaleString()} ${items ? '部' : 'Token'}`;
   const valueText = `${used.toLocaleString()} / ${amount}`;
   return (
     <div className="space-y-2">
@@ -1015,6 +1020,7 @@ const AiModelsTab: React.FC = () => {
   const cfg = cfgResp?.config;
   const presets = useMemo(() => mergeLlmPresets(cfgResp?.presets), [cfgResp?.presets]);
 
+  const [aiSubTab, setAiSubTab] = useState<'backfill' | 'models'>('backfill');
   const [configOpen, setConfigOpen] = useState(false);
   const [limitsOpen, setLimitsOpen] = useState(false);
   const [savingLimits, setSavingLimits] = useState(false);
@@ -1057,6 +1063,7 @@ const AiModelsTab: React.FC = () => {
     if (!autoOpenedRef.current) {
       autoOpenedRef.current = true;
       if (!nextUrl && !cfg.default_profile_id) {
+        setAiSubTab('models');
         setConfigOpen(true);
       }
     }
@@ -1137,11 +1144,11 @@ const AiModelsTab: React.FC = () => {
     setResetting(true);
     try {
       const res = await resetV1LlmBreaker();
-      if (!res.ok || res.circuit_tripped) throw new Error('复位失败');
-      pushToast('已复位熔断器', 'accent');
+      if (!res.ok || res.circuit_tripped) throw new Error('恢复失败');
+      pushToast('已恢复 AI 调用', 'accent');
       await refetchUsage();
     } catch {
-      pushToast('复位失败，请检查模型配置后重试', 'danger');
+      pushToast('恢复失败，请检查模型配置后重试', 'danger');
     } finally {
       setResetting(false);
     }
@@ -1188,8 +1195,8 @@ const AiModelsTab: React.FC = () => {
           </div>
           {usage && (
             <div className="text-sm text-white tabular-nums">
-              今日估算费用 <strong>${totalCost.toFixed(4)}</strong>
-              <span className="text-xs text-[var(--text-dim)]"> · 共 {totalCalls} 次调用 · {(lightTok + backTok).toLocaleString()} tokens</span>
+              今日估算费用 <strong>约 ¥{(totalCost * 7.2).toFixed(2)}</strong>
+              <span className="text-xs text-[var(--text-dim)]">（${totalCost.toFixed(4)}） · 共 {totalCalls} 次调用</span>
             </div>
           )}
         </div>
@@ -1287,12 +1294,39 @@ const AiModelsTab: React.FC = () => {
             {paused ? <PlayCircle className="w-3.5 h-3.5" /> : <PauseCircle className="w-3.5 h-3.5" />}
             {paused ? '已暂停' : '运行中'}
           </GlassCapsule>
-          <PrimaryCta size="sm" onClick={() => setConfigOpen((v) => !v)}>
-            {configOpen ? '收起模型设置' : '模型设置'}
+          <PrimaryCta size="sm" onClick={() => {
+            if (aiSubTab !== 'models') {
+              setAiSubTab('models');
+              setConfigOpen(true);
+            } else {
+              setConfigOpen((v) => !v);
+            }
+          }}>
+            {aiSubTab === 'models' && configOpen ? '收起模型设置' : '模型设置'}
           </PrimaryCta>
         </div>
       </div>
 
+      {/* 顶部双分栏：自动补齐与剧情标签 / 模型与每日限额 */}
+      <div className="flex flex-wrap items-center gap-2">
+        <GlassCapsule
+          size="sm"
+          active={aiSubTab === 'backfill'}
+          onClick={() => setAiSubTab('backfill')}
+        >
+          自动补齐与剧情标签
+        </GlassCapsule>
+        <GlassCapsule
+          size="sm"
+          active={aiSubTab === 'models'}
+          onClick={() => setAiSubTab('models')}
+        >
+          模型与每日限额
+        </GlassCapsule>
+      </div>
+
+      {aiSubTab === 'models' ? (
+        <div className="space-y-6">
       <section className="glass-card p-5 sm:p-6 space-y-4 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -1310,7 +1344,7 @@ const AiModelsTab: React.FC = () => {
           </div>
           {usage ? (
             <span className="text-[var(--text-dim)] tabular-nums">
-              今日已自动处理 <strong className="text-white">{backItems}</strong> 部 · 估算花费 <strong className="text-white">${totalCost.toFixed(4)}</strong>
+              今日已自动处理 <strong className="text-white">{backItems}</strong> 部 · 估算花费 <strong className="text-white">约 ¥{(totalCost * 7.2).toFixed(2)}</strong>（${totalCost.toFixed(4)}）
             </span>
           ) : null}
         </div>
@@ -1379,7 +1413,7 @@ const AiModelsTab: React.FC = () => {
                   {usage.by_task_type.map((task) => (
                     <span key={task.task_type} className="rounded-full border border-[var(--stroke)] bg-white/[0.04] px-3 py-1 tabular-nums">
                       <span className="text-white">{taskNames[task.task_type] ?? task.task_type}</span>
-                      {' · '}{task.calls ?? 0} 次 · {(task.tok_total ?? task.tokens ?? ((task.tok_in ?? 0) + (task.tok_out ?? 0))).toLocaleString()} tok
+                      {' · '}{task.calls ?? 0} 次 · {(task.tok_total ?? task.tokens ?? ((task.tok_in ?? 0) + (task.tok_out ?? 0))).toLocaleString()} Token
                     </span>
                   ))}
                 </div>
@@ -1860,7 +1894,9 @@ const AiModelsTab: React.FC = () => {
           }}
         />
       )}
-
+        </div>
+      ) : (
+        <div className="space-y-6">
       {/* 批量剧情拆解、中文补译、剧照视觉理解与剧情标签演进 */}
       <BatchAiBackfillPanels />
 
@@ -1891,6 +1927,8 @@ const AiModelsTab: React.FC = () => {
           ))}
         </div>
       </AdvancedFold>
+        </div>
+      )}
     </div>
   );
 };

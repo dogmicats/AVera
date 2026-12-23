@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { cleanStorageBlock, fetchStorageReport } from '@/api/client';
+import { MediaSlimmerCard } from '@/components/admin/MigrationAndCaretakerPanels';
 import type { StorageBlock, StorageDbTableStat } from '@/types/amane';
 import { GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
 import { useApp } from '@/state/appStore';
@@ -50,6 +51,7 @@ const RISK_META: Record<string, { label: string; cls: string }> = {
 export const StorageCenterPanel: React.FC = () => {
   const { pushToast } = useApp();
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [busyLabel, setBusyLabel] = useState<string>('');
   const [refreshing, setRefreshing] = useState(false);
 
   const { data: storage, isLoading, isError, refetch } = useQuery({
@@ -78,6 +80,7 @@ export const StorageCenterPanel: React.FC = () => {
   ) => {
     if (confirmText && !window.confirm(confirmText)) return;
     setBusyKey(key);
+    setBusyLabel(label);
     try {
       const r = await cleanStorageBlock(key);
       const freed = Number(r.freed_mb ?? 0);
@@ -94,6 +97,7 @@ export const StorageCenterPanel: React.FC = () => {
       pushToast(err instanceof Error ? err.message : `清理「${label}」失败`, 'danger');
     } finally {
       setBusyKey(null);
+      setBusyLabel('');
     }
   };
 
@@ -302,6 +306,13 @@ export const StorageCenterPanel: React.FC = () => {
             />
           </div>
 
+          {busyKey ? (
+            <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-100 flex items-center gap-2">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300 shrink-0" />
+              <span>正在清理「{busyLabel || busyKey}」，文件数量较多时可能需要数十秒，请耐心等待完成…</span>
+            </div>
+          ) : null}
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {cleanableBlocks.map((b) => {
               const risk = RISK_META[b.risk_level || 'safe'] || RISK_META.safe;
@@ -400,6 +411,9 @@ export const StorageCenterPanel: React.FC = () => {
                 </div>
               );
             })}
+          </div>
+          <div className="pt-2">
+            <MediaSlimmerCard />
           </div>
         </div>
       ) : null}

@@ -214,7 +214,7 @@ export const CaretakerPanel: React.FC = () => {
           <SectionHeader
             title="有任务需要处理"
             badge={`${incidents.length} 条`}
-            subtitle="每条先说明原因和影响，可按需重试或查看脱敏诊断"
+            subtitle="每条先说明原因和影响，可按需重试或查看排障报告"
           />
           <div className="space-y-3">
             {incidents.map((inc) => (
@@ -232,7 +232,7 @@ export const CaretakerPanel: React.FC = () => {
                       <Play className="w-3 h-3" /> 立即重试
                     </GlassCapsule>
                     <GlassCapsule size="sm" onClick={() => void openDiagnostics(inc.id, inc.title)}>
-                      <ClipboardCopy className="w-3 h-3" /> 脱敏诊断
+                      <ClipboardCopy className="w-3 h-3" /> 排障报告
                     </GlassCapsule>
                   </div>
                 </div>
@@ -247,7 +247,7 @@ export const CaretakerPanel: React.FC = () => {
                   </div>
                   <div className="p-2.5 rounded-xl bg-black/30">
                     <div className="text-[10px] text-[var(--text-faint)]">处理建议</div>
-                    <div className="text-[var(--ink)] mt-0.5">{inc.fix_hint || '可尝试「立即重试」，若仍未恢复可查看「脱敏诊断」'}</div>
+                    <div className="text-[var(--ink)] mt-0.5">{inc.fix_hint || '可尝试「立即重试」，若仍未恢复可查看「排障报告」'}</div>
                   </div>
                 </div>
               </div>
@@ -279,7 +279,15 @@ export const CaretakerPanel: React.FC = () => {
                         <span className="text-sm font-semibold text-white">{j.name}</span>
                       </div>
                       <div className="text-[11px] text-[var(--text-faint)] mt-0.5">
-                        SLA: {j.sla_minutes} 分钟 · 调度：{j.schedule_mode}
+                        {j.schedule_label || (
+                          j.schedule_mode === 'manual'
+                            ? '仅手动触发'
+                            : j.sla_minutes >= 1440
+                              ? `每 ${Math.round(j.sla_minutes / 1440)} 天自动运行`
+                              : j.sla_minutes >= 60
+                                ? `每 ${Math.round(j.sla_minutes / 60)} 小时自动运行`
+                                : `每 ${j.sla_minutes} 分钟自动运行`
+                        )}
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5">
@@ -364,8 +372,25 @@ export const CaretakerPanel: React.FC = () => {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-sm font-bold text-white">脱敏诊断交接包 · {diagModal.title}</div>
+              <div className="text-sm font-bold text-white">排障报告（已隐藏隐私） · {diagModal.title}</div>
               <div className="flex flex-wrap items-center gap-1.5">
+                <GlassCapsule
+                  size="sm"
+                  onClick={async () => {
+                    const ok = await copyToClipboard(diagModal.json);
+                    pushToast(ok ? '已复制排障报告（不含隐私信息），可直接发给 AI 助手排障' : '复制失败，请手动复制', ok ? 'accent' : 'danger');
+                  }}
+                >
+                  <ClipboardCopy className="w-3.5 h-3.5" /> 复制报告
+                </GlassCapsule>
+              </div>
+            </div>
+            <pre className="p-4 rounded-xl bg-black/50 text-[11px] text-[var(--text-dim)] max-h-[55vh] overflow-auto">
+              {diagModal.json}
+            </pre>
+            <details className="text-xs text-[var(--text-dim)] pt-1 border-t border-[var(--stroke)]">
+              <summary className="cursor-pointer hover:text-white transition-colors">发送到本地开发工具（高级）</summary>
+              <div className="mt-2.5 flex flex-wrap items-center gap-2">
                 <select
                   value={harnessCfg.preset}
                   onChange={(e) => {
@@ -376,7 +401,7 @@ export const CaretakerPanel: React.FC = () => {
                     setHarnessCfg(next);
                     saveExternalHarnessConfig(next);
                   }}
-                  className="px-2 py-1 rounded-lg bg-white/10 border border-[var(--stroke)] text-[11px] text-white focus:outline-none"
+                  className="px-2.5 py-1.5 rounded-lg bg-white/10 border border-[var(--stroke)] text-xs text-white focus:outline-none"
                 >
                   {EXTERNAL_HARNESS_OPTIONS.map((opt) => (
                     <option key={opt.id} value={opt.id} className="bg-[#161215]">
@@ -396,30 +421,18 @@ export const CaretakerPanel: React.FC = () => {
                       harnessCfg,
                     );
                     if (res.launched) {
-                      pushToast(`已复制脱敏诊断并唤起 ${res.label}`, 'accent');
+                      pushToast(`已复制排障报告并打开 ${res.label}`, 'accent');
                     } else if (res.copied) {
-                      pushToast('已复制脱敏诊断提示词，可直接粘贴给 AI 助手排障', 'accent');
+                      pushToast('已复制排障报告，可直接粘贴给 AI 助手', 'accent');
                     } else {
                       pushToast('复制失败，请手动选中复制', 'danger');
                     }
                   }}
                 >
-                  <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 交给 AI 助手 ↗
-                </GlassCapsule>
-                <GlassCapsule
-                  size="sm"
-                  onClick={async () => {
-                    const ok = await copyToClipboard(diagModal.json);
-                    pushToast(ok ? '已复制脱敏诊断包，可直接粘贴给 AI 助手排障' : '复制失败，请手动复制', ok ? 'accent' : 'danger');
-                  }}
-                >
-                  <ClipboardCopy className="w-3.5 h-3.5" /> 复制 JSON
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 交给本地开发工具 ↗
                 </GlassCapsule>
               </div>
-            </div>
-            <pre className="p-4 rounded-xl bg-black/50 text-[11px] text-[var(--text-dim)] max-h-[55vh] overflow-auto">
-              {diagModal.json}
-            </pre>
+            </details>
           </div>
         </div>
       ) : null}

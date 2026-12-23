@@ -935,7 +935,7 @@ export const CategorySourceConfigPanel: React.FC<{
                           className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white"
                         >
                           <option value="local" className="bg-black text-white">本地磁盘（支持快速扫帧）</option>
-                          <option value="cloud" className="bg-black text-white">网盘防风控（零探针）</option>
+                          <option value="cloud" className="bg-black text-white">网盘防风控（不主动扫盘）</option>
                         </select>
                       )}
                     </label>
@@ -958,7 +958,7 @@ export const CategorySourceConfigPanel: React.FC<{
                   {activeLibInCat.provider === 'strm' ? (
                     <p className="text-[11px] text-[var(--text-faint)] leading-relaxed">
                       {draft.local_placeholders && !draft.is_cloud_mount
-                        ? '本地硬盘 STRM 仅读取本地 .strm 占位文件与旁挂资料，不探测远端视频流；更换根目录后需重新确认。'
+                        ? '直链清单（.strm）仅读取本地清单与自带资料，不提前访问网盘视频；更换根目录后需重新确认。'
                         : '真实挂载 / 网盘模式不会高频扫描目录，以防触发风控；若 .strm 占位文件位于本地硬盘，请明确选择「本地硬盘」。'}
                     </p>
                   ) : draft.is_cloud_mount ? (

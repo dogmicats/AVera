@@ -487,7 +487,7 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
             active={tab === 'owned'}
             onClick={() => setTab((v) => (v === 'owned' ? 'none' : 'owned'))}
           >
-            已存字幕台账
+            已保存字幕
           </GlassCapsule>
           <GlassCapsule
             size="sm"

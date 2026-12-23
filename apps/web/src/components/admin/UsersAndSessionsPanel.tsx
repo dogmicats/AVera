@@ -511,7 +511,7 @@ export const UsersAndSessionsPanel: React.FC = () => {
                         />
                       </div>
                       <div>
-                        <label className="block text-[11px] text-[var(--text-faint)] mb-1">AI 每日额度上限（美元，留空跟随全局）</label>
+                        <label className="block text-[11px] text-[var(--text-faint)] mb-1">AI 每日预算上限（美元，如 0.5 ≈ ¥3.6，留空跟随全局）</label>
                         <input
                           type="number"
                           min={0}
