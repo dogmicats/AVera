@@ -1,6 +1,7 @@
 """Per-user actor catalogue. Evidence is recorded before notification filters, never delivered here."""
 from contextlib import nullcontext
 import datetime as dt
+import json
 import re
 from collections import Counter, defaultdict
 
@@ -139,22 +140,26 @@ def _library_number(number, canonical, normalize):
     return normalize(value)
 
 
-def project(rows, local, choices, excluded, baseline):
+def project(rows, local, choices, excluded, baseline, *, work_keys=None, library_keys=(), details=True):
     """Pure read model. Mixed years or ambiguous local matches are reviewable, never automatic credits."""
     works = defaultdict(dict)
     for code, site, title, released, folded, version in rows:
         works[code][site] = (title, released, folded, version)
     # Leading zero variants may be aliases or different issues. Never credit one for the other.
     uncertain = _ambiguous_codes(set(works) | set(local))
-    counts, sites = Counter(), {}
-    items = []
+    uncertain.update(code for code in works if code not in local and code_equivalence_key(code) in library_keys)
+    priority = {"ignored": 7, "review": 6, "folded": 5, "owned": 4, "undated": 3,
+                "upcoming": 2, "recent": 1, "history": 1}
+    states, sites, items = {}, {}, {}
+    today = dt.date.today().isoformat()
     for code, sources in works.items():
-        for site, (_, released, _, version) in sources.items():
-            fact = sites.setdefault(site, dict(count=0, unique=0, latest="", version=""))
-            fact["count"] += 1
-            fact["unique"] += int(len(sources) == 1)
-            fact["latest"] = max(fact["latest"], released)
-            fact["version"] = max(fact["version"], version)
+        if details:
+            for site, (_, released, _, version) in sources.items():
+                fact = sites.setdefault(site, dict(count=0, unique=0, latest="", version=""))
+                fact["count"] += 1
+                fact["unique"] += int(len(sources) == 1)
+                fact["latest"] = max(fact["latest"], released)
+                fact["version"] = max(fact["version"], version)
         dates = {r[1] for r in sources.values() if r[1]}
         released = min(dates, default="")
         choice = choices.get(code, "")
@@ -173,15 +178,22 @@ def project(rows, local, choices, excluded, baseline):
         elif not released or not baseline or min(dates) < baseline <= max(dates):
             state = "undated"
         else:
-            state = "upcoming" if released > dt.date.today().isoformat() else (
+            state = "upcoming" if released > today else (
                 "history" if released < baseline else "recent")
-        counts[state] += 1
-        items.append(dict(number=code, title=next((r[0] for r in sources.values() if r[0]), code),
-                          released=released, state=state, sources=sorted(sources), owned=len(hits) == 1))
+        identity = (work_keys[code] if work_keys is not None else code, state == "folded")
+        old = states.get(identity)
+        if old is None or priority[state] > priority[old]:
+            states[identity] = state
+            if details:
+                items[identity] = dict(number=code, title=next((r[0] for r in sources.values() if r[0]), code),
+                                       released=released, state=state, sources=items.get(identity, {}).get("sources", []),
+                                       owned=len(hits) == 1)
+        if details:
+            items[identity]["sources"] = sorted(set(items[identity]["sources"]).union(sources))
     for site, fact in sites.items():
         fact["behind"] = site not in ("library", "alert") and bool(
             fact["latest"] and baseline and fact["latest"] < baseline)
-    return counts, sites, items
+    return Counter(states.values()), sites, list(items.values())
 
 
 def supplement(rows, alerts, linked, normalize, noise):
@@ -204,79 +216,90 @@ def supplement(rows, alerts, linked, normalize, noise):
     return choices
 
 
-def directory(db, uid, name, view, offset, limit, query, site, *, transaction=None):
+def projections(db, uid, names, detail=None, *, transaction=None):
+    """Share inventory and user reads across the roster. Only the selected actor needs items."""
     from server.ai.search_and_curate import _norm_number, detect_noise, radar_work_key
     from server.ingest.inventory import inventory_scope, owned_condition
     from server.ingest.pool import radar_paused
+
+    targets = json.dumps(list(names))
+    rows, alerts, linked = defaultdict(list), defaultdict(list), defaultdict(list)
     with (nullcontext(transaction) if transaction is not None else db.user_db()) as conn:
-        sub = conn.execute("SELECT mode,baseline_date,created_at FROM radar_subscriptions "
-                           "WHERE user_id=? AND kind='actor' AND target_value=?", (uid, name)).fetchone()
-        if not sub:
-            sub = conn.execute("SELECT 'full_backfill','',created_at FROM radar_follows "
-                               "WHERE user_id=? AND actor_key=?", (uid,name)).fetchone()
-        if not sub:
+        for name, *row in conn.execute(
+                "SELECT target,number,site,title,released,folded,version FROM radar_catalogue "
+                "WHERE user_id=? AND target IN (SELECT value FROM json_each(?))", (uid, targets)):
+            rows[name].append(row)
+        if not rows and detail is None:
+            return {}
+        # An empty catalogue still has a detail page with library-only works and old alerts.
+        if detail is not None:
+            rows.setdefault(detail, [])
+        targets = json.dumps(list(rows))
+        subs = {name: (mode, day(baseline) or day(created)) for name, mode, baseline, created in conn.execute(
+            "SELECT value,coalesce(s.mode,'full_backfill'),s.baseline_date,coalesce(s.created_at,f.created_at) "
+            "FROM json_each(?) LEFT JOIN radar_subscriptions s ON s.user_id=? AND s.kind='actor' AND s.target_value=value "
+            "LEFT JOIN radar_follows f ON f.user_id=? AND f.actor_key=value "
+            "WHERE s.target_value IS NOT NULL OR f.actor_key IS NOT NULL", (targets, uid, uid))}
+        if detail is not None and detail not in subs:
             raise LookupError
-        baseline = day(sub[1]) or day(sub[2])
-        check = conn.execute("SELECT resume_json,last_attempt FROM radar_checks WHERE user_id=? AND kind='actor' "
-                             "AND target_value=?", (uid,name)).fetchone()
-        report = (radar_coverage.public(check[0],name) if check else None) or {}
-        rows = list(conn.execute("SELECT number,site,title,released,folded,version FROM radar_catalogue "
-                                 "WHERE user_id=? AND target=?", (uid,name)))
-        alerts = list(conn.execute(
-            "SELECT canonical_key,state,meta_json FROM radar_items WHERE user_id=? AND kind='actor' AND actor_key=?",
-            (uid, name)))
+        for name, *alert in conn.execute(
+                "SELECT actor_key,canonical_key,state,meta_json FROM radar_items WHERE user_id=? AND kind='actor' "
+                "AND actor_key IN (SELECT value FROM json_each(?))", (uid, targets)):
+            alerts[name].append(alert)
         excluded = {_norm_number(r[0]) for r in conn.execute(
             "SELECT canonical_key FROM tombstone_ledger WHERE user_id=?", (uid,))}
-        excluded.update(_norm_number(k) for k in radar_paused(conn,uid))
-    local = defaultdict(set)
+        excluded.update(_norm_number(k) for k in radar_paused(conn, uid))
+
     owned, args = owned_condition(inventory_scope(db, uid))
     visible_sql = (f"{owned} AND NOT EXISTS(SELECT 1 FROM group_members gm JOIN smart_groups sg "
                    "ON sg.id=gm.group_id WHERE gm.item_id=ci.id AND sg.visibility_mode='private')")
+    local_by_work = defaultdict(set)
+    library_keys = set()
     with db.catalog_db() as c:
-        linked = c.execute(
-            "SELECT ci.number,ci.canonical_key,ci.title,ci.release_date,ci.runtime_sec FROM item_actors ia "
-            "JOIN catalog_items ci ON ci.id=ia.item_id WHERE ia.actor_id=("
-            "SELECT min(id) FROM actors WHERE canonical_name=? COLLATE NOCASE HAVING count(*)=1) "
-            f"AND {visible_sql}", (name, *args))
-        choices = supplement(rows, alerts, linked, _norm_number, detect_noise)
-        if rows:
+        for name, *item in c.execute(
+                "WITH matched AS (SELECT n.value AS name,min(a.id) AS aid FROM json_each(?) n "
+                "JOIN actors a ON a.canonical_name=n.value COLLATE NOCASE GROUP BY n.value HAVING count(*)=1) "
+                "SELECT m.name,ci.number,ci.canonical_key,ci.title,ci.release_date,ci.runtime_sec FROM matched m "
+                "JOIN item_actors ia ON ia.actor_id=m.aid JOIN catalog_items ci ON ci.id=ia.item_id "
+                f"WHERE {visible_sql}", (targets, *args)):
+            linked[name].append(item)
+        if any(rows.values()) or alerts or linked:
             for iid, num, ck in c.execute(
                     f"SELECT ci.id,ci.number,ci.canonical_key FROM catalog_items ci WHERE {visible_sql}", args):
-                for raw in (num, ck):
+                for raw in {num, ck}:
                     if raw and (number := _library_number("", raw, _norm_number)):
-                        local[number].add(iid)
-    # Resolve aliases only in this read model; keep the original source evidence.
-    local_by_work = defaultdict(set)
-    for number, ids in local.items():
-        local_by_work[radar_work_key(number)].update(ids)
+                        local_by_work[radar_work_key(number)].add(iid)
+                        library_keys.add(code_equivalence_key(number))
+
     excluded_keys = {radar_work_key(number) for number in excluded}
-    ignored_keys = {radar_work_key(number) for number, state in choices.items() if state == "ignored"}
-    for row in rows:
-        code = row[0]
-        work_key = radar_work_key(code)
-        if work_key in local_by_work:
-            local[code].update(local_by_work[work_key])
-        if work_key in excluded_keys or work_key in ignored_keys:
-            excluded.add(code)
-    rows = [(code, source, title, released,
-             folded if folded == -1 else int(bool(folded or detect_noise(code, title))), version)
-            for code, source, title, released, folded, version in rows]
-    counts, sites, items = project(rows, local, choices, excluded, baseline)
-    grouped = {}
-    priority = {"ignored": 7, "review": 6, "folded": 5, "owned": 4, "undated": 3,
-                "upcoming": 2, "recent": 1, "history": 1}
-    for item in items:
-        identity = (radar_work_key(item["number"]), item["state"] == "folded")
-        old = grouped.get(identity)
-        if old is None:
-            grouped[identity] = item
-            continue
-        sources = sorted(set(old["sources"]) | set(item["sources"]))
-        if priority.get(item["state"], 0) > priority.get(old["state"], 0):
-            grouped[identity] = item
-        grouped[identity]["sources"] = sources
-    items = list(grouped.values())
-    counts = Counter(item["state"] for item in items)
+    result = {}
+    for name, (mode, baseline) in subs.items():
+        evidence = rows[name]
+        has_catalogue = bool(evidence)
+        choices = supplement(evidence, alerts[name], linked[name], _norm_number, detect_noise)
+        ignored = {radar_work_key(code) for code, state in choices.items() if state == "ignored"}
+        keys = {code: radar_work_key(code) for code in {row[0] for row in evidence}}
+        local = {code: local_by_work[key] for code, key in keys.items() if key in local_by_work}
+        hidden = {code for code, key in keys.items() if key in excluded_keys or key in ignored}
+        normalized = ((code, source, title, released,
+                       folded if folded == -1 else int(bool(folded or detect_noise(code, title))), version)
+                      for code, source, title, released, folded, version in evidence)
+        counts, sites, items = project(normalized, local, choices, hidden, baseline, work_keys=keys,
+                                       library_keys=library_keys, details=name == detail)
+        items.sort(key=lambda r: (r["released"], r["number"]), reverse=True)
+        result[name] = dict(mode=mode, baseline=baseline, counts=counts, sites=sites, items=items,
+                            has_catalogue=has_catalogue,
+                            released_regular=counts["owned"] + counts["history"] + counts["recent"])
+    return result
+
+
+def directory(db, uid, name, view, offset, limit, query, site, *, transaction=None):
+    with (nullcontext(transaction) if transaction is not None else db.user_db()) as conn:
+        data = projections(db, uid, [name], name, transaction=conn)[name]
+        check = conn.execute("SELECT resume_json,last_attempt FROM radar_checks WHERE user_id=? AND kind='actor' "
+                             "AND target_value=?", (uid, name)).fetchone()
+        report = (radar_coverage.public(check[0], name) if check else None) or {}
+    sites, items = data["sites"], data["items"]
     for key, status in report.get("statuses", {}).items():
         fact = sites.setdefault(key, dict(count=0, unique=0, latest="", version="", behind=False))
         fact["status"] = status
@@ -289,10 +312,10 @@ def directory(db, uid, name, view, offset, limit, query, site, *, transaction=No
     key = compact(query)
     visible = [r for r in items if (view == "all" or r["state"] == view)
                and (not site or site in r["sources"]) and (not key or key in compact(r["number"]+" "+r["title"]))]
-    visible.sort(key=lambda r: (r["released"], r["number"]), reverse=True)
     confirmed = sum(item["owned"] for item in items)
-    return dict(in_inventory=confirmed, released_regular=counts["owned"] + counts["history"] + counts["recent"],
-                mode=sub[0], baseline=baseline, counts=counts, sites=sites, total=len(items), matched=len(visible),
+    return dict(in_inventory=confirmed, released_regular=data["released_regular"],
+                mode=data["mode"], baseline=data["baseline"], counts=data["counts"], sites=sites,
+                total=len(items), matched=len(visible),
                 phase="backfill" if report.get("prefix_missing") else report.get("phase") or ("continuing" if report.get("next_pages") else "pending"),
                 pages=report.get("next_pages", {}), checked_at=check[1] if check else "",
                 items=visible[offset:offset+limit] if limit is not None else visible[offset:])

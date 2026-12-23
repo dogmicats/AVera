@@ -3327,6 +3327,19 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             focus = next((f for f in follows_objs if f["actor_name"] == actor_name), None)
             if not focus:
                 raise HTTPException(404, "订阅已变化，请刷新名单。")
+        if follows_objs:
+            from server.ai.radar_catalogue import projections
+            try:
+                catalogues = projections(ctx.db, principal.user_id, [f["actor_name"] for f in follows_objs],
+                                         detail=focus["actor_name"] if focus else None)
+            except LookupError as exc:
+                raise HTTPException(404, "订阅已变化，请刷新名单。") from exc
+            for follow in follows_objs:
+                data = catalogues.get(follow["actor_name"])
+                if data and data["has_catalogue"]:
+                    owned = data["counts"]["owned"]
+                    total = data["released_regular"]
+                    follow.update(owned_count=owned, missing_count=total - owned, total_count=total)
         groups = {}
         if (include_picks and items) or focus:
             from server.ingest.work_cards import index
@@ -3347,10 +3360,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                     or it.get("pick_state") in ("wanted", "queued", "verify")])
         if focus:
             from server.ai.radar_gaps import collection as actor_collection
-            try:
-                tabs, res["collection"] = actor_collection(ctx, principal.user_id, focus, items, groups)
-            except LookupError as exc:
-                raise HTTPException(404, "订阅已变化，请刷新名单。") from exc
+            tabs, res["collection"] = actor_collection(ctx, principal.user_id, focus, items, groups,
+                                                       catalogues[focus["actor_name"]])
         counts = {k: len(group) for k, group in tabs.items()}
         tabs.update(new=tabs["missing_new"], missing=tabs["all"], noise=noise_items,
                     owned=[it for it in items if it["owned"]])

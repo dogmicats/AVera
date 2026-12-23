@@ -1704,6 +1704,7 @@ export const RadarPage: React.FC = () => {
     };
   }, [radarMenuOpen]);
   const [cluesOpen, setCluesOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [quickDownloadPref, setQuickDownloadPref] = useState<boolean>(() => readQuickDownloadPref(authKey));
   const [preferEdition, setPreferEdition] = useState<WaitTargetEdition>(() => readPreferEdition(authKey));
   const [quickBusyId, setQuickBusyId] = useState<number | null>(null);
@@ -4315,6 +4316,14 @@ export const RadarPage: React.FC = () => {
                     {recheckingWanted ? '复查中…' : '复查缺源想看'}
                   </GlassCapsule>
                 )}
+                <GlassCapsule size="sm" active={filtersOpen} aria-expanded={filtersOpen} disabled={busy}
+                  onClick={() => setFiltersOpen(v => !v)}>
+                  <SlidersHorizontal className="size-3.5" />
+                  <span>筛选</span>
+                  {Boolean(age || period || channel || ['recent', 'history', 'folded_compilation'].includes(stateFilter) || preferEdition === 'cracked') && (
+                    <span className="size-1.5 rounded-full bg-[var(--ink)]" aria-hidden="true" />
+                  )}
+                </GlassCapsule>
                 <GlassCapsule size="sm" active={batchActive} aria-pressed={batchActive} disabled={busy}
                   onClick={() => {
                     if (batchActive) exitBatch();
@@ -4346,6 +4355,8 @@ export const RadarPage: React.FC = () => {
               <GlassCapsule size="sm" onClick={() => changeFacet('reset')}>退出缺片筛选</GlassCapsule>
             </div>
           )}
+          {filtersOpen && !poolSearch && (
+          <div className="glass-card p-3 space-y-2.5">
           <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-dim)]">
             <select aria-label="首次发现时间" className="rounded-full bg-[var(--bg-root)] px-3 py-2" value={age} onChange={e => changeFacet('age', e.target.value)}>
               <option value="">不限发现时间</option><option value="1">今天发现</option><option value="7">近 7 天发现</option><option value="30">近 30 天发现</option>
@@ -4412,7 +4423,8 @@ export const RadarPage: React.FC = () => {
                     const badge = poolRes?.source_counts ? poolRes.source_counts[feed.key] ?? 0 : null;
                     const health = normalizeSourceHealth(feed.sync?.health);
                     const info = health ? describeSourceHealth(health) : null;
-                    const legacyErr = !health && Boolean(
+                    const legacyContinuing = feed.sync?.last_status === 'continuing' || /系统将接着查|无需重试/.test(String(feed.sync?.last_error || ''));
+                    const legacyErr = !health && !legacyContinuing && Boolean(
                       feed.sync?.last_error || feed.sync?.last_status === 'error' || feed.sync?.last_status === 'failed',
                     );
                     const legacyOkAt = !health ? (feed.sync?.last_ok_at || '') : '';
@@ -4590,8 +4602,9 @@ export const RadarPage: React.FC = () => {
           </div>
 
           {!bossMode && !transport.isDemoMode() && focusedQuickFeed?.sync && (
-            <details key={channel} open={Boolean(otherQuickIssueFeeds.length || focusedQuickFeed.sync.last_error || (focusedQuickFeed.sync.health && focusedQuickFeed.sync.health.status !== 'ok'))}>
-              <summary className="cursor-pointer text-xs text-[var(--text-dim)]">同步状态与来源管理 · {sanitizeSourceLabel(focusedQuickFeed.label)}</summary>
+            <details key={channel} className="border-t border-[var(--stroke)] pt-2">
+              <summary className="cursor-pointer text-xs text-[var(--text-dim)] hover:text-white">同步状态与来源管理 · {sanitizeSourceLabel(focusedQuickFeed.label)}</summary>
+            <div className="mt-2">
             <FeedSyncStatus
               feed={focusedQuickFeed}
               otherIssueFeeds={otherQuickIssueFeeds}
@@ -4613,7 +4626,10 @@ export const RadarPage: React.FC = () => {
               scheduleBusy={Boolean(syncingFeedKey)}
               resetKey={`${authKey}:${channel}`}
             />
+            </div>
             </details>
+          )}
+          </div>
           )}
 
           {stateFilter === 'folded_compilation' && (
@@ -4664,7 +4680,7 @@ export const RadarPage: React.FC = () => {
             </div>
           )}
 
-          {(channel || poolSearch) && (
+          {(channel || poolSearch || age || period) && (
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
               {channel && (
                 <button
@@ -4679,7 +4695,12 @@ export const RadarPage: React.FC = () => {
               {poolSearch && (
                 <button
                   type="button"
-                  onClick={() => { setOffset(0); setQuery(''); setPoolSearch(''); setReviewedIds([]); exitBatch(); }}
+                  onClick={() => {
+                    const nextState = stateFilter === 'all' ? 'review' : stateFilter;
+                    setOffset(0); setQuery(''); setPoolSearch(''); setReviewedIds([]); exitBatch();
+                    if (nextState !== stateFilter) setStateFilter(nextState);
+                    syncPicksUrl('pool', nextState, channel);
+                  }}
                   className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[var(--soft)] px-2.5 py-0.5 text-[var(--ink)]"
                 >
                   <span className="max-w-44 truncate">搜索：{poolSearch}</span>
@@ -4689,8 +4710,15 @@ export const RadarPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
+                  const nextState = stateFilter === 'all' && poolSearch ? 'review' : stateFilter;
                   setOffset(0); setQuery(''); setPoolSearch(''); setChannel(''); setReviewedIds([]); exitBatch();
-                  syncPicksUrl('pool', stateFilter, '');
+                  if (nextState !== stateFilter) setStateFilter(nextState);
+                  if (age || period) {
+                    const next = new URLSearchParams({ state: nextState || 'review' });
+                    setSearchParams(next, { replace: true });
+                  } else {
+                    syncPicksUrl('pool', nextState, '');
+                  }
                 }}
                 className="cursor-pointer px-1 text-[var(--text-dim)] hover:text-[var(--ink)]"
               >

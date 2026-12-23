@@ -127,9 +127,8 @@ def repair_covers(service, uid, name, current):
     return result
 
 
-def collection(ctx, uid, follow, alerts, groups):
+def collection(ctx, uid, follow, alerts, groups, data):
     name = follow["actor_name"]
-    data = selection(ctx.db, uid, name)
     entries = [r for r in data["items"] if r["state"] in BUCKET]
     originals = {item["canonical_key"]: item for item in alerts}
     with ctx.db.user_db() as c:
@@ -185,7 +184,6 @@ def collection(ctx, uid, follow, alerts, groups):
         if card["state"] == "wanted" or stage in ("wanted", "queued", "verify"):
             tabs["wanted"].append(card)
     owned = data["counts"]["owned"]
-    follow.update(owned_count=owned, missing_count=len(tabs["all"]), total_count=data["released_regular"])
     return tabs, dict(owned=owned, total=data["released_regular"], baseline=data["baseline"],
                       review=data["counts"]["review"] + data["counts"]["undated"], folded=data["counts"]["folded"])
 

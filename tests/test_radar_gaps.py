@@ -35,6 +35,51 @@ def sample(ctx, monkeypatch):
     return aid
 
 
+def test_roster_counts_match_every_selected_collection(api, monkeypatch):
+    c, ctx = api
+    first = sample(ctx, monkeypatch)
+    second, legacy = "Second", "No catalogue"
+    linked = _catalog(ctx, "DOC-021")
+    _source(ctx, linked, "linked")
+    ids = {NAME: first}
+    with ctx.db.catalog_db() as db:
+        for name in (second, legacy):
+            ids[name] = db.execute("INSERT INTO actors(canonical_name,updated_at) VALUES(?, 'now')",
+                                   (name,)).lastrowid
+            db.execute("INSERT INTO item_actors(item_id,actor_id) VALUES(?,?)", (linked, ids[name]))
+    for name in (second, legacy):
+        ctx.search_curate.follow_actor(name)
+    ctx.search_curate.ingest_radar_candidate(legacy, "DOC-022", "Future", release_date="2090-01-01")
+    with ctx.db.user_db() as db:
+        store(db, 1, second, [
+            ("DOC-016", "avbase", "Shared", "2019-01-01", 0, ""),
+            ("DOC-011", "avbase", "Ignored only here", "2018-01-01", 0, ""),
+            ("DOC-023", "javdb", "Missing", "2018-01-01", 0, ""),
+            ("DOC-023BOD", "javdb", "Reissue", "2018-01-01", 0, ""),
+        ], "now")
+        db.execute("INSERT INTO radar_items(user_id,kind,canonical_key,actor_key,meta_json,state,updated_at) "
+                   "VALUES(1,'actor','DOC-011',?,'{}','ignored','now')", (second,))
+        store(db, 2, legacy, [("DOC-024", "javdb", "Other user", "2018-01-01", 0, "")], "now")
+
+    def radar(**params):
+        response = c.get("/api/user/radar", params=params)
+        assert response.status_code == 200
+        return response.json()
+
+    def roster(data):
+        return {f["actor_name"]: (f["owned_count"], f["missing_count"], f["total_count"])
+                for f in data["follows"]}
+
+    all_counts = roster(radar(actor_id=0))
+    assert all_counts == {NAME: (1, 2, 3), second: (2, 1, 3), legacy: (1, 1, 2)}
+    for name, aid in ids.items():
+        selected = radar(collection=True, actor_id=aid)
+        assert roster(selected) == all_counts
+        if name != legacy:
+            assert all_counts[name] == (selected["collection"]["owned"], selected["tab_counts"]["all"],
+                                        selected["collection"]["total"])
+
+
 def test_collection_scope(api, monkeypatch):
     c, ctx = api
     aid = sample(ctx, monkeypatch)
