@@ -13,6 +13,23 @@ def listing(client, **filters):
     return response.json()
 
 
+def test_reissue_and_number_variants_use_library_and_choices(api, monkeypatch):
+    client, ctx = api
+    radar, _ = prepare(ctx, monkeypatch)
+    iid = _catalog(ctx, "ABP-950")
+    _source(ctx, iid, "owned")
+    with ctx.db.user_db() as conn:
+        radar_catalogue.store(conn, 1, NAME, [
+            ("ABP950BOD", "r18dev_local", "edition", "2025-01-01", 0, ""),
+            ("R670", "avbase", "R670", "2025-01-01", 0, ""),
+        ], "now")
+        conn.execute("INSERT INTO radar_items(user_id,kind,canonical_key,actor_key,source,meta_json,state,updated_at) "
+                     "VALUES(1,'actor','R-670',?,'test','{}','ignored','now')", (NAME,))
+    rows = {row["number"]: row for row in listing(client)["items"]}
+    assert rows["ABP950BOD"]["state"] == "folded" and rows["ABP950BOD"]["owned"]
+    assert rows["R670"]["state"] == "ignored"
+
+
 def test_old_catalogue_not_notifications(api, monkeypatch):
     client, ctx = api
     r, aid = prepare(ctx, monkeypatch)

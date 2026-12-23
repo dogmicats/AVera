@@ -93,7 +93,7 @@ def test_unchanged_job_aliases_and_stale_choices(api, monkeypatch):
     assert choice(c,"DOC-012BOD").status_code == 409
     by_key = {r["number"]: r for r in feed(c,aid)["items"]}
     assert by_key["DOC-011"]["pick_state"] == "queued"
-    assert by_key["DOC-012BOD"]["pick_state"] == "uncertain"
+    assert "DOC-012BOD" not in by_key  # Reissues are folded, never offered as missing works.
     with ctx.db.user_db() as db:
         assert tuple(db.execute("SELECT * FROM download_tasks").fetchone()) == before
         assert not db.execute("SELECT 1 FROM subscription_pool_items WHERE canonical_key='DOC-012'").fetchone()

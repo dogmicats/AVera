@@ -37,6 +37,18 @@ def run(radar, mode="incremental"):
     return radar.list_radar_subscriptions()["items"][0]
 
 
+def test_blocked_auxiliary_sources_keep_diagnostics_without_hard_failure(ctx, monkeypatch):
+    radar = ctx.search_curate
+    radar.upsert_radar_subscription(kind="actor", target_value=NAME, mode="new_only", fetch_avwiki=False)
+    source(radar, monkeypatch, 3)
+    for method in ("_fetch_javdb_actor", "_fetch_javbus_actor"):
+        monkeypatch.setattr(radar, method, lambda *args, **kwargs: ([], "来源冷却"))
+    row = run(radar)
+    assert row["last_status"] == "ok"
+    assert row["coverage"]["problems"] == {"javdb": "cooldown", "javbus": "cooldown"}
+    assert row["coverage"]["phase"] == "incomplete"
+
+
 @pytest.mark.parametrize("only_new,prior", [(True,False),(False,True),(False,False)])
 def test_continuation_on_zero_eligible_and_no_double_counts(ctx,monkeypatch,only_new,prior):
     radar=ctx.search_curate

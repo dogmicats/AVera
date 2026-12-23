@@ -3,15 +3,15 @@ import { useQuery } from '@tanstack/react-query';
 import { transport } from '@/adapters/transport';
 import { GalleryDialog } from '@/components/overlays/GalleryDialog';
 
-const names: Record<string, string> = { avbase: 'AVBase', javdb: 'JavDB', javbus: 'JavBus', r18dev_local: 'R18 本地', fanza: 'FANZA 离线', javdatabase: 'JavDatabase', plugin: '其他来源', library: '仅片库', alert: '仅旧提醒' };
+const names: Record<string, string> = { avbase: 'AVBase', javdb: 'JavDB', javbus: 'JavBus', r18dev_local: 'R18 离线库', fanza: 'FANZA', javdatabase: 'JavDatabase', plugin: '其他来源', library: '本地片库', alert: '历史记录' };
 const views: Record<string, string> = {
-  all: '全部编号', history: '历史缺片候选', recent: '近期候选', upcoming: '即将发行', owned: '已收普通作品',
-  folded: '合集与特殊版本', review: '待核对', undated: '日期待核', ignored: '已排除或暂缓',
+  all: '全部', upcoming: '待发布新作', recent: '近期新作', history: '旧作补全', owned: '已有',
+  folded: '已过滤合集', review: '待核对', undated: '待定日期', ignored: '已忽略',
 };
 const states: Record<string, string> = {
-  checked: '本轮已查', not_ready: '尚未安装', deferred: '稍后再查', standby: '待命', no_link: '未关联',
-  no_match: '未匹配演员', pending: '待续查', partial: '部分结果', unavailable: '未完成',
-  login: '需登录', cooldown: '冷却中', changed: '分页变化', identity: '同名待核', interrupted: '中断',
+  checked: '正常', not_ready: '未启用', deferred: '稍后', standby: '备用', no_link: '未关联',
+  no_match: '未收录', pending: '同步中', partial: '部分结果', unavailable: '不可用',
+  login: '需验证', cooldown: '跳过中', changed: '页面变化', identity: '同名待核', interrupted: '中断',
   timeout: '超时', limited: '限流',
 };
 type Catalogue = {
@@ -60,8 +60,8 @@ export function RadarCatalogue({name, owner, stamp, busy, onCheck}: {
           else if (data?.total) expand(true);
           else if (data && !busy) onCheck();
         }}>
-        {isError ? '目录读取失败，重试' : !data ? '读取目录…' : !data.total ? '核对这位演员' :
-          <>作品目录 <span className="text-[var(--text-dim)]">{data.total}</span> <span aria-hidden="true">›</span></>}
+        {isError ? '读取失败，重试' : !data ? '加载中…' : !data.total ? '更新这位演员' :
+          <>全部作品 <span className="text-[var(--text-dim)]">{data.total}</span> <span aria-hidden="true">›</span></>}
       </button>
 
       {open && (
@@ -89,12 +89,12 @@ export function RadarCatalogue({name, owner, stamp, busy, onCheck}: {
               <>
                 <div className="space-y-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)]/45 p-3 text-xs">
                   <div className="flex flex-wrap gap-x-4 gap-y-1 text-[var(--text-primary)] tabular-nums">
-                    <span>有片源 <strong>{data.in_inventory}</strong> 个编号</span>
-                    <span>已发行普通作品估计进度 <strong className="whitespace-nowrap">{count('owned')} / {data.released_regular || '待核'}</strong></span>
+                    <span>片库已有 <strong>{data.in_inventory}</strong> 部</span>
+                    <span>已收进度 <strong className="whitespace-nowrap">{count('owned')} / {data.released_regular || '—'}</strong></span>
                   </div>
                   <details>
                     <summary className="cursor-pointer py-1 text-[var(--text-dim)]">
-                      {site ? '筛选来源 · ' + (names[site] || site) : '来源与统计说明'} · {progress}
+                      {site ? '筛选来源 · ' + (names[site] || site) : '查看数据来源'}
                     </summary>
                     <p className="leading-5 text-[var(--text-dim)]">
                       {data.mode === 'new_only' ? '仅提醒新作' : '追更含往期作品'} · {data.baseline || '日期待核'} 前发行的作品可在历史候选中核对。进度仅统计已收普通作品及历史、近期候选，随来源补齐变化。

@@ -33,6 +33,7 @@ _JUNK_VIDEO_RE = re.compile(
     r"|信[誉譽]保[证證]|服[务務]全球|[注註][册冊]免[费費]送|房[间間]火爆|美女荷官|真人[视視][讯訊]"
     r"|澳[门門]威尼斯|葡京[赌賭][场場]|新葡京|澳[门門][银銀]河|太[阳陽]城|[开開]元棋牌|博彩|首存送|彩金"
     r"|18\+[游遊][戏戲]|[游遊][戏戲]大全|手[游遊]大全|[黄黃]油大全"
+    r"|H[游遊][戏戲](?=[^/\\]*[a-z0-9-]+\.(?:com|net|org|cc|tv|co|vip)(?![a-z]))"
     r"|uur76\.mp4|uur93\.com\.mp4|[广廣]告[视視][频頻]",
     re.I,
 )
@@ -299,6 +300,7 @@ def code_matches_text(target_code: str, text: str) -> bool:
 
 
 def extract_version_tags(text: str, *, filename: str | None = None) -> list[str]:
+    text = re.sub(rf"(?i)(?<![a-z0-9])(?:www\.)?[a-z0-9-]+\.{_AD_TLD}(?=[@_\-\s]|$)", " ", text)
     tags = list(ltx_filename_tags(filename if filename is not None else text))
     for label, pat in _VERSION_RULES:
         if pat.search(text):
