@@ -70,7 +70,7 @@ export function CreatorMaintenance({ changed }: { changed: () => void }) {
   return <details className="glass-card my-3 p-3 text-sm min-w-0" onToggle={e => {
     if (e.currentTarget.open && !data) void run(load);
   }}>
-    <summary className="cursor-pointer font-semibold text-[var(--ink)]">整理创作者 · 认领作品与补图</summary>
+    <summary className="cursor-pointer font-semibold text-[var(--ink)]">高级目录归属与手动补图</summary>
     {status && <p role="status" className="mt-2 text-[var(--gold)] break-words">{status}</p>}
     <fieldset disabled={busy} className="min-w-0 mt-3 space-y-3">
       <button className={button} onClick={() => void run(async () => { setPreview(undefined); await load(); })}>{busy ? '请稍候…' : '刷新整理进度'}</button>
@@ -156,7 +156,7 @@ export function CreatorEditor({ creator, changed }: { creator: CreatorV1 & { aut
     } catch (e) { say(failure(e)); } finally { wait(false); }
   }
   return <details className="glass-card p-3 text-sm">
-    <summary className="cursor-pointer">维护创作者资料</summary>
+    <summary className="cursor-pointer">编辑博主资料</summary>
     <fieldset disabled={busy} className="space-y-2 mt-2 min-w-0">
       {(Object.keys(fields) as Array<keyof typeof fields>).map(k => <label key={k} className="block">{fields[k]}
         <input className={field} value={draft[k]} onChange={e => set({ ...draft, [k]: e.target.value })}/></label>)}

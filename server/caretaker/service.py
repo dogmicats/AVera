@@ -749,19 +749,32 @@ class CaretakerService:
         except Exception:
             return 0
 
-    def refresh_creator_trends(self, *, visual_limit: int = 12) -> dict[str, Any]:
+    def refresh_creator_trends(self, *, visual_limit: int = 24) -> dict[str, Any]:
         visuals = self.creator_visuals
         live_ingested = 0
+        purged_invalid = 0
+        remaining_targets: list[dict[str, Any]] = []
         live_report: dict[str, Any] = {}
         with visuals.batch_warmup() if visuals else nullcontext([]) as keys:
-            # 1. Built-in live public release/seeder trend aggregator (works out of the box, zero fake fixture!)
+            # 1. Built-in live public release/seeder trend aggregator (fast parallel RSS + top-8 immediate visuals)
             try:
-                from server.domains.creator_trends_live import fetch_live_creator_trends
+                from server.domains.creator_trends_live import (
+                    collect_missing_visual_hints,
+                    fetch_live_creator_trends,
+                    purge_invalid_live_trends,
+                )
                 from server.domains.creators import ingest_creator_trends
 
-                live = fetch_live_creator_trends(getattr(self, "proxy_router", None), db=self.db)
+                purged_invalid = purge_invalid_live_trends(self.db)
+                live = fetch_live_creator_trends(
+                    getattr(self, "proxy_router", None),
+                    db=self.db,
+                    resolve_visuals=bool(visuals and visual_limit > 0),
+                    max_visual_lookups=min(8, visual_limit) if visual_limit > 0 else 0,
+                )
                 from server.ingest.creator_public import remember
                 remember(self.db, live.pop("_public_releases", []))
+                remaining_targets = list(live.pop("_remaining_view_targets", []) or [])
                 live_items = live.get("items") or []
                 if live_items:
                     ing = ingest_creator_trends(
@@ -778,6 +791,7 @@ class CaretakerService:
                         "feeds_fetched": live.get("feeds_fetched", 0),
                         "releases_scanned": live.get("releases_scanned", 0),
                         "ingested": live_ingested,
+                        "purged_invalid": purged_invalid,
                     }
             except Exception:
                 pass
@@ -789,6 +803,7 @@ class CaretakerService:
                 result = {
                     **result,
                     "ingested": int(result.get("ingested") or 0) + live_ingested,
+                    "purged_invalid": purged_invalid,
                     "source_reports": [live_report, *(result.get("source_reports") or [])],
                 }
         queued = 0
@@ -800,6 +815,45 @@ class CaretakerService:
                     "visuals_updated_at, trend_score DESC, canonical_key"
                 ))
             queued = visuals.schedule_warmup(keys, limit=visual_limit)
+
+            # 3. Non-blocking background backfill for remaining live & curated missing visuals
+            # Keeps HTTP refresh response snappy (<10s) while real release previews stream in!
+            if not getattr(self, "_creator_visual_bg_running", False):
+                self._creator_visual_bg_running = True
+                if hasattr(visuals, "set_resolving"):
+                    visuals.set_resolving(True)
+
+                def _bg_resolve() -> None:
+                    try:
+                        from server.domains.creator_trends_live import (
+                            collect_missing_visual_hints,
+                            resolve_view_targets_batch,
+                        )
+                        hints = resolve_view_targets_batch(
+                            remaining_targets,
+                            proxy_router=getattr(self, "proxy_router", None),
+                        )
+                        extra = collect_missing_visual_hints(
+                            self.db,
+                            getattr(self, "proxy_router", None),
+                            max_entries=12,
+                            visuals=visuals,
+                        )
+                        for ck, val in extra.items():
+                            hints.setdefault(ck, val)
+                        if hints:
+                            img_map = {ck: (av, prevs) for ck, (av, prevs, _refs) in hints.items()}
+                            ref_map = {ck: refs for ck, (_av, _prevs, refs) in hints.items() if refs}
+                            visuals.offer_plugin_images(img_map, allow_scene_previews=True, referers=ref_map)
+                            visuals.schedule_warmup(list(hints.keys()), limit=len(hints))
+                    except Exception:
+                        pass
+                    finally:
+                        self._creator_visual_bg_running = False
+                        if hasattr(visuals, "set_resolving"):
+                            visuals.set_resolving(False)
+
+                threading.Thread(target=_bg_resolve, name="creator-visual-bg", daemon=True).start()
         return {**result, "visuals_queued": queued}
 
     def _plugin_failed(self, job_id: str, started: str) -> dict[str, Any]:

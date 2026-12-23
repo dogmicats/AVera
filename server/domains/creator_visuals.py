@@ -166,6 +166,8 @@ class CreatorVisualsService:
         self.warmup = None
         self._retry_after: dict[str, float] = {}
         self._hints: dict[str, tuple[str, list[str]]] = {}
+        self._hint_meta: dict[str, dict[str, Any]] = {}
+        self._resolving: bool = False
         self._prune_cache()
 
     @staticmethod
@@ -188,25 +190,27 @@ class CreatorVisualsService:
         return bool(present(row["avatar_url"]) and
                     len({u for u in json.loads(row["preview_images_json"]) if present(u)}) >= 2)
 
-    def _fetch(self, url: str, limit: int):
+    def _fetch(self, url: str, limit: int, *, referer: str = ""):
         view = sites(self.db)
         url = view.asset(url)
+        headers = {**_HEADERS, "Referer": referer} if referer else _HEADERS
         return vision.public_fetch(self.proxy_router, url, timeout=6.0, limit=limit,
-                                   headers=_HEADERS, transport=self.transport,
+                                   headers=headers, transport=self.transport,
                                    **({"follow_redirects": False} if view.match(url, view.overrides) else {}))
 
     def cache_remote_image(self, url: str, *, require_face: bool = True) -> tuple[str, float] | None:
         return self._cache_candidate(url, require_face, set())
 
     def _cache_candidate(self, url: str, require_face: bool, hashes: set[int],
-                         pending: list[str] | None = None, *, owner: str = "") -> tuple[str, float] | None:
+                         pending: list[str] | None = None, *, owner: str = "",
+                         referer: str = "") -> tuple[str, float] | None:
         try:
-            status, headers, raw = self._fetch(url, 5 * 1024 * 1024)
+            status, headers, raw = self._fetch(url, 5 * 1024 * 1024, referer=referer) if referer else self._fetch(url, 5 * 1024 * 1024)
             if status != 200 or not headers.get("content-type", "").lower().startswith("image/"):
                 return None
             with Image.open(io.BytesIO(raw)) as image:
                 w, h = image.size
-                if min(w, h) < 140 or max(w, h) > min(w, h) * 3.2 or w * h > 24_000_000:
+                if min(w, h) < 140 or max(w, h) > min(w, h) * 3.5 or w * h > 24_000_000:
                     return None
                 score = 0.0
                 if require_face:
@@ -214,7 +218,7 @@ class CreatorVisualsService:
                     # The fallback skin/edge heuristic can also score above threshold.
                     if score < 0.42 or not features.get("face_detected"):
                         return None
-                image.thumbnail((640, 640), Image.Resampling.LANCZOS)
+                image.thumbnail((720, 720), Image.Resampling.LANCZOS)
                 rgb = ImageOps.exif_transpose(image).convert("RGB")
                 if owner and require_face and not _single_face(rgb):
                     return None
@@ -222,7 +226,7 @@ class CreatorVisualsService:
                 if any((digest ^ prev).bit_count() <= 2 for prev in hashes):
                     return None
                 buf = io.BytesIO()
-                rgb.save(buf, "WEBP", quality=82)
+                rgb.save(buf, "WEBP", quality=84)
             data = buf.getvalue()
             prefix = _owner_prefix(owner) if owner else ""
             stored = self._store(data, prefix, pending)
@@ -372,7 +376,9 @@ class CreatorVisualsService:
             return []
 
     def fetch_visuals_for_entry(self, canonical_key: str, *, plugin_avatar: str = "",
-                                plugin_previews: list[str] | None = None, force: bool = False) -> dict[str, Any]:
+                                plugin_previews: list[str] | None = None, force: bool = False,
+                                allow_scene_previews: bool = False,
+                                referers: dict[str, str] | None = None) -> dict[str, Any]:
         with self.db.user_db() as conn:
             row = conn.execute("SELECT * FROM creator_discover_entries WHERE canonical_key=? AND dismissed=0",
                                (canonical_key,)).fetchone()
@@ -383,12 +389,17 @@ class CreatorVisualsService:
                     "preview_images": json.loads(row["preview_images_json"])}
         pending: list[str] = []
         try:
-            return self._collect(row, plugin_avatar, plugin_previews, pending, force)
+            return self._collect(
+                row, plugin_avatar, plugin_previews, pending, force,
+                allow_scene_previews=allow_scene_previews, referers=referers or {},
+            )
         finally:
             self._unpin(pending)
 
-    def _collect(self, row, plugin_avatar, plugin_previews, pending, force):
+    def _collect(self, row, plugin_avatar, plugin_previews, pending, force, *,
+                 allow_scene_previews: bool = False, referers: dict[str, str] | None = None):
         people = row["kind"] != "cn_studio"
+        ref_map = referers or {}
         found: dict[str, float] = {}
         hashes: set[int] = set()
         previous = dict.fromkeys([row["avatar_url"], *json.loads(row["preview_images_json"])])
@@ -414,20 +425,32 @@ class CreatorVisualsService:
 
         seen: set[str] = set()
 
-        def collect(urls):
+        def collect(urls, *, require_face_override: bool | None = None):
+            need_face = people if require_face_override is None else require_face_override
             for url in urls:
                 if self._stop.is_set() or len(found) >= 3:
                     return
                 if not url or url in seen:
                     continue
                 seen.add(url)
-                result = self._cache_candidate(url, people, hashes, pending, owner=row["canonical_key"])
+                ref = ref_map.get(url, "")
+                result = self._cache_candidate(
+                    url, need_face, hashes, pending, owner=row["canonical_key"], referer=ref,
+                ) if ref else self._cache_candidate(
+                    url, need_face, hashes, pending, owner=row["canonical_key"],
+                )
                 if result:
                     found[result[0]] = result[1]
 
         if not force:
             reuse_cached()
-        collect([plugin_avatar, *(plugin_previews or [])])
+        all_urls = [u for u in [plugin_avatar, *(plugin_previews or [])] if u]
+        collect(all_urls)
+        # For verified release preview stills / official banners (e.g. masked creators or release contact sheets),
+        # fall back to non-face-gated caching only when explicitly authorized by a verified provider.
+        if allow_scene_previews and len(found) < 3 and all_urls:
+            seen.clear()
+            collect(all_urls, require_face_override=False)
         # A caption and a detected face do not establish ownership.
         # Only a provider for this profile can supply new pictures.
         if force:
@@ -460,11 +483,21 @@ class CreatorVisualsService:
         finally:
             del self._batch.keys
 
-    def offer_plugin_images(self, images: dict[str, tuple[str, list[str]]]) -> None:
+    def offer_plugin_images(
+        self,
+        images: dict[str, tuple[str, list[str]]],
+        *,
+        allow_scene_previews: bool = False,
+        referers: dict[str, dict[str, str]] | None = None,
+    ) -> None:
         with self._lock:
             for key, (avatar, previews) in images.items():
                 if avatar or previews:
                     self._hints[key] = (avatar, previews)
+                    self._hint_meta[key] = {
+                        "allow_scene_previews": bool(allow_scene_previews),
+                        "referers": dict((referers or {}).get(key) or {}),
+                    }
                     self._retry_after.pop(key, None)
 
     def schedule_warmup(self, canonical_keys: list[str], *, limit: int = 12) -> int:
@@ -507,9 +540,16 @@ class CreatorVisualsService:
                 self._inflight.discard(key)
                 return
             avatar, previews = self._hints.pop(key, ("", []))
+            meta = self._hint_meta.pop(key, {})
         complete = False
         try:
-            result = self.fetch_visuals_for_entry(key, plugin_avatar=avatar, plugin_previews=previews)
+            result = self.fetch_visuals_for_entry(
+                key,
+                plugin_avatar=avatar,
+                plugin_previews=previews,
+                allow_scene_previews=bool(meta.get("allow_scene_previews")),
+                referers=meta.get("referers") or {},
+            )
             complete = len(result.get("preview_images", [])) >= 2
         except Exception as exc:
             logging.getLogger(__name__).warning("创作者预览暂不可用，请稍后同步榜单 (%s)", type(exc).__name__)
@@ -518,10 +558,15 @@ class CreatorVisualsService:
                 self._inflight.discard(key)
                 if complete:
                     self._hints.pop(key, None)
+                    self._hint_meta.pop(key, None)
                 if not complete and key not in self._hints:
                     self._retry_after[key] = time.monotonic() + 600
                 else:
                     self._retry_after.pop(key, None)
+
+    def set_resolving(self, active: bool) -> None:
+        with self._lock:
+            self._resolving = bool(active)
 
     def warming_count(self) -> int:
         with self._lock:
@@ -529,7 +574,7 @@ class CreatorVisualsService:
 
     def is_warming(self) -> bool:
         with self._lock:
-            return bool(self._inflight)
+            return bool(self._inflight) or self._resolving
 
     def close(self) -> None:
         with self._lock:

@@ -304,6 +304,15 @@ class AppContext:
             assets_dir=settings.assets_dir,
             proxy_router=self.proxy_router,
         )
+        from server.domains.cn_influencer_engine import CnInfluencerEngine
+
+        self.cn_influencer = CnInfluencerEngine(
+            self.db,
+            self.creators,
+            creator_enrichment=self.creator_enrichment,
+            llm_core=self.llm,
+            assets_dir=settings.assets_dir,
+        )
         self.events = ClientEventHub(self.db)
         self.lib_housekeeping = LibraryHousekeepingService(self.db)
         self.jvedio = JvedioImporter(self.db)

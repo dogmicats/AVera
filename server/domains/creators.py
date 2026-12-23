@@ -734,14 +734,20 @@ class CreatorHubService:
     ) -> dict[str, Any]:
         libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
         key = (creator_kind, content_type, q, sort, limit, offset, libs, owned_only)
-        result = self._list_cache.get_or_create(
-            key, lambda: self._list_creators(
+        if sort.endswith("random"):
+            result = self._list_creators(
                 creator_kind=creator_kind, content_type=content_type, q=q, sort=sort, owned_only=owned_only,
                 limit=limit, offset=offset, allowed_library_keys=allowed_library_keys,
-            ),
-            version=self.db.version("actors", "item_actors", "catalog_items", "catalog_sources",
-                                    "duplicate_candidates", "creator_blocklist", "group_members", "smart_groups", "source_observations"),
-        )
+            )
+        else:
+            result = self._list_cache.get_or_create(
+                key, lambda: self._list_creators(
+                    creator_kind=creator_kind, content_type=content_type, q=q, sort=sort, owned_only=owned_only,
+                    limit=limit, offset=offset, allowed_library_keys=allowed_library_keys,
+                ),
+                version=self.db.version("actors", "item_actors", "catalog_items", "catalog_sources",
+                                        "duplicate_candidates", "creator_blocklist", "group_members", "smart_groups", "source_observations"),
+            )
         # Refresh display-only profiles after the cached work query. Edits and locked
         # fields are never backfilled from a plugin, a hidden entry or another user.
         if any(card["creator_kind"] in CATALOG_KINDS for card in result["items"]):
@@ -960,6 +966,9 @@ class CreatorHubService:
 
         if sort == "latest_source":
             out.sort(key=lambda x: (x["latest_source_at"], x["id"]), reverse=True)
+        elif sort == "random":
+            import random as _rnd
+            _rnd.shuffle(out)
         elif sort == "recent":
             out.sort(key=lambda x: (x["updated_at"], x["id"]), reverse=True)
         elif sort in ("name", "name_asc"):
@@ -2414,6 +2423,12 @@ def ingest_creator_trends(
 
     added = updated = 0
     images = {}
+    referers_by_key: dict[str, dict[str, str]] = {}
+    raw_referers = {
+        _identity(str(r.get("canonical_name") or "")): dict(r.get("_referers") or {})
+        for r in items
+        if isinstance(r, dict) and isinstance(r.get("_referers"), dict)
+    }
     now = utc_now_iso()
     with db.user_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -2454,12 +2469,21 @@ def ingest_creator_trends(
             )
             if not old.get("dismissed"):
                 images[key] = (e["avatar_url"], e["preview_images"])
+                if raw_referers.get(key):
+                    referers_by_key[key] = raw_referers[key]
     queued = 0
     if visuals and images:
         if hasattr(visuals, "offer_plugin_images"):
-            visuals.offer_plugin_images(images)
+            try:
+                visuals.offer_plugin_images(
+                    images,
+                    allow_scene_previews=(source_kind == "live_trend"),
+                    referers=referers_by_key,
+                )
+            except TypeError:
+                visuals.offer_plugin_images(images)
         supplied = [k for k, (avatar, previews) in images.items() if avatar or previews]
-        queued = visuals.schedule_warmup([*supplied, *images], limit=max(12, len(supplied)))
+        queued = visuals.schedule_warmup([*supplied, *images], limit=max(16, len(supplied)))
     result = {"ok": not items or bool(entries), "added": added, "updated": updated, "ingested": len(entries),
               "rejected": len(items) - len(entries), "visuals_queued": queued}
     if result["rejected"]:
@@ -2672,8 +2696,9 @@ def discover_popular_creators(
                 tags=p["recent_highlights"], description=p["bio"]))]
     profiles = [p for p in profiles if p["source_kind"] != "live_trend" or not creator_review.uncertain(p["canonical_name"])]
     taste, performers = _creator_taste(db, user_id, allowed_library_keys, profiles)
-    top = [tag for tag, _ in taste.most_common(8)]
     styles = list(dict.fromkeys(s for p in profiles for s in p["style_tags"]))
+    valid_styles = set(styles)
+    top = [tag for tag, _ in taste.most_common(12) if tag in valid_styles][:8]
     style, q = style.strip().casefold(), q.strip().casefold().lstrip("@")
     selected = []
     for p in profiles:
@@ -2727,10 +2752,21 @@ def discover_popular_creators(
                 "subscribed": bool(subscribed & ids), "match_score": min(100, round(score)),
                 "match_reason": reason, "_rank": score,
             })
-        items.sort(key=lambda x: (-x["_rank"], bool(x["owned_count"]), -_TIER_SCORE.get(x["tier"], 0),
-                                  x["canonical_key"]))
-        if mode == "recent":
+        if mode == "hot":
+            items.sort(key=lambda x: (
+                0 if x["source_kind"] in ("live_trend", "plugin") else 1,
+                -float(x.get("trend_score") or 0),
+                -x["_rank"],
+                x["canonical_key"],
+            ))
+        elif mode == "recent":
             items.sort(key=lambda x: x.get("last_seen_at") or "", reverse=True)
+        elif mode == "random":
+            import random as _rand
+            _rand.shuffle(items)
+        else:
+            items.sort(key=lambda x: (-x["_rank"], bool(x["owned_count"]), -_TIER_SCORE.get(x["tier"], 0),
+                                      x["canonical_key"]))
         offset, limit = max(0, offset), max(1, limit)
         page = items[offset:offset + limit]
 
@@ -2738,12 +2774,33 @@ def discover_popular_creators(
             return qualified_image(url, owner) and (not visuals or not hasattr(visuals, "cached_path")
                                           or bool(visuals.cached_path(url)))
 
+        from server.ingest import creator_public as _creator_public
+        from server.ingest.discovery_search import matches as _release_matches
+        with db.user_db() as uconn:
+            recent_public = list(_creator_public.recent(uconn))
+
         for item in page:
             item.pop("_rank")
             local_avatar = item.pop("_avatar")
             art = item["avatar_url"] if cached(item["avatar_url"], item["canonical_key"]) else ""
             item["avatar_url"] = art if art.startswith(ASSET_PREFIX + "c5") else local_avatar or art
             item["preview_images"] = [u for u in item["preview_images"] if cached(u, item["canonical_key"])][:3]
+            # Attach instant cached public releases so users can download right from the profile sheet
+            terms = [t for t in dict.fromkeys([item["canonical_name"], *(item.get("aliases") or [])[:3],
+                                               *(h.lstrip("@") for h in (item.get("handles") or [])[:2])]) if len(t.strip()) >= 2]
+            matched_rels = [
+                {
+                    "title": r["title"],
+                    "uri": "magnet:?xt=urn:btih:" + r["hash"],
+                    "size_text": r.get("size") or "",
+                    "source": "chart_archive",
+                    "protocol": "magnet",
+                }
+                for r in recent_public
+                if terms and _release_matches(terms, r["title"])
+            ]
+            item["ready_release_count"] = len(matched_rels)
+            item["sample_releases"] = matched_rels[:4]
         if any(p["_works"] for p in page):
             from server.media.cloud_guard import get_cloud_mount_scope
             _, roots = get_cloud_mount_scope(db)

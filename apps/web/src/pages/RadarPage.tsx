@@ -216,7 +216,7 @@ const kindLabels: Record<RadarKind, string> = {
   director: '导演',
   keyword: '关键词',
   anime: '动画系列',
-  creator: '创作者',
+  creator: '国产/网黄',
 };
 const CREATABLE_KINDS: CreatableRadarKind[] = ['actor', 'studio', 'series', 'director', 'keyword', 'anime'];
 const KIND_PLACEHOLDERS: Record<CreatableRadarKind, string> = {
@@ -5471,11 +5471,11 @@ export const RadarPage: React.FC = () => {
             <div className="space-y-2 rounded-2xl border border-[var(--stroke)] bg-[var(--card)]/50 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="text-[var(--text-dim)]">
-                  创作者关注（<strong className="font-medium text-[var(--text-primary)]">{creatorSubscriptions.length}</strong> 位 · 来自创作者页，此处只读展示）
+                  国产/网黄关注（<strong className="font-medium text-[var(--text-primary)]">{creatorSubscriptions.length}</strong> 位）
                 </span>
                 <button type="button" className="cursor-pointer text-[var(--ink)] hover:underline"
-                  onClick={() => navigate('/library?ct=cn_selfie&view=creators')}>
-                  前往创作者墙管理 ›
+                  onClick={() => navigate('/influencers')}>
+                  前往国产/网黄管理 ›
                 </button>
               </div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
@@ -5497,7 +5497,7 @@ export const RadarPage: React.FC = () => {
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-1.5">
                           <span className="shrink-0 rounded-full bg-[var(--stroke)] px-2 py-0.5 text-[10px] text-[var(--text-dim)]">
-                            来自创作者页
+                            来自国产/网黄
                           </span>
                           <strong className="truncate text-[var(--text-primary)]" title={sub.target_value}>{sub.target_value}</strong>
                         </div>
