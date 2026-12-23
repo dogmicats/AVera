@@ -3,6 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-22 08:49:38 香港 · 阅读器、章节配图与字幕匹配
+
+WEB21-reading、WEB21-story-followup、WEB21-subtitle-manual、WEB21-subtitle-sidecars 经本人确认分项合入。选稿可后台写作，阅读器可选静帧、精选或每章主图。章节短片支持无声 MP4，本地配图并发时允许排队。手动选择的字幕可用于播放，修复版片名与补零编号兼容原旁挂字幕。其余发现页和创作者候选单列。
+
+隔离回归 48 项通过。后台测量线程曾触发测试的路径保护，相关两项按线程异常报错单跑通过，首次告警原因待核。390 宽度排版浮层可能受顶栏裁切，单独跟进。
+
 ## 开发中 · 2026-12-21 21:46:15 香港 · 发现与故事书架
 
 > 影响前序版本：发现页调整内容排列与剧情入口，书架区分已成书和选稿台，仅将有正文的有效故事列为成书。阅读器新增显示偏好与本机分账号进度。

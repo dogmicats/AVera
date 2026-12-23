@@ -219,6 +219,19 @@ def snapshot(c, task, entry, reply):
               (uid, pid, scope, stamp, since, flow, cap, len(active), json.dumps(members)))
 
 
+def saturated(c, uid, pid, entry):
+    if not entry or not entry.get("queue_scope") or not q.matches(c, uid, pid, entry):
+        return False
+    conn = account(c, uid, pid)
+    if conn.get("state") not in BOUND or not conn.get("account_ref"):
+        return False
+    now = int(time.time())
+    row = c.execute("SELECT * FROM download_queue_evidence WHERE user_id=? AND provider=? "
+                    "AND sampled BETWEEN ? AND ?", (uid, pid, now - FRESH, now)).fetchone()
+    return bool(row and row["scope"] == _scope(uid, pid, entry, conn["account_ref"])
+                and row["capacity"] > 0 and row["occupied"] >= row["capacity"])
+
+
 def queues(c, uid, entries):
     """One authorized, page-independent decision shared by list, tray and dispatch."""
     now = int(time.time())

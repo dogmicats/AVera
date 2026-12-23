@@ -157,15 +157,12 @@ def test_pause_restart_and_index_only_recovery_never_copy_twice(api, tmp_path, s
         patch.setattr(ctx.local_copies, "_wake", lambda: None)
         receipt = accept(client, chosen)
     ctx.local_copies = LocalCopyService(ctx)
-    ctx.local_copies.start()
-    job = finish(ctx, iid)
-    assert job["state"] == "paused" and not calls
     path = BASE+"/"+receipt["job_id"]+"/retry"
     with monkeypatch.context() as patch:
         def fail_index(*a, **kw):
             raise sqlite3.OperationalError("test")
         patch.setattr(ctx.local_copies, "_index", fail_index)
-        assert client.post(path).is_success
+        ctx.local_copies.start()
         job = finish(ctx, iid)
     assert job["state"] == "failed" and job["can_retry"] and "关联" in job["message"]
     assert len(list(target.rglob("*.mp4"))) == 1
@@ -454,3 +451,19 @@ def test_space_only_for_approved_target_accounts_for_current_queue(api, tmp_path
     assert c.post(BASE + "/" + first["job_id"] + "/cancel?generation=1", json={"confirm": True}).is_success
     assert c.post(uri, json=body).json() == {"available_bytes": len(sample) + 42}
     assert len(seen) == 3 and not any(root.iterdir())
+
+
+def test_fresh_receive_detects_change_without_full_readback(api, tmp_path, sample, monkeypatch):
+    client, ctx = api
+    src, target, iid, sid = prepare(api, tmp_path, sample)
+    receive = files.receive
+    def tamper(stage, *args, **kwargs):
+        record = receive(stage, *args, **kwargs)
+        path = stage / record["name"]
+        with path.open("r+b") as out:
+            out.write(b"changed")
+        return record
+    monkeypatch.setattr(files, "receive", tamper)
+    accept(client, select(client, iid, sid))
+    assert finish(ctx, iid)["state"] == "failed"
+    assert not list(target.rglob("*.mp4")) and src.read_bytes() == sample

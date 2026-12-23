@@ -64,6 +64,16 @@ def _receipt(task, answer, *, query):
         return dict(state=state, remote_id=remote, progress=progress, issue="")
     if query and state in (*RETRYABLE, "unavailable"):
         return dict(issue="waiting_login" if state == "waiting_login" else "query_later")
+    if query and state == "failed" and accepted:
+        try:
+            remote = q.remote_identifier(answer.get("remote_id", accepted))
+        except ValueError:
+            return dict(state="needs_review", issue="")
+        if remote == accepted:
+            issue = answer.get("issue")
+            if issue not in ("remote_failed", "remote_timeout", "remote_deleted", "remote_cancelled"):
+                issue = "remote_failed"
+            return dict(state="failed", remote_id=remote, issue=issue)
     if not query and not accepted and not answer.get("remote_id") and state in (*RETRYABLE, "waiting_resource", "failed"):
         return dict(state=state, issue="")
     return dict(state="needs_review", issue="")
@@ -518,6 +528,8 @@ class Dispatch:
                         return _delay(c, task, 60)
                     if entry.get("queue_scope") and obs.queues(c, uid, {provider: entry})[0]:
                         return _delay(c, task, 60)
+                    if entry.get("queue_scope") and obs.saturated(c, uid, provider, entry):
+                        return _delay(c, task, 60, issue="queue_full" if not task["issue"] else task["issue"])
                     task = q.update(c, task, "reserve", state="sending", account_ref=ref, folder_id=target,
                                     request_id=task["request_id"] or secrets.token_hex(16), issue="")
                     inboxes.pin(c, task)

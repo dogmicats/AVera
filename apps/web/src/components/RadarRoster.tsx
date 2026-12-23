@@ -4,16 +4,16 @@ import type { RadarSubscription } from '@/api/averaV1';
 import { GalleryDialog } from '@/components/overlays/GalleryDialog';
 
 const sources: Record<string, string> = {
-  avbase: 'AVBase', javdb: 'JavDB', javbus: 'JavBus', r18dev_local: 'R18 本地', fanza: 'FANZA 离线', javdatabase: 'JavDatabase', plugin: '扩展来源',
+  avbase: 'AVBase', javdb: 'JavDB', javbus: 'JavBus', r18dev_local: 'R18 离线库', fanza: 'FANZA', javdatabase: 'JavDatabase', plugin: '扩展来源',
 };
 const outcomes: Record<string, string> = {
-  no_match: '未匹配到演员', pending: '已保存进度', checked: '本轮未返回可计数作品', not_ready: '索引未就绪', deferred: '主来源翻页结束后再查',
-  standby: '备用，未调用', no_link: '未关联演员页，未调用',
+  no_match: '未收录', pending: '同步中', checked: '正常', not_ready: '未启用', deferred: '排队中',
+  standby: '备用', no_link: '未关联',
 };
 const reasons: Record<string, string> = {
-  identity: '姓名无法唯一匹配，已跳过，请核对演员别名', timeout: '连接超时，稍后再查', limited: '来源暂时限流',
-  unavailable: '本次未取得结果', changed: '页面内容有变化', login: '需核对登录或验证',
-  cooldown: '暂缓访问，稍后再查', interrupted: '后续页中断，保留已读内容',
+  identity: '存在同名演员，请核对别名', timeout: '连接超时', limited: '访问受限',
+  unavailable: '暂时不可用', changed: '页面结构变化', login: '站点需要验证',
+  cooldown: '暂时跳过', interrupted: '同步中断',
 };
 type Meta = {
   coverage?: RadarCoverage | null;
@@ -37,27 +37,24 @@ export function progressText(c: RadarCoverage) {
 
 export function CoverageLine({ data: c }: { data?: RadarCoverage | null }) {
   if (!c) return null;
-  const counts = Object.entries(c.counts ?? {}).map(([k, v]) => (sources[k] || k) + ' ' + v +
-    (c.exclusive?.[k] ? '（仅此源 ' + c.exclusive[k] + '）' : ''));
-  const other = Object.entries(c.statuses ?? {}).filter(([k]) => !c.problems?.[k] && !c.counts?.[k]);
-  return <div className="text-xs leading-5 text-[var(--text-dim)] [overflow-wrap:anywhere]">
-    {c.next_pages.avbase && c.scanned != null && <div>AVBase 已读 {c.scanned}{c.expected ? ' / ' + c.expected : ''} 条原始记录，含无编号条目</div>}
-    {c.legacy ? <div>旧进度可续查，其他来源待核实。</div> :
-      <>{c.incremental && <div>增量核对 · AVBase 首页编号和总数未变，未重查旧页。</div>}
-        {c.incremental_sources?.length ? <div>{c.incremental_sources.map(k => sources[k]).join('、')} 已核对首页更新</div> : null}
-        {counts.length > 0 && <div>本轮各来源可能重合 · {counts.join(' · ')}</div>}
-        {c.unique != null && <div className="flex flex-wrap gap-x-2">
-          <span>去重 {c.unique} 部</span><span>已有 {c.owned ?? 0}</span>
-          <span>范围外或已排除 {c.filtered ?? 0}</span><span>折叠 {c.folded ?? 0}</span>
-          <span>符合条件 {c.eligible ?? 0}</span>
-        </div>}
-        {other.length > 0 && <details>
-          <summary className="cursor-pointer">其他来源（{other.length}）</summary>
-          {other.map(([k, v]) => <div key={k}>{sources[k]} · {outcomes[v]}</div>)}
-        </details>}
-        {Object.entries(c.problems ?? {}).map(([k, v]) =>
-          <div className="text-[var(--gold)]" key={k}>{sources[k] || k} · {reasons[v]}</div>)}</>}
-  </div>;
+  const activeSources = Object.entries(c.counts ?? {})
+    .filter(([, v]) => v > 0)
+    .map(([k, v]) => `${sources[k] || k} ${v}`);
+  return (
+    <div className="space-y-0.5 text-xs leading-5 text-[var(--text-dim)] [overflow-wrap:anywhere]">
+      {c.unique != null && (
+        <div className="flex flex-wrap gap-x-2.5 tabular-nums">
+          <span>共 {c.unique} 部</span>
+          <span>已有 {c.owned ?? 0}</span>
+          {(c.folded ?? 0) > 0 && <span>已滤合集 {c.folded}</span>}
+          <span>缺片 {c.eligible ?? 0}</span>
+        </div>
+      )}
+      {activeSources.length > 0 && (
+        <div className="text-[11px] opacity-80">来源：{activeSources.join(' · ')}</div>
+      )}
+    </div>
+  );
 }
 
 const control = 'rounded-xl border border-[var(--stroke-hi)] bg-[var(--bg-root)] px-3 py-1.5 min-w-0 text-xs sm:text-sm text-[var(--text-primary)]';
@@ -75,15 +72,10 @@ export function RadarRoster({ actors, busy, demo, openActor, check }: {
 
   const filters: Record<string, (a: Actor) => boolean> = {
     全部: () => true,
-    待续查: a => checkpoint(a.meta),
-    需核实: a => Boolean(Object.keys(a.meta.coverage?.problems ?? {}).length) ||
-      (!checkpoint(a.meta) && ['partial', 'error'].includes(a.meta.status)),
-    仅单一来源: a => contributing(a.meta).size === 1,
-    多个来源有结果: a => contributing(a.meta).size > 1,
-    暂无来源结果: a => !contributing(a.meta).size,
     有缺片: a => a.follow.missing_count > 0,
     仅追新作: a => a.subscription?.mode === 'new_only',
-    补齐历史: a => a.subscription?.mode === 'full_backfill',
+    含旧作补全: a => a.subscription?.mode === 'full_backfill',
+    待续查: a => checkpoint(a.meta),
   };
   for (const [key, label] of Object.entries(sources)) {
     filters[label + ' 未出结果'] = a => !contributing(a.meta).has(key);
@@ -104,7 +96,7 @@ export function RadarRoster({ actors, busy, demo, openActor, check }: {
   if (!actors.length) return null;
 
   const pending = actors.filter(filters.待续查).length;
-  const single = actors.filter(filters.仅单一来源).length;
+  const single = actors.filter(a => contributing(a.meta).size === 1).length;
   const focus = (key: string) => {
     setGroup(Object.hasOwn(filters, key) ? key : '全部');
     setPanel('roster');
@@ -138,29 +130,9 @@ export function RadarRoster({ actors, busy, demo, openActor, check }: {
           className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--stroke)] bg-[var(--card)]/70 px-3 py-1 font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--stroke-hi)] hover:text-[var(--ink)]"
           onClick={() => setPanel('roster')}
         >
-          <span>演员名单</span>
+          <span>管理名单</span>
           <span className="tabular-nums text-[var(--text-dim)]">{actors.length}</span>
         </button>
-        <button
-          type="button"
-          aria-haspopup="dialog"
-          aria-expanded={panel === 'sources'}
-          className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--stroke)] bg-[var(--card)]/70 px-3 py-1 text-[var(--text-dim)] transition-colors hover:border-[var(--stroke-hi)] hover:text-[var(--ink)]"
-          onClick={() => setPanel('sources')}
-        >
-          <span>来源覆盖</span>
-        </button>
-        {pending > 0 && (
-          <button
-            type="button"
-            aria-haspopup="dialog"
-            className="inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-full border border-[var(--stroke-hi)] bg-[var(--soft)]/60 px-3 py-1 text-[var(--ink)] transition-colors hover:bg-[var(--soft)]"
-            onClick={() => focus('待续查')}
-          >
-            <span className="tabular-nums">{pending} 位待续查</span>
-            <span aria-hidden="true">›</span>
-          </button>
-        )}
       </div>
 
       {panel && (

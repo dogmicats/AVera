@@ -23,6 +23,7 @@ from typing import Any, Callable
 
 from server.ai import radar_coverage as coverage
 from server.db.number_alias import catalog_pairs, expand
+from server.db.canonical import code_equivalence_key
 from server.ai.radar_sources import (
     LABELS, anime_releases, catalogue_releases, connection_reason, creator_releases, follow_attribution,
     secondary_actor, response_reason,
@@ -98,10 +99,41 @@ def era_and_prefix(release: str, number: str) -> tuple[str, str]:
 
 def _norm_number(num: str) -> str:
     s = re.sub(r"[^A-Za-z0-9\-]", "", str(num or "").upper()).strip("-")
-    m = re.match(r"^([A-Z]{2,8})[-]?(\d{2,5})$", s)
+    m = re.match(r"^([A-Z]{1,8})[-]?(\d{2,5})$", s)
     if m:
         return f"{m.group(1)}-{m.group(2)}"
     return s
+
+
+_REISSUE_BASE_SERIES = (
+    "IPX|IPZ|IPZZ|SSNI|SSIS|SONE|MIDV|MIDE|MIDA|JUQ|JUR|JUL|STARS|SDDE|"
+    "ABP|ABF|ABW|PRED|SNIS|SOE|FSDSS|START|DASS|CAWD|MIMK|PPPE|PPPD|DASD|"
+    "MEYD|MIAA|MIAB|NIMA|HMN|WAAA|ATID|ADN|SHKD|RBD|NSFS|ROE|MVSD|ROYD"
+)
+_REISSUE_2DIGIT_RE = re.compile(rf"^\d{{2}}({_REISSUE_BASE_SERIES})-?(\d{{3,5}})$")
+_PRESTIGE_BONUS_RE = re.compile(r"^(?:[A-Z]{0,2}TKT|GOOE)([A-Z]{3,5})-?(\d{3,5})$")
+
+
+def base_work_number(num: str) -> str:
+    """Map recognizable disc/bonus/reissue editions to their original work number."""
+    s = _norm_number(num)
+    m = re.fullmatch(r"([A-Z]{1,8})-?(\d{2,5})(?:BOD|DOD|EOD|BLU)", s)
+    if m:
+        return f"{m[1]}-{m[2]}"
+    m = _PRESTIGE_BONUS_RE.fullmatch(s)
+    if m:
+        return f"{m[1]}-{m[2]}"
+    m = _REISSUE_2DIGIT_RE.fullmatch(s)
+    if m:
+        return f"{m[1]}-{m[2]}"
+    m = re.fullmatch(r"[1-9]([A-Z]{2,6})-?(\d{3,5})", s)
+    if m and not s.startswith(("1PONDO", "3DSVR")):
+        return f"{m[1]}-{m[2]}"
+    return s
+
+
+def radar_work_key(num: str) -> str:
+    return code_equivalence_key(base_work_number(num))
 
 
 def _parse_js_date(raw: str) -> str:
@@ -127,11 +159,6 @@ def _parse_js_date(raw: str) -> str:
 _JAVDB_RESERVED = {"censored", "uncensored", "western", "fc2", "ranking", "list", "search", "actors", "makers", "series"}
 
 
-_REISSUE_BASE_SERIES = (
-    "IPX|IPZ|IPZZ|SSNI|SSIS|SONE|MIDV|MIDE|MIDA|JUQ|JUR|JUL|STARS|SDDE|"
-    "ABP|ABF|ABW|PRED|SNIS|SOE|FSDSS|START|DASS|CAWD|MIMK|PPPE|PPPD|DASD|"
-    "MEYD|MIAA|MIAB|NIMA|HMN|WAAA|ATID|ADN|SHKD|RBD|NSFS|ROE|MVSD|ROYD"
-)
 _REISSUE_PREFIX_RE = re.compile(rf"^(?:K|TK|9|BD)(?:{_REISSUE_BASE_SERIES})-\d+$", re.I)
 _VR_PREFIX_RE = re.compile(r"^(?:[A-Z0-9]{1,5}VR(?:SS|T)?|VR[A-Z]{2,4})$", re.I)
 
@@ -151,8 +178,9 @@ def _radar_defaults():
         ],
         "noise_tags": ["ベスト・総集編", "4時間以上作品", "オムニバス", "VR専用", "総集編", "ベスト", "合集", "总集篇", "精选集"],
         "noise_title_regex": (
-            r"(BEST|総集編|总集篇|ベスト|合集|精选|精選|4時間|6時間|8時間|12時間|4小时|8小时|"
-            r"\d+人\d+時間|COMPLETE|BOX|オムニバス|Special\s*DVD|スペシャルDVD|キャンペーン|"
+            r"(BEST|総集編|总集篇|ベスト|合集|精选|精選|4時間|6時間|8時間|10時間|12時間|16時間|24時間|\d{1,2}時間超|4小时|8小时|"
+            r"\d+人\d+時間|大集合|COMPLETE|BOX|オムニバス|Special\s*DVD|スペシャルDVD|キャンペーン|"
+            r"【プレコレ】|【数量限定】|特典DVD付き|A[45]フォトカード|A[45]ポスター|アクリルフレーム|アクリルスタンド|マグネットと特典|"
             r"生写真\d*枚付き|特典付き|カチコチTV|メイキング|大全集|永久保存版|\bVR\b|【VR】)"
         ),
     }
@@ -163,6 +191,12 @@ def detect_noise(number: str, title: str, runtime: int = 0,
     mf = _radar_defaults()
     norm = _norm_number(number)
     prefix = norm.split("-")[0] if "-" in norm else norm
+    if base_work_number(norm) != norm:
+        return "重发/蓝光版"
+    if prefix in ("OAE", "MMR") or (prefix == "R" and re.fullmatch(r"R-\d{3,4}", norm)):
+        return f"写真/活动周边({prefix})"
+    if re.search(r"オンラインサイン会|イベント参加権|写真集|デジタル写真集|イメージビデオ", title or ""):
+        return "写真/活动周边"
     if _REISSUE_PREFIX_RE.fullmatch(norm):
         return f"特典/重发版前缀({prefix})"
     if _VR_PREFIX_RE.fullmatch(prefix):
@@ -1536,32 +1570,32 @@ class SearchAndCurateService:
                                hints if hints is not None else self._actor_source_hints(actor_id, actor_name),
                                _norm_number, _JAVDB_RESERVED, max_pages, cursor if cursor is not None else {}, known)
 
-    def _enrich_r18dev(self, item: dict) -> None:
+    def _enrich_r18dev(self, item: dict) -> bool:
         """用 r18.dev 补全精确 runtime、DMM 原生合集标签与 sample 剧照。"""
         num = _norm_number(item.get("number") or "")
         if not num:
-            return
+            return False
         offline = getattr(getattr(self, "scraper", None), "r18", None)
         data = offline.lookup(num) if offline else None
         local = bool(data)
         if not local:
             if offline and getattr(offline, "ready", False):
                 # A local miss must not trigger one network request for every filmography row.
-                return
+                return False
             if not self._provider_ok("r18dev"):
-                return
+                return False
             base = str(self._manifest().get("r18dev_base") or "https://r18.dev").rstrip("/")
             code, body = self._http_fetch(f"{base}/videos/vod/movies/detail/-/dvd_id={urllib.parse.quote(num)}/json", timeout=8)
             if code != 200 or not body.lstrip().startswith("{"):
                 if code != 404:
                     self._provider_mark("r18dev", False, response_reason(code, body))
-                return
+                return False
         try:
             if not local:
                 data = json.loads(body)
             from server.domains.radar_shelf import credits
             if data.get("dvd_id") and _norm_number(data["dvd_id"]) != num:
-                return
+                return False
             item["credits"] = {**credits("r18dev", num, data), **(item.get("credits") or {})}
             if data.get("runtime_mins"):
                 item["runtime"] = int(data["runtime_mins"])
@@ -1583,9 +1617,39 @@ class SearchAndCurateService:
                 item["stills"] = gal
             if not local:
                 self._provider_mark("r18dev", True)
+            return True
         except (ValueError, TypeError, AttributeError):
             if not local:
                 self._provider_mark("r18dev", False, "详情格式已变化")
+            return False
+
+    def _enrich_radar_scraper(self, items: list[dict]) -> None:
+        engine = getattr(self, "scraper", None)
+        if not engine:
+            return
+        deadline = time.monotonic() + 12
+        sources = ("avbase", "javtrailers", "javdatabase", "jav321", "mgstage", "giga")
+        for item in items[:20]:
+            if time.monotonic() >= deadline:
+                break
+            key = item["number"]
+            enabled = [sid for sid in sources if self._provider_ok(sid)]
+            if not enabled:
+                break
+            try:
+                records, _ = engine.fetch_sources(key, only_sources=enabled, cache_results=False, learn_prefix=False)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error, httpx.HTTPError):
+                continue
+            for sid in sources:
+                record = records.get(sid)
+                if not record or record.canonical_key != key or record.source_id != sid:
+                    continue
+                item["cover"] = item.get("cover") or record.fanart_url or record.poster_url or ""
+                item["release_date"] = item.get("release_date") or record.release_date or ""
+                if not item.get("title") or item["title"] == key:
+                    item["title"] = record.title or key
+                if item.get("cover") and item.get("release_date") and item.get("title") != key:
+                    break
 
 
     def classify_compilation_noise(
@@ -1735,7 +1799,7 @@ class SearchAndCurateService:
         """One card per work. Keep every reason and preserve per-performer views."""
         grouped = {}
         for item in items:
-            key = item["canonical_key"]
+            key = radar_work_key(item["canonical_key"])
             target = {"kind": item["kind"], "target_value": item["actor_key"]}
             if key not in grouped:
                 grouped[key] = {**item, "matches": [target]}
@@ -1746,7 +1810,7 @@ class SearchAndCurateService:
             for field in ("cover_url", "stills", "release_date", "studio", "runtime", "tags"):
                 if item.get(field) and not card.get(field):
                     card[field] = item[field]
-            if card.get("title") == key and item.get("title"):
+            if card.get("title") == card["canonical_key"] and item.get("title"):
                 card["title"] = item["title"]
         return list(grouped.values())
 
@@ -1783,11 +1847,14 @@ class SearchAndCurateService:
                 ).fetchall()
             ]
 
+        owned_keys = {radar_work_key(k): v for k, v in owned.items() if radar_work_key(k)}
+        tombstone_keys = {radar_work_key(k) for k in tombstones}
+        tombstone_keys.update(radar_work_key(it["canonical_key"]) for it in raw_items if it["state"] == "ignored")
         regular: list[dict[str, Any]] = []
         folded_compilations: list[dict[str, Any]] = []
         for it in raw_items:
             ck = it["canonical_key"]
-            if ck in tombstones or it["state"] == "ignored":
+            if radar_work_key(ck) in tombstone_keys or it["state"] == "ignored":
                 continue
             meta = json.loads(it.pop("meta_json", "{}") or "{}")
             it["title"] = str(meta.get("title") or ck)
@@ -1804,8 +1871,13 @@ class SearchAndCurateService:
             it["cast_count"] = int(meta.get("cast_count") or 1)
             if it["state"] in ("legit", "promoted_regular") or meta.get("legit"):
                 it.update(is_compilation=False, noise_reason="")
-            it["owned"] = (ck in owned) or (_norm_number(ck) in owned)
-            it["metadata_id"], number = owned.get(ck) or owned.get(_norm_number(ck), (0, ""))
+            else:
+                reason = detect_noise(ck, it["title"], it["runtime"], it["tags"], it["cast_count"])
+                if reason:
+                    it.update(is_compilation=True, noise_reason=reason)
+            match = owned.get(ck) or owned.get(_norm_number(ck)) or owned_keys.get(radar_work_key(ck))
+            it["owned"] = bool(match)
+            it["metadata_id"], number = match or (0, "")
             it["number"] = number or meta.get("number") or ck
             if it["is_compilation"] and it["state"] != "promoted_regular":
                 folded_compilations.append(it)
@@ -1822,6 +1894,77 @@ class SearchAndCurateService:
             "folded_compilations": folded_compilations,
             "folded_count": len(folded_compilations),
         }
+
+    def cleanup_radar_noise(self, *, user_id: int = 1) -> dict:
+        """Consolidate orphan actor aliases, merge hyphen/equivalent duplicates, and fold noise transactionally."""
+        folded = merged = 0
+        with self.db.user_db() as conn:
+            followed_actors = {
+                str(r[0])
+                for r in conn.execute("SELECT actor_key FROM radar_follows WHERE user_id=?", (user_id,)).fetchall()
+            }
+            followed_actors.update(
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT target_value FROM radar_subscriptions WHERE user_id=? AND kind='actor'", (user_id,)
+                ).fetchall()
+            )
+            alias_to_followed: dict[str, str] = {}
+            for fa in followed_actors:
+                _, names = self._catalog_actor_names(fa)
+                for nm in names:
+                    key = nm.casefold()
+                    if key != fa.casefold():
+                        alias_to_followed.setdefault(key, fa)
+            conn.execute("BEGIN IMMEDIATE")
+            rows = [dict(r) for r in conn.execute(
+                "SELECT rowid AS _id,* FROM radar_items WHERE user_id=? ORDER BY updated_at DESC", (user_id,))]
+            priority = {"ignored": 5, "wanted": 4, "promoted_regular": 3, "legit": 3, "folded_compilation": 2, "new": 1}
+            # 1) Remap orphan alias actor_keys (e.g. legacy Japanese name) to the active followed actor_key
+            existing_keys = {(r["kind"], r["actor_key"], r["canonical_key"]) for r in rows}
+            for row in rows:
+                if row["kind"] == "actor" and row["actor_key"] not in followed_actors:
+                    target_actor = alias_to_followed.get(str(row["actor_key"] or "").casefold())
+                    if target_actor:
+                        new_triple = (row["kind"], target_actor, row["canonical_key"])
+                        if new_triple in existing_keys:
+                            conn.execute("DELETE FROM radar_items WHERE rowid=?", (row["_id"],))
+                            row["_deleted"] = True
+                            merged += 1
+                        else:
+                            conn.execute("UPDATE radar_items SET actor_key=? WHERE rowid=?", (target_actor, row["_id"]))
+                            existing_keys.add(new_triple)
+                            row["actor_key"] = target_actor
+            rows = [r for r in rows if not r.get("_deleted")]
+            # 2) Merge hyphen-only duplicates before noise folding (keeps higher-priority state like ignored/wanted)
+            groups: dict[tuple[str, str, str], list[dict]] = {}
+            for row in rows:
+                code = _norm_number(row["canonical_key"])
+                if re.fullmatch(r"[A-Z]{1,8}-\d{2,5}", code):
+                    groups.setdefault((row["kind"], row["actor_key"], code), []).append(row)
+            deleted_ids: set[int] = set()
+            for group in groups.values():
+                if len(group) > 1:
+                    group.sort(key=lambda r: priority.get(r["state"], 0), reverse=True)
+                    for duplicate in group[1:]:
+                        conn.execute("DELETE FROM radar_items WHERE rowid=?", (duplicate["_id"],))
+                        deleted_ids.add(duplicate["_id"])
+                        merged += 1
+            # 3) Fold noise/reissue/bonus items still in state='new'
+            for row in rows:
+                if row["_id"] in deleted_ids:
+                    continue
+                meta = coverage.unpack(row["meta_json"])
+                if row["state"] == "new" and not meta.get("legit"):
+                    reason = detect_noise(row["canonical_key"], str(meta.get("title") or ""),
+                                          int(meta.get("runtime_sec") or 0) // 60 or int(meta.get("runtime") or 0),
+                                          meta.get("tags") or [], int(meta.get("cast_count") or 1))
+                    if reason:
+                        meta.update(is_compilation=True, noise_reason=reason)
+                        conn.execute("UPDATE radar_items SET state='folded_compilation',meta_json=? WHERE rowid=?",
+                                     (json.dumps(meta, ensure_ascii=False), row["_id"]))
+                        folded += 1
+        return {"folded": folded, "merged": merged}
 
     def set_radar_state(
         self,
@@ -2088,14 +2231,19 @@ class SearchAndCurateService:
         elif extra:
             sample["statuses"]["fanza"] = "checked"
         from server.ai.fanza_catalogue import read_directory
-        secondary = read_directory(self, ak, anchors, cursor, first, sample, continuations)
+        secondary = read_directory(self, ak, anchors, cursor, first, sample, continuations, candidate_names=candidate_names)
         sample["_card_only"] = {row["number"]: row for row in secondary if row.get("cover")}
         sample["_rows"] = capture([*batches, extra, secondary], getattr(getattr(self, "scraper", None), "r18", None), conflicts)
         items = [item for item in self._merge_actor_release_sources(*batches)
                  if item["number"] not in conflicts]
         if continuations:
             error = coverage.CONTINUATION + "，已保存各来源进度。"
-        elif sample["problems"] or (not first and old_problems):
+        elif (sample["problems"] or (not first and old_problems)) and not (
+            items and any(sample["statuses"].get(site) == "checked" for site in ("avbase", "r18dev_local", "javdatabase"))
+            and set(sample["problems"]) | set(old_problems) <= {"javdb", "javbus"}
+            and all(v in ("unavailable", "cooldown", "login", "timeout")
+                    for v in [*sample["problems"].values(), *old_problems.values()])
+        ):
             error = "部分来源尚未核实，其他来源的结果已保留。"
         else:
             error = ""
@@ -2106,14 +2254,20 @@ class SearchAndCurateService:
         offline_ready = bool(offline and getattr(offline, "ready", False))
         fresh = [it for it in items if not previous_numbers or it["number"] not in previous_numbers]
         missing = [it for it in fresh if it["number"] not in local_nums and not it.get("stills")]
+        misses = []
         if offline_ready:
             # Records already contributed by the local index carry these fields.
             for item in fresh:
                 if "r18dev_local" not in str(item.get("source") or "").split(", "):
-                    self._enrich_r18dev(item)
+                    if self._enrich_r18dev(item) is False:
+                        misses.append(item)
         else:
             for item in missing[:8]:
-                self._enrich_r18dev(item)
+                if self._enrich_r18dev(item) is False:
+                    misses.append(item)
+        self._enrich_radar_scraper([item for item in misses if item["number"] not in local_nums
+                                    and (not item.get("cover") or not item.get("release_date")
+                                         or not item.get("title") or item["title"] == item["number"])])
         return items, error
 
     def _target_releases(self, kind, target, full, known, cursor=None):

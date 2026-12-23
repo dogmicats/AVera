@@ -205,7 +205,7 @@ def supplement(rows, alerts, linked, normalize, noise):
 
 
 def directory(db, uid, name, view, offset, limit, query, site, *, transaction=None):
-    from server.ai.search_and_curate import _norm_number, detect_noise
+    from server.ai.search_and_curate import _norm_number, detect_noise, radar_work_key
     from server.ingest.inventory import inventory_scope, owned_condition
     from server.ingest.pool import radar_paused
     with (nullcontext(transaction) if transaction is not None else db.user_db()) as conn:
@@ -245,7 +245,38 @@ def directory(db, uid, name, view, offset, limit, query, site, *, transaction=No
                 for raw in (num, ck):
                     if raw and (number := _library_number("", raw, _norm_number)):
                         local[number].add(iid)
+    # Resolve aliases only in this read model; keep the original source evidence.
+    local_by_work = defaultdict(set)
+    for number, ids in local.items():
+        local_by_work[radar_work_key(number)].update(ids)
+    excluded_keys = {radar_work_key(number) for number in excluded}
+    ignored_keys = {radar_work_key(number) for number, state in choices.items() if state == "ignored"}
+    for row in rows:
+        code = row[0]
+        work_key = radar_work_key(code)
+        if work_key in local_by_work:
+            local[code].update(local_by_work[work_key])
+        if work_key in excluded_keys or work_key in ignored_keys:
+            excluded.add(code)
+    rows = [(code, source, title, released,
+             folded if folded == -1 else int(bool(folded or detect_noise(code, title))), version)
+            for code, source, title, released, folded, version in rows]
     counts, sites, items = project(rows, local, choices, excluded, baseline)
+    grouped = {}
+    priority = {"ignored": 7, "review": 6, "folded": 5, "owned": 4, "undated": 3,
+                "upcoming": 2, "recent": 1, "history": 1}
+    for item in items:
+        identity = (radar_work_key(item["number"]), item["state"] == "folded")
+        old = grouped.get(identity)
+        if old is None:
+            grouped[identity] = item
+            continue
+        sources = sorted(set(old["sources"]) | set(item["sources"]))
+        if priority.get(item["state"], 0) > priority.get(old["state"], 0):
+            grouped[identity] = item
+        grouped[identity]["sources"] = sources
+    items = list(grouped.values())
+    counts = Counter(item["state"] for item in items)
     for key, status in report.get("statuses", {}).items():
         fact = sites.setdefault(key, dict(count=0, unique=0, latest="", version="", behind=False))
         fact["status"] = status

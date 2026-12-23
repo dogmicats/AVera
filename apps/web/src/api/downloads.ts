@@ -63,6 +63,13 @@ export interface DownloadTask {
   match_library?: string;
   matched_item_id?: number;
   matched_source_id?: number;
+  arrival_candidate?: {
+    source_id: number;
+    item_id: number;
+    file_name: string;
+    library_name: string;
+  };
+  can_confirm_arrival?: boolean;
   check_hint?: string;
   receipt_uncertain?: boolean;
   inventory_checked_at?: number;
@@ -74,7 +81,19 @@ export interface DownloadTask {
   remote_cancel?: RemoteCancelCapability;
   cancel_status?: RemoteCancelStatus;
 }
-export type DownloadAction = 'pause' | 'resume' | 'cancel' | 'dismiss' | 'prioritize' | 'normalize' | 'check';
+export type DownloadAction = 'pause' | 'resume' | 'cancel' | 'dismiss' | 'prioritize' | 'normalize' | 'check' | 'confirm_arrival';
+export type ReviewBatchAction = 'recheck_all' | 'confirm_arrivals' | 'dismiss_failed';
+export interface ReviewBatchResult {
+  action: ReviewBatchAction;
+  checked?: number;
+  completed?: number;
+  failed?: number;
+  still_review?: number;
+  confirmed?: number;
+  dismissed?: number;
+  skipped?: number;
+  arrival_candidates?: number;
+}
 export type DownloadTab = 'active' | 'review' | 'completed' | 'all';
 export interface AccountSetup {
   revision: string;
@@ -187,6 +206,7 @@ export interface DownloadList {
   batch_choices?: BatchChoice[];
   retarget?: boolean;
   queue_alerts?: QueueAlert[];
+  arrival_candidates?: number;
   can_download: boolean;
 }
 const base = '/api/v1/downloads';
@@ -205,6 +225,8 @@ export const changeRotation = (lane: RotationLane, enabled: boolean, backup: boo
   send<RotationLane>('/rotation', { provider: lane.provider, revision: lane.revision, enabled, backup });
 export const changeDownload = (task: DownloadTask, action: DownloadAction) =>
   send<DownloadTask>('/tasks/' + encodeURIComponent(task.task_id), { action, revision: task.revision });
+export const reviewBatchDownloads = (action: ReviewBatchAction) =>
+  send<ReviewBatchResult>('/review-batch', { action });
 export const currentInventoryMatch = (taskId: string) =>
   transport.request<{ item_id?: number; source_id?: number }>(
     base + '/tasks/' + encodeURIComponent(taskId) + '/inventory-match',

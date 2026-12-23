@@ -1548,6 +1548,69 @@ class JavDatabaseAdapter(BaseScraperAdapter):
     source_id = "javdatabase"
     tier = 1
 
+    def fetch_idol_profile(self, slug: str, candidate_names: list[str] | None = None) -> dict[str, Any] | None:
+        from html.parser import HTMLParser
+        from urllib.parse import urlsplit
+
+        if not isinstance(slug, str) or not re.fullmatch(r"[a-z0-9-]{1,96}", slug):
+            raise ValueError("演员标识无效")
+        base = self.source_config()["domains"][0].rstrip("/")
+        response = self._get(base + "/idols/" + slug + "/", timeout=5)
+
+        def allowed(url):
+            parsed = urlsplit(url)
+            host = (parsed.hostname or "").lower()
+            return (parsed.scheme.lower() == "https" and not parsed.username and not parsed.password
+                    and (host == "javdatabase.com" or host.endswith(".javdatabase.com")))
+
+        if not allowed(str(response.url)):
+            return None
+        page = response.text
+
+        def field(label):
+            found = re.findall(
+                r"<b\s*>\s*" + re.escape(label) + r"\s*:\s*</b\s*>(.*?)(?=<b\s*>|<br\b|</p\b|</div\b|$)",
+                page,
+                re.I | re.S,
+            )
+            if len(found) != 1:
+                return ""
+            val = html_lib.unescape(_strip_tags(found[0])).strip()
+            return re.sub(r"\s+", " ", val).rstrip("- ").strip()
+
+        jp_name = field("JP")
+        if not jp_name or (candidate_names is not None and jp_name not in {
+                str(name).strip().rstrip("- ").strip() for name in candidate_names if name}):
+            return None
+
+        class Images(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.urls = []
+
+            def handle_starttag(self, tag, attrs):
+                values = dict(attrs)
+                if tag == "meta" and values.get("property", "").lower() == "og:image":
+                    self.urls.append(values.get("content", ""))
+                elif tag == "img" and "idolimages/full/" in values.get("src", ""):
+                    self.urls.append(values["src"])
+
+        images = Images()
+        images.feed(page)
+        avatar = next((url for raw in images.urls if (url := urljoin(str(response.url), raw)) and allowed(url)), "")
+        birthday_match = re.search(r"\b\d{4}-\d{2}-\d{2}\b", field("DOB"))
+        height_match = re.search(r"\b(\d{2,3})\s*cm\b", field("Height"), re.I)
+        measurements = re.search(r"\b(\d{1,3})\s*-\s*(\d{1,3})\s*-\s*(\d{1,3})\b", field("Measurements"))
+        cup_match = re.fullmatch(r"[A-Za-z]", field("Cup"))
+        birthplace = field("Birthplace").strip(" ?-")
+        return {"slug": slug, "jp_name": jp_name, "avatar_url": avatar,
+                "birthday": birthday_match.group() if birthday_match else "",
+                "height": int(height_match.group(1)) if height_match else None,
+                "bust": int(measurements.group(1)) if measurements else None,
+                "waist": int(measurements.group(2)) if measurements else None,
+                "hip": int(measurements.group(3)) if measurements else None,
+                "cup": cup_match.group().upper() if cup_match else "", "birthplace": birthplace}
+
     def product(self, key):
         from urllib.parse import urlsplit
         if not self.applies_to(key):
@@ -1580,7 +1643,7 @@ class JavDatabaseAdapter(BaseScraperAdapter):
     def fetch(self, canonical_key):
         return self.product(canonical_key)[0]
 
-    def directory(self, slug, name, page):
+    def directory(self, slug, name, page, *, candidate_names=None):
         if not re.fullmatch("[a-z0-9-]{1,96}", slug) or not 1 <= page <= 200:
             raise ValueError("演员标识或页码无效")
         base = self.source_config()["domains"][0].rstrip("/")
@@ -1589,7 +1652,8 @@ class JavDatabaseAdapter(BaseScraperAdapter):
         result = self._get(target, timeout=5)
         html = result.text
         names = re.findall(r"<b>JP:</b>\s*([^<]+)", html)
-        if (str(result.url) != target or len(names) != 1 or names[0].rstrip(" -\t") != name
+        valid_names = {str(n).strip(" -\t\r\n") for n in [name, *(candidate_names or [])] if n and str(n).strip(" -\t\r\n")}
+        if (str(result.url) != target or len(names) != 1 or names[0].strip(" -\t\r\n") not in valid_names
                 or not re.search(r'<link rel="canonical"\s+href="' + re.escape(target) + r'"', html, re.I)):
             raise ValueError("同名演员，需确认身份")
         cards = re.split(r'<p class="display-6 pcard">', html)[1:]

@@ -6,13 +6,13 @@ import re
 from collections import defaultdict
 from typing import Any
 
-from server.db.canonical import normalize_number
+from server.db.canonical import code_search_variants, normalize_number
 from server.ingest.inventory import owned_condition
 from server.ingest.pool import radar_paused
 from server.scraper.normalizer import normalize_iso_date
 
 _JAV = re.compile(
-    r"(?:[A-Z]{2,9}-\d{2,6}|[0-9]{3}[A-Z]{2,6}-?[0-9]{2,6}|FC2-PPV-\d{5,9}"
+    r"(?:[A-Z]{1,9}-\d{2,6}|[0-9]{3}[A-Z]{2,6}-?[0-9]{2,6}|FC2-PPV-\d{5,9}"
     r"|(?:1PONDO|CARIB|PACO|10MUSUME)-\d{6}-\d{2,4}|\d{6}[-_]\d{2,4})"
 )
 _EXCLUDED_PREFIXES = {"WSC", "BGM", "CR", "LEGACY", "LOCAL", "TEMP", "WEST"}
@@ -24,10 +24,11 @@ class ShelfUnavailable(LookupError):
 
 
 def number_key(value: Any) -> str:
-    raw = str(value or "").strip().upper()
+    from server.ai.search_and_curate import base_work_number
+    raw = base_work_number(str(value or "").strip().upper())
     # Some actor and release feeds omit the dash. Match the radar's normalization,
     # without accepting unrelated free text or converting private channel keys.
-    raw = re.sub(r"^([A-Z]{2,8})([0-9]{2,5})$", r"\1-\2", raw)
+    raw = re.sub(r"^([A-Z]{1,8})([0-9]{2,5})$", r"\1-\2", raw)
     if not _JAV.fullmatch(raw) or raw.partition("-")[0] in _EXCLUDED_PREFIXES:
         return ""
     return normalize_number(raw)
@@ -96,6 +97,7 @@ def _combine(rows, number):
 
 def _selections(conn, uid, key=""):
     """Choose only active follows and explicit wishes, never undecided imports."""
+    from server.ai.search_and_curate import detect_noise, radar_work_key
     active = {(r[0], r[1]) for r in conn.execute(
         "SELECT kind,target_value FROM radar_subscriptions WHERE user_id=? "
         "UNION SELECT 'actor',actor_key FROM radar_follows WHERE user_id=?", (uid, uid),
@@ -103,35 +105,42 @@ def _selections(conn, uid, key=""):
     hidden = radar_paused(conn, uid)
     hidden.update(r[0] for r in conn.execute(
         "SELECT canonical_key FROM tombstone_ledger WHERE user_id=?", (uid,)))
-    hidden = {number_key(k) for k in hidden}
+    hidden = {radar_work_key(number_key(k)) for k in hidden if number_key(k)}
     by_number = defaultdict(list)
+    representatives = {}
     for row in conn.execute(
         "SELECT canonical_key,kind,actor_key,state,updated_at,meta_json FROM radar_items "
         "WHERE user_id=? AND kind IN ('actor','series','keyword','studio','director') "
         "ORDER BY updated_at DESC", (uid,),
     ):
         num = number_key(row["canonical_key"])
-        if not num or num in hidden or (key and key != num):
+        identity = radar_work_key(num)
+        if not num or identity in hidden or (key and radar_work_key(key) != identity):
             continue
         if row["state"] == "ignored":
-            hidden.add(num)
+            hidden.add(identity)
             continue
         wanted = row["state"] == "wanted"
         if not wanted and (row["kind"], row["actor_key"]) not in active:
             continue
         meta = _decode(row["meta_json"], {})
         folded = row["state"] not in ("promoted_regular", "legit") and (
-            row["state"] == "folded_compilation" or bool(meta.get("is_compilation")))
+            row["state"] == "folded_compilation" or bool(meta.get("is_compilation"))
+            or bool(detect_noise(row["canonical_key"], meta.get("title") or ""))) and not meta.get("legit")
+        num = representatives.setdefault(identity, key or num)
         by_number[num].append((row, meta, wanted, folded))
     for row in conn.execute(
         "SELECT canonical_key, 'wanted' AS kind,channel AS actor_key,decision AS state,updated_at,meta_json "
         "FROM subscription_pool_items WHERE user_id=? AND decision='wanted' ORDER BY updated_at DESC", (uid,),
     ):
         num = number_key(row["canonical_key"])
-        if num and num not in hidden and (not key or key == num):
+        identity = radar_work_key(num)
+        if num and identity not in hidden and (not key or radar_work_key(key) == identity):
+            num = representatives.setdefault(identity, key or num)
             by_number[num].append((row, _decode(row["meta_json"], {}), True, False))
-    for num in hidden:
-        by_number.pop(num, None)
+    for num in list(by_number):
+        if radar_work_key(num) in hidden:
+            by_number.pop(num, None)
     return by_number
 
 
@@ -139,7 +148,11 @@ def _inventory(conn, keys, allowed):
     if not keys:
         return {}
     owned_sql, args = owned_condition(allowed)
-    values = json.dumps(sorted(keys))
+    from server.ai.search_and_curate import radar_work_key
+    aliases = {alias for key in keys for variant in code_search_variants(key, max_variants=4)
+               for alias in (variant, variant.replace("-", ""))}
+    values = json.dumps(sorted(aliases | set(keys)))
+    requested = {radar_work_key(key): key for key in keys}
     result = {}
     # Never use a denied library or private group to fill in a shared-looking card.
     for row in conn.execute(
@@ -153,7 +166,8 @@ def _inventory(conn, keys, allowed):
     ):
         if not row["owned"] and allowed is not None:
             continue
-        key = number_key(row["canonical_key"]) or number_key(row["number"])
+        raw_key = number_key(row["canonical_key"]) or number_key(row["number"])
+        key = requested.get(radar_work_key(raw_key), raw_key)
         if key not in keys or (key in result and row["owned"] <= result[key]["owned"]):
             continue
         result[key] = row

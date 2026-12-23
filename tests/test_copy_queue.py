@@ -195,7 +195,7 @@ def test_large_actor_fanout_is_staged_without_raising_the_active_limit(api, tmp_
     assert len(page["jobs"]) == 100 and page["has_more"]
     assert len(client.get(BASE+"?bucket=active&offset=100").json()["jobs"]) == 4
     ctx.local_copies.start()
-    assert client.get(BASE+"?bucket=attention").json()["counts"]["attention"] == 104
+    assert client.get(BASE+"?bucket=active").json()["counts"]["active"] == 104
     assert not list(target.iterdir())
 
 def test_checkpoints_bounded_even_before_daily_housekeeping(api, tmp_path, sample, monkeypatch):
@@ -301,3 +301,29 @@ def test_job_progress_no_new_source_in_synchronous_retry_or_double_submit(api, t
         assert len(info(client, iid)["jobs"]) == 1 and not list(target.iterdir())
         assert client.post(BASE+"/"+only["job_id"]+"/discard").is_success
         assert not info(client, iid)["jobs"] and src.read_bytes() == sample
+
+
+def test_failure_does_not_block_next_queued_job(api, tmp_path, sample, monkeypatch):
+    client, ctx = api
+    src, target, iid, sid = prepare(api, tmp_path, sample)
+    from test_subscription_inventory import _catalog
+    from server.providers.base import upsert_catalog_source
+    other = _catalog(ctx, "QUEUE-002")
+    path = src.parent / "QUEUE-002.mp4"
+    path.write_bytes(sample)
+    with ctx.db.catalog_db() as db:
+        other_sid = upsert_catalog_source(db, item_id=other, library_key="from", provider="local",
+                                         file_path=str(path), file_size=len(sample), version_tags=[], is_online=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(ctx.local_copies, "_wake", lambda: None)
+        first = accept(client, select(client, iid, sid))
+        accept(client, select(client, other, other_sid))
+    run = ctx.local_copies._run
+    def fail_first(job):
+        if job["job_id"] == first["job_id"]:
+            raise files.CopyIssue("export_review")
+        return run(job)
+    monkeypatch.setattr(ctx.local_copies, "_run", fail_first)
+    ctx.local_copies._wake()
+    assert finish(ctx, iid)["state"] == "failed"
+    assert finish(ctx, other)["state"] == "ready"

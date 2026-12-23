@@ -239,7 +239,7 @@ def _manual_target(c, task):
     return bool(pair and pin and tuple(pair) == tuple(pin))
 
 
-def match(center, c, task, entry, *, fresh=False, manual_target=False):
+def match(center, c, task, entry, *, fresh=False, manual_target=False, _candidate=False):
     """Read only this account's indexed evidence. Never move a confirmed match."""
     uid, tid = task["user_id"], task["task_id"]
     if (task["migration_hold"] or task["paused"] or
@@ -311,6 +311,7 @@ def match(center, c, task, entry, *, fresh=False, manual_target=False):
             (iid, root["key"], *args, task["created_at"]),
         ).fetchall()
     found = []
+    eligible = []
     for row in rows:
         path = row["file_path"]
         if (not _inside(path, root["root"]) or path.lower().endswith((".part",".tmp",".downloading"))
@@ -320,12 +321,26 @@ def match(center, c, task, entry, *, fresh=False, manual_target=False):
             if marks.issubset(source_marks(row)):
                 found.append(row["id"])
         except (TypeError, ValueError):
+            if _candidate:
+                return None, "check_library"
             continue
+        if _candidate and not c.execute("SELECT 1 FROM download_matches WHERE source_id=? AND task_id!=?",
+                                        (row["id"], tid)).fetchone():
+            eligible.append(row)
+    if _candidate:
+        if found or len(eligible) != 1:
+            return None, "check_library"
+        row = eligible[0]
+        name = q.safe_text(ntpath.basename(row["file_path"]), 240)
+        if not name:
+            return None, "check_library"
+        return dict(source_id=row["id"], item_id=iid, file_name=name, library_name=root["name"],
+                    library_id=pair[0], root_digest=pair[1]), ""
     if len(found) != 1:
         return None, "check_library"
     # One indexed source cannot satisfy two separate receipts.
-    if c.execute("SELECT 1 FROM download_matches WHERE user_id=? AND source_id=? AND task_id!=?",
-                 (uid, found[0], tid)).fetchone():
+    if c.execute("SELECT 1 FROM download_matches WHERE source_id=? AND task_id!=?",
+                 (found[0], tid)).fetchone():
         return None, "check_library"
     if manual_target:
         # The goal can be met by an independent import. Without an acceptance
@@ -341,6 +356,40 @@ def match(center, c, task, entry, *, fresh=False, manual_target=False):
     if not saved.rowcount:
         return None, "match_changed"
     return iid, ""
+
+
+def arrival_candidate(center, c, task, entry):
+    """Find a unique unclaimed source without changing any receipt or match."""
+    candidate, _ = match(center, c, task, entry, _candidate=True)
+    return candidate
+
+
+def confirm_arrival(center, uid, task_id, revision):
+    with center.plugins._installation_lock, center.db.catalog_db() as cat, center.db.user_db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        cat.execute("BEGIN IMMEDIATE")
+        q.check_user(c, uid)
+        task = q.get_task(c, uid, task_id)
+        if task["revision"] != revision or task["state"] != "downloaded":
+            raise ValueError("任务已变化，请刷新后核对。")
+        entry = center.plugins.download_providers().get(task["provider"])
+        if not entry:
+            raise ValueError("原接收服务不可用。")
+        linked, _ = match(center, c, task, entry)
+        if not linked:
+            candidate = arrival_candidate(center, c, task, entry)
+            if not candidate:
+                raise ValueError("没有唯一可确认的文件。")
+            saved = c.execute(
+                "INSERT INTO download_matches(task_id,user_id,library_id,root_digest,source_id,confirmed_at) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET library_id=excluded.library_id,"
+                "root_digest=excluded.root_digest,source_id=excluded.source_id,confirmed_at=excluded.confirmed_at "
+                "WHERE user_id=excluded.user_id AND source_id IS NULL AND confirmed_at IS NULL",
+                (task_id, uid, candidate["library_id"], candidate["root_digest"], candidate["source_id"], utc_now_iso()))
+            if not saved.rowcount:
+                raise ValueError("匹配记录已变化。")
+            linked = candidate["item_id"]
+        return q.update(c, task, "confirmed_arrival", item_id=linked, state="completed", progress=100, issue="", not_before=0)
 
 
 def explain(center, c, uid, tasks):
@@ -409,5 +458,13 @@ def explain(center, c, uid, tasks):
         else:
             item["reason"] = f"已下载到云盘{location}。首次选择它对应的片库后，同一文件夹会自动核对。"
         item["check_hint"] = "核对只查看已索引的文件，不触发扫描、重下或保存到本地。"
+        if row["issue"] in ("", "check_library"):
+            task = q.get_task(c, uid, row["task_id"])
+            entry = center.plugins.download_providers().get(task["provider"])
+            candidate = arrival_candidate(center, c, task, entry) if entry else None
+            if candidate:
+                item["arrival_candidate"] = {k: candidate[k] for k in ("source_id", "item_id", "file_name", "library_name")}
+                item["can_confirm_arrival"] = True
+                item["reason"] = "云端已完成，目标片库中已找到对应新文件（文件名与所选标记不完全一致），可点「确认已入库」收口。"
     from server.downloads import reconcile
     reconcile.explain(center, c, uid, by_id, roots)

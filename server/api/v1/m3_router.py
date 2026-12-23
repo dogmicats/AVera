@@ -122,6 +122,22 @@ class ActorMergePayload(BaseModel):
     target_name: str = Field(min_length=1)
 
 
+class JavActorReconcilePayload(BaseModel):
+    dry_run: bool = False
+    allow_network: bool = True
+    bridge_limit: int = Field(default=80, ge=0, le=500)
+    film_budget: int = Field(default=60, ge=0, le=300)
+
+
+class JavActorEnrichPayload(BaseModel):
+    limit: int = Field(default=120, ge=1, le=1000)
+    include_gfriends: bool = True
+    include_javdatabase: bool = True
+    include_wiki: bool = True
+    include_yunet: bool = True
+    giga_first: bool = True
+
+
 class LocalizePostersPayload(BaseModel):
     rebind_limit: int = Field(default=0, ge=0, le=100000)
     remote_limit: int = Field(default=0, ge=0, le=10000)
@@ -1359,6 +1375,36 @@ def build_m3_router() -> APIRouter:
             return ctx.caretaker.merge_actor_duplicates(payload.source_name, payload.target_name)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/caretaker/actors/reconcile")
+    def caretaker_reconcile_jav_actors(
+        payload: JavActorReconcilePayload | None = None,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        eff = payload or JavActorReconcilePayload()
+        return ctx.jav_actor_enrichment.reconcile_jav_actors(
+            dry_run=eff.dry_run,
+            allow_network=eff.allow_network,
+            bridge_limit=eff.bridge_limit,
+            film_budget=eff.film_budget,
+        )
+
+    @router.post("/caretaker/actors/enrich-jav")
+    def caretaker_enrich_jav_actors(
+        payload: JavActorEnrichPayload | None = None,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        eff = payload or JavActorEnrichPayload()
+        return ctx.jav_actor_enrichment.enrich_jav_actors(
+            limit=eff.limit,
+            include_gfriends=eff.include_gfriends,
+            include_javdatabase=eff.include_javdatabase,
+            include_wiki=eff.include_wiki,
+            include_yunet=eff.include_yunet,
+            giga_first=eff.giga_first,
+        )
 
     @router.post("/caretaker/localize-posters")
     def caretaker_localize_posters(

@@ -54,7 +54,7 @@ def match(pages, name, known):
     return list(films.values()), ""
 
 
-def read_directory(service, name, anchors, cursor, first, sample, continuations):
+def read_directory(service, name, anchors, cursor, first, sample, continuations, *, candidate_names=None):
     """Only follow a unique profile link repeated on two known works. No name searches."""
     import httpx
     site = "javdatabase"
@@ -83,7 +83,8 @@ def read_directory(service, name, anchors, cursor, first, sample, continuations)
                 return []
             slug = next(iter(joint))
         page = int(pos.get("page", 1))
-        works, more, skipped = adapter.directory(slug, name, page)
+        works, more, skipped = (adapter.directory(slug, name, page, candidate_names=candidate_names)
+                                if candidate_names else adapter.directory(slug, name, page))
         incomplete = bool(skipped or pos.get("incomplete"))
         head = works[0]["number"]
         if pos.get("head") == head:

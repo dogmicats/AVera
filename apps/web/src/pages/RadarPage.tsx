@@ -809,16 +809,16 @@ function ignoredReason(reason: unknown) {
 
 const COLLECTION_TABS = [
   { key: 'all', label: '全部缺片' },
-  { key: 'missing_new', label: '新作' },
-  { key: 'missing_old', label: '旧作' },
-  { key: 'upcoming', label: '即将发行' },
+  { key: 'upcoming', label: '待发布新作' },
+  { key: 'missing_new', label: '近期新作' },
+  { key: 'missing_old', label: '旧作补全' },
   { key: 'wanted', label: '想看' },
 ];
 const RADAR_TABS = [
-  { key: 'all', label: '全部提醒' },
-  { key: 'upcoming', label: '即将发售' },
+  { key: 'all', label: '全部缺片' },
+  { key: 'upcoming', label: '待发布新作' },
   { key: 'missing_new', label: '近期新作' },
-  { key: 'missing_old', label: '往期提醒' },
+  { key: 'missing_old', label: '旧作补全' },
   { key: 'wanted', label: '想看' },
 ];
 
@@ -1109,30 +1109,24 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
           {selected ? (
             <>
               <strong className="text-[var(--text-primary)]">{selected.actor_name}</strong>
-              {selectedMeta && checkpoint(selectedMeta) ? ' · 待续查'
-                : selectedMeta?.status === 'error' ? ' · 检查失败'
-                : selectedMeta?.status === 'partial' ? ' · 部分结果'
-                : selectedMeta?.status === 'never' ? ' · 未检查'
-                : selectedMeta?.lastAdded ? ` · 新增 ${selectedMeta.lastAdded} 部`
-                : selectedOkTime ? ` · 上次检查 ${selectedOkTime}` : ''}
+              {selectedMeta?.status === 'never' ? ' · 尚未更新'
+                : selectedMeta?.lastAdded ? ` · 新发现 ${selectedMeta.lastAdded} 部`
+                : selectedOkTime ? ` · 更新于 ${selectedOkTime}` : ''}
             </>
           ) : (
-            hasFallbackGlobalError ? '检查失败' :
-            failedEntries.length || partialEntries.length ? stateSummaryParts.slice(0, 2).join(' · ') :
-            latestAttemptIso ? `最近检查 ${formatSyncTime(latestAttemptIso)} · ${okEntries.length} 项已核对` :
-            stateSummaryParts[0] || '暂无追更订阅'
+            hasFallbackGlobalError ? '暂未能连接追更源' :
+            latestAttemptIso ? `最近更新 ${formatSyncTime(latestAttemptIso)}` :
+            '点击右上角更新追更清单'
           )}
         </p>
         {hasDetails && (
           <button
             type="button"
             aria-expanded={detailsOpen}
-            className={`inline-flex min-h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2.5 py-1 font-medium transition-colors hover:opacity-90 ${toggleTone}`}
+            className="inline-flex min-h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--stroke)] bg-[var(--bg-root)]/45 px-2.5 py-1 font-medium text-[var(--text-dim)] transition-colors hover:text-[var(--ink)]"
             onClick={() => setDetailsOpen(v => !v)}
           >
-            {hasIssues
-              ? (detailsOpen ? '收起详情' : '检查详情与修复')
-              : (detailsOpen ? '收起详情' : '检查详情')}
+            {detailsOpen ? '收起' : '来源状态'}
             <ChevronDown className={`size-3.5 transition-transform ${detailsOpen ? 'rotate-180' : ''}`} />
           </button>
         )}
@@ -1517,15 +1511,15 @@ export function CinemaGrid({ items, noise = false, busy, preview, change, copy }
           versions.find(v => !v.edition_of) ?? versions[0];
         const wanted = it.state === 'wanted' || fromPicks(it);
         const pickLabels: Record<string,string> = {
-          queued: '已有任务', verify: '回执待核对', unlisted: '尚未进入挑选', ignored: '此前已跳过', uncertain: '待核对',
-          folded_compilation: '挑选页已折叠', wanted: '已在想看', pending: '待挑选', new: '待挑选',
+          queued: '下载中', verify: '核对中', ignored: '已跳过',
+          wanted: '已在想看',
         };
-        const pickLabel = it.pick_state && (pickLabels[it.pick_state] || STATE_LABELS[it.pick_state]);
+        const pickLabel = it.pick_state ? pickLabels[it.pick_state] : '';
         const { actorLabel, hitBadges } = getItemAttribution(it);
         const [badge, color] = it.pick_state === 'uncertain' ? ['待核对', 'bg-[var(--gold)] text-[var(--bg-root)]'] : noise ? [it.noise_reason || '合集 / VR', 'bg-[var(--gold)] text-[var(--bg-root)]']
-          : it.bucket === 'upcoming' ? ['即将发售', 'bg-[var(--soft)] text-[var(--ink)]']
-          : it.bucket === 'missing_new' ? ['新作未收', 'bg-[var(--accent)] text-[var(--on-accent)]']
-          : [it.owned ? '已入库' : '待补档', 'bg-[var(--bg-root)]/75'];
+          : it.bucket === 'upcoming' ? ['待发布新作', 'bg-[var(--soft)] text-[var(--ink)]']
+          : it.bucket === 'missing_new' ? ['近期新作', 'bg-[var(--accent)] text-[var(--on-accent)]']
+          : [it.owned ? '已有' : '旧作补全', 'bg-[var(--bg-root)]/75'];
         const metaText = [
           hitBadges.length === 0 ? actorLabel : '',
           it.runtime && it.runtime > 0 ? `${it.runtime} 分钟` : '',
@@ -5355,53 +5349,25 @@ export const RadarPage: React.FC = () => {
                 (!savedPage && meta.status === 'error' || !savedPage && meta.status === 'partial') ? meta.lastError : '',
               ].filter(Boolean).join(' · ');
               const metricsText = hasKnown
-                ? `${active && collection ? '已收' : '在库'} ${f.owned_count} · ${active && collection ? '缺' : '提醒'} ${f.missing_count}`
+                ? `已有 ${f.owned_count} · 缺 ${f.missing_count}`
                 : hasOwned
-                  ? `在库 ${f.owned_count}`
+                  ? `已有 ${f.owned_count}`
                   : cardSyncing
-                    ? '检查中'
-                    : savedPage
-                      ? '待续查'
-                      : meta.status === 'never'
-                        ? '未检查'
-                        : meta.status === 'partial'
-                          ? '部分结果'
-                          : meta.status === 'error'
-                            ? '检查失败'
-                            : '在库 0';
+                    ? '更新中'
+                    : meta.status === 'never'
+                      ? '未更新'
+                      : '已有 0';
               const statusTag = (hasKnown || hasOwned)
-                ? (cardSyncing
-                  ? { label: '检查中', tone: 'text-[var(--ink)]' }
-                  : !savedPage && meta.status === 'error'
-                    ? { label: '失败', tone: 'text-[var(--danger)]' }
-                    : !savedPage && meta.status === 'partial'
-                      ? { label: '部分', tone: 'text-[var(--gold)]' }
-                      : savedPage
-                        ? { label: '续查', tone: 'text-[var(--ink)]' }
-                        : null)
+                ? (cardSyncing ? { label: '更新中', tone: 'text-[var(--ink)]' } : null)
                 : null;
-              const metricsTone = !hasKnown && !hasOwned
-                ? (cardSyncing || savedPage
-                  ? 'text-[var(--ink)]'
-                  : meta.status === 'error'
-                    ? 'text-[var(--danger)]'
-                    : meta.status === 'partial'
-                      ? 'text-[var(--gold)]'
-                      : 'text-[var(--text-dim)]')
-                : active
-                  ? 'text-[var(--ink)]/90'
-                  : 'text-[var(--text-dim)]';
+              const metricsTone = active ? 'text-[var(--ink)]/90' : 'text-[var(--text-dim)]';
               return (
                 <div key={name} className={`group relative shrink-0 rounded-2xl border transition-colors ${
                   active
                     ? 'border-[var(--accent)] bg-[var(--soft)] ring-1 ring-[var(--accent)]/35'
                     : cardSyncing
                       ? 'border-[var(--stroke-hi)] bg-[var(--soft)]'
-                      : !savedPage && meta.status === 'error'
-                        ? 'border-[var(--danger)]/40 bg-[var(--card)]/75 hover:border-[var(--danger)]/65'
-                        : !savedPage && meta.status === 'partial'
-                          ? 'border-[var(--gold)]/40 bg-[var(--card)]/75 hover:border-[var(--gold)]/65'
-                          : 'border-[var(--stroke)] bg-[var(--card)]/70 hover:border-[var(--stroke-hi)]'
+                      : 'border-[var(--stroke)] bg-[var(--card)]/70 hover:border-[var(--stroke-hi)]'
                 }`}>
                   <button type="button" className="flex items-center gap-2 px-2 py-1.5 pr-8 text-left enabled:cursor-pointer" disabled={!f.actor_id && transport.isDemoMode()}
                     title={syncTitle} aria-pressed={active}
@@ -5410,17 +5376,11 @@ export const RadarPage: React.FC = () => {
                       {name.slice(0, 1)}
                       {f.avatar && <img src={transport.resolveMediaUrl(f.avatar)} loading="lazy" alt=""
                         className="absolute inset-0 size-full rounded-full object-cover object-top" onError={e => { e.currentTarget.hidden = true; }} />}
-                      {cardSyncing ? (
+                      {cardSyncing && (
                         <span className="absolute -top-0.5 -right-0.5 grid size-3.5 place-items-center rounded-full bg-[var(--soft)] text-[var(--ink)]">
                           <RefreshCw className="size-2.5 animate-spin" />
                         </span>
-                      ) : !savedPage && meta.status === 'error' ? (
-                        <span title={meta.lastError || '检查失败'}
-                          className="absolute -top-0.5 -right-0.5 grid size-3.5 place-items-center rounded-full bg-[var(--danger)] text-[10px] font-bold text-[var(--text-primary)]">!</span>
-                      ) : !savedPage && meta.status === 'partial' ? (
-                        <span title={meta.lastError || '本轮部分结果'}
-                          className="absolute -top-0.5 -right-0.5 grid size-3.5 place-items-center rounded-full bg-[var(--gold)] text-[10px] font-bold text-[var(--bg-root)]">!</span>
-                      ) : null}
+                      )}
                     </span>
                     <span className="min-w-0 max-w-36 space-y-0.5">
                       <strong className={`block truncate text-xs font-semibold leading-tight ${active ? 'text-[var(--ink)]' : 'text-[var(--text-primary)]'}`}>
@@ -5584,9 +5544,8 @@ export const RadarPage: React.FC = () => {
 
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             {collection && <span className="text-sm font-medium tabular-nums">
-              已收集 {collection.owned} / {collection.total} 部
+              已收 {collection.owned} / {collection.total} 部
               {collection.total > 0 && <span className="ml-2 text-[var(--ink)]">{(collection.owned * 100 / collection.total).toFixed(1)}%</span>}
-              <span className="ml-2 text-xs text-[var(--text-dim)]">已发行普通作品 · 估计进度</span>
             </span>}
             {!transport.isDemoMode() && selected?.actor_name && !bossMode &&
               <RadarCatalogue key={authKey + ':' + selected.actor_name} owner={authKey}

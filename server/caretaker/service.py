@@ -978,6 +978,14 @@ class CaretakerService:
                     enriched_n += non_jav_n
                 except Exception:
                     pass
+            # Bounded JAV/GIGA actor deduplication & profile enrichment sweep
+            je = getattr(self, "jav_actor_enrichment", None)
+            if je is not None and hasattr(je, "run_background_maintenance"):
+                try:
+                    je_res = je.run_background_maintenance(limit=6)
+                    enriched_n += int(je_res.get("enriched") or 0)
+                except Exception:
+                    pass
             # Real LLM metadata backfill when background auto-backfill policy is enabled & LLM ready
             tpol = self.translator.get_translate_policy()
             cands = self.translator.scan_candidates(limit=20)

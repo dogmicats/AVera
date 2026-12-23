@@ -159,3 +159,35 @@ def test_paired_handoff_survives_expiry_and_cannot_be_redirected(api, tmp_path, 
     assert c.post(f"{BASE}/{job['job_id']}/retry").status_code == 409
     assert requests == [job["job_id"]]
     assert len(info(c, iid)["jobs"]) == 1
+
+
+def test_staged_handoff_and_invalid_hardlink(api, tmp_path, sample):
+    c, ctx = api
+    src, dest, iid, sid = prepare(api, tmp_path, sample)
+    staged = tmp_path / "handoff.mp4"
+    staged.write_bytes(sample)
+    revision = str(src.stat().st_mtime_ns)
+
+    @contextmanager
+    def call(**body):
+        yield {"staged_path": staged, "size_bytes": len(sample), "suffix": ".mp4", "revision": revision}
+
+    register(ctx, call)
+    assert c.put("/api/v1/libraries/from", json={"config": PAIR}).is_success
+    accept(c, select(c, iid, sid))
+    assert finish(ctx, iid)["state"] == "ready"
+    assert not staged.exists() and next(dest.rglob("*.mp4")).read_bytes() == sample
+
+    staged.write_bytes(sample)
+    alias = tmp_path / "alias.mp4"
+    try:
+        import os
+        os.link(staged, alias)
+    except OSError:
+        pytest.skip("hard links unavailable")
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    with pytest.raises(CopyIssue, match="changed"):
+        copy_files.receive(stage, "movie", {"staged_path": staged, "size_bytes": len(sample),
+                           "suffix": ".mp4"}, lambda: None, lambda *a: None, len(sample))
+    assert staged.exists() and alias.exists()

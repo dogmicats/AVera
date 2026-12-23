@@ -212,8 +212,11 @@ def open_stream(provider, src, library, job, check, progress):
             check(True)
             if (not isinstance(payload, dict) or type(payload.get("size_bytes")) is not int
                     or payload["size_bytes"] != size or payload.get("suffix") != Path(src["file_path"]).suffix.lower()
-                    or not re.fullmatch(r"[0-9a-fA-F]{64}", str(payload.get("sha256") or ""))
-                    or fields["revision"] != payload.get("revision") or "chunks" not in payload):
+                    or fields["revision"] != payload.get("revision")
+                    or ("staged_path" not in payload and ("chunks" not in payload
+                        or not re.fullmatch(r"[0-9a-fA-F]{64}", str(payload.get("sha256") or ""))))
+                    or ("staged_path" in payload and payload.get("sha256")
+                        and not re.fullmatch(r"[0-9a-fA-F]{64}", str(payload["sha256"])))):
                 raise CopyIssue("changed")
             yield {**payload, "same_cut": False}
     except CopyIssue:

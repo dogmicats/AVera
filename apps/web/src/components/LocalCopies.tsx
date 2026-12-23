@@ -31,6 +31,7 @@ import {
   pauseLocalCopy,
   requestLocalCopy,
   retryLocalCopy,
+  unlockLocalCopy,
   type Copies,
   type CopySource,
   type LocalCopyJob,
@@ -802,6 +803,84 @@ const SelfManagedLocalCopyCancelConfirm: React.FC<{
   );
 };
 
+const SelfManagedLocalCopyUnlockConfirm: React.FC<{
+  job: LocalCopyJob;
+  onBusyChange: (busy: boolean) => void;
+  onClose: () => void;
+}> = ({ job, onBusyChange, onClose }) => {
+  const { pushToast, captureSession, bossMode } = useApp();
+  const qc = useQueryClient();
+  const [unlocking, setUnlocking] = useState(false);
+  const lockRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      onBusyChange(false);
+    };
+  }, [onBusyChange]);
+
+  useEffect(() => {
+    if (bossMode) onClose();
+  }, [bossMode, onClose]);
+
+  const handleConfirm = async () => {
+    if (lockRef.current || !job.can_unlock || !job.generation) return;
+    const isSameSession = captureSession();
+    lockRef.current = true;
+    setUnlocking(true);
+    onBusyChange(true);
+    try {
+      await unlockLocalCopy(job);
+      if (!mountedRef.current || !isSameSession()) return;
+      pushToast('已解锁旧记录，现在可以重新发起保存到本地', 'accent');
+      await qc.invalidateQueries({ queryKey: ['local-copies'] });
+      onClose();
+    } catch (e) {
+      if (!mountedRef.current || !isSameSession()) return;
+      pushToast(formatLocalCopyError(e, '解锁失败，请刷新任务状态后重试'), 'danger');
+      if (e instanceof TransportError && e.status === 409) {
+        void qc.invalidateQueries({ queryKey: ['local-copies'] });
+      }
+    } finally {
+      lockRef.current = false;
+      if (mountedRef.current) {
+        setUnlocking(false);
+        onBusyChange(false);
+      }
+    }
+  };
+
+  return (
+    <div
+      role="region"
+      aria-label="确认解锁并允许重新取回"
+      className="p-3 rounded-xl bg-black/40 border border-[var(--gold)]/60 space-y-2"
+    >
+      <div className="text-xs font-semibold text-white">确认解锁这条旧取回记录？</div>
+      <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+        确认迅雷里已无该片在途任务后再解锁。解锁会保留原记录并解除占用锁，之后可重新发起保存到本地。
+      </p>
+      <div className="flex flex-wrap items-center justify-end gap-1.5">
+        <GlassCapsule size="sm" disabled={unlocking} onClick={onClose}>
+          先不解锁
+        </GlassCapsule>
+        <button
+          type="button"
+          disabled={unlocking}
+          onClick={() => void handleConfirm()}
+          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border border-[var(--gold)] bg-[var(--gold)]/15 text-[var(--gold)] hover:bg-[var(--gold)]/25 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          {unlocking ? <Loader2 className="w-3 h-3 animate-spin" /> : <RotateCcw className="w-3 h-3" />}
+          {unlocking ? '解锁中…' : '确认解锁重下'}
+        </button>
+      </div>
+    </div>
+  );
+};
+
 export const LocalCopyJobCard: React.FC<{
   job: LocalCopyJob;
   showTitle?: boolean;
@@ -843,7 +922,9 @@ export const LocalCopyJobCard: React.FC<{
 }) => {
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [confirmUnlock, setConfirmUnlock] = useState(false);
   const [internalCancelling, setInternalCancelling] = useState(false);
+  const [internalUnlocking, setInternalUnlocking] = useState(false);
 
   useEffect(() => {
     setConfirmDiscard(false);
@@ -852,6 +933,10 @@ export const LocalCopyJobCard: React.FC<{
   useEffect(() => {
     setConfirmCancel(false);
   }, [job.job_id, job.generation, job.can_cancel, job.cancel_pending, job.state, canManage, bossMode]);
+
+  useEffect(() => {
+    setConfirmUnlock(false);
+  }, [job.job_id, job.generation, job.can_unlock, job.state, canManage, bossMode]);
 
   const active = isActiveLocalCopyState(job.state);
   const isCancelPending = isCancelPendingLocalCopy(job);
@@ -883,11 +968,13 @@ export const LocalCopyJobCard: React.FC<{
   const canPauseNow = canManage && !isCancelled && !isCancelPending && Boolean(job.can_pause) && !isPausing && Boolean(onPause);
   const canRetryNow = canManage && !isCancelled && !isCancelPending && Boolean(job.can_retry) && Boolean(onRetry);
   const canCancelNow = canManage && !bossMode && canCancelLocalCopy(job);
+  const canUnlockNow =
+    canManage && !bossMode && Boolean(job.can_unlock) && typeof job.generation === 'number' && job.generation > 0;
   const supportsNewCancel = canCancelNow || isCancelPending || isCancelled;
   const canDiscardNow =
     canManage && !bossMode && !supportsNewCancel && Boolean(job.can_discard || job.can_forget) && job.state !== 'ready' && Boolean(onDiscard);
   const isCancellingNow = cancelling || internalCancelling;
-  const anyBusy = pausingAction || retrying || discarding || isCancellingNow;
+  const anyBusy = pausingAction || retrying || discarding || isCancellingNow || internalUnlocking;
   const retryButtonLabel = retrying ? '提交中…' : job.outcome === 'review' ? '核对原任务' : job.verify_only ? '重新核对' : resumeBytes > 0 ? '继续复制' : job.state === 'paused' ? '开始复制' : '重新复制';
   const showCheckingNote =
     (job.state === 'checking' || job.state === 'indexing') &&
@@ -1018,6 +1105,21 @@ export const LocalCopyJobCard: React.FC<{
               {isCancellingNow ? '取消中…' : '取消保存'}
             </GlassCapsule>
           ) : null}
+          {canUnlockNow ? (
+            <GlassCapsule
+              size="sm"
+              active={confirmUnlock}
+              disabled={anyBusy}
+              onClick={() => {
+                setConfirmCancel(false);
+                setConfirmDiscard(false);
+                setConfirmUnlock((v) => !v);
+              }}
+            >
+              {internalUnlocking ? <Loader2 className="w-3 h-3 animate-spin" /> : <RotateCcw className="w-3 h-3 text-[var(--gold)]" />}
+              {internalUnlocking ? '解锁中…' : '解锁重下'}
+            </GlassCapsule>
+          ) : null}
           {canDiscardNow ? (
             <GlassCapsule
               size="sm"
@@ -1091,6 +1193,14 @@ export const LocalCopyJobCard: React.FC<{
             onClose={() => setConfirmCancel(false)}
           />
         )
+      ) : null}
+
+      {confirmUnlock && canUnlockNow ? (
+        <SelfManagedLocalCopyUnlockConfirm
+          job={job}
+          onBusyChange={setInternalUnlocking}
+          onClose={() => setConfirmUnlock(false)}
+        />
       ) : null}
 
       {confirmDiscard && canDiscardNow ? (

@@ -60,6 +60,7 @@ export interface LocalCopyJob {
   state: 'queued' | 'copying' | 'checking' | 'indexing' | 'ready' | 'failed' | 'paused' | 'cancelled' | 'missing';
   generation?: number;
   can_cancel?: boolean;
+  can_unlock?: boolean;
   cancel_pending?: boolean;
   remote_active?: boolean;
   method?: string;
@@ -227,6 +228,12 @@ export const cancelLocalCopy = (job: LocalCopyJob) => {
   if (!job.can_cancel || !job.generation) throw new Error('保存状态已变化，请刷新任务。');
   return transport.request<LocalCopyJob>('/api/v1/local-copies/' + encodeURIComponent(job.job_id)
     + '/cancel?generation=' + job.generation, { method: 'POST', body: JSON.stringify({ confirm: true }) });
+};
+
+export const unlockLocalCopy = (job: LocalCopyJob) => {
+  if (!job.can_unlock || !job.generation) throw new Error('任务状态已变化，请刷新后核对。');
+  return transport.request<LocalCopyJob>('/api/v1/local-copies/' + encodeURIComponent(job.job_id)
+    + '/unlock?generation=' + job.generation, { method: 'POST', body: JSON.stringify({ confirm: true }) });
 };
 
 export const forgetLocalCopy = (job: LocalCopyJob) => {
