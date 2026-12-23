@@ -1,5 +1,6 @@
 """Offline scraper upgrade checks using actual SQLite stores and FastAPI routes."""
 import copy
+import errno
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -64,7 +65,7 @@ def test_recent_activity_replaces_junk_and_fills_limit(api):
         assert junk in c.execute("SELECT file_path FROM ingest_pipeline_jobs WHERE canonical_key=?", (ck,)).fetchone()[0]
 
 
-def test_watch_failure_samples_sanitized_bounded_and_reset(api, tmp_path):
+def test_watch_failure_samples_sanitized_bounded_and_reset(api, tmp_path, monkeypatch):
     client, ctx = api
     root = tmp_path / "mount"
     root.mkdir()
@@ -78,7 +79,16 @@ def test_watch_failure_samples_sanitized_bounded_and_reset(api, tmp_path):
     with ctx.db.user_db() as c:
         c.executemany("INSERT INTO cloud_dir_index(library_key,rel_path,depth) VALUES('sample',?,1)",
                       [(p,) for p in ["zz/../../outside", *missing, *(p.name for p in root.iterdir())]])
-    pipe._watch_cloud_tree("sample", root, cfg, True, False)
+    original = os.stat
+
+    def denied(path, *args, **kwargs):
+        if getattr(path, "name", "") in missing:
+            raise PermissionError(errno.EACCES, "denied")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", denied)
+        pipe._watch_cloud_tree("sample", root, cfg, True, False)
     monitor = client.get("/api/v1/ingest/pipeline/status").json()["library_monitors"][0]
     assert monitor["unreadable_dirs"] == 13
     assert monitor["unreadable_paths"] == missing[:10]
@@ -88,6 +98,67 @@ def test_watch_failure_samples_sanitized_bounded_and_reset(api, tmp_path):
         (root / path).mkdir()
     pipe._watch_cloud_tree("sample", root, cfg, True, False)
     assert pipe.get_status()["library_monitors"][0]["unreadable_paths"] == []
+
+
+def test_watch_prunes_only_missing_subtrees_and_retains_catalog(api, tmp_path):
+    _, ctx = api
+    root = tmp_path / "mount"
+    root.mkdir()
+    _library(ctx, root, is_cloud_mount=True)
+    iid = _catalog(ctx, "SODAH-012")
+    _source(ctx, iid, "SODAH-012/main")
+    (root / "sibling").mkdir()
+    (root / "file").write_bytes(b"x")
+    with ctx.db.user_db() as c:
+        c.executemany("INSERT INTO cloud_dir_index(library_key,rel_path,depth) VALUES(?,?,?)", [
+            ("sample", "old%_", 1), ("sample", "old%_/nested", 9), ("sample", "oldAB/nested", 9),
+            ("sample", "file", 1), ("sample", "file/child", 9), ("other", "old%_", 1),
+        ])
+    result, = ctx.ingest_pipeline.run_incremental_cloud_watch(force=True, start_async=False)["details"]
+    assert result["status"] == "watching" and not result["error"] and not result["unreadable_dirs"]
+    with ctx.db.user_db() as c:
+        assert set(map(tuple, c.execute("SELECT library_key,rel_path FROM cloud_dir_index"))) == {
+            ("sample", ""), ("sample", "sibling"), ("sample", "oldAB/nested"), ("other", "old%_")}
+    with ctx.db.catalog_db() as c:
+        assert c.execute("SELECT 1 FROM catalog_items WHERE id=?", (iid,)).fetchone()
+        assert c.execute("SELECT is_online FROM catalog_sources WHERE item_id=?", (iid,)).fetchone()[0] == 1
+
+
+def test_watch_retains_frontier_when_root_is_gone(api, tmp_path):
+    _, ctx = api
+    root = tmp_path / "unmounted"
+    _library(ctx, root, is_cloud_mount=True)
+    with ctx.db.user_db() as c:
+        c.execute("INSERT INTO cloud_dir_index(library_key,rel_path,depth) VALUES('sample','old',1)")
+    pipe = ctx.ingest_pipeline
+    pipe._watch_cloud_tree("sample", root, pipe.get_config(), True, False)
+    monitor = pipe._monitor_health["sample"]
+    assert monitor["status"] == "degraded" and "（2）" not in monitor["error"]
+    with ctx.db.user_db() as c:
+        assert c.execute("SELECT count(*) FROM cloud_dir_index WHERE library_key='sample'").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("code,reason", [(errno.EACCES, "权限"), (errno.EIO, "读写"),
+                                        (errno.ENOTCONN, "断开"), (errno.ETIMEDOUT, "超时")])
+def test_watch_mount_error_retains_cursor_and_uses_chinese(api, tmp_path, monkeypatch, code, reason):
+    _, ctx = api
+    root = tmp_path / "mount"
+    _library(ctx, root, is_cloud_mount=True)
+    child = root / "unreadable"
+    child.mkdir(parents=True)
+    original = os.scandir
+
+    def broken(path):
+        if path == child:
+            raise OSError(code, "private path")
+        return original(path)
+
+    monkeypatch.setattr(os, "scandir", broken)
+    result, = ctx.ingest_pipeline.run_incremental_cloud_watch(force=True, start_async=False)["details"]
+    assert result["status"] == "degraded" and reason in result["error"]
+    assert str(code) not in result["error"] and "private" not in result["error"]
+    with ctx.db.user_db() as c:
+        assert c.execute("SELECT 1 FROM cloud_dir_index WHERE rel_path='unreadable'").fetchone()
 
 
 def test_affix_learning_and_idempotent_cleanup(db):

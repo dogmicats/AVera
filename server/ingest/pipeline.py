@@ -12,6 +12,7 @@ nightly legacy catalog cursors (`CaretakerService`), with:
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import json
 import os
 import stat
@@ -36,9 +37,16 @@ from server.providers.local_dir import LocalDirProvider, is_ignored_subdir, is_s
 from server.scraper.engine import ScraperEngine, find_triage_tombstone, is_anime_source
 from server.scraper.organizer import FileOrganizerService
 from server.scraper.quality import QualityVersionManager
-from server.scraper.translator import MetadataTranslator, needs_translation
+from server.scraper.translator import MetadataTranslator, native_chinese, needs_translation
 
 VALID_STAGE_POLICIES = ("immediate", "night_only", "off")
+
+_MOUNT_ERRORS = {
+    errno.EACCES: "没有访问权限", errno.EPERM: "没有访问权限",
+    errno.EIO: "读写错误", errno.ENOTCONN: "挂载连接已断开",
+    errno.ETIMEDOUT: "连接超时", errno.ENOENT: "挂载目录不存在",
+    errno.ENOTDIR: "挂载路径不是目录",
+}
 
 DEFAULT_PIPELINE_CONFIG: dict[str, Any] = {
     "stage1_scrape": "immediate",    # 入库分流 + Tier 0 即时刮削 + 插件事件 + 订阅池核销 + 洗版标出 + 可选整理
@@ -134,6 +142,8 @@ class AutoIngestPipeline:
         self._last_cloud_watch_ts: dict[str, float] = {}
         self._cloud_watch_lock = threading.Lock()
         self._watch_snapshot = threading.local()
+        self._arrival_lock = threading.Lock()
+        self._arrival_cache = {}
         self._monitor_health: dict[str, dict[str, Any]] = {}
 
     # ------------------------------------------------------------------
@@ -1328,7 +1338,7 @@ class AutoIngestPipeline:
                     "FROM catalog_items WHERE canonical_key = ?",
                     (ck,),
                 ).fetchone()
-            if row:
+            if row and not native_chinese(row["content_type"]):
                 locked = set(json.loads(row["locked_fields_json"] or "[]"))
                 tpol = self.translator.get_translate_policy()
                 auto_trans_allowed = tpol.get("warm_mode", "new_only") in ("new_only", "backfill")
@@ -1532,6 +1542,7 @@ class AutoIngestPipeline:
             elif checked and delay:
                 time.sleep(delay)
             checked += 1
+            reading_directory = True
             try:
                 t0 = time.monotonic()
                 if rel and root not in path.resolve().parents:
@@ -1552,6 +1563,7 @@ class AutoIngestPipeline:
                                 children.append(f"{rel}/{name}" if rel else name)
                         elif entry.is_file(follow_symlinks=False):
                             files.append(name)
+                reading_directory = False
                 if stop_event is not None and stop_event.is_set():
                     return added
                 if time.monotonic() - t0 > 2.5:
@@ -1595,11 +1607,19 @@ class AutoIngestPipeline:
                                  "WHERE library_key=? AND rel_path=?", (info.st_mtime_ns, now, key, rel))
                 errors = 0
             except OSError as exc:
+                if (reading_directory and rel and isinstance(exc, (FileNotFoundError, NotADirectoryError))
+                        and os.path.isdir(root)):
+                    # Literal prefix, including the separator. Cloud names may contain % and _.
+                    with self.db.user_db() as conn:
+                        conn.execute("DELETE FROM cloud_dir_index WHERE library_key=? "
+                                     "AND (rel_path=? OR instr(rel_path, ?)=1)", (key, rel, rel + "/"))
+                    errors = 0
+                    continue
                 errors += 1
                 unreadable += 1
                 if len(unreadable_paths) < 10 and safe_monitor_path(rel):
                     unreadable_paths.append(rel)
-                problem = f"网盘目录暂不可读（{exc.errno or '挂载异常'}），原库存已保留"
+                problem = f"网盘目录暂不可读（{_MOUNT_ERRORS.get(exc.errno, '挂载异常')}），原库存已保留"
                 # Advance the cursor on failures too. Keep the old mtime for retry.
                 with self.db.user_db() as conn:
                     conn.execute("UPDATE cloud_dir_index SET last_checked_ts=? WHERE library_key=? AND rel_path=?",
@@ -1872,11 +1892,91 @@ class AutoIngestPipeline:
             "details": scanned_libs,
         }
 
+    def refresh_arrival(self, key, root, token):
+        """Share one shallow listing per mount for 30s. Never walk an inbox tree.
+
+        A failed, busy or partial check is not evidence of absence. Names only
+        narrow discovery. Matching still requires a unique indexed source.
+        """
+        if not token or not self._arrival_lock.acquire(blocking=False):
+            return False
+        try:
+            now = time.monotonic()
+            self._arrival_cache = {k: v for k, v in self._arrival_cache.items() if now - v[0] < 30}
+            cache_key = (key, root)
+            if cache_key not in self._arrival_cache:
+                if len(self._arrival_cache) >= 8:
+                    return False
+                self._arrival_cache[cache_key] = (now, None, {})
+                names = []
+                with os.scandir(root) as entries:
+                    for i, entry in enumerate(entries):
+                        if i >= 16384 or time.monotonic() - now > 2:
+                            return False
+                        if not entry.name.startswith("."):
+                            names.append((entry.name, "".join(ch for ch in entry.name.casefold() if ch.isalnum())))
+                self._arrival_cache[cache_key] = (now, names, {})
+            _, names, checks = self._arrival_cache[cache_key]
+            if names is None or token in checks:
+                return checks.get(token, False)
+            if len(checks) >= 256:
+                return False
+            checks[token] = False
+            files, folders = [], []
+            for name, normalized in names:
+                if token not in normalized:
+                    continue
+                # Many cloud filesystems do not populate d_type. Never stat
+                # unrelated root entries just to tell files from directories.
+                mode = os.stat(Path(root) / name, follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    folders.append(name)
+                elif stat.S_ISREG(mode):
+                    files.append(name)
+                if len(folders) > 8 or len(files) > 128 or time.monotonic() - now > 2:
+                    return False
+            snapshots = [("", files)]
+            complete = True
+            for folder in folders:
+                if not self._watch_name(folder) or Path(root).resolve() not in (Path(root) / folder).resolve().parents:
+                    return False
+                children = []
+                with os.scandir(Path(root) / folder) as entries:
+                    for i, entry in enumerate(entries):
+                        if i >= 128 or time.monotonic() - now > 2:
+                            return False
+                        if not entry.name.startswith("."):
+                            if entry.is_dir(follow_symlinks=False):
+                                # A deeper subtree is outside this scan's budget.
+                                # Its absence cannot be inferred from the parent.
+                                complete = False
+                                continue
+                            if entry.is_file(follow_symlinks=False):
+                                children.append(entry.name)
+                snapshots.append((folder, children))
+            for rel, files in snapshots:
+                if not files:
+                    continue
+                self._watch_snapshot.files = files
+                try:
+                    result = self.notify_library(key, subpath=rel, expected_root=root)
+                finally:
+                    del self._watch_snapshot.files
+                if not result["ok"] or result["interrupted"] or not result["scanned"]:
+                    return False
+            checks[token] = complete
+            return complete
+        except (OSError, ValueError):
+            return False
+        finally:
+            self._arrival_lock.release()
+
     def notify_library(
         self,
         library_key: str,
         *,
         subpath: str = "",
+        expected_root: str | None = None,
         start_async: bool = True,
         stop_event: threading.Event | None = None,
     ) -> dict[str, Any]:
@@ -1888,6 +1988,8 @@ class AutoIngestPipeline:
             ).fetchone()
         if not lib:
             raise FileNotFoundError(f"媒体库 {library_key} 不存在")
+        if expected_root is not None and lib["root_path"] != expected_root:
+            raise ValueError("媒体库位置已变化")
         provider = str(lib["provider"] or "local")
         if provider not in ("local", "strm"):
             raise ValueError(f"媒体库类型 {provider} 不支持目录通知扫描")
@@ -1907,6 +2009,8 @@ class AutoIngestPipeline:
             **({"stop_event": stop_event} if stop_event is not None else {}),
         )
         enq = self.enqueue_from_scan(sres, start_async=start_async and not (stop_event and stop_event.is_set()))
+        if expected_root is not None and (sres.get("partial") or sres.get("truncated")):
+            return {"ok": False, "interrupted": True}
         if sres.get("ok") and sres.get("root_online", True) and not sres.get("interrupted"):
             self._auto_bind_creator_folders_after_scan(library_key, sres)
         return {
