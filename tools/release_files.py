@@ -149,7 +149,7 @@ def docker_context(root: Path) -> dict[str, bytes]:
     """Stage a source-only Docker context. No caches, local settings, or prebuilt Web output."""
     files = python_files(root)
     paths = [p for p in DATA if not p.startswith("apps/web/dist/")]
-    paths.extend(("pyproject.toml", "AGENTS.md", "VERSION", "LICENSE", "deploy/Dockerfile",
+    paths.extend(("pyproject.toml", "README.md", "VERSION", "LICENSE", "deploy/Dockerfile",
                   "tools/release_files.py", "tools/check_secrets.py", *NOTICES, *web_sources(root)))
     for rel in paths:
         files[rel] = checked(root, rel)

@@ -12,9 +12,10 @@ from pathlib import Path
 import threading
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 from PIL import Image
+
+np = pytest.importorskip("numpy")
 
 from server.domains.actor_warmup import ActorWarmup
 from server.media import cover_focus, live_portrait as live, portrait_evidence

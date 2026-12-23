@@ -3,8 +3,9 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
+
+np = pytest.importorskip("numpy")
 
 from server.domains import actor_warmup as warm
 from server.media import live_portrait as live

@@ -642,7 +642,7 @@ export const DEMO_AI_CONFIG: AiConfigData = {
   llm_configured: true,
   profiles: [
     { id: 1, name: 'DeepSeek V4 (默认)', base_url: 'https://api.deepseek.com/v1', api_key_set: true, api_key_hint: 'sk-****8f2a', model: 'deepseek-chat' },
-    { id: 2, name: '本地局域网 LiteLLM', base_url: 'http://192.168.3.20:8000/v1', api_key_set: true, api_key_hint: 'sk-****local', model: 'sakura-14b' },
+    { id: 2, name: '本地局域网 LiteLLM', base_url: 'http://192.168.1.50:8000/v1', api_key_set: true, api_key_hint: 'sk-****local', model: 'sakura-14b' },
   ],
 };
 

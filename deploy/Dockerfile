@@ -47,7 +47,7 @@ RUN apt-get update && \
 
 WORKDIR /app
 
-COPY pyproject.toml AGENTS.md /app/
+COPY pyproject.toml README.md /app/
 COPY --from=public-inputs /public/ /app/
 
 RUN pip install --no-cache-dir ".[vision]" && \

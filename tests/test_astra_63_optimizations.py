@@ -298,13 +298,20 @@ def test_f7_cloud_scan_resume_without_skipping_partial_directories(db, tmp_path)
         assert conn.execute("SELECT COUNT(*) FROM catalog_sources").fetchone()[0] == 4
 
 
-def _track_catalog(db, monkeypatch):
+def _track_catalog(db, monkeypatch, *, update_counts=None):
     state = {"active": False, "transactions": []}
     original = db.catalog_db
 
     @contextmanager
     def tracked():
         with original() as conn:
+            if update_counts is not None:
+                # SQLite's trace repeats the outer SQL when metadata triggers run.
+                # Count each row update, including repeated writes to the same id.
+                updated = []
+                conn.create_function("record_update", 1, updated.append)
+                conn.execute("CREATE TEMP TRIGGER count_updates AFTER UPDATE ON catalog_items "
+                             "BEGIN SELECT record_update(NEW.id); END")
             statements = []
             conn.set_trace_callback(statements.append)
             state["active"] = True
@@ -313,6 +320,8 @@ def _track_catalog(db, monkeypatch):
             finally:
                 state["active"] = False
                 state["transactions"].append(statements)
+                if update_counts is not None:
+                    update_counts.append(len(updated))
 
     monkeypatch.setattr(db, "catalog_db", tracked)
     return state
@@ -331,7 +340,8 @@ def test_f8_no_cloud_probes_and_bounded_writes(db, tmp_path, monkeypatch):
             [(str(i), cloud, str(local), json.dumps([cloud]), '["poster"]' if i % 2 else "[]") for i in range(405)],
         )
         conn.execute("INSERT INTO actors(canonical_name,avatar_path,updated_at) VALUES('actor',?,'')", (cloud,))
-    state = _track_catalog(db, monkeypatch)
+    counts = []
+    state = _track_catalog(db, monkeypatch, update_counts=counts)
     original_stat = Path.stat
 
     def check_stat(path, *args, **kwargs):
@@ -342,7 +352,6 @@ def test_f8_no_cloud_probes_and_bounded_writes(db, tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "stat", check_stat)
     MediaSlimmerService(db, tmp_path / "assets").run_sync()
-    counts = [sum(sql.startswith("UPDATE catalog_items") for sql in tx) for tx in state["transactions"]]
     assert [count for count in counts if count] == [200, 200, 5]
     with db.catalog_db() as conn:
         assert conn.execute("SELECT count(*) FROM catalog_items WHERE poster_path=? AND fanart_path=?",

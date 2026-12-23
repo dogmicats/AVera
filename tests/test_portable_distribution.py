@@ -82,13 +82,14 @@ def test_outdated_browser_bundle_cannot_silently_ship(sources):
 
 
 def test_clean_docker_context_has_build_inputs_and_no_cached_dist(sources):
-    for rel in ("AGENTS.md", "pyproject.toml", "deploy/Dockerfile", "tools/release_files.py", "tools/check_secrets.py"):
+    for rel in ("README.md", "pyproject.toml", "deploy/Dockerfile", "tools/release_files.py", "tools/check_secrets.py"):
         path = sources / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"fixture")
     (sources / "apps/web/.env").write_bytes(b"private")
     (sources / "server/unrelated.py").write_bytes(b"unrelated")
     inputs = release_files.docker_context(sources)
+    assert {"pyproject.toml", "README.md"} <= inputs.keys() and "AGENTS.md" not in inputs
     assert set(release_files.NOTICES) <= inputs.keys()
     assert "server/phone_releases.py" in inputs and "apps/web/dev.html" in inputs
     assert not any(name.startswith("apps/web/dist/") for name in inputs)

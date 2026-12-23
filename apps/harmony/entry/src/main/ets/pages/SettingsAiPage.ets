@@ -1810,7 +1810,7 @@ struct SettingsAiPage {
                   .borderRadius(10)
                   .onChange((v: string) => { this.asrUrl = v; })
 
-                this.FieldLabel('可选发售雷达代理（如 http://proxy.example.org:7890）')
+                this.FieldLabel('可选发售雷达代理（如 http://192.168.1.10:7890）')
                 TextInput({ text: this.radarProxy, placeholder: '留空直连多源故障转移' })
                   .fontSize(12)
                   .fontColor(Theme.TEXT)

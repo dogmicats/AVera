@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="AVera 常见问题。排查 NAS 连接、空库、追更结果、版本等待、正片预览和续播，也能了解模型与隐私设置。">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <meta property="og:title" content="常见问题 · AVera">
+  <meta property="og:description" content="AVera 常见问题。排查 NAS 连接、空库、追更结果、版本等待、正片预览和续播，也能了解模型与隐私设置。">
+  <meta property="og:site_name" content="AVera">
+  <meta property="og:url" content="https://dogmicats.github.io/AVera/help.html">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:image" content="https://dogmicats.github.io/AVera/assets/social.jpg">
+  <meta property="og:image:alt" content="AVera 自托管成人影音库，播放器、视觉小说与全库搜索实拍">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
+  <title>常见问题 · AVera</title>
+  <link rel="icon" href="assets/avera.png" type="image/png">
+  <link rel="stylesheet" href="assets/tokens.css">
+  <link rel="stylesheet" href="assets/site.css">
+  <script defer src="assets/site.js"></script>
+</head>
+<body class="page-help" id="top">
+<a class="skip" href="#main">跳到正文</a>
+<header class="mast">
+  <div class="wrap mast-inner">
+    <a class="brand" href="index.html" aria-label="AVera 首页"><img src="assets/avera.png" alt="" width="40" height="40">AVera</a>
+    <nav id="nav" aria-label="主导航">
+      <a href="index.html">首页</a>
+      <a href="features.html">功能导览</a>
+      <a href="guide.html">上手教程</a>
+      <a aria-current="page" href="help.html">常见问题</a>
+      <a href="release.html">发布进度</a>
+    </nav>
+    <a class="git" href="https://github.com/dogmicats/AVera" aria-label="在 GitHub 查看 AVera 项目"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="currentColor" stroke="none" d="M12 .9A11.3 11.3 0 0 0 8.43 22.93c.57.1.77-.25.77-.55v-2.12c-3.15.68-3.81-1.33-3.81-1.33-.51-1.31-1.26-1.66-1.26-1.66-1.03-.7.07-.69.07-.69 1.14.08 1.74 1.16 1.74 1.16 1.01 1.73 2.65 1.23 3.3.94.1-.73.4-1.23.73-1.51-2.51-.29-5.16-1.26-5.16-5.6 0-1.24.44-2.25 1.16-3.04-.11-.29-.5-1.44.12-3 0 0 .95-.31 3.11 1.16a10.74 10.74 0 0 1 5.66 0c2.16-1.47 3.11-1.16 3.11-1.16.62 1.56.23 2.71.11 3 .73.79 1.17 1.8 1.17 3.04 0 4.35-2.65 5.31-5.17 5.59.41.35.77 1.04.77 2.1v3.12c0 .3.2.65.78.54A11.3 11.3 0 0 0 12 .9Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg></a>
+    <button hidden class="nav-toggle" aria-expanded="false" aria-controls="nav" aria-label="打开导航"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h18M3 17h18"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5l14 14M19 5 5 19"/></svg></button>
+  </div>
+</header>
+<main id="main">
+<div class="page-intro">
+  <div class="wrap">
+    <p class="eyebrow">AVera 使用指南</p>
+    <h1>常见问题</h1>
+    <p>按症状搜，比如「空库」「追更」「中字」「续播」。</p>
+    <div class="searchbox" role="search" hidden><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7.2"/><path d="m16 16 5 5"/></svg><input id="find" type="search" aria-label="搜索常见问题" placeholder="输入关键词" maxlength="72" autocomplete="off" spellcheck="false"><output aria-live="polite"></output><button aria-label="清空搜索" hidden>清空</button></div>
+  </div>
+</div><div class="path wrap">
+  <nav class="toc" aria-label="问题分类">
+    <p>问题分类</p>
+    <a href="#setup">安装与连接</a>
+    <a href="#watch">找片与观看</a>
+    <a href="#control">模型与隐私</a>
+    <a class="jump" href="#top">回到顶部 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V4M5 11l7-7 7 7"/></svg></a>
+  </nav>
+  <div class="read">
+    <section class="faq" id="setup">
+  <h2>安装与连接</h2>
+  <details id="download" data-terms="下载 安装 安卓 鸿蒙 iOS 客户端 压缩包 APK IPA HAP Docker 镜像">
+    <summary>安装包和 NAS 镜像在哪儿找？</summary>
+    <div><p>首版暂未开放下载。开放后会在 GitHub Releases 按系统和处理器架构提供安装包，NAS 对应的 Docker 镜像也会列在发布说明里。</p><p class="link-row"><a href="release.html">查看发布进度 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+  <details id="connect" data-terms="无法连接 局域网 服务器 端口 Docker 漏连">
+    <summary>NAS 上的片库，为什么电脑打不开？</summary>
+    <div><p>先在 NAS 的容器管理器里确认容器在运行，再核对同一局域网下的 IP 和映射端口。如果用的是 Windows 本机版，它只在本机浏览器开放，别的设备连不上。</p><p class="link-row"><a href="guide.html#nas">核对 NAS 部署步骤 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+  <details id="access" data-terms="没有权限 账号 登录 管理 普通用户">
+    <summary>登录后找不到「管理片源」？</summary>
+    <div><p>「管理片源」只对管理员开放，建完库后再加目录改去「管理与设置 → 片源」。普通账号进来看不到片，请管理员核对这个账号能访问哪些分类。</p><p class="link-row"><a href="guide.html#first">查看添加目录的步骤 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+  <details id="empty" data-terms="扫不到 空库 没有影片 目录 读取失败 挂载 文件夹 只读 无权限">
+    <summary>加了文件夹，片库还是空的？</summary>
+    <div><p>先用「重置全部」清掉筛选，再看「管理与设置 → 片源」里的扫描进度。如果扫完仍是空库，核对账号权限和读盘权限。Docker 里要选容器路径，例如 <code>/media/JAV</code>，只读挂载就够了。</p><p class="link-row"><a href="guide.html#nas">对照目录和权限 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+  <details id="transfer" data-terms="换盘 旧库 迁移 导入 备份 恢复 升级 Amane Emby Jellyfin Jvedio 搬家 收藏 评分 进度 标签 笔记">
+    <summary>从 Emby、Jellyfin、Jvedio 或 Amane 搬家，能带走什么？</summary>
+    <div><p>先备份旧库，再打开<strong>管理与设置 → 数据搬家</strong>。Emby 和 Jellyfin 可以同步收藏、评分、已看标记和播放进度。Jvedio 可以迁入收藏、评分、标签和笔记。原版 Amane 可以迁入作品、演员和封面，Amane-Harmony 还能带上观看记录、片单和字幕。</p><p class="link-row"><a href="features.html#migration">按原来的软件选迁入方式 ↗</a><a href="guide.html#upgrade">查看升级与回退 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+  <details id="upgrade-fail" data-terms="更新 升级 失败 回退 备份 预约 退回旧版 打不开">
+    <summary>软件里预约升级失败了怎么办？</summary>
+    <div><p>升级前系统会自动备份，看片或后台整理期间会先等待。万一新版启动卡住或进不去登录页，会自动退回原来的版本，收藏、进度和批注都在，不会自作主张反复重装。Windows 本机版就算网页打不开，按住 <kbd>Ctrl</kbd> 双击启动程序也能先检查程序和备份状态。</p><p class="link-row"><a href="guide.html#upgrade">查看升级与回退步骤 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+  <details id="organize-safe" data-terms="整理 文件 改名 移动 导出 NFO 封面 回收站 误删 只读 还原">
+    <summary>整理硬盘文件或洗版时，会不会误删原片？</summary>
+    <div><p>不会。默认情况下 AVera 只读访问你的影片目录，绝不改动硬盘上的文件。只有你在片源设置里为某个文件夹单独放开写入后，才能在影片详情里先预览每一条改名、移动或导出封面简介的计划，再勾选执行（字幕会自动跟着影片走）；替换或洗版换下的旧文件会先移入回收站，随时可以按批还原。</p><p class="link-row"><a href="features.html#maintenance">查看整理与回收站说明 ↗</a></p></div>
+  </details>
+</section>
+<section class="faq" id="watch">
+  <h2>找片与观看</h2>
+  <details id="edition" data-terms="新版 旧版 对照 找不到 按钮 缺少 没有入口 版本差异 设置 搜索 下载中心 写作记录 个人偏好 空间占用 AI 引擎">
+    <summary>教程里的入口在哪儿？</summary>
+    <div><p>教程按网页版写。顶栏常驻<strong>下载中心</strong>（链接收藏、任务核对与右侧抽屉式设置）和<strong>写作记录</strong>（查看或续读正在写的小说），点右上角头像可直达<strong>个人偏好</strong>，管理页顶部支持<strong>模糊搜索设置项</strong>（数据库明细与缓存清理统一在「空间占用」页，空闲 AI 补齐与模型配置统一在「AI 引擎」页）。手机上要把一部片加入今晚候选，可以在影片详情的「更多」里找到入口。批注和高光截帧在「我的 → 足迹」里。</p><p class="link-row"><a href="release.html#platforms">查看各端进度 ↗</a></p></div>
+  </details>
+  <details id="tonight" data-terms="今晚候选 留到以后 稍后再看 临时 片单 收藏 保留 跨次">
+    <summary>「今晚候选」里的片，怎么留到以后看？</summary>
+    <div><p>「今晚候选」适合当次临时挑片和对比。确定改天再看，点「留到以后」移进「稍后再看」。想长期归档，直接加进收藏或片单。</p><p class="link-row"><a href="features.html#tonight">查看今晚候选 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+
+  <details id="recommend" data-terms="口味画像 探索比例 评分 收藏 每日推荐 跳过 个性化"><summary>推荐总是熟面孔，能换些新演员吗？</summary><div>
+    <p>在「我的 → 统计 → 口味画像」里选「多惊喜」，或者调高探索比例。今天想换个口味，首页的「今晚先跳过」可以临时跳过一部片或同类风格。</p>
+    <p class="link-row"><a href="index.html#daily-picks">查看推荐理由 ↗</a><a href="features.html#taste">调整口味画像 ↗</a></p>
+  </div></details>
+  <details id="follow" data-terms="新作 追更 演员 女优 厂牌 系列 订阅 雷达 未查完 补齐历史 没更新 立即更新 磁力">
+    <summary>订阅了演员，待审池里怎么没片？</summary>
+    <div><p>先看订阅范围。「仅追新作」只盯新片，要补查漏掉的旧片得选「补齐历史」。保存订阅后，系统会按计划自动检查；想马上查一次，点顶部的「立即更新」或勾选几位演员单独核对即可，会接着上次的位置继续查。挑片时磁力和电驴一视同仁。</p><p class="link-row"><a href="features.html#follow">查看追更步骤 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+  <details id="changes" data-terms="个人动态 未读 离开期间 今天 追更 中字 版本 动态 更新">
+    <summary>「离开期间」空了，今天的消息还能看吗？</summary>
+    <div><p>能。首页的「个人动态 → 今天」保留当天读过的消息。「离开期间」只显示未读消息，读完就空了。</p><p class="link-row"><a href="features.html#updates">查看个人动态 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+  <details id="waiting" data-terms="追更 雷达 没更新 中字 字幕 本地版 版本 想看 高清 入库 未查完">
+    <summary>已经有这部片，为什么还在等？</summary>
+    <div><p>等特定版本时，同一份片源要同时满足你设的画质、字幕和来源条件。一份无字幕的 4K 加上一份带中字的 720p，合起来不算达标。等片源只负责跟踪匹配，不会因为命中就自动下载。想改条件，去「订阅池 → 待审池」调整这部片的等待设置。</p><p class="link-row"><a href="features.html#wait">看等待条件 ↗</a></p></div>
+  </details>
+  <details id="still" data-terms="剧照 沿这张找 同演员 同造型 暖色调 人物特写 视觉画廊 画面 搜图 相似 换演员 换年份 视觉频道">
+    <summary>在哪儿可以拿一张剧照找相似画面？</summary>
+    <div><p>在「发现 → 视觉画廊」打开一个频道，剧照下方有「找类似画面」。结果里可以继续翻其他影片的剧照，点图就能看详情。</p><p class="link-row"><a href="features.html#similar">看画廊和跨片结果 ↗</a></p></div>
+  </details>
+  <details id="jump" data-terms="剧照 开播 时间 电影 正片 画面 跳转 插图 视觉小说 章节 字幕 取样">
+    <summary>哪种图能直接跳进正片？</summary>
+    <div><p>「今晚候选」里的正片取样、章节导览图和视觉小说插图都能定位播放。宣传剧照适合挑造型、找相似画面，通常没有对应的播放时间。</p><p class="link-row"><a href="features.html#tonight">并排看正片 ↗</a><a href="index.html#novel">点小说插图看原片 ↗</a></p></div>
+  </details>
+  <details id="dialogue-search" data-terms="搜台词 全库搜索 按描述找 关键词 章节 剧情 梗概 字幕 代表台词 桥段">
+    <summary>只记得一句台词，怎么找到那一幕？</summary>
+          <div><p>在<strong>全库搜索 → 按描述找</strong>里输入记得的几个字，打开「桥段」。AVera 会查章节标题、梗概和代表台词。比如搜「养育」，就能找到 <span class="catalog-number">IPX-643</span> 的《姐弟困境》。有台词时间就跳到那句对白，否则从章首播，同部片有多个文件时会先选版本。</p><p class="link-row"><a href="index.html#by-lines">看「养育」的搜索结果 ↗</a><a href="features.html#extra">拆解章节 ↗</a></p></div>
+  </details>
+  <details id="find-note" data-terms="批注 笔记 观影记录 足迹 高光截帧 时间轴批注 关键词 截帧 找回 镜头 搜不到">
+    <summary>自己写过的批注或截过的帧，在哪儿翻和搜？</summary>
+    <div><p>按关键词搜个人批注，去网页版「我的 → 收藏 → 我的观影记录」，命中原文件就能点「回到这一幕」。翻看截过的画面和全部批注记录，去「我的 → 足迹」里的「高光截帧」和「时间轴批注」。</p><p class="link-row"><a href="features.html#memory">找回观影记录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+  <details id="moment" data-terms="时间点 截帧 找不到 搜索 回放 进度 原文件已变 版本不明 离线">
+    <summary>批注还在，为什么不能「回到这一幕」？</summary>
+    <div><p>批注绑在当初记录的那份文件上。比如批注留在破解版上，就算中字版时长相同，也不会套用那个时间点。去「详情 → 文件」找回原来的版本，硬盘离线了就重新接上。旧记录没标版本时，可以手动选版播放。</p><p class="link-row"><a href="features.html#memory">批注与版本 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+  <details id="play" data-terms="播放失败 黑屏 声音 格式 浏览器 缓冲 云端 STRM">
+    <summary>有封面，怎么播不出来？</summary>
+    <div><p>封面跟着作品，播放要用具体文件。先看「详情 → 文件」里有没有在线版本。文件在线时，试试在存片设备上直接播放，再检查网络和浏览器支持的格式。</p><p class="link-row"><a href="guide.html#return">验证播放与续看 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+  <details id="resume" data-terms="进度 续看 续播 接着看 历史 播放位置 版本">
+    <summary>上次看了一半，怎么又从头播了？</summary>
+    <div><p>进度按账号和版本分开记。上次看的是破解版，就用同一账号打开破解版。刚开场、临近片尾或只拖了进度条，系统不会把它当成看了一半。</p><p class="link-row"><a href="guide.html#return">检查续播 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+  <details id="companion-faq" data-terms="伴读小说 边播边读 视觉小说 额度 花费 字幕 遮挡 手机 动图">
+    <summary>播放页打开「伴读小说」会额外花模型额度吗？手机看会挡字幕吗？</summary>
+    <div><p>不会。「伴读小说」只读取本地已经写好并保存的小说稿件，绝不会在看片时私自发起生成；如果没有写好的稿件，只会提示你前往视觉小说页手动生成。手机端打开伴读时，竖屏会自然接在视频下方，横屏会收起播放控件条以半透明侧栏贴边展示，不挡正片字幕。</p><p class="link-row"><a href="features.html#companion">查看伴读小说与边写边读 ↗</a></p></div>
+  </details>
+  <details id="frame" data-terms="截图 缩略图 预览 取样 动图 正片 STRM">
+    <summary>为什么看不到正片画面，也截不了帧？</summary>
+    <div><p>截帧需要读到视频本身。可以先换成能播放的本地版本。Windows 本机版还需要 FFmpeg 和 FFprobe，装好后重启 AVera。</p><p class="link-row"><a href="guide.html#windows">检查本机版要求 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+</section>
+<section class="faq" id="control">
+  <h2>模型与隐私</h2>
+        <details id="vision" data-terms="CLIP SigLIP 硬件 CPU GPU 显卡 视觉画廊 剧照拆解 本地 模型">
+          <summary>没有独显，剧照画廊能用吗？</summary>
+          <div><p>能。内置的 <strong>SigLIP 2</strong> 用多核 CPU 就能跑。在「剧照视觉理解」里启用本地语义找图，首次下载约 393 MiB 的模型。图片和搜索词都能在运行 AVera 的设备上处理。</p><p>运行模型需要至少 <strong>2.8 GiB</strong> 的内存上限，启动时还要有 <strong>1.25 GiB</strong> 空闲。用 Docker 部署时也要看容器的内存限制。</p><p>没装模型或内存不够时，AVera 会自动切为更省资源的轻量模式继续找相似剧照（精准度略低于完整模型）。用文字搜画面需要本地模型或外接图文服务。</p>
+          <p class="link-row"><a href="features.html#similar">看相似画面与视觉画廊 ↗</a></p></div>
+        </details>
+        <details id="subtitle-score" data-terms="外挂 字幕 自动寻字 评分 内容分 打分 候选 影片评分 站点评分 匹配度 字幕翻译 补缺 双语">
+          <summary>字幕怎么筛选，播到一半发现缺翻译怎么补？</summary>
+          <div><p>AVera 会直接读过候选字幕正文，综合核验影片匹配度、中文占比、全片覆盖与编码健康度，自动淘汰假中字、缺段和乱码。这项质量分和详情页的站点评分（如 <span class="catalog-number">IPX-643</span> 的 9.2）以及个人评分没有关系。</p><p>新片入库时会先查已有外挂和内嵌软字幕，缺了再在线搜；展示页截图里 <span class="catalog-number">IPX-643</span> 的 84 分和 54 分，是手动在线搜索返回的 2 个<strong>「正文已验」</strong>结果，后一份中文很少且有乱码迹象，所以分数更低。播放时在<strong>字幕与章节 → 字幕翻译</strong>里还能直接核对字幕完整度、勾选「自动补缺」只续译漏掉的条目，或复用已有译文生成中日双语独立轨，原字幕轨始终保留。</p>
+          <p class="link-row"><a href="index.html#auto-enrich">看两份字幕的对比 ↗</a><a href="features.html#sub-translate">播放页字幕翻译与补缺 ↗</a></p></div>
+        </details>
+  <details id="models" data-terms="翻译 生成 模型 API 费用 故事 小说 不配置">
+    <summary>不配 AI 能用吗？</summary>
+    <div><p>建库、搜索、收藏、播放和续看都能直接用，已有的译文、章节和小说也能继续读。要拆解新的剧情章节或生成视觉小说，再另配大语言模型并检查账号权限。</p><p class="link-row"><a href="features.html#extra">AI 与字幕 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+  <details id="privacy" data-terms="隐私 数据 外发 遥测 第三方 安全 日志">
+    <summary>哪些数据会离开我的 NAS？</summary>
+    <div><p>官网上的截图和视频随页面一起加载，不会连接你的 NAS。自己部署 AVera 后，在线刮削和找字幕会向启用的来源查询影片信息。用外部模型处理字幕或剧照时，相应的文字或图片会送到你配置的服务。想保留在家里，可以把模型也部署在内网。</p><p class="link-row"><a class="text-link" href="https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages#data-collection">GitHub Pages 访问记录说明 ↗</a></p></div>
+  </details>
+  <details id="feedback" data-terms="帮助 反馈 报错 隐私 issue bug 截图">
+    <summary>反馈问题需要公开片名吗？</summary>
+    <div><p>写清设备、版本和复现步骤就够了。比如「Windows 网页版里，<span class="catalog-number">IPX-643</span> 的 01:52 有一条批注，点开却从头播放」。配图前遮掉账号、路径、地址和私人画面。</p><p class="link-row"><a href="release.html#feedback">查看反馈方式 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+  <details id="mcp-access" data-terms="MCP 外部 AI 助手 连接 授权 权限 令牌 Bearer Token 撤销 私有插件 只读 整理片库 管理服务">
+    <summary>AI 助手能看到哪些资料？怎样收回权限？</summary>
+    <div><p>这项连接和内置找图、拆解章节的模型配置分开管理，只有手动授权后外部助手才能调用工具。查片时，助手会收到匹配的片名、演员等查询结果。权限分三档，只读能查不能改，整理片库才能建片单和订阅，管理服务能调整设置，写私有插件还需管理员另开权限。助手对收藏、稍后再看和评分做的修改都会记录在操作历史里，可以逐条核对并单独撤销，不影响你之后的手动更改。</p><p>要收回权限，在「管理与设置 → 插件与连接 → 连接 AI（MCP）→ 我的授权」里撤销对应连接。撤销后助手不能再访问片库，但无法撤回它之前已经收到的信息。</p><p class="link-row"><a href="features.html#mcp">查看连接 AI（MCP）教程 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p></div>
+  </details>
+</section>
+    <div class="no-match" hidden><h2>没找到相关问题</h2><p>换个词试试，或直接<a href="release.html#feedback" class="text-link">反馈问题</a>。</p></div>
+  </div>
+</div>
+</main>
+<footer class="footer">
+  <div class="wrap">
+    <div class="foot-top">
+      <a class="brand" href="index.html" aria-label="AVera 首页"><img src="assets/avera.png" alt="" width="40" height="40">AVera</a>
+      <nav aria-label="页尾导航">
+        <a href="features.html">功能导览</a><a href="guide.html">上手教程</a><a href="help.html#privacy">隐私与反馈</a><a href="release.html">发布进度</a>
+      </nav>
+      <a class="round" href="#top" aria-label="回到顶部"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V4M5 11l7-7 7 7"/></svg></a>
+    </div>
+    <div class="foot-end">
+      <span>18+ · 私人影音库</span>
+      <span>© 2026 AVera Contributors · <a href="release.html#license">MIT License</a></span>
+    </div>
+  </div>
+</footer>
+</body>
+</html>
