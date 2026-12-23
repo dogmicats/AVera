@@ -91,6 +91,12 @@ function revisions(values: Record<string, string> | undefined, label: string): s
 
 const GROUPS: string[] = ['全部', '短剧', '追更查缺', '资源嗅探', '刮削', '演员', '站外网红', '字幕', '预告', '已调整'];
 
+function groupLabel(name: string): string {
+  if (name === '资源嗅探') { return '找片源'; }
+  if (name === '站外网红') { return '国产/网黄'; }
+  return name;
+}
+
 function hostLabel(address: string): string {
   return address ? address.replace(/^https:\/\//, '') : '未安装';
 }
@@ -458,7 +464,7 @@ struct SiteRules {
     Column() {
       Row({ space: 8 }) {
         GlassBack({ mat: true, onTap: () => { this.getUIContext().getRouter().back(); } })
-        PageTitle({ text: '站点规则', fs: 18 })
+        PageTitle({ text: '站点网址修复', fs: 18 })
         Blank()
         this.Action('检查更新', true, () => { this.request('/check'); })
       }.height(52).padding({ left: 8, right: 8 }).width('100%')
@@ -485,7 +491,7 @@ struct SiteRules {
                 .placeholderColor(Theme.TEXT_DIM).onChange((s: string) => { this.query = s; })
               Flex({ wrap: FlexWrap.Wrap }) {
                 ForEach(GROUPS, (name: string) => {
-                  this.Action(name, this.group === name, () => { this.selectGroup(name); })
+                  this.Action(groupLabel(name), this.group === name, () => { this.selectGroup(name); })
                 }, (name: string) => name)
               }.width('100%')
             }

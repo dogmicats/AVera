@@ -1395,7 +1395,7 @@ struct CreatorsPage {
             .width(36).height(36).borderRadius(18).justifyContent(FlexAlign.Center)
             .backgroundColor(Theme.CARD).border({ width: 0.75, color: Theme.STROKE }).onClick(() => { router.back(); })
           Column({ space: 2 }) {
-            Text('创作者').fontSize(Theme.T_TITLE).fontWeight(FontWeight.Bold).fontColor(Theme.TEXT).maxLines(1)
+            Text('国产/网黄').fontSize(Theme.T_TITLE).fontWeight(FontWeight.Bold).fontColor(Theme.TEXT).maxLines(1)
             Text(this.subtitleText()).fontSize(Theme.T_META).fontColor(Theme.TEXT_FAINT).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         }.width('100%').padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, top: this.topInset + 8, bottom: 8 })
@@ -1414,11 +1414,11 @@ struct CreatorsPage {
           }.width('100%').padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, bottom: 8 })
         }
         if (this.loggedOut) {
-          this.StateBox('请先登录账号', '登录或切换有效账号后将自动读取创作者列表。', false, 'library')
+          this.StateBox('请先登录账号', '登录或切换有效账号后将自动读取国产/网黄列表。', false, 'library')
         } else if (this.activeTab === 'library') {
-          if (this.libLoading && this.libItems.length === 0) { this.StateBox('正在加载片库创作者…', '', false, 'library') }
+          if (this.libLoading && this.libItems.length === 0) { this.StateBox('正在加载片库博主…', '', false, 'library') }
           else if (this.libError.length > 0 && this.libItems.length === 0) { this.StateBox(this.libError, '', true, 'library') }
-          else if (this.libItems.length === 0) { this.StateBox('片库暂无创作者', '当前账号可见片源中暂无关联创作者，可切换至「未收录」查看创作者资料。', false, 'library') }
+          else if (this.libItems.length === 0) { this.StateBox('片库暂无国产/网黄', '当前账号可见片源中暂无关联博主，可切换至「未收录」浏览热门资料。', false, 'library') }
           else {
             List({ space: 12 }) {
               ForEach(this.libItems, (item: LibCreator) => { ListItem() { this.LibCard(item) } }, (item: LibCreator) => `lib-${item.id}-${this.refreshed}`)

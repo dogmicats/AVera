@@ -2205,7 +2205,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ),
                     const SizedBox(width: 6),
                     const Text(
-                      '创作者 ›',
+                      '国产/网黄 ›',
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w500,

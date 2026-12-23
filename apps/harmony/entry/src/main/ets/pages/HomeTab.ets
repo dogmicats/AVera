@@ -1611,7 +1611,7 @@ export struct HomeTab {
           .height(6)
           .borderRadius(3)
           .backgroundColor(Theme.ACCENT_INK)
-        Text('创作者 ›')
+        Text('国产/网黄 ›')
           .fontSize(12.5)
           .fontWeight(FontWeight.Medium)
           .fontColor(Theme.TEXT)

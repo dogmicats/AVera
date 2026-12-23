@@ -83,7 +83,7 @@ struct CaretakerPage {
       const jsonText: string = await ApiClient.getCaretakerIncidentDiagnostics(inc.id);
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, jsonText);
       await pasteboard.getSystemPasteboard().setData(data);
-      this.toast('已复制脱敏诊断包，可直接交给 AI 或提 Issue');
+      this.toast('已复制排障报告（不含隐私信息），可直接交给 AI 排障');
     } catch (_err) {
       this.toast('复制诊断包失败（需管理员权限）');
     }
@@ -288,7 +288,7 @@ struct CaretakerPage {
       }
 
       Row({ space: 8 }) {
-        Button('复制脱敏诊断包')
+        Button('复制排障报告')
           .height(32)
           .padding({ left: 12, right: 12 })
           .backgroundColor(Theme.CARD_HI)
