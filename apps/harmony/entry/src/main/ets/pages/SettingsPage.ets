@@ -86,7 +86,7 @@ const GROUPS: NavGroup[] = [
   },
   {
     key: 'ops', title: '维护与排障', rows: [
-      { key: 'site_rules', icon: $r('sys.symbol.swap'), label: '站点规则', desc: '站点换址、检查更新和撤回', url: 'pages/SiteRules', selfOnly: false },
+      { key: 'site_rules', icon: $r('sys.symbol.swap'), label: '站点网址修复', desc: '站点换址、检查更新和撤回', url: 'pages/SiteRules', selfOnly: false },
       { key: 'tools', icon: $r('sys.symbol.slider_horizontal_2'), label: '管理工具', desc: '入库队列与归档清理', url: 'pages/ToolsPage', selfOnly: false, needTools: true },
       { key: 'logexport', icon: $r('sys.symbol.doc_text'), label: '诊断与日志', desc: '导出运行日志用于排查问题', url: '', selfOnly: false, action: '导出' }
     ]

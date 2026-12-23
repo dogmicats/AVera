@@ -36,6 +36,12 @@ Iterable<String> _revisions(dynamic values, String label) sync* {
   }
 }
 
+String _groupLabel(String group) {
+  if (group == '资源嗅探') return '找片源';
+  if (group == '站外网红') return '国产/网黄';
+  return group;
+}
+
 const _groups = [
   '全部',
   '短剧',
@@ -632,7 +638,7 @@ class _SiteRulesPageState extends State<SiteRulesPage> {
       backgroundColor: AveraTokens.bgRoot,
       appBar: AppBar(
         backgroundColor: Colors.transparent,
-        title: const Text('站点规则'),
+        title: const Text('站点网址修复'),
         actions: [
           if (app.isAdmin && app.isLoggedIn)
             Padding(
@@ -685,7 +691,7 @@ class _SiteRulesPageState extends State<SiteRulesPage> {
                           children: [
                             for (final group in _groups)
                               _button(
-                                group,
+                                _groupLabel(group),
                                 () => _selectGroup(group),
                                 lit: _group == group,
                               ),
