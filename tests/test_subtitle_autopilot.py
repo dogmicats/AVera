@@ -5,9 +5,14 @@ import json
 import threading
 import time
 from collections import Counter
+from datetime import datetime, timedelta
 
+import httpx
+
+from server.ai.avsubtitles_site import SiteIssue
 from server.ai.subtitle_providers import sign_candidate_ref
 from server.providers.base import upsert_catalog_item, upsert_catalog_source
+from test_source_clues import viewer
 from test_subscription_inventory import api  # noqa: F401 (pytest fixture)
 
 
@@ -178,6 +183,7 @@ def test_run_batch_classifies_failures_dedupes_mirrors_and_summarizes(api, monke
     assert no_cand["ok"] is False
     assert no_cand["reason_code"] == "no_candidates"
     assert no_cand["cooldown_days"] == 14
+    assert no_cand["cooldown_hours"] == 336
     assert no_cand["blocked_providers"] == []
     assert no_cand["number"] == "NO-CAND-001"
     assert "14 天" in no_cand["next_step"]
@@ -186,6 +192,7 @@ def test_run_batch_classifies_failures_dedupes_mirrors_and_summarizes(api, monke
     assert low["ok"] is False
     assert low["reason_code"] == "low_score"
     assert low["cooldown_days"] == 14
+    assert low["cooldown_hours"] == 336
     assert low["blocked_providers"] == []
     assert low["best_candidate"]["name"] == "LOW-SCORE-001.chs.srt"
     assert low["best_candidate"]["provider"] == "xunlei"
@@ -198,9 +205,10 @@ def test_run_batch_classifies_failures_dedupes_mirrors_and_summarizes(api, monke
     assert blocked["ok"] is False
     assert blocked["reason_code"] == "source_blocked"
     assert blocked["cooldown_days"] == 0
+    assert blocked["cooldown_hours"] == 6
     assert any("JavZimu" in p and "验证" in p for p in blocked["blocked_providers"])
     assert "受限" in blocked["error"] and "验证" in blocked["error"]
-    assert "未进入冷却" in blocked["next_step"]
+    assert "冷却 6 小时" in blocked["next_step"]
     assert blocked["best_candidate"] is None
 
     summary = task["summary"]
@@ -211,7 +219,7 @@ def test_run_batch_classifies_failures_dedupes_mirrors_and_summarizes(api, monke
 
     cooldowns = load_cooldown_map(svc, ctx)
     assert "NO-CAND-001" in cooldowns and "LOW-SCORE-001" in cooldowns
-    assert "BLOCKED-001" not in cooldowns
+    assert cooldowns["BLOCKED-001"]["reason_code"] == "source_blocked"
     with ctx.db.user_db() as uconn:
         rows_db = {
             str(r["canonical_key"]): json.loads(str(r["note"]))
@@ -220,10 +228,163 @@ def test_run_batch_classifies_failures_dedupes_mirrors_and_summarizes(api, monke
                 "AND note LIKE '%cooldown_until%'"
             )
         }
-    assert set(rows_db) == {"NO-CAND-001", "LOW-SCORE-001"}
+    assert set(rows_db) == set(keys)
     assert rows_db["LOW-SCORE-001"]["reason_code"] == "low_score"
     assert rows_db["LOW-SCORE-001"]["best_candidate"]["score"] < 99
     assert rows_db["NO-CAND-001"]["cooldown_until"] > "2026-01-01T00:00:00Z"
+
+
+def test_batch_trips_only_broken_sources_and_cools_partial_results(api, monkeypatch):
+    client, ctx = api
+    svc = ctx.subtitles
+    keys = [f"CASE-{i}" for i in range(101, 107)]
+    for ck in keys:
+        seed_item(ctx, ck)
+    calls = []
+
+    def search(*, canonical_key, provider_ids, **kwargs):
+        calls.append((canonical_key, provider_ids))
+        idx = keys.index(canonical_key)
+        states = {"javzimu": "captcha", "avsubtitles": "limited",
+                  "xunlei": ["error", "", "busy", "error", "", ""][idx]}
+        return {"items": [], "errors": [{"provider": pid, "state": states[pid]}
+                                        for pid in provider_ids if states[pid]]}
+
+    monkeypatch.setattr(svc, "search_online", search)
+    path = "/api/v1/subtitles/auto"
+    tid = client.post(path, json={"canonical_keys": keys}).json()["task_id"]
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        task = client.get(path + "/task", params={"id": tid}).json()
+        if task["state"] == "done":
+            break
+        time.sleep(0.02)
+    assert task["state"] == "done"
+    assert calls == [(keys[0], ["xunlei", "javzimu"]), (keys[0], ["avsubtitles"]),
+                     *[(ck, ["xunlei"]) for ck in keys[1:4]]]
+    assert task["summary"]["source_blocked"] == len(keys)
+    assert task["summary"]["blocked_providers"] == [
+        "迅雷(异常)", "JavZimu(需验证)", "AVSubtitles(限流)", "迅雷(忙碌)"]
+    assert task["summary"]["retryable_keys"] == keys
+    assert all("JavZimu(需验证)" in r["blocked_providers"] for r in task["results"])
+    for cd in load_cooldown_map(svc, ctx).values():
+        delta = datetime.fromisoformat(cd["cooldown_until"]) - datetime.fromisoformat(cd["updated_at"])
+        assert timedelta(hours=6, seconds=-1) <= delta <= timedelta(hours=6)
+    assert svc.health_scan(status="none", scope="owned", include_cooldown=False)["items"] == []
+
+
+def test_health_scan_paginates_unattempted_then_oldest_expired(api):
+    _, ctx = api
+    svc = ctx.subtitles
+    keys = ["NEW-101", "NEW-102", "OLD-103", "OLD-104", "ACTIVE-105"]
+    for ck in keys:
+        seed_item(ctx, ck)
+    with ctx.db.user_db() as conn:
+        for idx, ck in enumerate(keys[2:4]):
+            conn.execute("INSERT INTO subtitle_queue(canonical_key,state,note,created_at,updated_at) "
+                         "VALUES(?,'skipped',?,'a',?)",
+                         (ck, json.dumps({"cooldown_until": "2020-01-03T00:00:00Z"}),
+                          f"2020-01-0{idx+1}T00:00:00Z"))
+        svc._record_miss_cooldown(conn, keys[-1], reason_code="error", error="异常")
+    first = svc.health_scan(status="none", limit=2, scope="owned", include_cooldown=False)
+    assert first["actionable_missing"] == 4 and first["cooldown_count"] == 1
+    assert [r["canonical_key"] for r in first["items"]] == keys[1::-1]
+    second = svc.health_scan(status="none", limit=2, offset=2, scope="owned", include_cooldown=False)
+    assert [r["canonical_key"] for r in second["items"]] == keys[2:4]
+    assert not any(r["cooldown_until"] for r in second["items"])
+
+
+def test_provider_errors_reset_on_success_and_batch_errors_back_off(api, monkeypatch):
+    _, ctx = api
+    svc = ctx.subtitles
+    source = svc.providers.get("xunlei")
+
+    def unavailable(query):
+        raise SiteIssue("error", "暂不可用")
+
+    def status():
+        return next(p["status"] for p in svc.list_providers()["items"] if p["id"] == "xunlei")
+
+    monkeypatch.setattr(source, "search", unavailable)
+    assert svc.search_online(query="CASE-101", provider_ids=["xunlei"])["errors"]
+    assert status() == "error"
+    monkeypatch.setattr(source, "search", lambda q: [])
+    assert not svc.search_online(query="CASE-101", provider_ids=["xunlei"])["errors"]
+    assert status() == "ready"
+
+    def failed_search(**kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(svc, "search_online", failed_search)
+    tid = svc.auto_create_task(["CASE-101"])["task_id"]
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        task = svc.auto_get_task(tid)
+        if task["state"] == "done":
+            break
+        time.sleep(0.02)
+    result, = task["results"]
+    assert result["reason_code"] == "error" and result["cooldown_hours"] == 6
+    assert load_cooldown_map(svc, ctx)["CASE-101"]["reason_code"] == "error"
+
+
+def test_provider_health_captcha_and_explicit_retry_clear_only_short_misses(api, monkeypatch):
+    client, ctx = api
+    svc = ctx.subtitles
+    base = "/api/v1/subtitles"
+    with ctx.db.user_db() as conn:
+        for ck, reason in (("CAP-101", "source_blocked"), ("ERR-102", "error"),
+                           ("ERR-103", "error"), ("LOW-104", "low_score")):
+            svc._record_miss_cooldown(conn, ck, reason_code=reason, error="未命中")
+        conn.execute("INSERT INTO subtitle_queue(canonical_key,state,note,created_at,updated_at) "
+                     "VALUES('OTHER','skipped','manual skip','a','a')")
+
+    def providers():
+        data = client.get(base + "/providers").json()
+        assert data["items"] == data["providers"]
+        return {p["id"]: p for p in data["items"]}
+
+    av = svc.providers.get("avsubtitles")
+    av._limited_until = time.monotonic() + 90
+    before = providers()
+    assert before["javzimu"]["status"] == "captcha" and before["javzimu"]["status_label"] == "需完成验证"
+    assert before["avsubtitles"]["status"] == "limited" and "秒" in before["avsubtitles"]["status_detail"]
+    assert before["xunlei"]["status"] == "ready"
+    av._limited_until = 0
+    jav = svc.javzimu_provider()
+    answers = iter([False, True])
+    jav._transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"ok": next(answers), "remaining": 11}))
+    body = {"captchaId": "local", "answer": "test"}
+    assert not client.post(base + "/captcha", json=body).json()["ok"]
+    assert "CAP-101" in load_cooldown_map(svc, ctx)
+    assert client.post(base + "/captcha", json=body).json()["ok"]
+    assert set(load_cooldown_map(svc, ctx)) == {"ERR-102", "ERR-103", "LOW-104"}
+    after = providers()
+    assert after["javzimu"]["status"] == "ready" and "11" in after["javzimu"]["status_detail"]
+    assert after["avsubtitles"]["status"] == "ready"
+    monkeypatch.setattr(svc, "_start_batches", lambda: None)
+    assert client.post(base + "/auto", json={"canonical_keys": ["ERR-102", "LOW-104"]}).is_success
+    assert set(load_cooldown_map(svc, ctx)) == {"ERR-103", "LOW-104"}
+    with ctx.db.user_db() as conn:
+        assert conn.execute("SELECT note FROM subtitle_queue WHERE canonical_key='OTHER'").fetchone()[0] == "manual skip"
+
+
+def test_admin_clear_keeps_active_subtitle_tasks_and_plans(api, monkeypatch):
+    client, ctx = api
+    svc = ctx.subtitles
+    monkeypatch.setattr(svc, "_start_batches", lambda: None)
+    ids = [svc.auto_create_task([ck])["task_id"] for ck in ("RUN-101", "WAIT-102")]
+    with ctx.db.user_db() as conn:
+        conn.execute("UPDATE subtitle_auto_tasks SET state='running' WHERE id=?", (ids[0],))
+        conn.executemany("INSERT INTO subtitle_auto_tasks(state,created_at,updated_at) VALUES(?,'a','b')",
+                         [(s,) for s in ("done", "failed", "cancelled")])
+    url = "/api/v1/subtitles/auto/tasks/clear"
+    assert client.post(url, headers=viewer(client)).status_code == 403
+    assert client.post(url).json() == {"ok": True, "removed": 3}
+    assert client.post(url).json() == {"ok": True, "removed": 0}
+    assert [svc.auto_get_task(tid)["state"] for tid in ids] == ["running", "queued"]
+    with ctx.db.user_db() as conn:
+        assert [r[0] for r in conn.execute("SELECT task_id FROM subtitle_auto_plans ORDER BY task_id")] == ids
 
 
 def test_auto_list_tasks_returns_summary_and_task_detail_enriches_legacy_rows(api):  # noqa: F811

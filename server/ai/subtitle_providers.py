@@ -701,15 +701,18 @@ class AvsubtitlesSubtitleProvider(SubtitleProvider):
                 # Keep the original response and in-memory wait even if the database is busy.
                 pass
 
-    def _call(self, fn, *args):
+    def cooldown_seconds(self) -> int:
         import math
+        return max(0, math.ceil(self._limited_until - time.monotonic()))
+
+    def _call(self, fn, *args):
         from server.ai.avsubtitles_site import SiteIssue, _limited
         if not self._slot.acquire(timeout=0.5):
             raise SiteIssue("busy", "这个来源正在处理另一份字幕，请稍后单独重试。")
         try:
-            left = self._limited_until - time.monotonic()
+            left = self.cooldown_seconds()
             if left > 0:
-                raise _limited(daily=self._daily, delay=math.ceil(left))
+                raise _limited(daily=self._daily, delay=left)
             try:
                 return fn(self, *args)
             except SiteIssue as exc:
