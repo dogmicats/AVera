@@ -121,7 +121,7 @@ export function RadarRoster({ actors, busy, demo, openActor, check }: {
   };
 
   return (
-    <section aria-label="追更名单" className="min-w-0 text-xs">
+    <section aria-label="追更名单" className="shrink-0 text-xs">
       <div className="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
