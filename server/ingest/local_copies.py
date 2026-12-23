@@ -552,6 +552,16 @@ class LocalCopyService:
                 sql, args, hits = self.visible_jobs(conn, user_id, item_id, q, allowed)
                 needle = "" if item_id else q.strip().lower()
                 if not item_id:
+                    # Only a still-visible, verified copy supersedes a cancellation.
+                    # Apply before search and paging so a label cannot revive old cards.
+                    sql += """ AND (state!='cancelled' OR NOT EXISTS (
+                        SELECT 1 FROM local_copy_jobs newer
+                        WHERE newer.user_id=local_copy_jobs.user_id AND newer.item_id=local_copy_jobs.item_id
+                        AND newer.state='ready' AND COALESCE(json_extract(newer.manifest_json,'$.history_hidden'),0)=0
+                        AND (newer.updated_at,newer.rowid)>(local_copy_jobs.updated_at,local_copy_jobs.rowid)
+                        AND (newer.source_id=local_copy_jobs.source_id OR newer.target_key=local_copy_jobs.target_key)
+                        AND NOT EXISTS (SELECT 1 FROM absent WHERE ref=newer.job_id)
+                    ))"""
                     visible = sql + ") "
                     totals = dict(conn.execute(visible + "SELECT observed,count(*) FROM visible GROUP BY observed", args))
                     queue = self._queue_snapshot(conn, visible, args, targets, totals)

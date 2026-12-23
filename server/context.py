@@ -241,6 +241,7 @@ class AppContext:
         self.vision.hidden_gallery_items = lambda uid: self.smart_groups.get_hidden_item_ids(
             scope="catalog", user_id=uid)
         self.downloads = DownloadCenter(self.db, self.plugins, self.smart_groups,
+                                        ingest_pipeline=self.ingest_pipeline,
                                         dispatch=settings.download_dispatch_enabled,
                                         upgrade_dispatch=settings.upgrade_dispatch_enabled)
         self.creators = CreatorHubService(self.db)

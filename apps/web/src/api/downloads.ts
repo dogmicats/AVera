@@ -70,6 +70,8 @@ export interface DownloadTask {
     library_name: string;
   };
   can_confirm_arrival?: boolean;
+  can_move_to_backup?: boolean;
+  backup_label?: string;
   check_hint?: string;
   receipt_uncertain?: boolean;
   inventory_checked_at?: number;
@@ -81,8 +83,8 @@ export interface DownloadTask {
   remote_cancel?: RemoteCancelCapability;
   cancel_status?: RemoteCancelStatus;
 }
-export type DownloadAction = 'pause' | 'resume' | 'cancel' | 'dismiss' | 'prioritize' | 'normalize' | 'check' | 'confirm_arrival';
-export type ReviewBatchAction = 'recheck_all' | 'confirm_arrivals' | 'dismiss_failed';
+export type DownloadAction = 'pause' | 'resume' | 'cancel' | 'dismiss' | 'prioritize' | 'normalize' | 'check' | 'confirm_arrival' | 'move_to_backup';
+export type ReviewBatchAction = 'recheck_all' | 'confirm_arrivals' | 'dismiss_failed' | 'move_to_backup';
 export interface ReviewBatchResult {
   action: ReviewBatchAction;
   checked?: number;
@@ -91,6 +93,7 @@ export interface ReviewBatchResult {
   still_review?: number;
   confirmed?: number;
   dismissed?: number;
+  moved?: number;
   skipped?: number;
   arrival_candidates?: number;
 }
@@ -180,7 +183,7 @@ export interface RotationLane {
   unsupported?: boolean;
   name: string; provider: string; enabled: boolean; available: boolean;
   backup: boolean; halted: boolean; revision: string; checking: boolean;
-  busy?: number; waiting?: number; sampled?: number;
+  busy?: number; waiting?: number; waiting_quota?: number; sampled?: number;
 }
 export interface Schedule { groups: Record<string, number>; lanes: RotationLane[] }
 export interface DownloadList {
@@ -207,6 +210,8 @@ export interface DownloadList {
   retarget?: boolean;
   queue_alerts?: QueueAlert[];
   arrival_candidates?: number;
+  backup_candidates?: number;
+  clearable_review_count?: number;
   can_download: boolean;
 }
 const base = '/api/v1/downloads';
@@ -520,11 +525,21 @@ export const setInbox = (provider: string, info: { revision: string; key: string
 export interface CompletedWork {
   number: string;
   title: string;
+  display_title?: string;
+  item_id?: number;
   updated_at: string;
   cloud: (Pick<DownloadTask,'task_id'|'provider'|'intent'|'matched_item_id'|'matched_source_id'|'match_library'|'inventory_checked_at'|'remote_outcome'> & {
     state: 'downloaded' | 'completed'; already_present: boolean; receipt_uncertain?: boolean; reason?: string;
   })[];
   local: { item_id: number; local_source_id: number; target_name: string }[];
 }
-export const completedWorks = (offset: number, limit: number) =>
-  transport.request<{ items: CompletedWork[]; total: number }>(base + '/completed?offset=' + offset + '&limit=' + limit);
+export const completedWorks = (
+  offset: number,
+  limit: number,
+  opts?: { q?: string; scope?: 'all' | 'cloud' | 'local' },
+) => {
+  const sp = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+  if (opts?.q?.trim()) sp.set('q', opts.q.trim());
+  if (opts?.scope && opts.scope !== 'all') sp.set('scope', opts.scope);
+  return transport.request<{ items: CompletedWork[]; total: number }>(`${base}/completed?${sp.toString()}`);
+};

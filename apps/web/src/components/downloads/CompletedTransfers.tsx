@@ -1,13 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, type LinkProps } from 'react-router-dom';
-import { Cloud, HardDrive, RefreshCw } from 'lucide-react';
+import { Cloud, HardDrive, RefreshCw, Search, X } from 'lucide-react';
 import { completedWorks, currentInventoryMatch, TRANSFERS_CHANGED, type CompletedWork } from '@/api/downloads';
 import { useApp } from '@/state/appStore';
 
 const PAGE = 30;
 const button = 'min-h-9 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-3 text-xs disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2';
-const link = 'shrink-0 py-2 text-[var(--ink)] underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2';
+const link = 'shrink-0 py-1 text-[var(--ink)] underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2';
 const file = (item: number, source: number) => `/item/${item}?tab=files&via=downloads&arrival=${source}`;
+
+function cleanProviderText(raw?: string): string {
+  return String(raw || '').replace(/\s*[（(]OpenList[)）]/gi, '').trim();
+}
 
 function formatCheckedAt(ts?: number): string {
   if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return '';
@@ -73,6 +77,9 @@ export function CompletedTransfers() {
   const { captureSession, bossMode } = useApp();
   const [offset, setOffset] = useState(0);
   const [version, refresh] = useState(0);
+  const [queryInput, setQueryInput] = useState('');
+  const [appliedQuery, setAppliedQuery] = useState('');
+  const [scope, setScope] = useState<'all' | 'cloud' | 'local'>('all');
   const [page, setPage] = useState<{ total: number; items: CompletedWork[] }>();
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -86,7 +93,7 @@ export function CompletedTransfers() {
     if (bossMode) return;
     const current = captureSession();
     let stopped = false;
-    completedWorks(offset, PAGE).then(result => {
+    completedWorks(offset, PAGE, { q: appliedQuery, scope }).then(result => {
       if (stopped || !current()) return;
       if (offset && result.total <= offset) setOffset(Math.max(0, Math.ceil(result.total / PAGE) - 1) * PAGE);
       else setPage(result);
@@ -94,26 +101,100 @@ export function CompletedTransfers() {
       if (!stopped && current()) setFailed(true);
     });
     return () => { stopped = true; };
-  }, [offset, version, captureSession, bossMode]);
+  }, [offset, version, appliedQuery, scope, captureSession, bossMode]);
 
   if (bossMode) return null;
   return (
     <section aria-label="完成的作品" className="overflow-hidden rounded-2xl border border-[var(--stroke)] bg-[var(--card)] text-sm">
-      <header className="flex items-center justify-between gap-2 p-4">
-        <h2 className="font-semibold text-[var(--ink)]">已完成{page && ` · ${page.total} 部`}</h2>
-        <button className={button} onClick={() => refresh(v => v + 1)}>
-          <RefreshCw className="mr-1 inline size-3.5" />刷新
-        </button>
+      <header className="space-y-3 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="font-semibold text-[var(--ink)]">已完成{page && ` · ${page.total} 部`}</h2>
+            <div className="inline-flex items-center gap-1 text-xs">
+              {([
+                ['all', '全部'],
+                ['cloud', '云端已入库'],
+                ['local', '本地已保存'],
+              ] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => { setScope(key); setOffset(0); }}
+                  className={`rounded-full px-2.5 py-1 border transition-colors cursor-pointer ${
+                    scope === key
+                      ? 'border-[var(--ink)] bg-[var(--soft)] text-[var(--ink)] font-medium'
+                      : 'border-[var(--stroke)] bg-white/[0.03] text-[var(--text-dim)] hover:text-white'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <button className={button} onClick={() => refresh(v => v + 1)}>
+            <RefreshCw className="mr-1 inline size-3.5" />刷新
+          </button>
+        </div>
+        <form
+          className="flex items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setOffset(0);
+            setAppliedQuery(queryInput.trim());
+          }}
+        >
+          <div className="relative flex-1 min-w-[180px]">
+            <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-[var(--text-dim)]" />
+            <input
+              type="text"
+              value={queryInput}
+              onChange={(e) => setQueryInput(e.target.value)}
+              placeholder="按番号或片名搜索已完成作品…"
+              aria-label="搜索已完成作品"
+              className="min-h-9 w-full rounded-xl border border-[var(--stroke)] bg-[var(--soft)] pl-8 pr-8 py-1.5 text-xs text-[var(--text-primary)]"
+            />
+            {queryInput ? (
+              <button
+                type="button"
+                aria-label="清空搜索"
+                onClick={() => {
+                  setQueryInput('');
+                  setAppliedQuery('');
+                  setOffset(0);
+                }}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-dim)] hover:text-white cursor-pointer"
+              >
+                <X className="size-3.5" />
+              </button>
+            ) : null}
+          </div>
+          <button type="submit" className={button}>搜索</button>
+        </form>
       </header>
       {(!page || !page.total) && (
         <p role="status" className="px-4 pb-8 pt-4 text-center leading-6 text-[var(--text-dim)]">
           {failed ? '完成记录暂时无法读取，请刷新重试。' : !page ? '正在读取完成记录…' :
+            appliedQuery || scope !== 'all' ? '没有符合筛选条件的已完成作品。' :
             '云端下载或本地保存完成后会出现在这里。同一部作品只计一次。'}
         </p>
       )}
-      {page?.items.map(work => (
-        <article key={work.number} className="space-y-1 border-t border-[var(--stroke)] p-4 [overflow-wrap:anywhere]">
-          <h3 className="mb-2 font-medium">{work.title.toUpperCase().includes(work.number.toUpperCase()) ? work.title : work.number + ' · ' + work.title}</h3>
+      {page?.items.map(work => {
+        const rawTitle = (work.display_title || work.title || '').trim();
+        const heading = rawTitle.toUpperCase().includes(work.number.toUpperCase()) ? rawTitle : `${work.number} · ${rawTitle}`;
+        const directItemId =
+          work.item_id ||
+          work.local[0]?.item_id ||
+          work.cloud.find((c) => typeof c.matched_item_id === 'number' && c.matched_item_id > 0)?.matched_item_id ||
+          0;
+        return (
+        <article key={work.number} className="space-y-1.5 border-t border-[var(--stroke)] px-4 py-3 [overflow-wrap:anywhere]">
+          <h3 className="font-medium text-white">
+            {directItemId > 0 ? (
+              <Link to={`/item/${directItemId}`} className="hover:text-[var(--ink)] transition-colors">
+                {heading}
+              </Link>
+            ) : heading}
+          </h3>
           {work.cloud.map(row => {
             const receiptUncertain = row.state === 'completed' && row.receipt_uncertain === true;
             const matchedItemId =
@@ -138,7 +219,7 @@ export function CompletedTransfers() {
                   : '网盘回执未确认'
               : '';
             const detailParts = [
-              row.intent?.service || row.provider,
+              cleanProviderText(row.intent?.service || row.provider),
               row.intent?.folder,
               ...(row.intent?.marks || []),
               receiptUncertain && row.intent?.purpose?.trim()
@@ -149,8 +230,8 @@ export function CompletedTransfers() {
 
             return (
               <div key={row.task_id} className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs leading-5">
-                <Cloud className="size-4 shrink-0 text-[var(--gold)]" />
-                <span className={receiptUncertain ? 'font-medium text-[var(--ink)]' : undefined}>
+                <Cloud className="size-3.5 shrink-0 text-[var(--gold)]" />
+                <span className={receiptUncertain ? 'font-medium text-[var(--ink)]' : 'text-white/90'}>
                   {receiptUncertain
                     ? hasMatchedTarget
                       ? '目标版本已入库'
@@ -185,7 +266,7 @@ export function CompletedTransfers() {
                     className={link}
                     to={file(matchedItemId, matchedSourceId)}
                   >
-                    {receiptUncertain ? '查看此版本' : '查看云端文件'}
+                    {receiptUncertain ? '查看此版本' : '查看文件'}
                   </ArrivalLink>
                 ) : (
                   !receiptUncertain &&
@@ -207,14 +288,15 @@ export function CompletedTransfers() {
           })}
           {work.local.map(row => (
             <div key={row.local_source_id} className="flex flex-wrap items-center gap-x-2 text-xs leading-5">
-              <HardDrive className="size-4 text-[var(--gold)]" />
-              <span>本地副本已就绪</span>
+              <HardDrive className="size-3.5 text-[var(--ink)]" />
+              <span className="text-white/90">本地副本已就绪</span>
               <span className="text-[var(--text-dim)]">{row.target_name}</span>
               <Link className={link} to={file(row.item_id, row.local_source_id)}>查看本地文件</Link>
             </div>
           ))}
         </article>
-      ))}
+        );
+      })}
       {page && page.total > PAGE && (
         <footer className="flex items-center justify-center gap-2 p-3">
           <button className={button} disabled={!offset} onClick={() => setOffset(offset - PAGE)}>上一页</button>

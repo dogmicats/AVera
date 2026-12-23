@@ -358,27 +358,32 @@ GROUP = f"""CASE
 GROUPS = ("action","local","waiting","running","stalled","checking","quota","import","held")
 
 
-def overview(c, uid, entries, editable):
+def overview(c, uid, entries, editable, channels):
     counts = dict(c.execute("SELECT "+GROUP+" AS section,count(*) FROM download_tasks "
                             "WHERE user_id=? AND state NOT IN ('completed','cancelled') GROUP BY section", (uid,)))
     lanes = []
-    for pid,entry in entries.items():
-        if not editable:
-            continue
-        if not entry.get("rotation"):
-            if (entry.get("authorization") == "external" and q.matches(c,uid,pid,entry)
-                    and account(c,uid,pid).get("state") in BOUND):
-                lanes.append(dict(policy(c,uid,pid,entry), checking=False, unsupported=True))
-            continue
-        policy_view = policy(c,uid,pid,entry)
-        if not policy_view["available"] and not _rule(c,uid,pid):
-            continue
-        lane = _sample(c,uid,pid)
-        if lane and lane["pin"]==_pin(c,uid,pid,entry) and 0<=time.time()-lane["sampled"]<=obs.FRESH:
-            policy_view.update(busy=lane["busy"],waiting=lane["waiting"],sampled=lane["sampled"])
-        rule = _rule(c,uid,pid)
-        policy_view["checking"]=bool(rule and rule["last_task"] and policy_view["enabled"])
-        lanes.append(policy_view)
+    for service in channels:
+        pid = service["id"]
+        entry = entries.get(pid)
+        # Channel visibility does not grant permission to configure rotation.
+        if editable and entry and entry.get("rotation") and not service.get("status_only"):
+            view = policy(c, uid, pid, entry)
+            lane = _sample(c, uid, pid)
+            if (view["available"] and lane and lane["pin"] == _pin(c, uid, pid, entry)
+                    and 0 <= time.time() - lane["sampled"] <= obs.FRESH):
+                view.update(busy=lane["busy"], waiting=lane["waiting"], sampled=lane["sampled"])
+            rule = _rule(c, uid, pid)
+            view["checking"] = bool(rule and rule["last_task"] and view["enabled"])
+        else:
+            view = dict(provider=pid, available=False, enabled=False, backup=False, halted=False,
+                        checking=False, unsupported=True, revision="")
+        states = service["task_counts"]
+        if service["state"] in BOUND and view.get("busy") is None:
+            view.update(busy=states.get("running", 0),
+                        waiting=sum(states.get(s, 0) for s in ("queued", "waiting_quota", "submitted")))
+        view.update(name=service["name"], state=service["state"],
+                    task_counts=states, waiting_quota=states.get("waiting_quota", 0))
+        lanes.append(view)
     return dict(groups=counts,lanes=lanes)
 
 

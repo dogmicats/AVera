@@ -5,7 +5,7 @@ import time
 
 from server.downloads.directories import Directories
 from server.downloads.planning import Planning, display
-from server.downloads import inboxes, observation, queue as q, reconcile, remote_cancel
+from server.downloads import inboxes, observation, order_routes, queue as q, reconcile, remote_cancel
 from server.downloads.dispatch import Dispatch
 from server.downloads.upgrades import Upgrades
 from server.downloads.selections import Selections
@@ -13,9 +13,24 @@ from server.downloads.links import Shelf
 from server.downloads.providers import PROTOCOLS, InteractiveServices, Unavailable
 
 
+def _review_rows(c, uid, *, dismiss=False):
+    sql = ("SELECT * FROM download_tasks WHERE user_id=? AND (state='failed' OR "
+           "(state='needs_review' AND issue='library_missing' AND paused=0)) "
+           "AND provider!='bridge' AND migration_hold=0 ORDER BY id")
+    return c.execute(sql + (" LIMIT 200" if dismiss else ""), (uid,))
+
+
+def _dismiss_action(c, row):
+    if row["state"] == "needs_review" and not inboxes.missing_receipt(c, row):
+        return None
+    action = "dismiss" if row["remote_id"] else "cancel"
+    return action if action in q.actions(row) else None
+
+
 class DownloadCenter:
-    def __init__(self, db, plugins, smart_groups, *, dispatch=False, upgrade_dispatch=False):
+    def __init__(self, db, plugins, smart_groups, *, dispatch=False, upgrade_dispatch=False, ingest_pipeline=None):
         self.db, self.plugins, self.smart_groups = db, plugins, smart_groups
+        self.ingest_pipeline = ingest_pipeline
         if dispatch and upgrade_dispatch:
             raise ValueError("请明确选择普通派送或仅按授权版本派送。")
         self.dispatch = Dispatch(self, enabled=dispatch, upgrades_only=upgrade_dispatch)
@@ -109,30 +124,66 @@ class DownloadCenter:
             selection = self.selections.options(c, uid) if can else None
             if can:
                 routes = dict(c.execute("SELECT protocol,provider FROM download_routes WHERE user_id=?", (uid,)))
-                names = (entries.keys() | set(routes.values()) | {r[0] for r in c.execute(
-                    "SELECT DISTINCT provider FROM download_tasks WHERE user_id=? AND state NOT IN ('cancelled','completed') "
-                    "UNION SELECT provider FROM download_accounts WHERE user_id=?", (uid, uid),
-                )}) - {"pending", "bridge"}
+                task_counts = {}
+                regular = set()
+                for pid, state, count, has_regular in c.execute(
+                    "SELECT provider,state,count(*),MAX(target_mark='') FROM download_tasks WHERE user_id=? "
+                    "AND state NOT IN ('cancelled','completed') AND provider NOT IN ('pending','bridge') "
+                    "GROUP BY provider,state", (uid,),
+                ):
+                    task_counts.setdefault(pid, {})[state] = count
+                    if has_regular:
+                        regular.add(pid)
+                accounts = dict(c.execute("SELECT provider,state FROM download_accounts WHERE user_id=?", (uid,)))
+                visible = (entries.keys() | set(routes.values()) | task_counts.keys() | accounts.keys()) - {"pending", "bridge"}
                 admin = c.execute("SELECT role FROM users WHERE id=?", (uid,)).fetchone()[0] == "admin"
                 if not admin:
-                    names -= {pid for pid, entry in entries.items() if entry.get("authorization") == "account"}
+                    visible -= {pid for pid, entry in entries.items() if entry.get("authorization") == "account"}
                 elif not self.dispatch.upgrades_only:
                     installable = self.plugins.available_receivers(c)
+                names = visible
                 if self.dispatch.upgrades_only:
                     names = self.upgrades.providers(c, uid)
                     routes = {}
                     if selection:
                         names.update(r["provider"] for r in selection["routes"].values())
-                providers = [self.access.describe(c, uid, pid, entries.get(pid), private=True) for pid in sorted(names)]
+                channels = []
+                for pid in sorted(visible | names):
+                    entry = entries.get(pid)
+                    if pid in names:
+                        service = self.access.describe(c, uid, pid, entry, private=True)
+                    else:
+                        # Keep out-of-scope destinations and controls private.
+                        enabled = q.matches(c, uid, pid, entry)
+                        service = dict(id=pid, name=(q.safe_text(entry["name"], 48) if enabled else "") or pid,
+                                       state=accounts.get(pid, "waiting_login") if enabled else "unavailable",
+                                       destinations=[], status_only=True)
+                    service["task_counts"] = task_counts.get(pid, {})
+                    # A detached upgrade grant must not resurrect its provider
+                    # in settings. Its outstanding work remains on the channel bar.
+                    if pid in names or (pid in regular and pid in accounts):
+                        providers.append(service)
+                    if pid in names or pid in entries or pid in task_counts:
+                        channels.append(service)
             if can:
                 from server.downloads.retarget import annotate
                 display(c, uid, data["items"])
                 annotate(c, uid, data["items"], entries)
                 inboxes.explain(self, c, uid, data["items"])
             available = {p["id"]: p["state"] for p in providers}
+            backup_ids = set()
+            clearable = 0
+            if can:
+                for row in _review_rows(c, uid):
+                    if _dismiss_action(c, row):
+                        clearable += 1
+                    if self.dispatch.upgrades_only and order_routes.can_move_to_backup(self, c, dict(row)):
+                        backup_ids.add(row["task_id"])
             for item in data["items"]:
                 if not can:
                     item["actions"] = []
+                elif item["state"] in ("failed", "needs_review"):
+                    item["can_move_to_backup"] = item["task_id"] in backup_ids
                 elif item["state"] in q.WAIT and item["state"] != "waiting_resource" and not item["migration_hold"]:
                     state = available.get(item["provider"])
                     if state in ("unavailable", "waiting_login", None):
@@ -150,7 +201,7 @@ class DownloadCenter:
             editions, next_check = self.upgrades.status(c, uid) if can else ([], None)
             arrival_candidates = 0
             if can:
-                data["schedule"] = rotation.overview(c, uid, entries, admin and self.dispatch.upgrades_only)
+                data["schedule"] = rotation.overview(c, uid, entries, admin and self.dispatch.upgrades_only, channels)
                 rotation.annotate(c,uid,data["items"],entries)
                 for row in c.execute(
                     "SELECT * FROM download_tasks WHERE user_id=? AND state='downloaded' "
@@ -164,6 +215,7 @@ class DownloadCenter:
             return dict(data, dispatch_enabled=self.dispatch.enabled, can_download=can, providers=providers,
                         queue_alerts=alerts, server_time=int(time.time()),
                         arrival_candidates=arrival_candidates,
+                        backup_candidates=len(backup_ids), clearable_review_count=clearable,
                         retarget=can and (not self.dispatch.upgrades_only or admin),
                         link_shelf=can, intent_preview=can, completed_view=can, installable=installable,
                         saved_count=self.links.count(c, uid) if can else 0,
@@ -173,6 +225,8 @@ class DownloadCenter:
                         edition_routes=self.upgrades.routes(c, uid) if can else [], routes=routes)
 
     def change(self, uid, task_id, action, revision):
+        if action == "move_to_backup":
+            return q.present(self._move_to_backup(uid, task_id, revision))
         if action in ("check", "confirm_arrival"):
             if action == "check":
                 self.dispatch.step(uid, task_id, check_revision=revision)
@@ -186,6 +240,8 @@ class DownloadCenter:
                 task = q.present(row)
                 display(c, uid, [task])
                 inboxes.explain(self, c, uid, [task])
+                if row["state"] in ("failed", "needs_review"):
+                    task["can_move_to_backup"] = order_routes.can_move_to_backup(self, c, row)
                 if row["state"] in observation.LIVE:
                     _, roles = observation.queues(c, uid, entries)
                     observation.explain(task, observation.describe(c, row, entries.get(row["provider"]), roles),
@@ -196,20 +252,69 @@ class DownloadCenter:
             q.mutate(c, user_id=uid, task_id=task_id, action=action, revision=revision)
             return q.present(q.get_task(c, uid, task_id))
 
+    def _move_to_backup(self, uid, tid, revision):
+        from server.downloads.upgrades import _operator
+        _operator()
+        with self.db.user_db() as c:
+            q.check_user(c, uid)
+            task = q.get_task(c, uid, tid)
+            if task["revision"] != revision or not order_routes.can_move_to_backup(self, c, task):
+                raise ValueError("任务或原授权已变化，请刷新后核对。")
+        if task["issue"] == "library_missing":
+            entry = self.plugins.download_providers().get(task["provider"])
+            inventory = inboxes.refresh(self, task, entry)
+        with self.plugins._installation_lock, self.db.user_db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            q.check_user(c, uid)
+            current = q.get_task(c, uid, tid)
+            if current["revision"] != revision:
+                raise ValueError("任务已变化，请刷新后核对。")
+            if current["issue"] == "library_missing":
+                updated, issue = inboxes.check_indexed(self, c, current, entry, inventory=inventory)
+                if updated["state"] == "completed":
+                    return updated
+                if issue != "library_missing":
+                    raise ValueError("无法确认文件仍然缺失，请先核对挂载目录。")
+            moved = order_routes.handle_remote_failure(self, c, current, current["issue"])
+            if not moved:
+                raise ValueError("无法确认原授权和备用目录，请刷新后核对。")
+            return moved
+
     def review_batch(self, uid, action):
-        if action not in ("recheck_all", "confirm_arrivals", "dismiss_failed"):
+        if action not in ("recheck_all", "confirm_arrivals", "dismiss_failed", "move_to_backup"):
             raise ValueError("操作无效。")
+        if action == "move_to_backup":
+            with self.db.user_db() as c:
+                q.check_user(c, uid)
+                candidates = c.execute(
+                    "SELECT t.task_id,t.revision FROM download_tasks t JOIN download_order_routes r "
+                    "ON r.task_id=t.task_id AND r.user_id=t.user_id WHERE t.user_id=? AND r.rejected_digest='' "
+                    "AND r.backup_json!='{}' AND (t.state='failed' OR "
+                    "(t.state='needs_review' AND t.issue='library_missing')) ORDER BY t.id LIMIT 200", (uid,)
+                ).fetchall()
+            moved = skipped = 0
+            for tid, revision in candidates:
+                try:
+                    result = self._move_to_backup(uid, tid, revision)
+                    moved += result["state"] in q.WAIT
+                    skipped += result["state"] not in q.WAIT
+                except (ValueError, PermissionError):
+                    skipped += 1
+            return dict(action=action, moved=moved, skipped=skipped)
         with self.db.user_db() as c:
             q.check_user(c, uid)
             if action == "dismiss_failed":
                 c.execute("BEGIN IMMEDIATE")
-                rows = c.execute("SELECT * FROM download_tasks WHERE user_id=? AND state='failed' "
-                                 "AND provider!='bridge' AND migration_hold=0 ORDER BY id LIMIT 200", (uid,)).fetchall()
+                rows = _review_rows(c, uid, dismiss=True).fetchall()
                 dismissed = skipped = 0
                 for row in rows:
+                    op = _dismiss_action(c, row)
+                    if not op:
+                        skipped += 1
+                        continue
                     try:
                         q.mutate(c, user_id=uid, task_id=row["task_id"], revision=row["revision"],
-                                 action="dismiss" if row["remote_id"] else "cancel")
+                                 action=op)
                         dismissed += 1
                     except (ValueError, PermissionError):
                         skipped += 1
@@ -224,14 +329,8 @@ class DownloadCenter:
                     inboxes.confirm_arrival(self, uid, tid, revision)
                     completed += 1
                 else:
-                    with self.plugins._installation_lock, self.db.catalog_db() as cat, self.db.user_db() as c:
-                        c.execute("BEGIN IMMEDIATE")
-                        cat.execute("BEGIN IMMEDIATE")
-                        q.check_user(c, uid)
-                        task = q.get_task(c, uid, tid)
-                        entry = self.plugins.download_providers().get(task["provider"])
-                        if task["revision"] == revision and entry and inboxes.confirm_indexed(self, c, task, entry):
-                            completed += 1
+                    result = self.dispatch.step(uid, tid, check_revision=revision)
+                    completed += result["state"] == "completed"
             except (ValueError, Unavailable, PermissionError):
                 skipped += 1
         if action == "confirm_arrivals":
