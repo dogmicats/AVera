@@ -769,6 +769,7 @@
       "POST /api/v1/subtitles/local",
       "POST /api/v1/subtitles/url",
       "PUT /api/v1/network/discovery",
+      "PUT /api/v1/network/home",
       "PUT /api/v1/network/proxies"
     ]
   },
@@ -917,6 +918,7 @@
       "GET /api/user/story/{item_id}/export",
       "GET /api/user/story/{item_id}/voice",
       "GET /api/user/writing",
+      "GET /api/v1/short-dramas/hub",
       "GET /api/v1/short-dramas/library",
       "GET /api/v1/source-review",
       "GET /api/v1/candidate-lists",
@@ -1039,10 +1041,14 @@
       "POST /api/user/vision/engine/uninstall",
       "POST /api/v1/ai/subtitles/{canonical_key}/upload",
       "POST /api/v1/ai/vision/backfill",
+      "POST /api/v1/caretaker/actors/enrich-jav",
       "POST /api/v1/caretaker/actors/merge",
+      "POST /api/v1/caretaker/actors/reconcile",
       "POST /api/v1/caretaker/localize-posters",
       "POST /api/v1/creators/discover/ai-expand",
+      "POST /api/v1/creators/discover/directory",
       "POST /api/v1/creators/discover/ingest",
+      "POST /api/v1/creators/discover/picture",
       "POST /api/v1/creators/discover/refresh",
       "POST /api/v1/creators/discover/sniff",
       "POST /api/v1/creators/discover/subscribe",
@@ -1072,6 +1078,7 @@
       "POST /api/v1/scraper/rules/reload",
       "POST /api/v1/scraper/rules/rollback",
       "POST /api/v1/scraper/run",
+      "POST /api/v1/scraper/sources/enable-new",
       "POST /api/v1/search/reindex",
       "POST /api/v1/short-dramas/catalog/episodes",
       "POST /api/v1/short-dramas/catalog/follow",
@@ -1085,6 +1092,7 @@
       "POST /api/v1/short-dramas/follow",
       "POST /api/v1/short-dramas/import",
       "POST /api/v1/short-dramas/keep",
+      "POST /api/v1/short-dramas/library/sniff",
       "POST /api/v1/short-dramas/remove",
       "POST /api/v1/short-dramas/sniff",
       "POST /api/v1/site-rules/address",
@@ -1207,6 +1215,54 @@
     ]
   },
   {
+    "subject": "创作者归属与封面维护",
+    "access": "owner",
+    "tools": [],
+    "reason": "目录规则、批量认领与撤销、资料重整及封面任务均由管理员在维护页核对。",
+    "methods": [
+      "DELETE /api/v1/creator-maintenance/rules/{key}",
+      "GET /api/v1/creator-maintenance",
+      "GET /api/v1/creator-maintenance/packages/{key}",
+      "POST /api/v1/creator-maintenance/claim",
+      "POST /api/v1/creator-maintenance/covers/{mode}",
+      "POST /api/v1/creator-maintenance/undo/{bid}",
+      "POST /api/v1/creators/reorganize-cn"
+    ]
+  },
+  {
+    "subject": "创作者刷片与发现",
+    "access": "blocked",
+    "tools": [],
+    "reason": "列表包含受保护的媒体或图片地址，不通过助手转发。",
+    "methods": [
+      "GET /api/v1/creators/cn-feed",
+      "GET /api/v1/creators/discover/stream"
+    ]
+  },
+  {
+    "subject": "片源纠错与文件复核",
+    "access": "owner",
+    "tools": [],
+    "reason": "管理员须核对片源和变更范围。编号更正工具不能代办预览、应用、撤销或批量移除与恢复。",
+    "methods": [
+      "GET /api/v1/catalog/sources/{source_id}/correction-context",
+      "POST /api/v1/catalog/corrections/{op_id}/undo",
+      "POST /api/v1/catalog/sources/{source_id}/correction-apply",
+      "POST /api/v1/catalog/sources/{source_id}/correction-preview",
+      "POST /api/v1/source-review/batch"
+    ]
+  },
+  {
+    "subject": "追更片目与收录选择",
+    "access": "owner",
+    "tools": [],
+    "reason": "本人在追更页查看逐站片目与缺片状态，核对历史决定后再挑选或忽略。",
+    "methods": [
+      "GET /api/v1/radar/catalogue",
+      "POST /api/user/radar/collection-choice"
+    ]
+  },
+  {
     "subject": "下载分流和文件归属",
     "access": "owner",
     "tools": [],
@@ -1219,6 +1275,8 @@
       "POST /api/v1/downloads/batch-choice",
       "POST /api/v1/downloads/retarget/confirm",
       "POST /api/v1/downloads/retarget/preview",
+      "POST /api/v1/downloads/review-batch",
+      "POST /api/v1/downloads/review/batch",
       "POST /api/v1/downloads/rotation",
       "POST /api/v1/downloads/tasks/{task_id}/alternatives",
       "POST /api/v1/downloads/tasks/{task_id}/arrival",
@@ -1226,7 +1284,8 @@
       "POST /api/v1/downloads/tasks/{task_id}/remote-cancel",
       "POST /api/v1/downloads/work-status",
       "POST /api/v1/items/{item_id}/sources/{source_id}/remove",
-      "POST /api/v1/local-copies/{job_id}/forget"
+      "POST /api/v1/local-copies/{job_id}/forget",
+      "POST /api/v1/local-copies/{job_id}/unlock"
     ]
   },
   {
@@ -1237,6 +1296,7 @@
     "methods": [
       "POST /api/user/writing/seen-all",
       "POST /api/v1/collections/smart/preview",
+      "POST /api/v1/creators/discover/pin",
       "POST /api/v1/media/play/{source_id}/facts",
       "POST /api/v1/shorts/feedback/withdraw"
     ]
@@ -1376,12 +1436,14 @@
       "POST /api/v1/radar/state",
       "POST /api/v1/radar/sync",
       "POST /api/v1/search/aliases",
+      "POST /api/v1/short-dramas/library/rename",
       "POST /api/v1/shorts/feedback",
       "POST /api/v1/stats/purge",
       "POST /api/v1/stats/rebuild",
       "POST /api/v1/stats/sample",
       "POST /api/v1/stats/testdata",
       "POST /api/v1/stills/like",
+      "POST /api/v1/subtitles/auto/tasks/clear",
       "POST /api/v1/tier/generate",
       "POST /api/v1/tier/pick",
       "POST /api/v1/virtual-facets/create",

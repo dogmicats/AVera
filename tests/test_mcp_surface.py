@@ -234,6 +234,10 @@ def test_public_http_inventory_has_no_unreviewed_methods(api):
         "POST /api/v1/items/{item_id}/scrape-preview", "POST /api/v1/items/{item_id}/scrape-apply",
         "POST /api/v1/radar/check-selected", "POST /api/v1/downloads/work-status",
         "POST /api/v1/downloads/rotation", "POST /api/v1/downloads/tasks/{task_id}/alternatives",
+        "POST /api/v1/downloads/review-batch", "POST /api/v1/downloads/review/batch",
+        "POST /api/v1/local-copies/{job_id}/unlock", "POST /api/v1/source-review/batch",
+        "POST /api/v1/catalog/sources/{source_id}/correction-apply", "POST /api/v1/catalog/corrections/{op_id}/undo",
+        "POST /api/v1/creator-maintenance/claim", "POST /api/v1/scraper/sources/enable-new",
     ):
         assert table[route]["access"] == "owner" and not table[route]["tools"]
     assert table["POST /api/v1/downloads/providers/{provider}/login"]["access"] == "owner"
@@ -242,6 +246,7 @@ def test_public_http_inventory_has_no_unreviewed_methods(api):
     assert table["POST /api/v1/downloads/tasks/{task_id}"]["tools"] == ["pause_download"]
     assert table["GET /api/v1/mcp/history"]["access"] == "owner"
     for route in ("GET /api/v1/update/server", "POST /api/v1/update/server", "POST /api/v1/update/enrollment",
+                  "PUT /api/v1/network/home", "GET /api/v1/creators/cn-feed", "GET /api/v1/creators/discover/stream",
                   "GET /api/v1/update/client/android", "GET /api/v1/update/client/android/{digest}",
                   "GET /api/v1/gallery/images/{iid}/{pid}", "GET /api/v1/pool/art/{item_id}/{token}",
                   "GET /api/user/story/{item_id}/clip/{idx}", "HEAD /api/user/story/{item_id}/clip/{idx}"):

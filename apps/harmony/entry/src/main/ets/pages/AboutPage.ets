@@ -338,14 +338,9 @@ struct AboutPage {
             this.Section('链接')
             Column() {
               this.LinkItem({
-                title: 'Telegram 讨论群',
-                desc: '装不上、用着别扭、想加功能，都在这儿说',
-                url: 'https://t.me/+uYKKwB9LtjMxYTY9'
-              }, false)
-              this.LinkItem({
-                title: 'Telegram 更新频道',
-                desc: '只发版本更新，不闲聊',
-                url: 'https://t.me/+iEyg1f5Q_6UxYjY1'
+                title: '官网导览',
+                desc: 'dogmicats.github.io/AVera',
+                url: 'https://dogmicats.github.io/AVera/'
               }, false)
               this.LinkItem({
                 title: '项目主页',
@@ -367,7 +362,7 @@ struct AboutPage {
             // 致谢
             this.Section('开源与致谢')
             Column({ space: 8 }) {
-              Text('界面与播放基于 HarmonyOS ArkUI 与 libmpv；媒体库服务端上游为 sqzw-x/amane（GPL-3.0），本客户端以 MIT 协议发布。')
+              Text('界面与播放基于 HarmonyOS ArkUI 与 libmpv，配合自托管 AVera 媒体库服务端使用；AVera 自有代码以 MIT 协议发布。')
                 .fontSize(11)
                 .fontColor(Theme.TEXT_DIM)
                 .lineHeight(17)

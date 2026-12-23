@@ -3,6 +3,15 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## 开发中 · 2026-12-24 01:05:00 香港 · 设置台重组、追更高清封面与全员计数、多端同步及 GitHub 公开前代码与交付件收口
+
+> 影响前序版本：系统设置重组为白话标签页并补齐 180 张数据表中文明细；追更雷达所有关注演员在未选中状态下即展示真实拥有/缺片数并优先高清封面；片库挑选筛选栏折叠收纳；鸿蒙客户端新增数据库占用明细并清理旧占位地址与过时署名；仓库恢复并同步 `README.md`、`publishing/`、`showcase/` 与根级 `THIRD_PARTY_NOTICES.md`。
+
+1. 设置台与空间治理（`b3d5f77`、`2a58e29`）：重组存储/备份/清理/网络/AI 设置页、拆分 AI 引擎双子页与人民币预估、补齐 180 张 SQLite 数据表中文说明、修复非播放缓存清理误传天数触发 409；
+2. 追更雷达与片库挑选（`474b824`、`1e4fe1e`）：优先 800×536 `pl.jpg` 高清封面、保留新源加入后的自动补资料授权、全量关注演员统一按真实目录统计拥有与缺片数、修复 `continuing` 假红灯与清空搜索后保留筛选页签；
+3. 多端同步与真机签装（`6610ad1`）：同步鸿蒙与移动端「国产/网黄」「站点网址修复」「找片源」「排障报告」「字幕管理」文案，鸿蒙 `CachePage.ets` 修复非播放清理 409 并接入数据库占用明细，`hvigor` 签发并完成真机安装与拉起，Windows 桌面端同步最新 Web 产物；
+4. GitHub 公开前代码审计与发布交付件收口：修复 `tools/mcp_permissions.json` 新增路由覆盖与 `check_mcp_surface.py`、为 5 份可选视觉测试补齐 `pytest.importorskip("numpy")` 以保证 CI 干净收集、对齐 `pyproject.toml`/`Dockerfile`/`release_files.py` 的 `README.md` 引用、清理鸿蒙遗留占位 IP 与旧链接、核验全平台零 GPL 静态依赖并生成 `THIRD_PARTY_NOTICES.md`，恢复并更新 `README.md`、`publishing/*.md` 与 `showcase/` 全站。
+
 ## 开发中 · 2026-12-23 20:07:00 香港 · 国产/网黄、短剧重构、刮削、下载中心、字幕、空闲 AI 与空间治理收口
 
 > 影响前序版本：短剧页下线旧外部榜单，聚焦本地片库追更与缺集差额嗅探；下载设置改为右侧抽屉；系统菜单新增独立「空间占用」页。

@@ -2,8 +2,10 @@ import io
 import json
 from urllib.parse import parse_qs, urlparse
 
-import numpy as np
+import pytest
 from PIL import Image, ImageDraw
+
+np = pytest.importorskip("numpy")
 
 from server.media import portrait_verify, wardrobe_portrait as wd
 from test_wave123_backend import client, login

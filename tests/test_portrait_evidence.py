@@ -7,9 +7,10 @@ import threading
 import time
 from types import SimpleNamespace
 
-import numpy as np
-from PIL import Image
 import pytest
+from PIL import Image
+
+np = pytest.importorskip("numpy")
 
 from server.media import live_portrait as live
 from server.media import portrait_evidence as evidence, portrait_hints as hints, portrait_verify as verify

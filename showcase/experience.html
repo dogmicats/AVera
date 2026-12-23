@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <title>AVera · 视觉小说</title>
+  <link rel="icon" href="assets/avera.png" type="image/png">
+  <link rel="stylesheet" href="assets/tokens.css">
+  <link rel="stylesheet" href="assets/site.css">
+  <script>
+    const routes = new Map([
+      ['#discover','origins'],['#collect','library'],['#enrich','enrich'],['#choose','journey'],
+      ['#watch','novel'],['#revisit','taste']
+    ]);
+    location.replace('index.html#' + (routes.get(location.hash) || 'novel'));
+  </script>
+  <noscript><meta http-equiv="refresh" content="0;url=index.html#novel"></noscript>
+</head>
+<body>
+  <main class="wrap zone">
+    <h1>IPX-643 · 十日之约</h1>
+    <a class="btn primary" href="index.html#novel">试读第一章，点图播选段</a>
+  </main>
+</body>
+</html>

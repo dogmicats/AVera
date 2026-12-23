@@ -1,0 +1,99 @@
+# AVera 图文编辑与配图
+
+**AVera · AI 时代的私人影音库**
+
+用 AVera 本身的页面介绍功能。一张图说不清的操作，就把入口和结果放在一起。界面、台词、数量和时间点按实拍核对。单部作品沿用 IPX-643，整理、检索、推荐和挑片用整个片库。
+
+## 后续改稿的八项检查
+
+1. 删掉页面上解释“这是示例”“仅本页生效”的小字。涉及数据去向的具体问题放在隐私问答里。
+2. 去掉常识提醒。安装给出可读的目录和地址，片目用自然的片名，文件用能看懂的版本名。
+3. 步骤保留入口、关键选择和结果。收起面板、确认、等待等动作只有直接影响数据或定位时才写。
+4. 先把因果说齐。安装时解释挂载，升级时解释备份，正文不在无关的话题间跳转。
+5. 每个模块先讲能做什么，再用洗版、4K 中字、穿搭或名场面解释。例子留在功能下面，不能代替功能标题。
+6. 读一遍去掉强行对仗、抽象口号和重复承接。相邻段落各回答一个问题。
+7. 用熟悉看片的人向朋友介绍工具的口吻。片名、版本、文件各指一件事。版本名用破解版、中字版。正文、图注、按钮、表格、搜索结果、错误提示和辅助读屏文案一起核对。
+8. 发布状态集中写在发布入口。版本引起的入口差异只在相关问答解释。维护稿保留证据与实拍范围，官网正文不反复复述。
+
+## 页面分工
+
+| 位置 | 读者关心的事 | 内容与下一步 |
+| --- | --- | --- |
+| GitHub About 与分享图 | AVera 管什么？ | 写清 AI 时代、自托管和按作品建档。分享图使用播放器、视觉小说和全库搜索实拍。 |
+| [README](../README.md) | 为什么按作品建库？ | 先交代 AVera 的名字和定位，再看作品档案、挑片、观看、个人偏好和 AI 助手能做的事。 |
+| [首页](../showcase/index.html) | 我的收藏可以怎么玩？ | 总览用产品定位和一段完整简介说明 AVera 是什么、怎样管理收藏。下方五个模块各有独立入口，[AI Native](../showcase/index.html#ai-native) 在五段之外。 |
+| [功能导览](../showcase/features.html) | 这个功能在哪儿？ | 各节给出入口、操作结果和产品截图。[连接 AI 助手](../showcase/features.html#mcp) 单列在五段之后。 |
+| [视觉小说](../showcase/index.html#novel) | 点插图能看到哪一段？ | 第一章原页、全文和三段原片。 |
+| [上手教程](../showcase/guide.html) | 怎么接入已有目录？ | 选 Windows 或 NAS，接入影片目录，核对初次扫描结果。 |
+| [常见问题](../showcase/help.html) | 为什么没出现预期结果？ | 按症状查原因，并给出对应设置和操作入口。 |
+| [首发说明](RELEASE.md) | 哪些功能值得试？ | 亮点配实拍。提供安装包时再补系统、架构、校验与回退信息。 |
+
+## 实拍与使用范围
+
+片库与播放画面取自获准访问的 NAS 实际影片库。连接 AI 的设置图取自 NAS 隔离验收环境的同款网页。客户端截图需要对应设备独立实拍。不要为拍照改用户收藏、评价、观看历史、订阅或权限。不要让浏览器截图冒充系统端截图。
+
+登录页摄于 2026-12-14，主体网页界面摄于 12 月 15 日，均为香港时间。12 月 16 日补入 3 张 MCP 设置局部图，另在 NAS 拍摄了两种宽度的写真墙、动态剧照与组合搜索共 14 张，替换早期搜索框。12 月 18 日在 NAS 补拍 3 张新功能界面：[伴读小说同屏](../showcase/assets/companion-novel.png)（IPX-643 00:15，沿用 `play-14.png` 的非露骨开场画面，模糊标题并遮挡左上角站外地址）、[播放页字幕翻译与补缺](../showcase/assets/sub-translate.png)（仅裁取右侧抽屉面板）与[管理与设置总览](../showcase/assets/admin-overview.png)（裁去顶栏账号、侧栏与底部私有插件行）。下表中每个「窄屏」对应它前面的功能。实拍避开或遮挡身份、私人内容、敏感画面和存储位置，原有控件、数值和排序不重排。
+
+| 模块 | 原图 | 对照重点 |
+| --- | --- | --- |
+| 建库 · 片源 | [片源选项](../showcase/assets/source-tabs.png) · [仅资料](../showcase/assets/source-only.png) · [缺片列表](../showcase/assets/catalogue-only.png) · [IPX-643 的文件](../showcase/assets/files.png)（[窄屏](../showcase/assets/files-mobile.png)） | 同一页对照没有视频的作品与一部作品的两份文件。 |
+| 建库 · 接入 | [接入来源](../showcase/assets/source-intake.png)（[窄屏](../showcase/assets/intake-mobile.png)） · [待审池](../showcase/assets/radar.png) · [订阅](../showcase/assets/subscribe.png)（[窄屏](../showcase/assets/subscribe-mobile.png)） · [等特定版本](../showcase/assets/waiting.png) | 先说明扫描与 NFO 导入，再看订阅、追新和洗版。 |
+| 丰富档案 · 自动维护 | [管理与设置总览](../showcase/assets/admin-overview.png) · [定期维护](../showcase/assets/caretaker.png)（[窄屏](../showcase/assets/caretaker-mobile.png)） · [全库补字幕](../showcase/assets/auto-subtitle.png) · [外挂字幕](../showcase/assets/subtitles.png) · [两份候选](../showcase/assets/score.png) · [播放页字幕翻译与补缺](../showcase/assets/sub-translate.png) | 总览展示设置项模糊搜索、「图片与章节」、片库管家与后台任务；后台开关、补字幕任务、手动搜索与播放页补译分开看。84 分和 54 分取自在线搜索，均标着「正文已验」。 |
+| 丰富档案 · 演员 | [桃乃木かな](../showcase/assets/portrait-safe.png)（[窄屏](../showcase/assets/portrait-mobile.png)） · [人设衣橱](../showcase/assets/outfits.png)（[窄屏](../showcase/assets/outfits-mobile.png)） · [生涯出品曲线](../showcase/assets/career-rich.png)（[窄屏](../showcase/assets/career-mobile.png)） | 演员的别名和简介、13 种造型、按年份统计的作品。 |
+| 丰富档案 · 写真与剧照 | [公开写真](../showcase/assets/actor-photos.png)（[窄屏](../showcase/assets/actor-photos-mobile.png)） · [剧照瀑布流](../showcase/assets/actor-stills.png)（[窄屏](../showcase/assets/actor-stills-mobile.png)） | 同一位演员。保留写真刷新、动态预览、换一批和画面上的作品预览标记。仅模糊敏感图像区域。 |
+| 丰富档案 · 共演 | [常合作共演](../showcase/assets/partners.png)（[窄屏](../showcase/assets/partners-mobile.png)） · [合作 6 次](../showcase/assets/paired.png)（[窄屏](../showcase/assets/paired-mobile.png)） | 选中中田一平后的共演作品里有 IPX-643，也有仅收录了资料的 IPX-708。 |
+| 丰富档案 · 分类 | [视觉画廊](../showcase/assets/channels.png) · [第一幕](../showcase/assets/scene.png) · [不同内容的入口](../showcase/assets/hub-types.png)（[窄屏](../showcase/assets/hub-mobile.png)） | 剧照用于看造型，剧情章节带正片导览图。发现页另有前缀字典、热门网黄榜和热门短剧。 |
+| 挑片 · 关键词 | [全库搜索](../showcase/assets/search.png)（[窄屏](../showcase/assets/search-mobile.png)） · [全部关键词符合](../showcase/assets/search-words.png)（[窄屏](../showcase/assets/search-words-mobile.png)） · [任一词符合](../showcase/assets/search-any.png)（[窄屏](../showcase/assets/search-any-mobile.png)） | 「桃乃木 IPX」同时命中 54 部，放宽到任一词命中 337 部。 |
+| 挑片 · 自然语言 | [按描述找](../showcase/assets/search-speech.png)（[窄屏](../showcase/assets/search-speech-mobile.png)） · [移除中字](../showcase/assets/search-relaxed.png)（[窄屏](../showcase/assets/search-relaxed-mobile.png)） | 演员、2021 年、中字三项命中 6 部。去掉中字后为 9 部，恢复条件后回到 6 部。 |
+| 挑片 · 筛选 | [片库](../showcase/assets/library.png) · [年份与评分](../showcase/assets/filters.png) · [更多筛选](../showcase/assets/more-filters.png)（[窄屏](../showcase/assets/filters-mobile.png)） | 按观看状态、年份、字幕、片长和评分组合筛选。 |
+| 挑片 · 分组 | [分组全景](../showcase/assets/group.png) · [分组条件](../showcase/assets/group-detail.png) | 放大查看实际条件。临时年份筛选与保存分组单独验。 |
+| 挑片 · 图与文 | [找类似画面](../showcase/assets/similar-choice.png) · [跨片结果](../showcase/assets/similar-results.png) · [剧情桥段](../showcase/assets/plot.png) · [搜「养育」](../showcase/assets/dialogue.png)（[窄屏](../showcase/assets/dialogue-mobile.png)） | 相似画面来自其他影片。代表台词指向 IPX-643 的 00:14。 |
+| 挑片 · 发现 | [每日推荐](../showcase/assets/daily-title.png) · [推荐理由](../showcase/assets/daily-proof.png) · [划卡盲盒](../showcase/assets/blind-actor.png) · [刷一刷](../showcase/assets/shorts.png) · [今晚候选](../showcase/assets/tonight-samples.png)（[窄屏](../showcase/assets/tonight-mobile.png)） | 推荐、盲盒、刷短片和并排取样各有真实入口。 |
+| 看片 | [影片详情](../showcase/assets/record.png) · [选版本](../showcase/assets/pick-version.png)（[窄屏](../showcase/assets/version-mobile.png)） · [播放器](../showcase/assets/play-14.png) · [完整小说第一章](../showcase/assets/novel.png) · [同屏伴读小说](../showcase/assets/companion-novel.png) | 按找到的台词选版本并开播。小说第一幅插图起点为 00:11；同屏伴读在 00:15 同步高亮《十日之约》第一章。 |
+| 足迹与偏好 | [01:52 记一笔](../showcase/assets/jot.png) · [影片的高光截帧](../showcase/assets/highlights.png) · [足迹分类](../showcase/assets/track-nav.png)（[窄屏](../showcase/assets/track-mobile.png)） · [时间轴批注](../showcase/assets/memory.png) · [口味画像](../showcase/assets/taste.png)（[窄屏](../showcase/assets/taste-mobile.png)） | 播放器的批注入口与用户的足迹分开拍。口味画像显示均衡、探索比例 25%。 |
+| AI Native | [连接入口](../showcase/assets/mcp-entry.png) · [授予访问权限](../showcase/assets/mcp-grants.png)（[窄屏](../showcase/assets/mcp-mobile.png)） | 桌面展示三档权限。窄屏保留测试连接名「阅读助手」和「只读」选中态。裁去地址和授权记录，不展示真实账号或令牌。 |
+| 上手与设置 | [登录](../showcase/assets/login.png) · [快捷键](../showcase/assets/shortcuts.png) · [主题](../showcase/assets/themes.png) | 仅展示产品界面，排除账号与本地服务地址。 |
+
+扩大截图只改变查看比例。导航、插图播放、问答筛选和阅读折叠由展示站提供。站点不在本地重建产品里的演员年表、推荐排序、选片抽屉、截帧批注、偏好控制或字幕评分面板。后续更新同样先对着 NAS 取景，再写紧挨图片的说明。
+
+## IPX-643 的两条播放路径
+
+- 搜「养育」的[真实结果](../showcase/assets/dialogue.png)在第一幕「姐弟困境」。这幕从 00:11 开始，代表台词在 00:14。选择文件时能看到[目标时间](../showcase/assets/pick-version.png)，再核对[播放器时间](../showcase/assets/play-14.png)。
+- 视觉小说取自「完整小说」《十日之约》的[第一章《十日》](../showcase/assets/novel.png)。网页正文沿用原文，插图位置直接对应原页。点击插图播放 NAS 媒体中这一段，关掉视频后继续读。
+
+| 插图 | 正片选段 | 起始帧 | 长度 | 画面 |
+| --- | --- | ---: | ---: | --- |
+| 00:11 | [收拾被褥](../showcase/assets/home.mp4) | 342 | 529 帧，约 17.65 秒 | 加奈收拾房间 |
+| 01:52 | [接电话](../showcase/assets/call.mp4) | 3360 | 508 帧，约 16.95 秒 | 紫色针织衫，电话近景 |
+| 03:32 | [姐弟对话](../showcase/assets/promise.mp4) | 6378 | 465 帧，约 15.52 秒 | 白色毛衣，正反打 |
+
+三段共 50.12 秒，保留原声。选用完整着装、非露骨的画面。导出前遮住画面左上角的站外地址，保留其余标识。仅包含 720p 视频和 AAC 音频，已去除源文件名、章节和其他元数据。播放器中的中文是按原声补译的短句。章节起点、台词命中位置、插图时间分别保留。
+
+本地预览逐件核对图片和视频的文件摘要。公开前分别确认影片画面、演员照片、声音、剧照、字幕、小说和相关截图的使用范围。
+
+## 上线前复核素材
+
+- [图标](../showcase/assets/avera.png)取自项目桌面端蔷薇丝带 A 图标，保留原始比例。[站点色板](../showcase/assets/tokens.css)由设计令牌的生成结果直接复制。
+- [分享卡片](../showcase/assets/social.jpg)沿用首页的三张真实界面，配上 AVera 图标和「AI 时代的私人影音库」。1280 × 640，背景不透明，符合 [GitHub 分享图建议](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview)。
+- 每幅实拍先在本机保护身份信息。遇到真实影片封面、剧照、字幕、演员头像、个人笔记、账号、访问地址、二维码、目录和记录，先核对展示权利，再决定是否能公开。无法确认时只展示不涉及这些内容的界面区域。禁止在前端用可撤销的遮罩盖住原图后把原图上传。素材不得携带 EXIF、文本块或私人缩略图。
+- 封面、项目描述、议题和 Release 使用功能说明与非露骨素材。以 [GitHub 内容政策](https://docs.github.com/en/site-policy/acceptable-use-policies/github-sexually-obscene-content)及 [Pages 使用限制](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits)复核公开材料。注明成年用途并不能替代内容检查。
+
+## 项目总览与功能横幅
+
+总览把播放器、视觉小说和全库搜索三张 NAS 截图放在一起。点击[播放器](../showcase/assets/play-14.png)或[全库搜索](../showcase/assets/search.png)可以看大图。[小说原页](../showcase/assets/novel.png)打开《十日之约》第一章，三张插图可分别开播。
+
+总览下的五个功能入口默认选中建库。实拍入口在翻页箭头旁，随模块切换，人物画面保持完整。建库、丰富档案、挑片和足迹能放大查看对应的原图，看片可跳到视觉小说第一章。下表按页面顺序记录图片来源。每个模块的横幅和缩略图共用同一张图。
+
+| 模块 | 演员与画面 | 来源 | 正片时间 | 操作实拍 |
+| --- | --- | --- | --- | --- |
+| 建库 | [凉森玲梦](../showcase/assets/debut.webp) | ABF-017 | 03:07.52 | [按片源筛选](../showcase/assets/source-tabs.png) |
+| 丰富档案 | [桃乃木香奈](../showcase/assets/archive.webp) | IPX-643 | 03:42.8 | [第一幕剧情章节](../showcase/assets/scene.png) |
+| 挑片 | [青空光](../showcase/assets/campus.webp) | 指定高清写真 | — | [年份与评分筛选](../showcase/assets/filters.png) |
+| 看片 | [枫花恋](../showcase/assets/screening.webp) | IPZZ-240 | 02:53 | [视觉小说第一章](../showcase/assets/novel.png) |
+| 足迹与偏好 | [相泽南](../showcase/assets/glance.webp) | IPX-372 | 01:19.85 | [高光截帧和批注](../showcase/assets/memory.png) |
+
+挑片横幅用用户指定的青空光写真，保留 2048 × 1366 原分辨率，网页采用无损 WebP。其余四幅出自 NAS 正片，桃乃木香奈保留原帧。单片操作和试读沿用 IPX-643。发布前分别核准写真、正片画面和操作截图的展示范围。
+
+## 新增图片时
+
+确认来源和展示权限，在手机和电脑上放大复看。核对文字能否从图片旁直接读懂。仅把批准的最终图片放入 `showcase/assets/`，同步 [导出清单](check.py) 中的文件名和 SHA-256，重新检查页面链接、窄屏和大图。原始取景、未经审查的图片、登录上下文以及工作记录全部留在发布目录之外。
