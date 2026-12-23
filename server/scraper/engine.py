@@ -20,7 +20,8 @@ from server.scraper.r18_offline import OfflineR18
 from server.config import ProxyRouter
 from server.db.canonical import normalize_number
 from server.db.connection import DatabaseManager, utc_now_iso
-from server.providers.base import upsert_catalog_item
+from server.media.metadata_common import anime_location
+from server.providers.base import canonical_source_path, upsert_catalog_item
 from server.scraper.adapters import (
     BROWSER_UA,
     R18DevAdapter,
@@ -39,6 +40,22 @@ from server.scraper.rule_packs import RulePackManager
 from server.scraper.translator import needs_translation
 
 RAW_CACHE_TTL_DAYS = 14
+
+
+def is_anime_source(conn: sqlite3.Connection, file_path: str, library_key: str) -> bool:
+    from server.media.classifier import infer_dir_default_content_type, normalize_content_type
+
+    folder, _, name = str(file_path).replace("\\", "/").rpartition("/")
+    if anime_location(folder, name):
+        return True
+    if not library_key:
+        return False
+    lib = conn.execute("SELECT name,root_path,config_json FROM libraries WHERE library_key=?",
+                       (library_key,)).fetchone()
+    if not lib:
+        return False
+    kind = normalize_content_type(json.loads(lib["config_json"] or "{}").get("default_content_type"))
+    return (kind or infer_dir_default_content_type(lib["name"], lib["root_path"])) == "anime"
 
 
 def find_triage_tombstone(
@@ -82,6 +99,7 @@ class ScraperEngine:
         self.affix = AffixLearner(db)
         self.normalizer = CanonicalNormalizer(rules)
         self.mirrors: Any = None
+        self.creator_enrichment: Any = None
         if adapters is not None:
             self._adapters = {a.source_id: a for a in adapters}
         else:
@@ -256,7 +274,7 @@ class ScraperEngine:
             # Installing the optional index explicitly enables offline lookup,
             # independently of the network adapter and its circuit breaker.
             local = src_id == "r18dev" and self.r18.ready
-            is_hinted = src_id in hinted
+            is_hinted = src_id == "giga" and src_id in hinted
             if (not local and not adapter.is_enabled()) or (not is_hinted and not adapter.applies_to(canonical_key)):
                 continue
             if local:
@@ -678,6 +696,19 @@ class ScraperEngine:
 
         return ("ok" if tier0_ok else "missing"), tier1, tier2
 
+    def _anime_target(self, file_path: str, library_key: str):
+        """Only match the exact imported file. Never bind a guessed JAV number to an animation."""
+        path = canonical_source_path(file_path)
+        with self.db.catalog_db() as conn:
+            if not is_anime_source(conn, path, library_key):
+                return None
+            rows = conn.execute(
+                "SELECT DISTINCT i.id,i.canonical_key,i.content_type FROM catalog_sources s "
+                "JOIN catalog_items i ON i.id=s.item_id WHERE s.file_path=? AND s.library_key=? LIMIT 2",
+                (path, library_key),
+            ).fetchall() if path and library_key else []
+        return dict(rows[0]) if len(rows) == 1 and rows[0]["content_type"] == "anime" else {}
+
     def scrape_number(
         self,
         raw_number: str,
@@ -689,6 +720,16 @@ class ScraperEngine:
         only_sources: list[str] | None = None,
     ) -> dict[str, Any]:
         """Scrape, normalize through 6 stages, persist to catalog.db, or route failure to Triage Inbox."""
+        if file_path or library_key:
+            anime = self._anime_target(file_path, library_key)
+            if anime is not None:
+                if not anime or not persist or not self.creator_enrichment or only_sources:
+                    return {"ok": False, "content_type": "anime", "reason_code": "ANIME_LIBRARY",
+                            "reason_human": "请先扫描动画库，再从作品详情补全动画资料。"}
+                result = self.creator_enrichment.enrich_item_non_jav(anime["id"])
+                provider = result.get("provider")
+                return {**result, "content_type": "anime", "canonical_key": anime["canonical_key"],
+                        "sources_hit": [provider] if provider else []}
         ck = normalize_number(raw_number)
         if persist and ck:
             from server.db.number_alias import catalog_pairs, sibling
@@ -725,7 +766,7 @@ class ScraperEngine:
             blocked_sources = [
                 sid for sid, err in errors.items()
                 if self.breaker.is_suspect_changed(sid)
-                or any(k in err for k in ("403", "429", "Cloudflare", "熔断", "network error", "timed out", "改版", "本轮未能完成"))
+                or any(k in err for k in ("403", "429", "地区限制", "Cloudflare", "熔断", "network error", "timed out", "改版", "本轮未能完成"))
             ]
             # Only classify as SOURCES_BLOCKED when NO healthy source completed a normal lookup
             if blocked_sources and not healthy_miss_sources:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -77,6 +77,25 @@ class FileAssignment(BaseModel):
     undo: bool = False
 
 
+class SourceCorrectionPreviewPayload(BaseModel):
+    term: str = Field(max_length=512)
+    include_siblings: bool = False
+    replace_creator_id: int | None = None
+
+
+class SourceCorrectionApplyPayload(BaseModel):
+    action: Literal["move_to_work", "set_creator"]
+    source_version: str = Field(pattern=r"^[a-f0-9]{24}$")
+    item_stamp: str = Field(default="", max_length=64)
+    target_item_id: int | None = None
+    target_creator_id: int | None = None
+    create_creator_name: str = ""
+    replace_creator_id: int | None = None
+    extra_item_ids: list[int] = Field(default_factory=list, max_length=200)
+    extra_item_stamps: dict[str, str] = Field(default_factory=dict)
+    save_folder_rule: bool = False
+
+
 def build_groups_router() -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["v1-smart-groups"])
 
@@ -98,6 +117,37 @@ def build_groups_router() -> APIRouter:
                           source_id=payload.source_id, target=payload.target, version=payload.version, undo=payload.undo)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
+
+    def correct(fn, ctx, principal, *args):
+        allowed = resolve_allowed_library_keys(ctx, principal)
+        try:
+            return fn(ctx, allowed, *args)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @router.get("/catalog/sources/{source_id}/correction-context")
+    def correction_context(source_id: int, principal: AuthPrincipal = Depends(require_admin),
+                           ctx: AppContext = Depends(get_ctx)):
+        from server.domains.source_correction import context
+        return correct(context, ctx, principal, source_id)
+
+    @router.post("/catalog/sources/{source_id}/correction-preview")
+    def correction_preview(source_id: int, payload: SourceCorrectionPreviewPayload,
+                           principal: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        from server.domains.source_correction import preview
+        return correct(preview, ctx, principal, source_id, payload)
+
+    @router.post("/catalog/sources/{source_id}/correction-apply")
+    def correction_apply(source_id: int, payload: SourceCorrectionApplyPayload,
+                         principal: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        from server.domains.source_correction import apply
+        return correct(apply, ctx, principal, source_id, principal.user_id, payload)
+
+    @router.post("/catalog/corrections/{op_id}/undo")
+    def correction_undo(op_id: int, principal: AuthPrincipal = Depends(require_admin),
+                        ctx: AppContext = Depends(get_ctx)):
+        from server.domains.source_correction import undo
+        return correct(undo, ctx, principal, op_id, principal.user_id)
 
     @router.get("/catalog/content-types")
     def list_content_types(

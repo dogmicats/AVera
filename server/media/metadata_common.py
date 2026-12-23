@@ -7,6 +7,17 @@ from datetime import date
 from pathlib import Path, PurePosixPath
 
 
+_ANIME_FOLDER = re.compile(r"里番|裏番|(?<![a-z])(?:hentai|anime)(?![a-z])", re.I)
+_ANIME_RELEASE = re.compile(
+    r"^\s*[\[【](?:(?:魔人|雷火剑|majin)[\]】]|[^\]】]{1,64}[\]】].*(?:第\s*\d+\s*[話话集]|\bOVA\b))", re.I,
+)
+
+
+def anime_location(folder: str, filename: str = "") -> bool:
+    """Strong folder and fansub evidence, independent of any guessed catalogue number."""
+    return bool(_ANIME_FOLDER.search(folder) or _ANIME_RELEASE.search(filename))
+
+
 # An old library may still have a person called "Com" from earlier imports.
 # Never turn a web address, media extension or its suffix into an automatic
 # credit. Real manual and sidecar credits are intentionally outside this path.

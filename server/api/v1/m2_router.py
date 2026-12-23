@@ -15,7 +15,7 @@ from server.context import AppContext
 from server.rbac import assert_can_use_ai, assert_item_allowed
 from server.scraper.cropper import smart_crop_poster
 from server.scraper.r18_offline import Busy as OfflineBusy
-from server.scraper.rule_packs import RulePackValidationError
+from server.scraper.rule_packs import RulePackValidationError, source_category
 
 
 def _refresh_catalog(ctx: AppContext, keys: list[str]) -> None:
@@ -350,6 +350,7 @@ def build_m2_router() -> APIRouter:
             {
                 "source_id": sid,
                 "label": str(cfg.get("label") or sid),
+                "category": source_category(sid),
                 "tier": int(cfg.get("tier", 0)),
                 "channel": str(cfg.get("channel") or "scraper_proxy"),
                 "enabled": bool(cfg.get("enabled", True)),
@@ -374,6 +375,7 @@ def build_m2_router() -> APIRouter:
                 "label": str(getattr(adapter, "label", "") or sid),
                 "tier": int(getattr(adapter, "tier", 1)),
                 "channel": "plugin",
+                "category": "plugin",
                 "enabled": True,
                 "domains": [],
                 "route_prefixes": [],

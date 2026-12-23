@@ -160,6 +160,50 @@ def option(client, **extra):
                 confirm=True, duration="next", **extra)
 
 
+@pytest.mark.parametrize("revoked", [False, True])
+def test_backup_of_stale_upgrade_waits_for_refresh_and_respects_revocation(api, revoked, monkeypatch):
+    client, ctx = api
+    entry = batch_source(client, ctx)
+    add(ctx, entry, 1)
+    entry.pending[0]["uri"] = ED.replace("sample", "DOC-901-LTX")
+    run(ctx)
+    task, = client.get(BASE).json()["items"]
+    wake(ctx)
+    backup = ctx.plugins._download_providers[RIGHT]["handler"]
+    with txn(ctx) as c:
+        row = q.get_task(c, 1, task["task_id"])
+        assert row["state"] == "submitted"
+        failed = q.update(c, row, "refresh", state="failed", issue="remote_failed")
+    with monkeypatch.context() as patch:
+        patch.setattr(ctx.downloads.upgrades, "_proof", lambda *_: False)
+        assert client.get(BASE + "?tab=review").json()["backup_candidates"] == 0
+        assert client.post(BASE + "/review/batch", json={"action": "move_to_backup"}).json()["moved"] == 0
+    with txn(ctx) as c:
+        c.execute("UPDATE download_upgrade_permissions SET last_success=0")
+        assert ctx.downloads.upgrades.check(c, failed) == "upgrade_wait"
+    if revoked:
+        ctx.downloads.set_upgrade_permission(**SCOPE, enabled=False)
+        with txn(ctx) as c:
+            assert ctx.downloads.upgrades.check(c, failed) == "upgrade_permission"
+    listing = client.get(BASE + "?tab=review").json()
+    assert listing["items"][0]["can_move_to_backup"] is (not revoked)
+    assert listing["backup_candidates"] == int(not revoked)
+    result = client.post(BASE + "/review/batch", json={"action": "move_to_backup"}).json()
+    assert result["moved"] == int(not revoked)
+    wake(ctx)
+    with txn(ctx) as c:
+        current = q.get_task(c, 1, task["task_id"])
+        assert current["provider"] == (LEFT if revoked else RIGHT)
+        assert current["issue"] == ("remote_failed" if revoked else "upgrade_wait")
+    assert not sent(backup)
+    if not revoked:
+        entry.pending.clear()
+        run(ctx)
+        wake(ctx)
+        assert len(sent(backup)) == 1
+        assert client.post(BASE + "/review/batch", json={"action": "move_to_backup"}).json()["moved"] == 0
+
+
 def test_batch_empty_failure_then_multi_order_then_original(api):
     client, ctx = api
     entry = batch_source(client, ctx)

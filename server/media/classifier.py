@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from server.media.cn_parser import parse_cn_metadata, studio_prefixes
-from server.media.metadata_common import without_numbered_hosts
+from server.media.metadata_common import anime_location, without_numbered_hosts
 
 CONTENT_TYPE_META: dict[str, dict[str, Any]] = {
     "jav": {
@@ -439,6 +439,8 @@ def infer_dir_default_content_type(name: str = "", path: str = "") -> str:
     hay = f"{name} {path}".strip()
     if not hay:
         return ""
+    if anime_location(hay):
+        return "anime"
     if short_drama_folder(hay):
         return "comic_3d"
     if _ANIME_KW_RE.search(hay):
@@ -623,17 +625,41 @@ def short_series_parts(value: str) -> tuple[str, int]:
     return title, 0
 
 
+_SHORT_PREFIX = re.compile(
+    r"^(?:(?:[a-z0-9-]+\.)+[a-z]{2,12}@|(?:[a-z0-9-]+\.)+(?:cc|com|org|net|tv)-"
+    r"|(?:97d\s+org|2048\s+cc|sis001|auto[ _]create)?@"
+    r"|[【\[]\s*(?:AI|成人)?(?:短|漫)[剧劇]\s*[】\]])\s*", re.I
+)
+_SHORT_RANGE = re.compile(r"(?<!\d)(\d{1,3})\s*[-~～至]\s*(\d{1,3})(?:集|全集)?$")
+
+
+def short_folder_title(value: str) -> tuple[str, tuple[int, int] | None]:
+    """Clean legacy folder metadata, retaining its declared range separately."""
+    title = _short_prefix_free(value)
+    match = _SHORT_RANGE.search(title)
+    if match and match.start() and 0 < int(match[1]) < int(match[2]):
+        return title[:match.start()].rstrip(" ._-"), (int(match[1]), int(match[2]))
+    return title, None
+
+
+def _short_prefix_free(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value).strip()
+    while match := _SHORT_PREFIX.match(value):
+        value = value[match.end():]
+    return value
+
+
 def parse_short_episode(filename: str, parent_dir: str = "") -> dict[str, Any] | None:
     """Refine the existing series parser for files in a short-drama library only."""
-    stem = unicodedata.normalize("NFKC", Path(filename).stem).strip()
+    stem = _short_prefix_free(Path(filename).stem)
     while stem and (match := _SHORT_QUALITY.search(stem)):
         stem = stem[:match.start()].rstrip(" ._-")
     if not stem or short_series_extra(stem) or _SHORT_SKIP.search(stem) or _EP_COMPILATION_RANGE_RE.search(stem):
         return None
     folders = [s for s in parent_dir.replace("\\", "/").split("/") if s]
-    parent, folder_season = short_series_parts(folders[-1] if folders else "")
+    parent, folder_season = short_series_parts(short_folder_title(folders[-1])[0] if folders else "")
     if not parent and folder_season and len(folders) >= 2:
-        parent = folders[-2]
+        parent = short_folder_title(folders[-2])[0]
     # The general parser supports fractional specials and part numbers. Neither is a numbered episode here.
     marker = re.search(r"(?i)(?:(?<![a-z])(?:S\d{1,3}[ ._-]*E|EP?(?:isode)?[ ._-]*)|第\s*)(\d{1,4}|[零一二三四五六七八九十百两兩]{1,5})(?:\s*[话話集回])?(?=$|[\s._\-【\[(（])", stem)
     raw = re.sub(r"(?<=\D)\.(\d{1,3})$", r" \1", stem)
@@ -750,7 +776,7 @@ def classify_media_item(
     has_nfo: bool = False,
 ) -> MediaClassification:
     """Classify any video file into 1 of 7 canonical content_types with smart triage routing."""
-    p = Path(file_path or filename or "unknown.mp4")
+    p = Path(str(file_path or filename or "unknown.mp4").replace("\\", "/"))
     fname = filename or p.name
     stem = p.stem
     parent_str = str(p.parent).replace("\\", "/")
@@ -805,6 +831,8 @@ def classify_media_item(
 
     # Level 2: Explicit Storage Source / Directory default content_type (strongest user insurance!)
     dir_ct = normalize_content_type(dir_default_type)
+    if dir_ct in ("", "jav", "fc2") and anime_location(parent_str, fname):
+        return _with_ep("anime", "high", "anime_location", scrape_jav=False, triage=False, meta_exp=True)
     if dir_ct in ("cn", "cn_selfie", "cn_studio") and (
         parse_cn_metadata(fname).get("cn_code") or studio in studio_prefixes().values()
     ):

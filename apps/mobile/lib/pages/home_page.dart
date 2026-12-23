@@ -19,7 +19,7 @@ import 'advanced_filter_page.dart';
 import 'arrivals_page.dart';
 import 'creators_page.dart';
 import 'detail_page.dart';
-import 'short_drama_page.dart';
+import 'my_dramas.dart';
 
 /// Core Page #1: Home Tab (pixel-for-pixel 1:1 from amane-hap HomeTab.ets + HeroBanner.ets + BannerRow.ets + MediaRow.ets).
 class HomePage extends StatefulWidget {
@@ -2127,7 +2127,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 }
                 Navigator.of(context)
                     .push(
-                      MaterialPageRoute(builder: (_) => const ShortDramaPage(browse: true)),
+                      MaterialPageRoute(builder: (_) => const MyDramasPage()),
                     )
                     .then((_) {
                   if (mounted && _routeCovered) {
@@ -2156,7 +2156,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ),
                     const SizedBox(width: 6),
                     const Text(
-                      '热门短剧 ›',
+                      '我的短剧 ›',
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w500,

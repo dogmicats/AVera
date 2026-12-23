@@ -241,6 +241,7 @@ class AppContext:
         self.vision.hidden_gallery_items = lambda uid: self.smart_groups.get_hidden_item_ids(
             scope="catalog", user_id=uid)
         self.downloads = DownloadCenter(self.db, self.plugins, self.smart_groups,
+                                        ingest_pipeline=self.ingest_pipeline,
                                         dispatch=settings.download_dispatch_enabled,
                                         upgrade_dispatch=settings.upgrade_dispatch_enabled)
         self.creators = CreatorHubService(self.db)
@@ -294,6 +295,8 @@ class AppContext:
             proxy_router=self.proxy_router,
             llm_core=self.llm,
         )
+        self.creator_enrichment.rule_packs = self.rule_packs
+        self.scraper.creator_enrichment = self.creator_enrichment
         from server.domains.jav_actor_enrichment import JavActorEnrichmentService
 
         self.jav_actor_enrichment = JavActorEnrichmentService(
@@ -303,6 +306,15 @@ class AppContext:
             creator_packs=self.creator_packs,
             assets_dir=settings.assets_dir,
             proxy_router=self.proxy_router,
+        )
+        from server.domains.cn_influencer_engine import CnInfluencerEngine
+
+        self.cn_influencer = CnInfluencerEngine(
+            self.db,
+            self.creators,
+            creator_enrichment=self.creator_enrichment,
+            llm_core=self.llm,
+            assets_dir=settings.assets_dir,
         )
         self.events = ClientEventHub(self.db)
         self.lib_housekeeping = LibraryHousekeepingService(self.db)

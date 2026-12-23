@@ -6,6 +6,7 @@ import { parseMemorySourceId } from '@/api/personalMemory';
 import { PersonalTags } from '@/components/PersonalTags';
 import { LibraryCoverHint, normalizeCoverHint } from '@/components/media/LibraryCoverHint';
 import { MetadataRemoval } from '@/components/media/MetadataRemoval';
+import { SourceCorrectionSheet, type SourceOptionItem } from '@/components/media/SourceCorrectionSheet';
 import { describeOrigin, removeCatalogMetadata, restoreCatalogMetadata } from '@/api/catalogMetadata';
 import { MemoryImage, ReviewArtwork } from '@/components/MemoryImage';
 import { detailLength, formatFileBytes } from '@/components/FileFacts';
@@ -30,7 +31,9 @@ import {
   FolderPlus,
   HardDrive,
   Heart,
+  HelpCircle,
   Image as ImageIcon,
+  Info,
   Languages,
   Loader2,
   Magnet,
@@ -509,6 +512,7 @@ export const DetailPage: React.FC = () => {
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [subModalOpen, setSubModalOpen] = useState(false);
   const [resourceModalOpen, setResourceModalOpen] = useState(false);
+  const [correctionSourceId, setCorrectionSourceId] = useState<number | null>(null);
   const [castModal, setCastModal] = useState<CompatCastLinkData | null>(null);
   const [castLoading, setCastLoading] = useState(false);
   const [deleteConfirmSourceId, setDeleteConfirmSourceId] = useState<number | null>(null);
@@ -523,6 +527,7 @@ export const DetailPage: React.FC = () => {
     setDeleteConfirmSourceId(null);
     setDeletingSourceId(null);
     setDeleteSourceNotice(null);
+    setCorrectionSourceId(null);
   }, [metaId]);
   const handleRemoveItemSource = async (
     targetSourceId: number,
@@ -589,6 +594,15 @@ export const DetailPage: React.FC = () => {
   const [copyConfirmSourceId, setCopyConfirmSourceId] = useState<number | null>(null);
   const [copySubmitError, setCopySubmitError] = useState('');
   const [copySubmittingSourceId, setCopySubmittingSourceId] = useState<number | null>(null);
+  const [openVersionMenuId, setOpenVersionMenuId] = useState<number | null>(null);
+  const [openEvidenceIds, setOpenEvidenceIds] = useState<Record<number, boolean>>({});
+  const [dismissedCopyJobs, setDismissedCopyJobs] = useState<Record<string, boolean>>({});
+  useEffect(() => {
+    if (openVersionMenuId === null) return;
+    const onDocClick = () => setOpenVersionMenuId(null);
+    document.addEventListener('click', onDocClick);
+    return () => document.removeEventListener('click', onDocClick);
+  }, [openVersionMenuId]);
   const [pausingCopyJobs, setPausingCopyJobs] = useState<Record<string, boolean>>({});
   const [retryingCopyJobs, setRetryingCopyJobs] = useState<Record<string, boolean>>({});
   const [discardingCopyJobs, setDiscardingCopyJobs] = useState<Record<string, boolean>>({});
@@ -1742,6 +1756,25 @@ export const DetailPage: React.FC = () => {
   const copyTargets = localCopies?.targets ?? [];
   const itemCopyJobs = localCopies?.jobs ?? [];
   const playableFileIds = new Set(playableStreams.map((st) => st.file_id));
+  const correctionSourceOptions: SourceOptionItem[] = playableStreams
+    .map((st): SourceOptionItem | null => {
+      const sid = resolveStrictSourceId(st.file_id, st.key) ?? st.file_id;
+      if (!sid || sid <= 0) return null;
+      const meta = getSourceDisplayMeta(sid, st.key);
+      const { label } = filmSourceDisplay(meta.source, meta.file, authUser?.role === 'admin');
+      return {
+        id: sid,
+        label: meta.displayTitle && meta.displayTitle !== label ? `${meta.displayTitle} · ${label}` : label || `文件 #${sid}`,
+        ...(meta.size > 0 ? { sizeText: formatFileBytes(meta.size) } : {}),
+      };
+    })
+    .filter((v): v is SourceOptionItem => v !== null);
+  const defaultCorrectionSourceId =
+    (preferredSourceForHero
+      ? resolveStrictSourceId(preferredSourceForHero.file_id, preferredSourceForHero.key) ?? preferredSourceForHero.file_id
+      : 0) ||
+    correctionSourceOptions[0]?.id ||
+    0;
   const unmatchedCopyJobs = itemCopyJobs.filter((j) => !playableFileIds.has(j.source_id));
   const needsCopyTarget = localCopies?.sources.some((source) => source.needs_target);
 
@@ -1799,13 +1832,23 @@ export const DetailPage: React.FC = () => {
             </GlassCapsule>
           ) : null}
           {!transport.isDemoMode() && !bossMode && (
-            <GlassCapsule size="sm" dim onClick={() => setResourceModalOpen(true)}>
+            <GlassCapsule
+              size="sm"
+              className="!bg-black/60 !border-white/20 !text-white/95 hover:!bg-black/80 backdrop-blur-md shadow-md"
+              onClick={() => setResourceModalOpen(true)}
+            >
               <Magnet className="w-3.5 h-3.5 text-[var(--ink)]" /> 搜资源
             </GlassCapsule>
           )}
-          {detail.source_count !== 0 && <GlassCapsule size="sm" dim onClick={() => setSubModalOpen(true)}>
-            <Subtitles className="w-3.5 h-3.5 text-[var(--ink)]" /> 字幕
-          </GlassCapsule>}
+          {detail.source_count !== 0 && (
+            <GlassCapsule
+              size="sm"
+              className="!bg-black/60 !border-white/20 !text-white/95 hover:!bg-black/80 backdrop-blur-md shadow-md"
+              onClick={() => setSubModalOpen(true)}
+            >
+              <Subtitles className="w-3.5 h-3.5 text-[var(--ink)]" /> 字幕
+            </GlassCapsule>
+          )}
         </div>
 
         <div className="relative z-10 w-full p-6 md:p-9 flex flex-col md:flex-row gap-6 items-end">
@@ -1936,16 +1979,16 @@ export const DetailPage: React.FC = () => {
                 {detail.favorite ? '已收藏' : '收藏'}
               </GlassCapsule>
 
+              <GlassCapsule size="md" onClick={() => openTagModal(detail)}>
+                <FolderPlus className="w-4 h-4" /> 收藏夹
+              </GlassCapsule>
+
               {tonight.available && (
                 <GlassCapsule size="md" active={inTonight} onClick={() => tonight.toggle(detail.id)}>
                   {inTonight ? <Check className="size-4" /> : <Plus className="size-4" />}
                   {inTonight ? '已在今晚候选' : '加入今晚候选'}
                 </GlassCapsule>
               )}
-
-              <GlassCapsule size="md" onClick={() => openTagModal(detail)}>
-                <FolderPlus className="w-4 h-4" /> 收藏夹
-              </GlassCapsule>
 
               {/* 资料管理、投屏、外部播放器与扩展插件统一收纳进「更多 ⋯」，保持头图清爽沉浸 */}
               {(canEditMeta || canRescrape || canCast || canRemove || !findSource || capabilities?.plugins?.actions?.some(a => a.placement === 'detail'
@@ -1958,6 +2001,18 @@ export const DetailPage: React.FC = () => {
                     {(canEditMeta || canRescrape || (canCast && !findSource && !transport.isDemoMode())) ? (
                       <>
                         <div className="px-2.5 py-1 text-[10px] text-[var(--text-faint)]">资料与投屏</div>
+                        {isAdmin && !transport.isDemoMode() && defaultCorrectionSourceId > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMoreMenuOpen(false);
+                              setCorrectionSourceId(defaultCorrectionSourceId);
+                            }}
+                            className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/95 font-medium flex items-center gap-2 cursor-pointer"
+                          >
+                            <HelpCircle className="w-3.5 h-3.5 text-amber-300" /> 识别错了？
+                          </button>
+                        ) : null}
                         {canEditMeta ? (
                           <button
                             type="button"
@@ -3053,13 +3108,6 @@ export const DetailPage: React.FC = () => {
       {tab === 'files' ? (
         <div className="glass-card p-5 space-y-4">
           <div id="item-files" />
-            <WorkIntent placement="files" itemId={detail.id} onOpenVersion={(sourceId) => {
-              const next = new URLSearchParams(params);
-              next.set('tab', 'files');
-              next.set('via', 'wish');
-              next.set('arrival', String(sourceId));
-              setParams(next);
-            }} />
           <SectionHeader
             title={findSource ? '查找片源' : hasSegmentedParts ? '分段与片源' : '可播版本'}
             badge={`${findSource || hasSegmentedParts ? playableStreams.length : onlineVersionCount} ${hasSegmentedParts ? '份' : '个'}`}
@@ -3072,7 +3120,14 @@ export const DetailPage: React.FC = () => {
               ) : undefined
             }
           />
-          <SourceFinder item={detail} />
+          <WorkIntent placement="files" itemId={detail.id} onOpenVersion={(sourceId) => {
+            const next = new URLSearchParams(params);
+            next.set('tab', 'files');
+            next.set('via', 'wish');
+            next.set('arrival', String(sourceId));
+            setParams(next);
+          }} />
+          {findSource || playableStreams.length === 0 ? <SourceFinder item={detail} /> : null}
           {canManageLocalCopies && copyTargets.length === 0 && needsCopyTarget ? (
             <div className="p-3 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="text-[var(--text-dim)] leading-relaxed">
@@ -3148,11 +3203,25 @@ export const DetailPage: React.FC = () => {
                   : hasSegmentedParts
                     ? sourceMeta.displayTitle
                     : label;
+              const libraryName = sourceMeta.fact?.library || st.library || '';
+              const baseFilename = copySrc?.filename || label.split(/[\\/]/).pop() || label;
+              const cardHeadline = [
+                libraryName,
+                sourceMeta.definition,
+                sourceMeta.fact?.format,
+              ].filter(Boolean).join(' · ') || baseFilename;
+              const isMenuOpen = openVersionMenuId === copySourceId;
+              const showEvidence = Boolean(openEvidenceIds[copySourceId]);
+              const showJobCard = Boolean(
+                sourceJob &&
+                !(isCopyConfirmOpen && sourceJob.state === 'cancelled') &&
+                !(sourceJob.state === 'cancelled' && dismissedCopyJobs[sourceJob.job_id]),
+              );
               return (
                 <div
                   key={st.key}
                   ref={arrivalId > 0 && arrivalId === copySourceId ? arrivalNode : undefined}
-                  className={`p-3.5 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] space-y-2 ${
+                  className={`p-4 rounded-2xl bg-white/[0.035] border border-[var(--stroke)] space-y-2.5 ${
                     arrivalId > 0 && arrivalId === copySourceId ? 'ring-1 ring-[var(--ink)]' : ''
                   }`}
                 >
@@ -3163,49 +3232,73 @@ export const DetailPage: React.FC = () => {
                         : sourceMeta.isPart ? `个人动态提到的分段（${sourceMeta.displayTitle}）` : '个人动态提到的版本'}
                     </span>
                   ) : null}
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
-                      {showSourceBadge ? (
-                        <span
-                          className={[
-                            'px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 border',
-                            sourceMeta.isPart
-                              ? 'bg-[var(--soft)] text-[var(--ink)] border-[rgba(var(--ink-rgb),0.4)]'
-                              : 'bg-white/10 text-white/85 border-[var(--stroke)]',
-                          ].join(' ')}
-                        >
-                          {sourceMeta.displayTitle}
+
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        {showSourceBadge ? (
+                          <span
+                            className={[
+                              'px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 border',
+                              sourceMeta.isPart
+                                ? 'bg-[var(--soft)] text-[var(--ink)] border-[rgba(var(--ink-rgb),0.4)]'
+                                : 'bg-white/10 text-white/85 border-[var(--stroke)]',
+                            ].join(' ')}
+                          >
+                            {sourceMeta.displayTitle}
+                          </span>
+                        ) : null}
+                        <span className="text-[13px] font-semibold text-white truncate" title={cardHeadline}>
+                          {cardHeadline}
                         </span>
-                      ) : null}
-                      {(!showSourceBadge || label !== sourceMeta.displayTitle) ? (
-                        <span className="text-xs font-semibold text-white truncate" title={label}>
-                          {fromTransfer ? (copySrc?.filename || label.split(/[\\/]/).pop()) : label}
+                        {copySrc ? <LocalCopySourceLine source={copySrc} /> : null}
+                        {sourceMeta.duration > 0 ? (
+                          <span className="text-[11px] text-[var(--text-dim)] tabular-nums">
+                            {formatTime(sourceMeta.duration)}
+                          </span>
+                        ) : null}
+                        {sourceMeta.size > 0 ? (
+                          <span className="text-[11px] text-[var(--ink)] font-medium tabular-nums">
+                            {formatFileBytes(sourceMeta.size)}
+                          </span>
+                        ) : null}
+                        {st.has_subtitle ? (
+                          <span className="text-[11px] text-emerald-400">· 外挂字幕</span>
+                        ) : null}
+                        {verHist?.finished ? (
+                          <span className="text-[11px] text-[var(--ink)]">· 已看完</span>
+                        ) : null}
+                        {sourceMeta.fact && !sourceMeta.fact.online ? (
+                          <span className="text-[11px] text-[var(--gold)]">
+                            · {sourceMeta.fact.missing ? '原位置找不到' : '离线'}
+                          </span>
+                        ) : null}
+                        {needExt ? (
+                          <span className="text-[11px] text-[var(--gold)]">· 建议外部播放器</span>
+                        ) : null}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 min-w-0 text-[11px] text-[var(--text-faint)]">
+                        <span className="truncate font-mono" title={copyPath || label}>
+                          {copyPath || label}
                         </span>
-                      ) : null}
+                        {copyPath ? (
+                          <button
+                            type="button"
+                            title="复制路径"
+                            onClick={async () => {
+                              const ok = await copyToClipboard(copyPath);
+                              pushToast(ok ? '路径已复制' : '请手动复制路径', ok ? 'accent' : 'info');
+                            }}
+                            className="p-0.5 text-[var(--text-faint)] hover:text-white cursor-pointer shrink-0"
+                          >
+                            <Copy className="w-3 h-3" />
+                          </button>
+                        ) : null}
+                      </div>
                     </div>
-                    <span className="text-[11px] text-[var(--ink)] tabular-nums shrink-0">
-                      {formatFileBytes(sourceMeta.size)}
-                    </span>
-                  </div>
-                  {sourceMeta.fact && <FileEvidence fact={sourceMeta.fact} />}
-                  {copySrc ? <LocalCopySourceLine source={copySrc} /> : null}
-                  {copySrc?.kind === 'local' && copySrc.available ? (
-                    <LocalPreview itemId={detail.id} sourceId={copySourceId} />
-                  ) : null}
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                      {sourceMeta.definition && <span>{sourceMeta.definition} ·</span>}
-                      <span>{sourceMeta.fact?.library || st.library}</span>
-                      {sourceMeta.fact?.format && <span>· {sourceMeta.fact.format}</span>}
-                      <span className="tabular-nums">· {sourceMeta.duration > 0
-                        ? `文件 ${formatTime(sourceMeta.duration)}`
-                        : sourceMeta.fact?.evidence === 'reference' ? '原片时长未知' : '时长未读取'}</span>
-                      {sourceMeta.fact && !sourceMeta.fact.online && <span>· {sourceMeta.fact.missing ? '原位置找不到' : '离线'}，显示上次记录</span>}
-                      {st.has_subtitle ? <span className="text-emerald-400">· 外挂字幕</span> : null}
-                      {verHist?.finished ? <span className="text-[var(--ink)]">· 已看完</span> : null}
-                      {needExt ? <span className="text-[var(--gold)]">· 建议 libmpv / 外部播</span> : null}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
+
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                       {!isSourceOffline && momentMs !== null && momentSec !== null ? (
                         <PrimaryCta
                           size="sm"
@@ -3216,16 +3309,8 @@ export const DetailPage: React.FC = () => {
                           <Play className="w-3 h-3 fill-current" /> 从 {formatMs(momentMs)} {sourceMeta.isPart ? '播此段' : '播此版'}
                         </PrimaryCta>
                       ) : null}
-                      {copyPath && (
-                        <GlassCapsule size="sm" onClick={async () => {
-                          const ok = await copyToClipboard(copyPath);
-                          pushToast(ok ? '路径已复制' : '请手动选择上方路径复制', ok ? 'accent' : 'info');
-                        }}>
-                          <Copy className="w-3 h-3" /> 复制路径
-                        </GlassCapsule>
-                      )}
-                      {!isSourceOffline && <>
-                        {canContinueVer ? (
+                      {!isSourceOffline ? (
+                        canContinueVer ? (
                           <GlassCapsule
                             size="sm"
                             active
@@ -3235,23 +3320,19 @@ export const DetailPage: React.FC = () => {
                           >
                             <Play className="w-3 h-3 fill-current" /> 继续 {formatTime(verPosSec)}
                           </GlassCapsule>
-                        ) : null}
-                        <GlassCapsule
-                          size="sm"
-                          onClick={() => {
-                            void saveStreamChoice(detail.id, st.key);
-                            navigate(playFromStartUrl);
-                          }}
-                        >
-                          <Play className="w-3 h-3" /> {sourceMeta.isPart ? '播放此段' : '播放此版'}
-                        </GlassCapsule>
-                        <a
-                          href={buildExternalPlayerUri('mpv', streamAbs)}
-                          className="px-2 py-1 rounded-full bg-white/10 text-white hover:bg-white/20"
-                        >
-                          mpv://
-                        </a>
-                      </>}
+                        ) : (
+                          <GlassCapsule
+                            size="sm"
+                            edgeLight
+                            onClick={() => {
+                              void saveStreamChoice(detail.id, st.key);
+                              navigate(playFromStartUrl);
+                            }}
+                          >
+                            <Play className="w-3 h-3 fill-current text-[var(--ink)]" /> {sourceMeta.isPart ? '播放此段' : '播放此版'}
+                          </GlassCapsule>
+                        )
+                      ) : null}
                       {canSaveToLocal ? (
                         <GlassCapsule
                           size="sm"
@@ -3259,30 +3340,112 @@ export const DetailPage: React.FC = () => {
                           onClick={() => {
                             setCopySubmitError('');
                             setDeleteConfirmSourceId(null);
+                            setOpenVersionMenuId(null);
                             setCopyConfirmSourceId((cur) => (cur === copySourceId ? null : copySourceId));
                           }}
                         >
                           <HardDrive className="w-3 h-3 text-[var(--ink)]" />
-                          {isCopyConfirmOpen ? '收起' : '存到本地库'}
+                          存到本地
                         </GlassCapsule>
                       ) : null}
-                      {canRemoveVersion ? (
+
+                      <div className="relative" onClick={(e) => e.stopPropagation()}>
                         <GlassCapsule
                           size="sm"
-                          active={isDeleteConfirmOpen}
-                          className={isDeleteConfirmOpen ? 'border-rose-400/50 text-rose-200' : 'hover:border-rose-400/40 hover:text-rose-200'}
-                          onClick={() => {
-                            setCopyConfirmSourceId(null);
-                            setDeleteSourceNotice(null);
-                            setDeleteConfirmSourceId((cur) => (cur === copySourceId ? null : copySourceId));
-                          }}
+                          active={isMenuOpen}
+                          aria-label="更多版本操作"
+                          onClick={() => setOpenVersionMenuId((cur) => (cur === copySourceId ? null : copySourceId))}
                         >
-                          <Trash2 className="w-3 h-3" />
-                          {isDeleteConfirmOpen ? '收起' : '删除此版'}
+                          <MoreHorizontal className="w-3.5 h-3.5" />
                         </GlassCapsule>
-                      ) : null}
+                        {isMenuOpen ? (
+                          <div className="absolute right-0 mt-1.5 w-44 rounded-xl bg-[var(--bg-raised)]/95 backdrop-blur-xl border border-[var(--stroke-hi)] p-1.5 shadow-2xl z-40 space-y-0.5 text-xs">
+                            {!isSourceOffline && canContinueVer ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setOpenVersionMenuId(null);
+                                  void saveStreamChoice(detail.id, st.key);
+                                  navigate(playFromStartUrl);
+                                }}
+                                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-white/[0.08] text-left text-white/90 flex items-center gap-2 cursor-pointer"
+                              >
+                                <Play className="w-3.5 h-3.5 text-[var(--text-dim)]" /> 从头播放
+                              </button>
+                            ) : null}
+                            {!isSourceOffline ? (
+                              <a
+                                href={buildExternalPlayerUri('mpv', streamAbs)}
+                                onClick={() => setOpenVersionMenuId(null)}
+                                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-white/[0.08] text-left text-white/90 flex items-center gap-2"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5 text-[var(--text-dim)]" /> mpv 外部播放
+                              </a>
+                            ) : null}
+                            {copyPath ? (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  setOpenVersionMenuId(null);
+                                  const ok = await copyToClipboard(copyPath);
+                                  pushToast(ok ? '路径已复制' : '请手动复制路径', ok ? 'accent' : 'info');
+                                }}
+                                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-white/[0.08] text-left text-white/90 flex items-center gap-2 cursor-pointer"
+                              >
+                                <Copy className="w-3.5 h-3.5 text-[var(--text-dim)]" /> 复制完整路径
+                              </button>
+                            ) : null}
+                            {sourceMeta.fact ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setOpenVersionMenuId(null);
+                                  setOpenEvidenceIds((prev) => ({ ...prev, [copySourceId]: !prev[copySourceId] }));
+                                }}
+                                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-white/[0.08] text-left text-white/90 flex items-center gap-2 cursor-pointer"
+                              >
+                                <Info className="w-3.5 h-3.5 text-[var(--text-dim)]" /> {showEvidence ? '收起文件参数' : '查看文件参数'}
+                              </button>
+                            ) : null}
+                            {canRemoveVersion ? (
+                              <>
+                                <div className="my-1 border-t border-white/[0.07]" />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenVersionMenuId(null);
+                                    setCopyConfirmSourceId(null);
+                                    setDeleteConfirmSourceId(null);
+                                    setCorrectionSourceId(copySourceId);
+                                  }}
+                                  className="w-full px-2.5 py-1.5 rounded-lg hover:bg-white/[0.08] text-left text-white/90 flex items-center gap-2 cursor-pointer"
+                                >
+                                  <HelpCircle className="w-3.5 h-3.5 text-amber-300" /> 识别错了？
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenVersionMenuId(null);
+                                    setCopyConfirmSourceId(null);
+                                    setDeleteSourceNotice(null);
+                                    setDeleteConfirmSourceId((cur) => (cur === copySourceId ? null : copySourceId));
+                                  }}
+                                  className="w-full px-2.5 py-1.5 rounded-lg hover:bg-rose-500/15 text-left text-rose-300 flex items-center gap-2 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" /> 删除此版
+                                </button>
+                              </>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </div>
                     </div>
                   </div>
+
+                  {showEvidence && sourceMeta.fact ? <FileEvidence fact={sourceMeta.fact} /> : null}
+                  {copySrc?.kind === 'local' && copySrc.available ? (
+                    <LocalPreview itemId={detail.id} sourceId={copySourceId} />
+                  ) : null}
                   {isDeleteConfirmOpen ? (
                     <div className="rounded-xl border border-rose-500/30 bg-rose-950/20 p-3 space-y-2.5 text-xs">
                       <div className="space-y-1">
@@ -3380,7 +3543,7 @@ export const DetailPage: React.FC = () => {
                       }}
                     />
                   ) : null}
-                  {sourceJob ? (
+                  {showJobCard && sourceJob ? (
                     <LocalCopyJobCard
                       job={sourceJob}
                       compact
@@ -3391,6 +3554,7 @@ export const DetailPage: React.FC = () => {
                       onPause={(j) => void handlePauseLocalCopy(j)}
                       onRetry={(j) => void handleRetryLocalCopy(j)}
                       onDiscard={(j) => handleDiscardLocalCopy(j)}
+                      onDismiss={() => setDismissedCopyJobs((prev) => ({ ...prev, [sourceJob.job_id]: true }))}
                       onPlayReady={(j) => {
                         if (j.local_source_id == null) return;
                         const readyStream = playableStreams.find((s) => s.file_id === j.local_source_id);
@@ -3403,6 +3567,7 @@ export const DetailPage: React.FC = () => {
               );
             })}
           </div>
+          {!findSource && playableStreams.length > 0 ? <SourceFinder item={detail} compact /> : null}
           {unmatchedCopyJobs.length > 0 ? (
             <div className="pt-2 border-t border-[var(--stroke)] space-y-2">
               <div className="text-xs font-semibold text-white">手动入库任务</div>
@@ -3806,6 +3971,19 @@ export const DetailPage: React.FC = () => {
           sourceCount={detail.source_count ?? 0}
           marks={detail.marks || []}
           onClose={() => setResourceModalOpen(false)}
+        />
+      ) : null}
+
+      {isAdmin && correctionSourceId && !bossMode ? (
+        <SourceCorrectionSheet
+          sourceId={correctionSourceId}
+          availableSources={correctionSourceOptions}
+          onClose={() => setCorrectionSourceId(null)}
+          onChanged={() => {
+            void qc.invalidateQueries({ queryKey: ['item', metaId] });
+            void qc.invalidateQueries({ queryKey: ['streams', metaId] });
+          }}
+          onJumpRescrape={canRescrape ? () => setRescrapeOpen(true) : undefined}
         />
       ) : null}
 

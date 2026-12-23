@@ -880,7 +880,7 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
                         navigatingOutRef.current = true;
                         clearResumeSnapshot();
                         setOpen(false);
-                        navigate('/discover?tab=dramas&series=following');
+                        navigate('/dramas?tab=updates');
                       }} className="flex w-full items-center justify-between gap-2 rounded-2xl border border-[var(--stroke-hi)] bg-[var(--soft)] p-4 text-left text-sm">
                         <span>{dramaCount} 部短剧有新集</span>
                         <span className="text-[var(--ink)]">查看追更 →</span>

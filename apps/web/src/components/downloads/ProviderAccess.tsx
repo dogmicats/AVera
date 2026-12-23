@@ -112,7 +112,7 @@ function formatBytes(bytes?: number): string {
 
 function formatProviderName(provider: DownloadProvider): string {
   const trimmedId = provider.id.trim();
-  const trimmedName = provider.name.trim();
+  const trimmedName = provider.name.replace(/\s*[（(]OpenList[)）]/gi, '').trim();
   if (trimmedName && trimmedName.toLowerCase() !== trimmedId.toLowerCase()) {
     return trimmedName;
   }
@@ -945,10 +945,6 @@ export function ProviderAccess({
 
   return (
     <div className="space-y-3">
-      <p className="text-xs text-[var(--text-dim)]">
-        这里接收新下载任务。把已有网盘文件存到 NAS 或电脑，请用本地保存。
-      </p>
-
       {providers.map((provider) => {
         const displayName = formatProviderName(provider);
         const external = provider.authorization === 'external';
@@ -1019,7 +1015,7 @@ export function ProviderAccess({
               <div className="min-w-0 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-sm font-semibold text-[var(--ink)] break-words">
-                    {displayName}
+                    {displayName.replace(/\s*[（(]OpenList[)）]/gi, '').trim()}
                   </h3>
                   <span
                     className="inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium"
@@ -1274,9 +1270,7 @@ export function ProviderAccess({
                 <>
                   {defaultDestinations.length > 0 && (
                     <div className="space-y-2 border-t border-[var(--stroke)] pt-2.5">
-                      <p className="text-[11px] text-[var(--text-dim)]">
-                        以下设置以后的默认保存位置；只想安排某一笔任务，请在任务卡上单独选择。
-                      </p>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                       {defaultDestinations.map((dest) => {
                         const hasBound = Boolean(dest.name?.trim());
                         const waitingCount =
@@ -1293,19 +1287,14 @@ export function ProviderAccess({
                         return (
                           <div
                             key={dest.key}
-                            className="flex flex-col gap-2 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-3 py-2 sm:flex-row sm:items-center sm:justify-between"
+                            className="flex items-center justify-between gap-2 rounded-xl border border-[var(--stroke)] bg-[var(--card)] px-3 py-2.5"
                           >
                             <div className="min-w-0 space-y-0.5">
-                              <div className="text-xs font-medium text-[var(--ink)] break-words">
+                              <div className="text-[11px] text-[var(--text-dim)] truncate">
                                 {dest.label || '保存目录'}
                               </div>
-                              {dest.description?.trim() && (
-                                <p className="text-[11px] text-[var(--text-dim)] break-words">
-                                  {dest.description.trim()}
-                                </p>
-                              )}
-                              <div className="flex items-center gap-1.5 text-xs text-[var(--text-dim)]">
-                                <Folder className="h-3.5 w-3.5 shrink-0" />
+                              <div className="flex items-center gap-1.5 text-xs font-medium text-white">
+                                <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--gold)]" />
                                 <span
                                   className="truncate"
                                   style={!hasBound && !isBossMode ? { color: 'var(--gold)' } : undefined}
@@ -1315,15 +1304,15 @@ export function ProviderAccess({
                                     : hasBound
                                       ? dest.name
                                       : externalWaiting
-                                        ? '检查连接后选择目录'
+                                        ? '检查连接后选择'
                                         : provider.state === 'waiting_login'
-                                          ? '连接账号后选择目录'
+                                          ? '连接账号后选择'
                                           : '未选目录'}
                                 </span>
                               </div>
                               {waitingCount > 0 && !isBossMode && (
-                                <p className="text-[11px] text-[var(--gold)] break-words">
-                                  还有 {waitingCount} 笔已确认的任务在等这个目录
+                                <p className="text-[10px] text-[var(--gold)]">
+                                  {waitingCount} 笔任务等待此目录
                                 </p>
                               )}
                             </div>
@@ -1333,17 +1322,18 @@ export function ProviderAccess({
                                 type="button"
                                 disabled={isAnyBusy || provider.state === 'waiting_login'}
                                 onClick={() => handleOpenFolderDialog(provider, dest)}
-                                className="inline-flex min-h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
+                                className="inline-flex min-h-[30px] shrink-0 items-center justify-center gap-1 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--stroke-hi)] disabled:cursor-not-allowed disabled:opacity-50"
                               >
-                                <FolderOpen className="h-3.5 w-3.5" />
+                                <FolderOpen className="h-3 w-3" />
                                 <span>
-                                  {isSavingThis ? '保存中' : hasBound ? '更改目录' : '选择目录'}
+                                  {isSavingThis ? '保存中' : hasBound ? '更改' : '选择'}
                                 </span>
                               </button>
                             )}
                           </div>
                         );
                       })}
+                      </div>
                     </div>
                   )}
 
@@ -1369,7 +1359,7 @@ export function ProviderAccess({
       })}
 
       {folderDialog && !isBossMode && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4">
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-3 sm:p-4">
           <div
             aria-hidden="true"
             onClick={handleCloseFolderDialog}

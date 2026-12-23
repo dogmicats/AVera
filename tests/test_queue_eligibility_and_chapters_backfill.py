@@ -193,3 +193,188 @@ def test_caretaker_ai_warmup_respects_chapters_policy_and_ownership(tmp_path: Pa
         )
     caretaker.run_job("ai_warmup")
     assert analyzed == [("OWN-999", True)]
+
+
+def test_translation_excludes_native_and_uses_readable_label(tmp_path):
+    db, llm, _, _, tr, _ = _make_services(tmp_path)
+    for kind in ("cn_selfie", "cn_studio", "comic_3d", "cn", "clip"):
+        _seed_item(db, kind, content_type=kind, with_source=True)
+    title = "テスト日本語タイトル" * 4
+    _seed_item(db, "FP-123456", with_source=True, title="  " + title + "  ", plot="")
+    assert [r["canonical_key"] for r in tr.scan_candidates()] == ["FP-123456"]
+    assert tr.estimate_translate_backfill()["pending_total"] == 1
+    seen = []
+    llm.is_configured = lambda task: True
+
+    def translate(**kwargs):
+        seen.append((kwargs["item_key"], tr.get_translate_backfill_status()["current_number"]))
+        return {"model": "local", "text": "测试标题", "tok_in": 1, "tok_out": 1}
+
+    llm.chat_complete = translate
+    assert tr.save_translate_policy(warm_mode="backfill")["triggered"]
+    assert tr._batch_lock.acquire(timeout=5)
+    tr._batch_lock.release()
+    assert seen == [("FP-123456", title[:24])]
+    log = tr.get_translate_backfill_status()["recent_log"]
+    assert title[:24] in log[-1] and "FP-" not in log[-1]
+    assert not tr.save_translate_policy(warm_mode="backfill")["triggered"]
+    assert tr.scan_candidates() == []
+
+
+def _enable_idle(db, llm):
+    llm.is_configured = lambda task: task in ("plot_split", "metadata_translate")
+    with db.user_db() as conn:
+        for key in ("translate_policy_v1", "chapters_backfill_policy"):
+            conn.execute("INSERT OR REPLACE INTO app_settings(key,value_json,updated_at) VALUES(?,?,?)",
+                         (key, json.dumps({"warm_mode": "backfill"}), utc_now_iso()))
+
+
+def test_idle_pending_first_stats_and_playback(tmp_path):
+    db, llm, subs, vision, tr, caretaker = _make_services(tmp_path)
+    pipeline = caretaker.ingest_pipeline = MagicMock()
+    pipeline.playback_active.return_value = True
+    _enable_idle(db, llm)
+    assert caretaker.run_idle_ai_backfill_tick()["status"] == "yielded_playback"
+    pipeline.yield_to_playback.assert_called_once()
+    pipeline.playback_active.return_value = False
+
+    still = tmp_path / "shot.jpg"
+    still.write_bytes(b"local")
+    _seed_item(db, "want", watch_later=True, plot="", extrafanart=[str(still)])
+    _seed_item(db, "unknown", content_type="jav", has_sub=1, extrafanart=[str(still)])
+    _seed_item(db, "cn", content_type="cn_studio", with_source=True, has_sub=1)
+    _seed_item(db, "missing", with_source=True, title="", plot="")
+    with db.user_db() as conn:
+        conn.execute("INSERT INTO subtitle_owned(canonical_key,filename,created_at) VALUES('want','local.srt',?)",
+                     (utc_now_iso(),))
+        conn.executemany("INSERT INTO still_attrs(canonical_key,still_ref,attrs_json,updated_at) VALUES(?,?,?,?)",
+                         [("old", str(i), "{}", utc_now_iso()) for i in range(30)])
+    for status in ("ok", "no_plot", "no_sub"):
+        _seed_item(db, status, with_source=True, has_sub=1, title="", plot="")
+        with db.user_db() as conn:
+            conn.execute("INSERT INTO media_chapters(canonical_key,status,updated_at) VALUES(?,?,?)",
+                         (status, status, utc_now_iso()))
+
+    vision.local_encoder.status = MagicMock(return_value={"ready": True, "files_ready": True})
+    vision.probe_image_dims = MagicMock()
+    vision.index_item_stills = MagicMock(return_value={"ok": True, "indexed": 1})
+    subs.analyze_chapters = MagicMock(return_value={"ok": True, "status": "ok"})
+    llm.chat_complete = MagicMock(return_value={"text": "中文标题", "model": "local", "tok_in": 1, "tok_out": 1})
+    result = caretaker.run_idle_ai_backfill_tick()
+    assert result["status"] == "ran"
+    subs.analyze_chapters.assert_called_once()
+    assert subs.analyze_chapters.call_args.args == ("want",)
+    assert subs.analyze_chapters.call_args.kwargs["ignore_window"] is True
+    assert vision.index_item_stills.call_args.args == ("want",)
+    assert vision.index_item_stills.call_args.kwargs["allow_remote"] is False
+    assert llm.chat_complete.call_count == 1
+    with db.user_db() as conn:
+        stats = json.loads(conn.execute("SELECT value_json FROM app_settings WHERE key='idle_ai_backfill_stats_v1'").fetchone()[0])
+        assert conn.execute("SELECT COUNT(*) FROM story_scripts").fetchone()[0] == 0
+    assert stats["today_date"] == dt.date.today().isoformat()
+    for key in ("vision", "chapters", "translate"):
+        assert stats["today_" + key] == 1 and stats["last_" + key + "_at"]
+    for response in (vision.vision_status(), subs.get_chapters_backfill_status(), subs.estimate_chapters_backfill(),
+                     tr.get_translate_backfill_status(), tr.estimate_translate_backfill()):
+        assert response["idle_stats"] == stats
+
+
+def test_idle_guards_and_mid_batch_fuse(tmp_path, monkeypatch):
+    db, llm, subs, vision, tr, caretaker = _make_services(tmp_path)
+    for i in range(12):
+        _seed_item(db, str(i), with_source=True, has_sub=1)
+    vision.get_vision_engine_settings = lambda: {"idle_warmup": False}
+    subs.analyze_chapters = MagicMock(return_value={"ok": False, "fuse_tripped": True})
+    tr.backfill_batch = MagicMock(return_value={"translated": 0, "cache_hits": 0})
+    tick = caretaker.run_idle_ai_backfill_tick
+    assert tick()["status"] == "idle"
+    _enable_idle(db, llm)
+    llm.cfg.paused = True
+    assert tick()["status"] == "idle"
+    llm.cfg.paused = False
+    llm._circuit_tripped = True
+    assert tick()["status"] == "idle"
+    llm._circuit_tripped = False
+    with caretaker._idle_lock:
+        assert tick()["status"] == "busy"
+    stop = threading.Event()
+    stop.set()
+    assert tick(stop_event=stop)["status"] == "stopped"
+    with monkeypatch.context() as m:
+        m.setattr("server.ai.idle.in_time_window", lambda cfg: False)
+        for service, name in ((tr, "get_translate_policy"), (subs, "get_chapters_policy")):
+            m.setattr(service, name, lambda: {"warm_mode": "backfill", "offpeak_only": True})
+        assert tick()["status"] == "offpeak_wait"
+    assert tick()["status"] == "fuse_tripped"
+    assert subs.analyze_chapters.call_count == 1
+    tr.backfill_batch.assert_not_called()
+    subs.analyze_chapters.reset_mock()
+    subs.analyze_chapters.return_value = {"ok": True, "status": "ok"}
+    assert tick()["chapters"] == 10
+    assert subs.analyze_chapters.call_count == 10
+    assert tr.backfill_batch.call_args.kwargs["limit"] == 20
+
+
+def test_idle_translation_yields_between_fields_and_preserves_edits(tmp_path):
+    db, llm, _, _, tr, caretaker = _make_services(tmp_path)
+    _enable_idle(db, llm)
+    _seed_item(db, "test", with_source=True)
+    pipeline = caretaker.ingest_pipeline = MagicMock()
+    pipeline.playback_active.return_value = False
+
+    def during_call(**kwargs):
+        pipeline.playback_active.return_value = True
+        with db.catalog_db() as conn:
+            conn.execute("UPDATE catalog_items SET title='人工编辑' WHERE canonical_key='test'")
+        return {"text": "中文标题", "model": "local", "tok_in": 1, "tok_out": 1}
+
+    llm.chat_complete = MagicMock(side_effect=during_call)
+    result = caretaker.run_idle_ai_backfill_tick()
+    assert result["status"] == "yielded_playback" and not result["translate"]
+    assert llm.chat_complete.call_count == 1
+    with db.catalog_db() as conn:
+        assert conn.execute("SELECT title FROM catalog_items").fetchone()[0] == "人工编辑"
+
+
+def test_stale_subtitles_cool_down_and_playback_during_read_stops_inference(tmp_path):
+    from server.ai.subtitles import SubtitleCue
+
+    db, llm, subs, _, _, caretaker = _make_services(tmp_path)
+    _enable_idle(db, llm)
+    _seed_item(db, "stale", with_source=True, title="", plot="", has_sub=1)
+    subs.load_cues = MagicMock(return_value=([], "", False))
+    llm.chat_complete = MagicMock()
+    caretaker.run_idle_ai_backfill_tick()
+    with db.user_db() as conn:
+        assert subs._chapters_cooldown_keys(conn) == (set(), set(), {"stale"})
+    _seed_item(db, "play", with_source=True, title="", plot="", has_sub=1)
+    pipeline = caretaker.ingest_pipeline = MagicMock()
+    pipeline.playback_active.return_value = False
+
+    def start_playback(ck, **kwargs):
+        assert ck == "play"
+        pipeline.playback_active.return_value = True
+        return [SubtitleCue(i, 1000*i, 1000*i+900, "line") for i in range(1, 40)], "sha", False
+
+    subs.load_cues = start_playback
+    assert caretaker.run_idle_ai_backfill_tick()["status"] == "yielded_playback"
+    llm.chat_complete.assert_not_called()
+
+
+def test_translation_fuse_prevents_free_fallback_and_resets_daily_counts(tmp_path):
+    import httpx
+    from server.ai.llm_core import LLMFuseTrippedError
+
+    db, llm, _, _, tr, caretaker = _make_services(tmp_path)
+    _enable_idle(db, llm)
+    _seed_item(db, "one", with_source=True)
+    tr._free_transport = httpx.MockTransport(lambda _: pytest.fail("free transport must not bypass a fuse"))
+    llm.chat_complete = MagicMock(side_effect=LLMFuseTrippedError("quota"))
+    with db.user_db() as conn:
+        conn.execute("INSERT INTO app_settings(key,value_json,updated_at) VALUES('idle_ai_backfill_stats_v1',?,'t')",
+                     (json.dumps({"today_date": "2001-01-01", "today_translate": 42, "last_translate_at": "old"}),))
+    result = caretaker.run_idle_ai_backfill_tick()
+    assert result["status"] == "fuse_tripped"
+    assert result["idle_stats"]["today_translate"] == 0
+    assert result["idle_stats"]["last_translate_at"] == "old"
+    llm.chat_complete.assert_called_once()

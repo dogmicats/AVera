@@ -23,7 +23,8 @@ const AdminConsolePage = lazy(() => import('@/pages/AdminConsolePage').then((m) 
 const AdvancedFilterPage = lazy(() => import('@/pages/AdvancedFilterPage').then((m) => ({ default: m.AdvancedFilterPage })));
 const DownloadsPage = lazy(() => import('@/components/downloads/DownloadsPage').then((m) => ({ default: m.DownloadsPage })));
 const SourceReview = lazy(() => import('@/components/media/SourceReview').then((m) => ({ default: m.SourceReview })));
-const MyDramas = lazy(() => import('@/components/media/MyDramas').then((m) => ({ default: m.MyDramas })));
+const DramasPage = lazy(() => import('@/pages/DramasPage').then((m) => ({ default: m.DramasPage })));
+const InfluencersPage = lazy(() => import('@/pages/InfluencersPage').then((m) => ({ default: m.InfluencersPage })));
 
 const RouteFallback: React.FC = () => (
   <div className="min-h-[45vh] flex items-center justify-center text-xs text-white/45">
@@ -68,8 +69,11 @@ export const App: React.FC = () => (
                 <Route path="/library" element={<LibraryPage />} />
                 <Route path="/library/picks" element={<RadarPage />} />
                 <Route path="/library/source-review" element={<SourceReview />} />
-                <Route path="/library/dramas/:series" element={<MyDramas />} />
-                <Route path="/library/dramas" element={<MyDramas />} />
+                <Route path="/dramas/:series" element={<DramasPage />} />
+                <Route path="/dramas" element={<DramasPage />} />
+                <Route path="/library/dramas/:series" element={<DramasPage />} />
+                <Route path="/library/dramas" element={<DramasPage />} />
+                <Route path="/influencers" element={<InfluencersPage />} />
                 <Route path="/facets" element={<FacetsPage />} />
                 <Route path="/actors" element={<ActorsPage />} />
                 <Route path="/actors/:id" element={<ActorDetailPage />} />

@@ -663,56 +663,72 @@ export function StoredLinks({
   return (
     <section aria-label="已存链接" className="rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-4 space-y-4">
       {/* Toolbar */}
-      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex flex-wrap items-center gap-2">
-          <h2 className="text-sm font-semibold text-[var(--ink)] sm:text-base">已存链接</h2>
-          <span className="rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-2 py-0.5 text-xs text-[var(--text-dim)] tabular-nums">
-            共 {total} 条
-          </span>
-          {!anyUsableProvider && (
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs text-[var(--gold)]"
-              style={{
-                borderColor: 'color-mix(in srgb, var(--gold) 40%, transparent)',
-                backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
-              }}
-            >
-              <Settings className="h-3 w-3" />
-              <span>连接云下载服务</span>
-            </button>
-          )}
-        </div>
+      {(() => {
+        const submittedIds = items.filter((it) => it.submitted).map((it) => it.id);
+        const pendingIds = items.filter((it) => !it.submitted).map((it) => it.id);
+        return (
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-semibold text-[var(--ink)] sm:text-base">已存链接</h2>
+              <span className="rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-2 py-0.5 text-xs text-[var(--text-dim)] tabular-nums">
+                待发送 {pendingIds.length}{submittedIds.length > 0 ? ` · 已关联 ${submittedIds.length}` : ''}
+              </span>
+              {!anyUsableProvider && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs text-[var(--gold)]"
+                  style={{
+                    borderColor: 'color-mix(in srgb, var(--gold) 40%, transparent)',
+                    backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
+                  }}
+                >
+                  <Settings className="h-3 w-3" />
+                  <span>连接云下载服务</span>
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {submittedIds.length > 0 ? (
+                <button
+                  type="button"
+                  disabled={busyOp !== null}
+                  onClick={() => setConfirmRemoveIds(submittedIds)}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs text-[var(--text-dim)] hover:text-white disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>清理已关联 ({submittedIds.length})</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => {
+                  setPasteOpen((v) => !v);
+                  setPasteError('');
+                }}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium text-[var(--gold)] focus-visible:outline-2 focus-visible:outline-[var(--gold)]"
+                style={{
+                  borderColor: 'color-mix(in srgb, var(--gold) 45%, transparent)',
+                  backgroundColor: 'color-mix(in srgb, var(--gold) 12%, transparent)',
+                }}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>{pasteOpen ? '收起贴入' : '贴入新链接'}</span>
+              </button>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setPasteOpen((v) => !v);
-              setPasteError('');
-            }}
-            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium text-[var(--gold)] focus-visible:outline-2 focus-visible:outline-[var(--gold)]"
-            style={{
-              borderColor: 'color-mix(in srgb, var(--gold) 45%, transparent)',
-              backgroundColor: 'color-mix(in srgb, var(--gold) 12%, transparent)',
-            }}
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>{pasteOpen ? '收起贴入' : '贴入新链接'}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={loading || busyOp !== null}
-            onClick={() => void fetchLinks(appliedQuery, offset)}
-            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs text-[var(--text-primary)] disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>刷新</span>
-          </button>
-        </div>
-      </div>
+              <button
+                type="button"
+                disabled={loading || busyOp !== null}
+                onClick={() => void fetchLinks(appliedQuery, offset)}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs text-[var(--text-primary)] disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span>刷新</span>
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Manual paste single link */}
       {pasteOpen && (
@@ -1215,7 +1231,9 @@ export function StoredLinks({
         </div>
       ) : (
         <div className="space-y-2.5">
-          {items.map((link) => {
+          {[...items]
+            .sort((a, b) => Number(a.submitted) - Number(b.submitted))
+            .map((link) => {
             const { code, text } = formatTitle(link.title, link.number);
             const checked = selectedIds.includes(link.id);
             const timeLabel = formatTime(link.created_at);
@@ -1223,7 +1241,7 @@ export function StoredLinks({
             return (
               <article
                 key={link.id}
-                className="rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3 space-y-2"
+                className={`rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3 space-y-2 ${link.submitted ? 'opacity-70' : ''}`}
               >
                 <div className="flex items-start gap-2.5">
                   <input

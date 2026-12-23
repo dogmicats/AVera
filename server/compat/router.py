@@ -827,7 +827,7 @@ def build_compat_router() -> APIRouter:
             awaiting_stills = stills_pending(cconn, row, srcs, principal.user_id)
             from server.domains.file_facts import details as file_details
             facts = file_details(
-                cconn, int(row["id"]), srcs, allowed_libs,
+                cconn, int(row["id"]), srcs, allowed_libs, db=ctx.db,
                 preview=principal.is_admin and principal.auth_mode in ("cookie", "bearer"),
             )
             paths = [s["file_path"] for s in srcs if s["file_path"]]

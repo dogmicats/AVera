@@ -5,11 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Any
+import threading
+from typing import Any, Callable
 
 import httpx
 
+from server.ai.idle import idle_stats, llm_gate
 from server.cache import TTLCache
+from server.media.classifier import catalog_content_type
 from server.ai.llm_core import LLMCore, LLMFuseTrippedError
 from server.config import ProxyRouter
 from server.db.connection import DatabaseManager, utc_now_iso
@@ -37,6 +40,19 @@ SAKURA_RETRY_PROMPT = (
     "你是一个轻小说翻译模型，请流畅通顺地以中文叙事风格将日文翻译成简体中文，"
     "只输出最终中文译文，不要重复日文原文。"
 )
+
+
+def native_chinese(content_type: str) -> bool:
+    from server.ai.subtitles import NATIVE_CN_TYPES
+
+    return catalog_content_type(content_type) in NATIVE_CN_TYPES
+
+
+def _display_label(row: Any) -> str:
+    number = str(row["number"] or "").strip()
+    if number and not number.upper().startswith("FP-"):
+        return number
+    return " ".join(str(row["title"] or "").split())[:24] or row["canonical_key"]
 
 
 def kana_profile(text: str) -> tuple[int, float]:
@@ -100,6 +116,8 @@ class MetadataTranslator:
         self.llm = llm
         self.proxy_router = proxy_router
         self._free_transport = free_transport
+        self._batch_lock = threading.Lock()
+        self.playback_active = lambda: False
 
     def _hash_src(self, text: str) -> str:
         return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
@@ -133,10 +151,18 @@ class MetadataTranslator:
         ignore_window: bool = False,
         item_key: str = "",
         allow_free_fallback: bool = False,
+        should_stop: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         src = (text or "").strip()
         if not needs_translation(src, field_type):
             return {"ok": True, "status": "already_zh", "text": src, "cached": False}
+
+        # The scraper and single-item entry point can call us without planning a batch.
+        if item_key:
+            with self.db.catalog_db() as conn:
+                current = conn.execute("SELECT content_type FROM catalog_items WHERE canonical_key=?", (item_key,)).fetchone()
+            if current and native_chinese(current[0]):
+                return {"ok": False, "status": "native_cn", "text": src, "cached": False}
 
         cached = self.lookup_cache(src, field_type)
         if cached:
@@ -145,15 +171,19 @@ class MetadataTranslator:
         failure = {"ok": False, "status": "unavailable", "text": src, "detail": "翻译服务暂不可用，已保留原文。"}
         if not allow_free_fallback or self.llm.is_configured("metadata_translate"):
             try:
-                result = self._translate_with_llm(src, field_type, ignore_window, item_key)
+                result = self._translate_with_llm(src, field_type, ignore_window, item_key, should_stop)
                 if result["ok"] or not allow_free_fallback:
                     return result
                 failure = result
+            except LLMFuseTrippedError:
+                if should_stop or not allow_free_fallback:
+                    raise
             except Exception:
-                # Batch backfill must still stop on LLMFuseTrippedError.
                 if not allow_free_fallback:
                     raise
 
+        if should_stop and should_stop():
+            return failure
         if allow_free_fallback and (self.llm._transport is None or self._free_transport is not None):
             out = _free_translate_ja_to_zh(src, proxy_router=self.proxy_router, transport=self._free_transport)
             if out:
@@ -162,12 +192,14 @@ class MetadataTranslator:
         return failure
 
     def _translate_with_llm(
-        self, src: str, field_type: str, ignore_window: bool, item_key: str,
+        self, src: str, field_type: str, ignore_window: bool, item_key: str, should_stop=None,
     ) -> dict[str, Any]:
         # Attempt 1: Primary metadata prompt; Attempt 2 (on repetition/untranslated): Sakura fallback prompt
         prompts = [PRIMARY_PROMPTS.get(field_type, PRIMARY_PROMPTS["title"]), SAKURA_RETRY_PROMPT]
         last_out = ""
         for idx, sys_prompt in enumerate(prompts):
+            if should_stop and should_stop():
+                return {"ok": False, "status": "stopped", "text": src}
             res = self.llm.chat_complete(
                 system_prompt=sys_prompt,
                 user_prompt=src,
@@ -202,7 +234,7 @@ class MetadataTranslator:
     def translate_item_now(self, item_id: int, *, task_logs: Any = None) -> dict[str, Any]:
         def load_item(conn):
             row = conn.execute(
-                "SELECT canonical_key, title, original_title, plot, locked_fields_json FROM catalog_items WHERE id = ?",
+                "SELECT canonical_key, title, original_title, plot, locked_fields_json, content_type FROM catalog_items WHERE id = ?",
                 (item_id,),
             ).fetchone()
             if not row:
@@ -215,7 +247,7 @@ class MetadataTranslator:
         locked = set(json.loads(item["locked_fields_json"] or "[]"))
         results = {}
         for field in ("title", "plot"):
-            if field not in locked and needs_translation(item[field], field):
+            if not native_chinese(item["content_type"]) and field not in locked and needs_translation(item[field], field):
                 results[field] = self.translate_field(
                     item[field], field, ignore_window=True, item_key=ck, allow_free_fallback=True,
                 )
@@ -285,6 +317,7 @@ class MetadataTranslator:
         offpeak_only: bool | None = None,
     ) -> dict[str, Any]:
         cur = self.get_translate_policy()
+        previous = cur["warm_mode"]
         if warm_mode is not None and warm_mode in ("on_demand", "new_only", "backfill"):
             cur["warm_mode"] = warm_mode
         if offpeak_only is not None:
@@ -295,15 +328,26 @@ class MetadataTranslator:
                 "VALUES('translate_policy_v1', ?, 0, ?)",
                 (json.dumps(cur, ensure_ascii=False), utc_now_iso()),
             )
-        return {"ok": True, **cur}
+        triggered = False
+        if (previous != "backfill" and self.idle_gate(cur) == "ready"
+                and not self.playback_active() and self.scan_candidates(limit=1)):
+            result = self.start_translate_backfill(limit=10, ignore_window=not cur["offpeak_only"], automatic=True)
+            triggered = result["ok"] and not result.get("already_running")
+        return {"ok": True, **cur, "triggered": triggered}
+
+    def idle_gate(self, policy: dict) -> str:
+        # No implicit network fallback for unattended jobs.
+        return llm_gate(self.llm, "metadata_translate", policy, free=self._free_transport is not None)
 
     def estimate_translate_backfill(self, limit: int = 30) -> dict[str, Any]:
         """Full-library untranslated count, coverage, cost estimate & sample candidates (0 LLM tokens)."""
         lim = max(1, min(200, int(limit or 30)))
-        return self._estimate_cache.get_or_create(
+        estimate = self._estimate_cache.get_or_create(
             (lim,), lambda: self._estimate_translate(lim),
             version=self.db.version("catalog_items", "catalog_sources", "watch_later", "translation_cache", "app_settings"),
         )
+
+        return {**estimate, "idle_stats": idle_stats(self.db)}
 
     def _estimate_translate(self, lim: int) -> dict[str, Any]:
         from server.domains.queue_scope import auto_queue_eligible_keys
@@ -317,9 +361,11 @@ class MetadataTranslator:
         excluded_unowned = 0
         with self.db.catalog_db() as conn:
             rows = conn.execute(
-                "SELECT id, canonical_key, title, plot, locked_fields_json FROM catalog_items ORDER BY id DESC"
+                "SELECT id, canonical_key, title, plot, content_type, locked_fields_json FROM catalog_items ORDER BY id DESC"
             )
             for r in rows:
+                if native_chinese(r["content_type"]):
+                    continue
                 if str(r["canonical_key"]) not in eligible_keys:
                     excluded_unowned += 1
                     continue
@@ -374,96 +420,114 @@ class MetadataTranslator:
         out: list[dict[str, Any]] = []
         with self.db.catalog_db() as conn:
             rows = conn.execute(
-                "SELECT id, canonical_key, title, plot, locked_fields_json FROM catalog_items ORDER BY id DESC"
-            ).fetchall()
-        for r in rows:
-            if str(r["canonical_key"]) not in eligible_keys:
-                continue
-            locked = set(json.loads(r["locked_fields_json"] or "[]"))
-            need_fields = []
-            if "title" not in locked and needs_translation(r["title"], "title"):
-                need_fields.append("title")
-            if "plot" not in locked and needs_translation(r["plot"], "plot"):
-                need_fields.append("plot")
-            if need_fields:
-                out.append({
-                    "id": int(r["id"]),
-                    "canonical_key": r["canonical_key"],
-                    "title": r["title"],
-                    "fields": need_fields,
-                })
-                if len(out) >= limit:
-                    break
+                "SELECT id, canonical_key, title, plot, content_type, locked_fields_json FROM catalog_items ORDER BY id DESC"
+            )
+            for r in rows:
+                if native_chinese(r["content_type"]) or str(r["canonical_key"]) not in eligible_keys:
+                    continue
+                locked = set(json.loads(r["locked_fields_json"] or "[]"))
+                need_fields = []
+                if "title" not in locked and needs_translation(r["title"], "title"):
+                    need_fields.append("title")
+                if "plot" not in locked and needs_translation(r["plot"], "plot"):
+                    need_fields.append("plot")
+                if need_fields:
+                    out.append({
+                        "id": int(r["id"]),
+                        "canonical_key": r["canonical_key"],
+                        "title": r["title"],
+                        "fields": need_fields,
+                    })
+                    if len(out) >= limit:
+                        break
         return out
 
-    def backfill_batch(self, limit: int = 10, *, ignore_window: bool = False) -> dict[str, Any]:
-        candidates = self.scan_candidates(limit=limit)
-        translated_n = 0
-        cache_hits = 0
-        failed_n = 0
-        stopped_reason = ""
-        details: list[dict[str, Any]] = []
+    def backfill_batch(
+        self, limit: int = 10, *, ignore_window: bool = False, should_stop: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        if not self._batch_lock.acquire(blocking=False):
+            return {"ok": True, "already_running": True, "translated": 0, "cache_hits": 0, "details": []}
+        try:
+            return self._run_batch(self.scan_candidates(limit), ignore_window, should_stop,
+                                   free=should_stop is not None and self._free_transport is not None)
+        finally:
+            self._batch_lock.release()
 
+    def _run_batch(self, candidates, ignore_window, should_stop, *, free=False, progress=None, log=None):
+        state = progress if progress is not None else {
+            "done": 0, "translated": 0, "cache_hits": 0, "failed": 0, "stopped_reason": "",
+        }
+        details = []
         for cand in candidates:
+            if should_stop and should_stop():
+                state["stopped_reason"] = "已暂停剩余补译"
+                break
             ck = cand["canonical_key"]
             with self.db.catalog_db() as conn:
-                row = conn.execute("SELECT id, title, plot FROM catalog_items WHERE canonical_key = ?", (ck,)).fetchone()
-            if not row:
+                row = conn.execute(
+                    "SELECT id,number,title,plot,canonical_key,content_type,locked_fields_json "
+                    "FROM catalog_items WHERE canonical_key=?", (ck,),
+                ).fetchone()
+            if not row or native_chinese(row["content_type"]):
                 continue
-            for f in cand["fields"]:
-                try:
-                    res = self.translate_field(row[f], f, ignore_window=ignore_window, item_key=ck)
-                except LLMFuseTrippedError as exc:
-                    stopped_reason = str(exc)
+            label = _display_label(row)
+            state["current_number"] = label
+            locked = set(json.loads(row["locked_fields_json"] or "[]"))
+            updated = 0
+            for field in cand["fields"]:
+                if field in locked:
+                    continue
+                if should_stop and should_stop():
+                    state["stopped_reason"] = "已暂停剩余补译"
                     break
-                if res["ok"] and res["status"] in ("cache_hit", "translated", "translated_retry"):
+                try:
+                    res = self.translate_field(row[field], field, ignore_window=ignore_window, item_key=ck,
+                                               allow_free_fallback=free, should_stop=should_stop)
+                except LLMFuseTrippedError as exc:
+                    state["fuse_tripped"] = True
+                    state["stopped_reason"] = str(exc)
+                    if log:
+                        log(f"{label} · 触发额度保护已暂停")
+                    break
+                except Exception as exc:
+                    if should_stop is None:
+                        raise
+                    state["stopped_reason"] = f"补译中断（{type(exc).__name__}）"
+                    state["failed"] += 1
+                    break
+                status = res.get("status", "failed")
+                if res["ok"] and status in ("cache_hit", "translated", "translated_retry", "translated_free"):
+                    # A human may have edited or locked the field during the network call.
                     with self.db.catalog_db() as conn:
+                        changed = conn.execute(
+                            f"UPDATE catalog_items SET {field}=?,updated_at=? WHERE id=? AND canonical_key=? "
+                            f"AND {field}=? AND locked_fields_json=? AND content_type=?",
+                            (res["text"], utc_now_iso(), row["id"], ck, row[field],
+                             row["locked_fields_json"], row["content_type"]),
+                        ).rowcount
+                        if not changed:
+                            continue
+                        conn.execute("DELETE FROM catalog_fts WHERE rowid=?", (row["id"],))
                         conn.execute(
-                            f"UPDATE catalog_items SET {f} = ?, updated_at = ? WHERE id = ?",
-                            (res["text"], utc_now_iso(), row["id"]),
+                            "INSERT INTO catalog_fts(rowid,canonical_key,number,title,plot,actors_text,tags_text,studio,series) "
+                            "SELECT id,canonical_key,number,title,plot,"
+                            "(SELECT group_concat(value,' ') FROM json_each(actors_json)),"
+                            "(SELECT group_concat(value,' ') FROM json_each(tags_json)),studio,series "
+                            "FROM catalog_items WHERE id=?", (row["id"],),
                         )
-                        cur_item = conn.execute(
-                            "SELECT canonical_key, number, title, plot, actors_json, tags_json, studio, series "
-                            "FROM catalog_items WHERE id = ?",
-                            (row["id"],),
-                        ).fetchone()
-                        if cur_item:
-                            conn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (row["id"],))
-                            conn.execute(
-                                "INSERT INTO catalog_fts(rowid, canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
-                                "VALUES(?,?,?,?,?,?,?,?,?)",
-                                (
-                                    row["id"],
-                                    cur_item["canonical_key"],
-                                    cur_item["number"],
-                                    cur_item["title"],
-                                    cur_item["plot"],
-                                    " ".join(json.loads(cur_item["actors_json"] or "[]")),
-                                    " ".join(json.loads(cur_item["tags_json"] or "[]")),
-                                    cur_item["studio"],
-                                    cur_item["series"],
-                                ),
-                            )
-                    if res.get("cached"):
-                        cache_hits += 1
-                    else:
-                        translated_n += 1
-                    details.append({"canonical_key": ck, "field": f, "status": res["status"]})
+                    state["cache_hits" if res.get("cached") else "translated"] += 1
+                    updated += 1
                 else:
-                    failed_n += 1
-                    details.append({"canonical_key": ck, "field": f, "status": res.get("status", "failed")})
-            if stopped_reason:
+                    state["failed"] += 1
+                details.append({"canonical_key": ck, "field": field, "status": status})
+            if state["stopped_reason"]:
                 break
-
-        return {
-            "ok": not stopped_reason,
-            "candidates_found": len(candidates),
-            "translated": translated_n,
-            "cache_hits": cache_hits,
-            "failed": failed_n,
-            "stopped_reason": stopped_reason,
-            "details": details,
-        }
+            if log:
+                log(f"{label} · 补译完成（{updated} 项）" if updated else f"{label} · 保留原文")
+            state["done"] += 1
+        return {"ok": not state["stopped_reason"], "candidates_found": len(candidates), "details": details,
+                "fuse_tripped": state.get("fuse_tripped", False),
+                **{k: state[k] for k in ("translated", "cache_hits", "failed", "stopped_reason")}}
 
     def get_translate_backfill_status(self) -> dict[str, Any]:
         st = getattr(self, "_trans_bf_state", None) or {
@@ -477,7 +541,7 @@ class MetadataTranslator:
             "stopped_reason": "",
             "recent_log": [],
         }
-        return {"ok": True, **st, "policy": self.get_translate_policy()}
+        return {"ok": True, **st, "policy": self.get_translate_policy(), "idle_stats": idle_stats(self.db)}
 
     def stop_translate_backfill(self) -> dict[str, Any]:
         ev = getattr(self, "_trans_bf_stop", None)
@@ -485,14 +549,16 @@ class MetadataTranslator:
             ev.set()
         return {"ok": True, "stop_requested": True, **self.get_translate_backfill_status()}
 
-    def start_translate_backfill(self, limit: int = 20, *, ignore_window: bool = True) -> dict[str, Any]:
+    def start_translate_backfill(self, limit: int = 20, *, ignore_window: bool = True, automatic: bool = False) -> dict[str, Any]:
         import datetime as dt
-        import threading
 
-        if getattr(self, "_trans_bf_running", False):
+        if not self._batch_lock.acquire(blocking=False):
             return {"ok": True, "already_running": True, **self.get_translate_backfill_status()}
-        lim = max(1, min(200, int(limit or 20)))
-        candidates = self.scan_candidates(limit=lim)
+        try:
+            candidates = self.scan_candidates(limit=max(1, min(200, int(limit or 20))))
+        except Exception:
+            self._batch_lock.release()
+            raise
         self._trans_bf_stop = threading.Event()
         self._trans_bf_running = True
         self._trans_bf_state: dict[str, Any] = {
@@ -515,83 +581,27 @@ class MetadataTranslator:
             if len(logs) > 8:
                 del logs[:-8]
 
+        def stopped() -> bool:
+            return self._trans_bf_stop.is_set() or (automatic and (
+                self.playback_active() or self.idle_gate(self.get_translate_policy()) != "ready"
+            ))
+
         def _run() -> None:
             try:
-                for cand in candidates:
-                    if self._trans_bf_stop.is_set():
-                        self._trans_bf_state["stopped_reason"] = "已手动停止"
-                        _append("已停止剩余补译")
-                        break
-                    ck = str(cand["canonical_key"])
-                    self._trans_bf_state["current_number"] = ck
-                    with self.db.catalog_db() as conn:
-                        row = conn.execute(
-                            "SELECT id, title, plot FROM catalog_items WHERE canonical_key = ?", (ck,)
-                        ).fetchone()
-                    if not row:
-                        self._trans_bf_state["done"] += 1
-                        continue
-                    item_ok = 0
-                    item_cached = 0
-                    for f in cand["fields"]:
-                        if self._trans_bf_stop.is_set():
-                            break
-                        try:
-                            res = self.translate_field(
-                                row[f], f, ignore_window=ignore_window, item_key=ck, allow_free_fallback=True
-                            )
-                        except LLMFuseTrippedError as exc:
-                            self._trans_bf_state["stopped_reason"] = str(exc)
-                            _append(f"{ck} · 触发额度保护已暂停")
-                            break
-                        if res.get("ok") and res.get("status") in ("cache_hit", "translated", "translated_retry", "translated_free"):
-                            with self.db.catalog_db() as conn:
-                                conn.execute(
-                                    f"UPDATE catalog_items SET {f} = ?, updated_at = ? WHERE id = ?",
-                                    (res["text"], utc_now_iso(), row["id"]),
-                                )
-                                cur_item = conn.execute(
-                                    "SELECT canonical_key, number, title, plot, actors_json, tags_json, studio, series "
-                                    "FROM catalog_items WHERE id = ?",
-                                    (row["id"],),
-                                ).fetchone()
-                                if cur_item:
-                                    conn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (row["id"],))
-                                    conn.execute(
-                                        "INSERT INTO catalog_fts(rowid, canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
-                                        "VALUES(?,?,?,?,?,?,?,?,?)",
-                                        (
-                                            row["id"],
-                                            cur_item["canonical_key"],
-                                            cur_item["number"],
-                                            cur_item["title"],
-                                            cur_item["plot"],
-                                            " ".join(json.loads(cur_item["actors_json"] or "[]")),
-                                            " ".join(json.loads(cur_item["tags_json"] or "[]")),
-                                            cur_item["studio"],
-                                            cur_item["series"],
-                                        ),
-                                    )
-                            if res.get("cached"):
-                                self._trans_bf_state["cache_hits"] += 1
-                                item_cached += 1
-                            else:
-                                self._trans_bf_state["translated"] += 1
-                                item_ok += 1
-                        else:
-                            self._trans_bf_state["failed"] += 1
-                    if self._trans_bf_state["stopped_reason"]:
-                        break
-                    if item_ok or item_cached:
-                        note = f"新译 {item_ok} 项" if item_ok else f"复用缓存 {item_cached} 项"
-                        _append(f"{ck} · 补译完成（{note}）")
-                    else:
-                        _append(f"{ck} · 保留原文")
-                    self._trans_bf_state["done"] += 1
+                self._run_batch(candidates, ignore_window, stopped, free=not automatic or self._free_transport is not None,
+                                progress=self._trans_bf_state, log=_append)
+            except Exception as exc:
+                self._trans_bf_state["stopped_reason"] = f"补译中断（{type(exc).__name__}）"
             finally:
                 self._trans_bf_running = False
                 self._trans_bf_state["running"] = False
                 self._trans_bf_state["current_number"] = ""
+                self._batch_lock.release()
 
-        threading.Thread(target=_run, name="avera-translate-backfill", daemon=True).start()
+        try:
+            threading.Thread(target=_run, name="avera-translate-backfill", daemon=True).start()
+        except Exception:
+            self._trans_bf_running = self._trans_bf_state["running"] = False
+            self._batch_lock.release()
+            raise
         return {"ok": True, **self.get_translate_backfill_status()}

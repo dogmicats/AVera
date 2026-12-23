@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "pack_name": "avera-official-default",
-  "version": "2026.12.21.2",
+  "version": "2026.12.23.1",
   "sources": {
     "official_madonna": {
       "enabled": true,
@@ -158,6 +158,67 @@
       ],
       "label": "ROOKIE 官网"
     },
+    "airav": {
+      "enabled": true,
+      "tier": 0,
+      "domains": [
+        "https://airav.wiki",
+        "https://airav.io"
+      ],
+      "channel": "scraper_proxy",
+      "label": "AirAV（中文标题与剧情）",
+      "route_regex": "^[A-Z]{2,8}-[0-9]{2,6}$",
+      "exclude_regex": "^HEYZO-"
+    },
+    "fanza": {
+      "enabled": true,
+      "tier": 0,
+      "domains": [
+        "https://www.dmm.co.jp"
+      ],
+      "channel": "scraper_proxy",
+      "label": "FANZA / DMM（官方高清原图与首发）",
+      "route_regex": "^[A-Z]{2,8}-[0-9]{2,6}$",
+      "exclude_regex": "^HEYZO-"
+    },
+    "fc2hub": {
+      "enabled": true,
+      "tier": 1,
+      "domains": [
+        "https://javten.com",
+        "https://fc2hub.com"
+      ],
+      "channel": "scraper_proxy",
+      "label": "FC2Hub（下架老片补全）",
+      "route_regex": "^FC2-(?:PPV-)?[0-9]{5,8}$"
+    },
+    "bangumi": {
+      "enabled": true,
+      "tier": 1,
+      "domains": [
+        "https://api.bgm.tv"
+      ],
+      "channel": "scraper_proxy",
+      "label": "Bangumi 番组计划（里番与动画）"
+    },
+    "dlsite": {
+      "enabled": true,
+      "tier": 1,
+      "domains": [
+        "https://www.dlsite.com"
+      ],
+      "channel": "scraper_proxy",
+      "label": "DLsite（同人 / CG / 音声）"
+    },
+    "tpdb": {
+      "enabled": false,
+      "tier": 1,
+      "domains": [
+        "https://api.theporndb.net"
+      ],
+      "channel": "scraper_proxy",
+      "label": "ThePornDB（欧美与创作者，需 API 密钥）"
+    },
     "javdatabase": {
       "enabled": true,
       "tier": 1,
@@ -194,7 +255,7 @@
       "domains": ["https://www.avbase.net"],
       "channel": "scraper_proxy",
       "exclude_regex": "^(FC2-|\\d{6}[-_]\\d{2,3}|1PONDO|CARIB|10MUSUME|PACO|MURAMURA|HEYZO|N\\d{4}|K\\d{4})",
-      "label": "AVBase（DMM 结构化数据）"
+      "label": "AVBase（DMM 数据镜像）"
     },
     "r18dev": {
       "enabled": false,
@@ -202,7 +263,7 @@
       "domains": ["https://r18.dev"],
       "channel": "scraper_proxy",
       "exclude_regex": "^(FC2-|\\d{6}[-_]\\d{2,3}|1PONDO|CARIB|10MUSUME|PACO|MURAMURA|HEYZO|N\\d{4}|K\\d{4})",
-      "label": "R18.dev（结构化JSON · 易触发CF盾，按需开启）"
+      "label": "R18.dev（结构化备源，按需开启）"
     },
     "javtrailers": {
       "enabled": true,
@@ -218,7 +279,7 @@
       "domains": ["https://www.mgstage.com"],
       "route_prefixes": ["SIRO", "259LUXU", "200GANA", "300MIUM", "300MAAN", "261ARA", "300NTK", "230OREC", "ABP", "ABW", "ABF", "CHN", "SGA"],
       "channel": "site_proxy",
-      "label": "MGStage（素人/蚊香社 · 站点独立出口）"
+      "label": "MGStage（素人 / 蚊香社）"
     },
     "giga": {
       "enabled": true,
@@ -232,7 +293,7 @@
         "ZMAR", "TBSS", "TBB", "TBW", "ZEAA", "MSZ", "JMSZ", "DHRY", "RYOJ", "MNFC", "HTB", "TNI", "TRE", "TGGP", "TDLN"
       ],
       "channel": "scraper_proxy",
-      "label": "GIGA 官网（Tier 2 厂牌精准路由）"
+      "label": "GIGA 官网（特摄与厂牌专享）"
     },
     "fc2_market": {
       "enabled": true,
@@ -256,7 +317,7 @@
       "domains": ["https://www.1pondo.tv"],
       "route_regex": "^(1PONDO-\\d{6}[-_]\\d{3}|\\d{6}_\\d{3})$",
       "channel": "scraper_proxy",
-      "label": "一本道 1Pondo（无码官方JSON）"
+      "label": "一本道 1Pondo（无码官网）"
     },
     "10musume": {
       "enabled": true,
@@ -264,7 +325,7 @@
       "domains": ["https://www.10musume.com"],
       "route_regex": "^(10MUSUME-\\d{6}[-_]\\d{2}|\\d{6}_\\d{2})$",
       "channel": "scraper_proxy",
-      "label": "天然むすめ 10musume（无码官方JSON）"
+      "label": "天然むすめ 10musume（无码官网）"
     },
     "pacopacomama": {
       "enabled": true,
@@ -272,7 +333,7 @@
       "domains": ["https://www.pacopacomama.com"],
       "route_regex": "^(PACO-\\d{6}[-_]\\d{3}|\\d{6}_\\d{3})$",
       "channel": "scraper_proxy",
-      "label": "Pacopacomama（无码官方JSON）"
+      "label": "Pacopacomama（无码官网）"
     },
     "muramura": {
       "enabled": true,
@@ -280,7 +341,7 @@
       "domains": ["https://www.muramura.tv"],
       "route_regex": "^(MURAMURA-\\d{6}[-_]\\d{3}|\\d{6}_\\d{3})$",
       "channel": "scraper_proxy",
-      "label": "Muramura（无码官方JSON）"
+      "label": "Muramura（无码官网）"
     },
     "caribbeancom": {
       "enabled": true,
@@ -315,20 +376,20 @@
     }
   },
   "field_priority": {
-    "title": ["javdb", "javbus", "avbase", "r18dev", "jav321", "fc2_market", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "tokyo_hot", "heyzo", "giga", "mgstage", "javtrailers", "metatube"],
-    "original_title": ["avbase", "r18dev", "jav321", "javbus", "giga", "1pondo", "caribbeancom", "10musume", "fc2_market", "tokyo_hot", "heyzo", "javdb", "metatube"],
-    "plot": ["javdb", "avbase", "r18dev", "jav321", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "giga", "tokyo_hot", "heyzo", "fc2_market", "javbus", "mgstage", "metatube"],
-    "actors": ["avbase", "r18dev", "javbus", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "tokyo_hot", "heyzo", "giga", "jav321", "fc2ppvdb", "fc2_market", "mgstage", "metatube"],
-    "studio": ["avbase", "r18dev", "javbus", "javdb", "giga", "jav321", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "tokyo_hot", "heyzo", "fc2_market", "mgstage", "metatube"],
+    "title": ["javdb", "airav", "javbus", "avbase", "fanza", "r18dev", "jav321", "fc2_market", "fc2hub", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "tokyo_hot", "heyzo", "giga", "mgstage", "javtrailers", "metatube"],
+    "original_title": ["fanza", "avbase", "r18dev", "jav321", "javbus", "giga", "1pondo", "caribbeancom", "10musume", "fc2_market", "tokyo_hot", "heyzo", "javdb", "metatube"],
+    "plot": ["javdb", "airav", "avbase", "fanza", "r18dev", "jav321", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "giga", "tokyo_hot", "heyzo", "fc2_market", "javbus", "mgstage", "metatube"],
+    "actors": ["avbase", "fanza", "r18dev", "javbus", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "tokyo_hot", "heyzo", "giga", "jav321", "fc2ppvdb", "fc2_market", "mgstage", "airav", "metatube"],
+    "studio": ["avbase", "fanza", "r18dev", "javbus", "javdb", "giga", "jav321", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "tokyo_hot", "heyzo", "fc2_market", "fc2hub", "mgstage", "metatube"],
     "series": ["avbase", "r18dev", "javbus", "javdb", "giga", "1pondo", "caribbeancom", "10musume", "jav321", "metatube"],
     "publisher": ["avbase", "r18dev", "javbus", "javdb", "giga", "jav321", "metatube"],
     "director": ["avbase", "r18dev", "javbus", "javdb", "giga", "jav321", "metatube"],
-    "release_date": ["avbase", "r18dev", "javbus", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "giga", "fc2_market", "tokyo_hot", "heyzo", "jav321", "mgstage", "metatube"],
-    "runtime_sec": ["avbase", "r18dev", "javbus", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "giga", "tokyo_hot", "heyzo", "jav321", "fc2_market", "mgstage", "metatube"],
-    "poster_url": ["javdb", "javbus", "avbase", "r18dev", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "giga", "tokyo_hot", "heyzo", "jav321", "mgstage", "metatube"],
-    "fanart_url": ["javbus", "avbase", "r18dev", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "giga", "tokyo_hot", "heyzo", "jav321", "mgstage", "metatube"],
-    "extrafanart": ["giga", "avbase", "r18dev", "javbus", "javdb", "jav321", "1pondo", "caribbeancom", "fc2_market", "metatube"],
-    "tags": ["javdb", "javbus", "avbase", "r18dev", "giga", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "fc2ppvdb", "tokyo_hot", "heyzo", "jav321", "mgstage", "metatube"],
+    "release_date": ["avbase", "fanza", "r18dev", "javbus", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "giga", "fc2_market", "fc2hub", "tokyo_hot", "heyzo", "jav321", "mgstage", "airav", "metatube"],
+    "runtime_sec": ["avbase", "fanza", "r18dev", "javbus", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "giga", "tokyo_hot", "heyzo", "jav321", "fc2_market", "mgstage", "metatube"],
+    "poster_url": ["javdb", "javbus", "avbase", "fanza", "r18dev", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "fc2hub", "giga", "tokyo_hot", "heyzo", "jav321", "mgstage", "airav", "metatube"],
+    "fanart_url": ["fanza", "javbus", "avbase", "r18dev", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "fc2hub", "giga", "tokyo_hot", "heyzo", "jav321", "mgstage", "airav", "metatube"],
+    "extrafanart": ["fanza", "giga", "avbase", "r18dev", "javbus", "javdb", "jav321", "1pondo", "caribbeancom", "fc2_market", "metatube"],
+    "tags": ["javdb", "javbus", "avbase", "r18dev", "giga", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "fc2hub", "fc2ppvdb", "tokyo_hot", "heyzo", "jav321", "mgstage", "airav", "metatube"],
     "community_score": ["javdb", "r18dev", "jav321"],
     "giga_tags": ["giga"],
     "trailer_urls": ["javdb", "avbase", "r18dev", "giga", "1pondo", "caribbeancom", "javbus", "javtrailers"]

@@ -8,6 +8,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Archive,
   CheckCircle2,
+  ChevronDown,
   ClipboardCopy,
   Cloud,
   ExternalLink,
@@ -69,6 +70,7 @@ interface SourceMetaEntry {
   pending_opt_in?: boolean;
   source_id: string;
   label: string;
+  category?: string;
   tier: number;
   channel: string;
   enabled: boolean;
@@ -101,7 +103,9 @@ interface RecentPipelineJob {
 type LibraryMonitorEntry = Pick<AveraLibrary,
   'library_key' | 'name' | 'provider' | 'is_cloud_mount' | 'auto_scan_interval_sec' | 'last_scan_at'
   | 'monitor_status' | 'last_error' | 'fix_hint' | 'last_check_at' | 'cloud_watch_interval_sec'
-  | 'monitor_mode' | 'indexed_dirs' | 'hot_dirs' | 'pinned_hot_dirs' | 'coverage_pct' | 'throttled'>;
+  | 'monitor_mode' | 'indexed_dirs' | 'hot_dirs' | 'pinned_hot_dirs' | 'coverage_pct' | 'throttled'> & {
+  unreadable_paths?: string[];
+};
 
 function CloudWatch({ lib }: { lib: LibraryMonitorEntry }) {
   const { pushToast } = useApp();
@@ -199,9 +203,124 @@ const FIELD_LABELS: Record<string, string> = {
 const MIRROR_LABELS: Record<string, string> = {
   javbus: 'JavBus 镜像池',
   javdb: 'JavDB 镜像池',
+  airav: 'AirAV 镜像池',
+  fc2hub: 'FC2Hub 镜像池',
   avsubtitles: '字幕源镜像',
   gfriends: 'Gfriends 演员头像库',
 };
+
+const SOURCE_SHORT_NAMES: Record<string, string> = {
+  airav: 'AirAV',
+  javdb: 'JavDB',
+  javbus: 'JavBus',
+  fanza: 'FANZA / DMM',
+  avbase: 'AVBase',
+  r18dev: 'R18.dev',
+  jav321: 'Jav321',
+  javtrailers: 'JavTrailers',
+  javdatabase: 'JavDatabase',
+  mgstage: 'MGStage',
+  giga: 'GIGA 官网',
+  fc2_market: 'FC2 Market',
+  fc2ppvdb: 'FC2PPVDB',
+  fc2hub: 'FC2Hub',
+  '1pondo': '一本道',
+  '10musume': '天然むすめ',
+  pacopacomama: 'Pacopacomama',
+  muramura: 'Muramura',
+  caribbeancom: '加勒比',
+  tokyo_hot: '东热',
+  heyzo: 'Heyzo',
+  bangumi: 'Bangumi',
+  dlsite: 'DLsite',
+  tpdb: 'ThePornDB',
+  metatube: 'MetaTube',
+};
+
+const FIELD_PRIORITY_PRESETS: Array<{
+  id: string;
+  label: string;
+  desc: string;
+  patch: Record<string, string[]>;
+}> = [
+  {
+    id: 'zh_first',
+    label: '中文标题与剧情优先（推荐）',
+    desc: 'AirAV 与 JavDB 优先取中文标题/剧情，FANZA/AVBase 补高清原图与剧照',
+    patch: {
+      title: ['airav', 'javdb', 'javbus', 'fanza', 'avbase', 'jav321', 'fc2_market', 'fc2hub', 'fc2ppvdb', '1pondo', 'caribbeancom', 'bangumi', 'dlsite', 'tpdb'],
+      plot: ['airav', 'javdb', 'fanza', 'avbase', 'jav321', '1pondo', 'caribbeancom', 'bangumi', 'dlsite', 'tpdb'],
+      actors: ['fanza', 'avbase', 'javbus', 'javdb', 'airav', 'javdatabase', '1pondo', 'caribbeancom'],
+      poster_url: ['fanza', 'javdb', 'javbus', 'avbase', 'airav', '1pondo', 'caribbeancom', 'bangumi', 'dlsite', 'tpdb'],
+      fanart_url: ['fanza', 'javbus', 'avbase', 'javdb', 'airav', '1pondo', 'caribbeancom', 'bangumi', 'dlsite', 'tpdb'],
+      extrafanart: ['giga', 'fanza', 'avbase', 'javbus', 'javdb', 'jav321', '1pondo', 'caribbeancom'],
+      tags: ['javdb', 'airav', 'javbus', 'fanza', 'avbase', 'giga', '1pondo', 'caribbeancom', 'bangumi', 'dlsite'],
+      studio: ['fanza', 'avbase', 'javbus', 'javdb', 'giga', 'jav321', '1pondo', 'caribbeancom'],
+    },
+  },
+  {
+    id: 'official_hd',
+    label: '官方原图与首发优先',
+    desc: 'FANZA / DMM 与 AVBase 优先，适合挂日区代理追求最高清剧照与准确片长',
+    patch: {
+      title: ['fanza', 'avbase', 'javdb', 'airav', 'javbus', 'jav321', 'fc2_market', 'fc2hub'],
+      plot: ['fanza', 'avbase', 'airav', 'javdb', 'jav321'],
+      actors: ['fanza', 'avbase', 'javdatabase', 'javbus', 'javdb'],
+      poster_url: ['fanza', 'avbase', 'javbus', 'javdb', 'airav', '1pondo', 'caribbeancom'],
+      fanart_url: ['fanza', 'avbase', 'javbus', 'javdb', '1pondo', 'caribbeancom'],
+      extrafanart: ['giga', 'fanza', 'avbase', 'javbus', 'javdb', 'jav321'],
+      tags: ['fanza', 'avbase', 'javdb', 'javbus', 'giga', 'airav'],
+      studio: ['fanza', 'avbase', 'javbus', 'javdb', 'giga'],
+    },
+  },
+  {
+    id: 'indie_uncensored',
+    label: '素人与无码优先',
+    desc: 'MGStage、无码官网与 FC2 三源优先命中',
+    patch: {
+      title: ['mgstage', 'jav321', '1pondo', 'caribbeancom', 'heyzo', 'fc2_market', 'fc2hub', 'fc2ppvdb', 'airav', 'javdb', 'javbus'],
+      plot: ['mgstage', 'jav321', '1pondo', 'caribbeancom', 'airav', 'javdb', 'fanza'],
+      actors: ['mgstage', '1pondo', 'caribbeancom', 'heyzo', 'javbus', 'javdb', 'fanza'],
+      poster_url: ['mgstage', '1pondo', 'caribbeancom', 'heyzo', 'fc2_market', 'fc2hub', 'javdb', 'javbus', 'fanza'],
+      fanart_url: ['mgstage', '1pondo', 'caribbeancom', 'heyzo', 'fc2_market', 'fc2hub', 'javbus', 'fanza'],
+      extrafanart: ['mgstage', '1pondo', 'caribbeancom', 'giga', 'fanza', 'javbus', 'jav321'],
+      tags: ['mgstage', 'javdb', 'javbus', '1pondo', 'caribbeancom', 'fc2_market', 'fc2hub'],
+      studio: ['mgstage', '1pondo', 'caribbeancom', 'fc2_market', 'fc2hub', 'javbus', 'fanza'],
+    },
+  },
+];
+
+const SOURCE_CATEGORY_META: Array<{ key: string; label: string; defaultOpen?: boolean }> = [
+  { key: 'main', label: '综合主力', defaultOpen: true },
+  { key: 'studio', label: '片商与素人官网' },
+  { key: 'uncensored', label: '无码官方' },
+  { key: 'fc2', label: 'FC2 专区' },
+  { key: 'anime_western', label: '里番 / 同人 / 欧美', defaultOpen: true },
+  { key: 'plugin', label: '外挂插件' },
+];
+
+const UNCENSORED_IDS = new Set(['1pondo', '10musume', 'pacopacomama', 'muramura', 'caribbeancom', 'tokyo_hot', 'heyzo']);
+const ANIME_WESTERN_IDS = new Set(['bangumi', 'dlsite', 'tpdb']);
+const STUDIO_IDS = new Set(['giga', 'mgstage']);
+
+function categoryOfSource(s: SourceMetaEntry): string {
+  if (s.category && SOURCE_CATEGORY_META.some((m) => m.key === s.category)) return s.category;
+  if (s.is_plugin || s.source_id === 'metatube') return 'plugin';
+  if (s.source_id.startsWith('fc2')) return 'fc2';
+  if (ANIME_WESTERN_IDS.has(s.source_id)) return 'anime_western';
+  if (UNCENSORED_IDS.has(s.source_id)) return 'uncensored';
+  if (s.source_id.startsWith('official_') || STUDIO_IDS.has(s.source_id)) return 'studio';
+  return 'main';
+}
+
+function cleanSourceLabel(s: SourceMetaEntry): string {
+  return s.label
+    .replace(/Tier\s*\d+\s*/gi, '')
+    .replace(/结构化JSON\s*·\s*易触发CF盾[，,\s]*/gi, '结构化备源，')
+    .replace(/·站点独立出口/g, '')
+    .replace(/（\s*）/g, '')
+    .trim();
+}
 
 function fmtShortTime(iso: string): string {
   if (!iso) return '尚未扫描';
@@ -267,12 +386,14 @@ export const ScraperCenterPanel: React.FC<{
   };
 
   const [timelineFilter, setTimelineFilter] = useState<'all' | 'failed'>('all');
+  const [showAllMonitors, setShowAllMonitors] = useState(false);
   const [batchRetrying, setBatchRetrying] = useState(false);
   const [editingDomainId, setEditingDomainId] = useState<string | null>(null);
-  const [hub, setHub] = useState<'概览' | '全部来源' | '高级管理'>('概览');
   const [filter, setFilter] = useState('全部');
   const [search, setSearch] = useState('');
   const [focus, setFocus] = useState('');
+  const [togglingSourceId, setTogglingSourceId] = useState<string | null>(null);
+  const [applyingPresetId, setApplyingPresetId] = useState<string | null>(null);
   const [domainDraft, setDomainDraft] = useState('');
   const [savingDomainId, setSavingDomainId] = useState<string | null>(null);
   const [jobRowFeedback, setJobRowFeedback] = useState<
@@ -290,7 +411,7 @@ export const ScraperCenterPanel: React.FC<{
   const { data: healthData, refetch: refetchHealth, isError: sourceError } = useQuery({
     queryKey: ['v1-scraper-health', scrapeHealthScope],
     queryFn: fetchScraperSourcesHealth,
-    enabled: activeTab === 'sources' || activeTab === 'fields',
+    enabled: activeTab === 'sources' || activeTab === 'fields' || advancedSub === 'fields',
   });
   const { data: mirrorsData, refetch: refetchMirrors } = useQuery({
     queryKey: ['v1-scraper-mirrors'],
@@ -394,8 +515,6 @@ export const ScraperCenterPanel: React.FC<{
   const libMonitors = (Array.isArray(pipeStatus?.library_monitors) ? pipeStatus.library_monitors : []) as LibraryMonitorEntry[];
   const sourcesMeta: SourceMetaEntry[] = Array.isArray(healthData?.sources_meta) ? [...healthData.sources_meta] : [];
   sourcesMeta.sort((a, b) => Number(b.enabled) - Number(a.enabled) || a.tier - b.tier);
-  const groupOf = (s: SourceMetaEntry) => s.source_id.startsWith('official_') ? '片商官网'
-    : s.is_plugin ? '插件' : s.source_id.startsWith('fc2') ? 'FC2' : '其他资料源';
   const needsAction = (s: SourceMetaEntry) => s.enabled && sourceHumanState(s).kind === 'changed';
   const available = sourcesMeta.filter(s => s.enabled);
   const pendingSources = sourcesMeta.filter(s => s.pending_opt_in && !s.enabled);
@@ -416,10 +535,9 @@ export const ScraperCenterPanel: React.FC<{
   }
   const attention = sourcesMeta.filter(needsAction);
   const covered = (healthData?.radar_coverage ?? []) as {site:string; actors:number; latest_date:string}[];
-  const groups = [...new Set(sourcesMeta.map(groupOf))];
   const list = sourcesMeta.filter(s => (filter === '全部' || (filter === '使用中' && s.enabled)
     || (filter === '新增' && s.pending_opt_in && !s.enabled) || (filter === '已停用' && !s.enabled) || (filter === '需处理' && needsAction(s)))
-    && [s.label,s.source_id,groupOf(s),...s.domains].join(' ').toLowerCase().includes(search.trim().toLowerCase()));
+    && [cleanSourceLabel(s), s.source_id, categoryOfSource(s), ...s.domains].join(' ').toLowerCase().includes(search.trim().toLowerCase()));
   const clusters = clusterRes?.clusters || [];
 
   const runningN = Number(queue.running || 0);
@@ -880,91 +998,150 @@ export const ScraperCenterPanel: React.FC<{
         </div>
       ) : null}
 
-      {activeTab === 'timeline' && !transport.isDemoMode() && !!scrapeHealthScope && <ScrapeHealth key={scrapeHealthScope} />}
-      {(activeTab === 'timeline' || activeTab === 'automation') && (
-        <section className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] text-xs">
-          <h3 className="font-semibold text-sm">自动监控与目录健康</h3>
-          {!monitors.size && (
-            <GlassCapsule size="sm" className="mt-3" onClick={() => navigate('/admin?tab=libraries')}>前往添加片源</GlassCapsule>
-          )}
-          <div className="divide-y divide-[var(--stroke)]">
-            {Array.from(monitors.values()).map(lib => {
-              const cloud = lib.monitor_mode !== 'remote_api' && Boolean(lib.is_cloud_mount || lib.monitor_mode?.startsWith('cloud_'));
-              const Icon = cloud ? Cloud : HardDrive;
-              const status = lib.monitor_status;
-              const problem = status === 'offline' || status === 'error' || status === 'degraded';
-              const paused = status === 'paused' || status === 'disabled' || (!cloud && pipeCfg?.auto_scan_enabled === false);
-              const healthy = ['ok', 'healthy', 'normal', 'monitoring', 'watching', 'online', 'active'].includes(status || '');
-              const [label, color] = status === 'offline' ? ['目录离线', 'bg-amber-400/10 text-amber-300']
-                : status === 'degraded' ? ['部分目录异常', 'bg-amber-400/10 text-amber-300']
-                : status === 'error' ? ['监控异常', 'bg-rose-400/10 text-rose-300']
-                : paused ? ['已暂停', 'bg-white/5 text-[var(--text-dim)]']
-                : healthy ? ['正常监控中', 'bg-emerald-400/10 text-emerald-300']
-                : ['待确认', 'bg-white/5 text-[var(--text-dim)]'];
-              const interval = cloud ? lib.cloud_watch_interval_sec ?? 1800
-                : lib.auto_scan_interval_sec ?? pipeCfg?.auto_scan_interval_sec ?? 600;
-              const minutes = Math.max(1, Math.round(interval / 60));
-              const busy = checkingKey === lib.library_key;
-              return (
-                <div key={lib.library_key} className="py-3 space-y-2">
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <Icon className="w-4 h-4 text-[var(--ink)]" />
-                    <strong className="break-all">{lib.name}</strong>
-                    <span className="rounded-full px-2 py-1 bg-white/5 text-[var(--text-dim)]">
-                      {lib.monitor_mode === 'remote_api' ? '远程媒体库'
-                        : cloud ? '网盘自动巡检'
-                        : interval <= 0 ? '仅手动触发' : `本地自动巡检 · 每 ${minutes} 分钟`}
-                    </span>
-                    <span className={`rounded-full px-2 py-1 ${color}`}>{label}</span>
-                    <span className="text-[var(--text-faint)] tabular-nums">上次巡检 {fmtShortTime(lib.last_check_at || lib.last_scan_at || '')}</span>
-                    <GlassCapsule size="sm" className="ml-auto" disabled={!!checkingKey}
-                      onClick={() => void checkLibrary(lib.library_key)}>{busy ? '检查中…' : '立即检查新片'}</GlassCapsule>
-                  </div>
-                  {cloud && <CloudWatch lib={lib} />}
-                  {problem && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white/5 px-3 py-2">
-                      <div className="space-y-1 break-all">
-                        <p>{lib.last_error && !/\?{3}/.test(lib.last_error) ? lib.last_error : '暂时无法读取目录'}</p>
-                        <p className="text-[var(--text-dim)]">{lib.fix_hint && !/\?{3}/.test(lib.fix_hint) ? lib.fix_hint : '请检查挂载与目录读取权限后重试'}</p>
-                      </div>
-                      <GlassCapsule size="sm" disabled={!!checkingKey} onClick={() => void checkLibrary(lib.library_key, '')}>
-                        <RefreshCw className={`w-3 h-3 ${busy ? 'animate-spin' : ''}`} /> 立即重试检测
-                      </GlassCapsule>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-          {libs.length > 0 && (
-            <details className="border-t border-[var(--stroke)] pt-3 text-[var(--text-dim)] space-y-3">
-              <summary className="cursor-pointer">高级联动（可选）</summary>
-              <div className="flex flex-wrap gap-2">
-                <select aria-label="通知媒体库" value={webhookLibKey} onChange={e => { setWebhookLibKey(e.target.value); setNotifySubpath(''); }}
-                  className="rounded-xl bg-[var(--card)] border border-[var(--stroke)] px-3 py-2">
-                  {libs.map(l => <option key={l.library_key} value={l.library_key}>{l.name}</option>)}
-                </select>
-                <input value={notifySubpath} onChange={e => setNotifySubpath(e.target.value)}
-                  placeholder="相对子目录，如 DONE" className="flex-1 min-w-40 px-3 py-2 rounded-xl bg-white/5 border border-[var(--stroke)]" />
-                <GlassCapsule size="sm" disabled={!webhookLibKey || !!checkingKey || !notifySubpath.trim()}
-                  onClick={() => void checkLibrary(webhookLibKey, notifySubpath)}>只扫这个子目录</GlassCapsule>
-              </div>
+      {(activeTab === 'timeline' || activeTab === 'automation') && (() => {
+        const allMonitors = Array.from(monitors.values());
+        const isProblem = (lib: LibraryMonitorEntry) =>
+          lib.monitor_status === 'offline' || lib.monitor_status === 'error' || lib.monitor_status === 'degraded';
+        const problemMonitors = allMonitors.filter(isProblem);
+        const healthyCount = allMonitors.length - problemMonitors.length;
+        const expanded = activeTab === 'automation' || showAllMonitors;
+        const visibleMonitors = expanded ? allMonitors : problemMonitors;
+        return (
+          <section className="p-3.5 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] text-xs space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
-                <code className="break-all">POST {webhookUrl}</code>
-                <GlassCapsule size="sm" disabled={!webhookUrl} onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(webhookUrl);
-                    pushToast('已复制通知地址', 'accent');
-                  } catch {
-                    pushToast('浏览器无法复制，请选中通知地址手动复制', 'info');
-                  }
-                }}><ClipboardCopy className="w-3.5 h-3.5" />复制通知地址</GlassCapsule>
+                <h3 className="font-semibold text-white">目录监控</h3>
+                {allMonitors.length > 0 ? (
+                  <>
+                    <span className="text-[11px] text-[var(--text-dim)] tabular-nums">
+                      共 {allMonitors.length} 个 · {healthyCount} 正常
+                    </span>
+                    {problemMonitors.length > 0 ? (
+                      <span className="px-2 py-0.5 rounded-full text-[11px] bg-amber-400/15 text-amber-300 font-medium tabular-nums">
+                        {problemMonitors.length} 个需关注
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded-full text-[11px] bg-emerald-400/10 text-emerald-300">
+                        全部健康
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-[11px] text-[var(--text-dim)]">尚未添加片源目录</span>
+                )}
               </div>
-              <p>使用已授权的下载器发送 JSON 请求，指定子目录可填写 <code>{JSON.stringify({ subpath: notifySubpath.trim() || 'DONE' })}</code></p>
-            </details>
-          )}
-        </section>
-      )}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {allMonitors.length > 0 && activeTab !== 'automation' ? (
+                  <GlassCapsule size="sm" active={showAllMonitors} onClick={() => setShowAllMonitors((v) => !v)}>
+                    <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showAllMonitors ? 'rotate-180' : ''}`} />
+                    {showAllMonitors ? '收起正常目录' : `查看全部 (${allMonitors.length})`}
+                  </GlassCapsule>
+                ) : null}
+                <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=libraries')}>
+                  片源目录 →
+                </GlassCapsule>
+              </div>
+            </div>
+
+            {visibleMonitors.length > 0 ? (
+              <div className="divide-y divide-[var(--stroke)] border-t border-[var(--stroke)]">
+                {visibleMonitors.map((lib) => {
+                  const cloud = lib.monitor_mode !== 'remote_api' && Boolean(lib.is_cloud_mount || lib.monitor_mode?.startsWith('cloud_'));
+                  const Icon = cloud ? Cloud : HardDrive;
+                  const status = lib.monitor_status;
+                  const problem = isProblem(lib);
+                  const paused = status === 'paused' || status === 'disabled' || (!cloud && pipeCfg?.auto_scan_enabled === false);
+                  const healthy = ['ok', 'healthy', 'normal', 'monitoring', 'watching', 'online', 'active'].includes(status || '');
+                  const [label, color] = status === 'offline' ? ['目录离线', 'bg-amber-400/10 text-amber-300']
+                    : status === 'degraded' ? ['部分目录异常', 'bg-amber-400/10 text-amber-300']
+                    : status === 'error' ? ['监控异常', 'bg-rose-400/10 text-rose-300']
+                    : paused ? ['已暂停', 'bg-white/5 text-[var(--text-dim)]']
+                    : healthy ? ['正常监控中', 'bg-emerald-400/10 text-emerald-300']
+                    : ['待确认', 'bg-white/5 text-[var(--text-dim)]'];
+                  const interval = cloud ? lib.cloud_watch_interval_sec ?? 1800
+                    : lib.auto_scan_interval_sec ?? pipeCfg?.auto_scan_interval_sec ?? 600;
+                  const minutes = Math.max(1, Math.round(interval / 60));
+                  const busy = checkingKey === lib.library_key;
+                  const badPaths = Array.isArray(lib.unreadable_paths) ? lib.unreadable_paths.filter(Boolean) : [];
+                  return (
+                    <div key={lib.library_key} className="py-2.5 space-y-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Icon className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+                        <strong className="break-all text-white">{lib.name}</strong>
+                        <span className="rounded-full px-2 py-0.5 text-[11px] bg-white/5 text-[var(--text-dim)]">
+                          {lib.monitor_mode === 'remote_api' ? '远程媒体库'
+                            : cloud ? '网盘自动巡检'
+                            : interval <= 0 ? '仅手动' : `每 ${minutes} 分钟`}
+                        </span>
+                        <span className={`rounded-full px-2 py-0.5 text-[11px] ${color}`}>{label}</span>
+                        <span className="text-[11px] text-[var(--text-faint)] tabular-nums">
+                          上次 {fmtShortTime(lib.last_check_at || lib.last_scan_at || '')}
+                        </span>
+                        <GlassCapsule size="sm" className="ml-auto" disabled={!!checkingKey}
+                          onClick={() => void checkLibrary(lib.library_key)}>
+                          {busy ? '检查中…' : '立即检查新片'}
+                        </GlassCapsule>
+                      </div>
+                      {cloud && expanded ? <CloudWatch lib={lib} /> : null}
+                      {problem ? (
+                        <div className="flex flex-wrap items-start justify-between gap-2 rounded-xl bg-amber-500/[0.06] border border-amber-400/20 px-3 py-2">
+                          <div className="space-y-1 min-w-0 flex-1">
+                            <p className="text-amber-100 break-all">
+                              {lib.last_error && !/\?{3}/.test(lib.last_error) ? lib.last_error : '暂时无法读取部分目录'}
+                            </p>
+                            {badPaths.length > 0 ? (
+                              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                {badPaths.map((p) => (
+                                  <span key={p} className="px-2 py-0.5 rounded bg-black/35 font-mono text-[10px] text-amber-200/90 break-all">
+                                    {p}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : null}
+                            <p className="text-[11px] text-[var(--text-dim)]">
+                              {lib.fix_hint && !/\?{3}/.test(lib.fix_hint) ? lib.fix_hint : '请检查挂载连接与目录权限后重试'}
+                            </p>
+                          </div>
+                          <GlassCapsule size="sm" disabled={!!checkingKey} onClick={() => void checkLibrary(lib.library_key, '')}>
+                            <RefreshCw className={`w-3 h-3 ${busy ? 'animate-spin' : ''}`} /> 重试检测
+                          </GlassCapsule>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            {expanded && libs.length > 0 ? (
+              <details className="border-t border-[var(--stroke)] pt-2.5 text-[var(--text-dim)] space-y-2.5">
+                <summary className="cursor-pointer">高级联动（下载器 Webhook 通知）</summary>
+                <div className="flex flex-wrap gap-2">
+                  <select aria-label="通知媒体库" value={webhookLibKey} onChange={e => { setWebhookLibKey(e.target.value); setNotifySubpath(''); }}
+                    className="rounded-xl bg-[var(--card)] border border-[var(--stroke)] px-3 py-1.5">
+                    {libs.map(l => <option key={l.library_key} value={l.library_key}>{l.name}</option>)}
+                  </select>
+                  <input value={notifySubpath} onChange={e => setNotifySubpath(e.target.value)}
+                    placeholder="相对子目录，如 DONE" className="flex-1 min-w-40 px-3 py-1.5 rounded-xl bg-white/5 border border-[var(--stroke)]" />
+                  <GlassCapsule size="sm" disabled={!webhookLibKey || !!checkingKey || !notifySubpath.trim()}
+                    onClick={() => void checkLibrary(webhookLibKey, notifySubpath)}>只扫这个子目录</GlassCapsule>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <code className="break-all">POST {webhookUrl}</code>
+                  <GlassCapsule size="sm" disabled={!webhookUrl} onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(webhookUrl);
+                      pushToast('已复制通知地址', 'accent');
+                    } catch {
+                      pushToast('浏览器无法复制，请选中通知地址手动复制', 'info');
+                    }
+                  }}><ClipboardCopy className="w-3.5 h-3.5" />复制地址</GlassCapsule>
+                </div>
+              </details>
+            ) : null}
+          </section>
+        );
+      })()}
 
       {/* ==================== 面板 1：透明入库流水线（彻底解决“到底扫到没/刮到没”黑盒） ==================== */}
       {activeTab === 'timeline' ? (
@@ -1152,6 +1329,11 @@ export const ScraperCenterPanel: React.FC<{
               })}
             </div>
           )}
+          {!transport.isDemoMode() && !!scrapeHealthScope ? (
+            <div className="pt-2">
+              <ScrapeHealth key={scrapeHealthScope} />
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -1402,59 +1584,42 @@ export const ScraperCenterPanel: React.FC<{
         </div>
       ) : null}
 
-      {/* ==================== 面板 3A：数据源状态与极简维护 ==================== */}
+      {/* ==================== 面板 3A：扁平化来源中心（一屏看清全部源、行内直接开关） ==================== */}
       {activeTab === 'sources' ? (
-        <div className="pt-3 border-t border-[var(--stroke)] space-y-3 text-xs">
-              <nav aria-label="来源中心" className="flex flex-wrap gap-2">
-                {(['概览','全部来源','高级管理'] as const).map(page =>
-                  <GlassCapsule key={page} size="sm" active={page === hub} onClick={() => {setHub(page); setFocus('');}}>
-                    {page}
-                  </GlassCapsule>)}
-              </nav>
-              {sourceError && <p role="alert">暂时无法读取来源状态，请刷新重试。</p>}
-              {!healthData && !sourceError && <p role="status">正在读取来源…</p>}
-              {hub === '概览' && healthData && <div className="space-y-4">
-                <h3 className="text-base font-semibold">已启用 {available.length} 个资料源</h3>
-                {pendingSources.length > 0 ? <div className="space-y-2">
-                  <h4 className="font-semibold">有 {pendingSources.length} 个新来源可用</h4>
-                  <p className="text-[var(--text-dim)]">仅影响日后刮削与追更查询（向对应网站查询作品编号与演员目录），不会立即重刮或下载，也不会重开已停用来源；可先查看站点再逐个选择。</p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <GlassCapsule size="sm" active disabled={enabling} onClick={enableNew}>
-                      {enabling ? '正在启用…' : '启用新增来源'}
-                    </GlassCapsule>
-                    <button type="button" className="text-xs underline underline-offset-4" onClick={() => {
-                      setSearch(''); setFilter('新增'); setHub('全部来源');
-                    }}>逐个选择</button>
-                  </div>
-                  <details>
-                    <summary className="cursor-pointer text-xs">查看将要访问的网站</summary>
-                    <ul className="mt-2 space-y-1 text-xs break-words">{pendingSources.map(s =>
-                      <li key={s.source_id}>{s.label} · {s.domains[0]}</li>)}</ul>
-                  </details>
-                  {enableError && <p role="alert">未能确认新设置。请刷新查看已启用的来源。</p>}
-                </div> : <p className="text-[var(--text-dim)]">缺少资料时，可在影片详情里按字段核对。</p>}
-                <p>有过成功记录 {available.filter(s => s.last_ok_at).length} 个 · 暂时跳过 {available.filter(s => s.cooldown_remaining_sec > 0).length} 个</p>
-                {attention.length > 0 && <GlassCapsule size="sm" onClick={() => {setSearch(''); setFilter('需处理'); setHub('全部来源');}}>
-                  核对 {attention.length} 个可能改版的网站 ›
-                </GlassCapsule>}
-                <div className="border-t border-[var(--stroke)] pt-3 space-y-2">
-                  <h4 className="text-sm font-semibold">我的追更目录</h4>
-                  <p className="text-[var(--text-dim)]">以下是已保留的目录记录。最新发行日包括预售，不能代表网站当前连通性。</p>
-                  {!covered.length && <p>还没有目录记录，更新追更演员后再查看。</p>}
-                  {covered.map(row => <div key={row.site} className="flex flex-wrap justify-between gap-2">
-                    <span>{row.site === 'r18dev_local' ? 'R18 离线' : row.site}</span>
-                    <span>{row.actors} 位演员 · 最新发行 {row.latest_date || '日期待核'}</span>
-                  </div>)}
+        <div className="pt-3 border-t border-[var(--stroke)] space-y-3.5 text-xs">
+          {sourceError && <p role="alert" className="text-rose-300">暂时无法读取来源状态，请刷新重试。</p>}
+          {!healthData && !sourceError && <p role="status" className="text-[var(--text-dim)]">正在读取来源…</p>}
+
+          {healthData ? (
+            <>
+              {/* 顶部极简总览条：去掉三层嵌套 Tab，一屏完成筛选、开关与维护 */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5 p-3 rounded-2xl bg-white/[0.03] border border-[var(--stroke)]">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="text-sm font-semibold text-white">
+                    已启用 {available.length} / {sourcesMeta.length} 个来源
+                  </span>
+                  <span className="text-[11px] text-[var(--text-dim)] tabular-nums">
+                    近期成功 {available.filter((s) => s.last_ok_at).length} · 冷却中 {available.filter((s) => s.cooldown_remaining_sec > 0).length}
+                  </span>
+                  {attention.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => { setSearch(''); setFilter('需处理'); }}
+                      className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-200 text-[11px] hover:bg-amber-500/25 cursor-pointer"
+                    >
+                      {attention.length} 个需核对 ›
+                    </button>
+                  ) : null}
                 </div>
-                <details><summary className="cursor-pointer text-[var(--ink)]">管理 R18 离线索引</summary><R18OfflinePanel /></details>
-              </div>}
-              {hub === '高级管理' && <div className="flex flex-wrap gap-2">
-                <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=plugins&sub=sites')}>站点规则与域名修复 ›</GlassCapsule>
-                <GlassCapsule size="sm" onClick={() => setActiveTab('mirrors')}>备用网址和代理 ›</GlassCapsule>
-                <GlassCapsule size="sm" onClick={() => setActiveTab('fields')}>字段与清洗规则 ›</GlassCapsule>
-              </div>}
-              {hub === '高级管理' && <div className="flex flex-wrap gap-2">
-                  <GlassCapsule size="sm" onClick={() => setActiveTab('automation')}>自动处理节奏 ›</GlassCapsule>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {pendingSources.length > 0 ? (
+                    <PrimaryCta size="sm" disabled={enabling} onClick={enableNew}>
+                      <Sparkles className="w-3 h-3" /> {enabling ? '正在启用…' : `启用 ${pendingSources.length} 个新来源`}
+                    </PrimaryCta>
+                  ) : null}
+                  <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=plugins&sub=sites')}>
+                    站点域名修复 ›
+                  </GlassCapsule>
                   <GlassCapsule
                     size="sm"
                     onClick={async () => {
@@ -1469,30 +1634,173 @@ export const ScraperCenterPanel: React.FC<{
                   >
                     <RotateCcw className="w-3 h-3" /> 恢复上次设置
                   </GlassCapsule>
-              </div>}
+                </div>
+              </div>
+              {enableError ? <p role="alert" className="text-rose-300">未能确认新设置，请刷新查看已启用的来源。</p> : null}
 
-              {hub === '全部来源' && <div className="space-y-3">
-                <input type="search" value={search} aria-label="搜索来源" placeholder="搜索网站、地址或分组"
-                  onChange={e => {setSearch(e.target.value);setFocus('');}} className="w-full rounded-xl p-3 bg-black/20" />
-                <div className="flex gap-2 flex-wrap">{['全部',...(pendingSources.length || filter === '新增' ? ['新增'] : []),'使用中','需处理','已停用'].map(f =>
-                  <GlassCapsule key={f} size="sm" active={filter===f} onClick={() => {setFilter(f);setFocus('');}}>{f}</GlassCapsule>)}</div>
-                {!list.length && <p>没有符合条件的来源。</p>}
-                {groups.map(group => {
-                  const rows = list.filter(s => groupOf(s) === group);
-                  return rows.length > 0 && <details key={group + filter + search} open={!!search || filter === '需处理' || filter === '新增' || undefined}>
-                    <summary className="cursor-pointer py-3 font-semibold text-sm">{group} · {rows.filter(s => s.enabled).length} / {rows.length} 已启用</summary>
-                    {rows.map(src => <div key={src.source_id}>
-                      <button type="button" className="w-full flex justify-between gap-3 py-3 text-left border-t border-[var(--stroke)]"
-                        aria-expanded={focus === src.source_id} onClick={() => {setEditingDomainId(null);setFocus(focus === src.source_id ? '' : src.source_id);}}>
-                        <span className="min-w-0 break-words">{src.label}</span>
-                        <span className="shrink-0 text-[var(--text-dim)]">{!src.enabled ? '已停用' : needsAction(src) ? '需核对' :
-                          src.cooldown_remaining_sec > 0 ? '冷却中' : !src.last_ok_at ? '尚未验证' : sourceHumanState(src).kind === 'healthy' ? '上次成功' : '上次未完成'} ›</span>
-                      </button>
-                      {focus === src.source_id && renderSource(src)}
-                    </div>)}
-                  </details>;
+              {/* 单行搜索 + 状态过滤 */}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="search"
+                    value={search}
+                    aria-label="搜索来源"
+                    placeholder="搜索来源名称、域名或分类（如 AirAV、FANZA、Bangumi）"
+                    onChange={(e) => { setSearch(e.target.value); setFocus(''); }}
+                    className="w-full rounded-xl pl-8 pr-3 py-2 bg-white/[0.05] border border-[var(--stroke)] text-white placeholder:text-[var(--text-faint)]"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {['全部', ...(pendingSources.length || filter === '新增' ? ['新增'] : []), '使用中', '需处理', '已停用'].map((f) => (
+                    <GlassCapsule key={f} size="sm" active={filter === f} onClick={() => { setFilter(f); setFocus(''); }}>
+                      {f}
+                    </GlassCapsule>
+                  ))}
+                </div>
+              </div>
+
+              {!list.length ? <p className="py-4 text-center text-[var(--text-dim)]">没有符合条件的来源。</p> : null}
+
+              {/* 按真实语义分类展示（不再把主力源全丢进「其他资料源」） */}
+              <div className="space-y-2.5">
+                {SOURCE_CATEGORY_META.map((cat) => {
+                  const rows = list.filter((s) => categoryOfSource(s) === cat.key);
+                  if (rows.length === 0) return null;
+                  const openByDefault = Boolean(cat.defaultOpen || search.trim() || filter === '需处理' || filter === '新增');
+                  return (
+                    <details
+                      key={`${cat.key}-${filter}-${Boolean(search.trim())}`}
+                      open={openByDefault}
+                      className="rounded-2xl border border-[var(--stroke)] bg-white/[0.02] overflow-hidden"
+                    >
+                      <summary className="cursor-pointer px-4 py-3 font-semibold text-sm text-white flex items-center justify-between hover:bg-white/[0.03] select-none">
+                        <span>{cat.label}</span>
+                        <span className="text-xs font-normal text-[var(--text-dim)] tabular-nums">
+                          {rows.filter((s) => s.enabled).length} / {rows.length} 已启用
+                        </span>
+                      </summary>
+                      <div className="divide-y divide-[var(--stroke)] border-t border-[var(--stroke)]">
+                        {rows.map((src) => {
+                          const st = sourceHumanState(src);
+                          const displayName = cleanSourceLabel(src);
+                          const statusBadge = !src.enabled
+                            ? '已停用'
+                            : needsAction(src)
+                              ? '需核对'
+                              : src.cooldown_remaining_sec > 0
+                                ? '冷却中'
+                                : !src.last_ok_at
+                                  ? '就绪'
+                                  : st.kind === 'healthy'
+                                    ? '上次成功'
+                                    : '上次未完成';
+                          const statusTone = !src.enabled
+                            ? 'text-[var(--text-faint)]'
+                            : needsAction(src)
+                              ? 'text-amber-300'
+                              : st.kind === 'healthy' && src.last_ok_at
+                                ? 'text-emerald-300'
+                                : 'text-[var(--text-dim)]';
+                          const toggling = togglingSourceId === src.source_id;
+                          return (
+                            <div key={src.source_id} className="px-4">
+                              <div className="flex items-center justify-between gap-3 py-2.5">
+                                <button
+                                  type="button"
+                                  className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                                  aria-expanded={focus === src.source_id}
+                                  onClick={() => {
+                                    setEditingDomainId(null);
+                                    setFocus(focus === src.source_id ? '' : src.source_id);
+                                  }}
+                                >
+                                  <span
+                                    className={`w-2 h-2 rounded-full shrink-0 ${
+                                      !src.enabled ? 'bg-white/20' : needsAction(src) ? 'bg-amber-400' : src.last_ok_at ? 'bg-emerald-400' : 'bg-white/40'
+                                    }`}
+                                  />
+                                  <span className={`min-w-0 truncate ${src.enabled ? 'text-white/95' : 'text-[var(--text-dim)]'}`}>
+                                    {displayName}
+                                  </span>
+                                  <span className={`text-[11px] shrink-0 ${statusTone}`}>{statusBadge}</span>
+                                </button>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  {!src.is_plugin ? (
+                                    <button
+                                      type="button"
+                                      disabled={toggling}
+                                      onClick={async (e) => {
+                                        e.stopPropagation();
+                                        setTogglingSourceId(src.source_id);
+                                        try {
+                                          await updateScraperSourceConfig(src.source_id, { enabled: !src.enabled });
+                                          pushToast(`${displayName} 已${!src.enabled ? '启用' : '停用'}`, 'accent');
+                                          await refetchHealth();
+                                        } finally {
+                                          setTogglingSourceId(null);
+                                        }
+                                      }}
+                                      className={`px-2.5 py-1 rounded-full text-[11px] border cursor-pointer transition-colors disabled:opacity-50 ${
+                                        src.enabled
+                                          ? 'bg-white/[0.05] border-white/15 text-[var(--text-dim)] hover:text-white'
+                                          : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300 hover:bg-emerald-500/25'
+                                      }`}
+                                    >
+                                      {toggling ? '…' : src.enabled ? '停用' : '启用'}
+                                    </button>
+                                  ) : null}
+                                  <button
+                                    type="button"
+                                    aria-label="展开详情"
+                                    onClick={() => {
+                                      setEditingDomainId(null);
+                                      setFocus(focus === src.source_id ? '' : src.source_id);
+                                    }}
+                                    className="p-1 text-[var(--text-faint)] hover:text-white cursor-pointer"
+                                  >
+                                    <ChevronDown className={`w-3.5 h-3.5 transition-transform ${focus === src.source_id ? 'rotate-180' : ''}`} />
+                                  </button>
+                                </div>
+                              </div>
+                              {focus === src.source_id ? <div className="pb-3">{renderSource(src)}</div> : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </details>
+                  );
                 })}
-              </div>}
+              </div>
+
+              {/* 辅助工具区：追更目录与 R18 离线索引收在底部折叠，不干扰主列表 */}
+              <div className="pt-2 space-y-2 border-t border-[var(--stroke)]">
+                {covered.length > 0 ? (
+                  <details className="rounded-xl border border-[var(--stroke)] bg-white/[0.02] px-3.5 py-2.5">
+                    <summary className="cursor-pointer text-xs font-medium text-white/90">
+                      追更目录覆盖记录（{covered.length} 个来源）
+                    </summary>
+                    <div className="mt-2 space-y-1.5 text-[11px] text-[var(--text-dim)]">
+                      {covered.map((row) => (
+                        <div key={row.site} className="flex flex-wrap justify-between gap-2">
+                          <span>{row.site === 'r18dev_local' ? 'R18 离线索引' : row.site}</span>
+                          <span>{row.actors} 位演员 · 最新发行 {row.latest_date || '待核'}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                ) : null}
+                <details className="rounded-xl border border-[var(--stroke)] bg-white/[0.02] px-3.5 py-2.5">
+                  <summary className="cursor-pointer text-xs font-medium text-[var(--ink)]">
+                    管理 R18 离线索引
+                  </summary>
+                  <div className="mt-2">
+                    <R18OfflinePanel />
+                  </div>
+                </details>
+              </div>
+            </>
+          ) : null}
         </div>
       ) : null}
 
@@ -1691,131 +1999,223 @@ export const ScraperCenterPanel: React.FC<{
             </div>
           ) : null}
 
-          {/* 3D. 字段合并优先级 + 文件名广告清洗规则 */}
-          {advancedSub === 'fields' ? (
-            <div className="pt-3 border-t border-[var(--stroke)] space-y-4 text-xs">
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="font-semibold text-white">核心字段优先取数顺序</div>
-                    <div className="text-[11px] text-[var(--text-faint)]">多源同时命中时按从左到右顺序采用，用逗号分隔源 ID</div>
-                  </div>
-                  <PrimaryCta
-                    size="sm"
+          {/* 3D. 字段合并优先级（场景预设 + 可读展示） + 文件名广告清洗规则（自定义与内置分离） */}
+          {advancedSub === 'fields' ? (() => {
+            const customAffixes = affixes.filter((a) => a.source !== 'builtin');
+            const builtinAffixes = affixes.filter((a) => a.source === 'builtin');
+            const renderAffixTag = (a: (typeof affixes)[number]) => {
+              const kindLbl = a.kind === 'suffix' ? '后缀' : a.kind === 'contains' ? '包含' : '前缀';
+              const srcLbl = a.source === 'auto' ? '自动' : a.source === 'builtin' ? '内置' : '';
+              return (
+                <span key={a.id} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.06] text-[11px] text-white/90 max-w-full">
+                  <span className="text-[10px] text-[var(--text-faint)] shrink-0">{kindLbl}</span>
+                  <span className="truncate max-w-[220px]" title={a.pattern}>{a.pattern}</span>
+                  {srcLbl ? (
+                    <span className={`text-[9px] px-1.5 py-0.2 rounded-full shrink-0 ${a.source === 'auto' ? 'bg-[var(--soft)] text-[var(--ink)]' : 'bg-white/[0.08] text-[var(--text-dim)]'}`}>
+                      {srcLbl}
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    aria-label={`删除规则 ${a.pattern}`}
                     onClick={async () => {
-                      const patch: Record<string, string[]> = {};
-                      for (const [k, v] of Object.entries(fieldDrafts)) {
-                        const arr = v.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
-                        if (arr.length > 0) patch[k] = arr;
-                      }
-                      await updateScraperFieldPriority(patch);
-                      pushToast('字段优先级已热更新生效', 'accent');
-                      await refetchHealth();
-                    }}
-                  >
-                    <ShieldCheck className="w-3.5 h-3.5" /> 保存字段优先级
-                  </PrimaryCta>
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                  {Object.entries(FIELD_LABELS).map(([fk, lbl]) => (
-                    <label key={fk} className="space-y-1">
-                      <span className="text-[11px] text-[var(--text-dim)]">{lbl}</span>
-                      <input
-                        value={fieldDrafts[fk] || ''}
-                        onChange={(e) => setFieldDrafts((p) => ({ ...p, [fk]: e.target.value }))}
-                        className="w-full px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white font-mono text-[11px]"
-                      />
-                    </label>
-                  ))}
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-[var(--stroke)] space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="font-semibold text-white">文件名广告前后缀 / 噪词自动剔除 ({affixes.length})</div>
-                  <GlassCapsule
-                    size="sm"
-                    disabled={affixDiscovering}
-                    onClick={async () => {
-                      setAffixDiscovering(true);
-                      try {
-                        const res = await autoDiscoverAffixRules();
-                        pushToast(
-                          res.added > 0
-                            ? `已自动挖掘并新增 ${res.added} 条高频广告前后缀规则`
-                            : `已巡检 ${res.total_scanned} 个文件名，暂无新的重复广告前后缀`,
-                          res.added > 0 ? 'accent' : 'info',
-                        );
-                        await refetchAffix();
-                      } catch (e) {
-                        pushToast(e instanceof Error ? e.message : '自动挖掘规则失败', 'danger');
-                      } finally {
-                        setAffixDiscovering(false);
-                      }
-                    }}
-                  >
-                    <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> {affixDiscovering ? '挖掘中…' : '自动挖掘新前后缀'}
-                  </GlassCapsule>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <select
-                    value={newAffixKind}
-                    onChange={(e) => setNewAffixKind(e.target.value as 'prefix' | 'suffix' | 'contains')}
-                    className="px-2.5 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white text-xs"
-                  >
-                    <option value="prefix" className="bg-[#161215]">前缀</option>
-                    <option value="suffix" className="bg-[#161215]">后缀</option>
-                    <option value="contains" className="bg-[#161215]">任意位置</option>
-                  </select>
-                  <input
-                    value={newAffix}
-                    onChange={(e) => setNewAffix(e.target.value)}
-                    placeholder="添加要剔除的网站前缀、后缀或广告词（如 hhd800.com@、at Streamtape.com、_restored）"
-                    className="flex-1 min-w-[220px] px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
-                  />
-                  <GlassCapsule
-                    size="sm"
-                    onClick={async () => {
-                      if (!newAffix.trim()) return;
-                      await createAffixRule(newAffix.trim(), newAffixKind);
-                      setNewAffix('');
-                      pushToast('已添加清洗规则', 'accent');
+                      await deleteAffixRule(a.id);
                       await refetchAffix();
                     }}
+                    className="text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer shrink-0"
                   >
-                    添加规则
-                  </GlassCapsule>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {affixes.map((a) => {
-                    const kindLbl = a.kind === 'suffix' ? '后缀' : a.kind === 'contains' ? '包含' : '前缀';
-                    const srcLbl = a.source === 'auto' ? '自动' : a.source === 'builtin' ? '内置' : '';
-                    return (
-                      <span key={a.id} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.06] text-[11px] text-white/90">
-                        <span className="text-[10px] text-[var(--text-faint)]">{kindLbl}</span>
-                        <span>{a.pattern}</span>
-                        {srcLbl ? (
-                          <span className={`text-[9px] px-1.5 py-0.2 rounded-full ${a.source === 'auto' ? 'bg-[var(--soft)] text-[var(--ink)]' : 'bg-white/[0.08] text-[var(--text-dim)]'}`}>
-                            {srcLbl}
-                          </span>
-                        ) : null}
-                        <button
-                          type="button"
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </span>
+              );
+            };
+            return (
+              <div className="pt-3 border-t border-[var(--stroke)] space-y-4 text-xs">
+                <div className="space-y-2.5">
+                  <div>
+                    <div className="font-semibold text-white">资料取数偏好</div>
+                    <div className="text-[11px] text-[var(--text-faint)]">
+                      点选一个策略即可一键生效，无需手敲代码；多源命中时按以下顺序择优采用
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                    {FIELD_PRIORITY_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        disabled={applyingPresetId !== null}
+                        onClick={async () => {
+                          setApplyingPresetId(preset.id);
+                          try {
+                            await updateScraperFieldPriority(preset.patch);
+                            pushToast(`已切换为「${preset.label}」`, 'accent');
+                            await refetchHealth();
+                          } catch (e) {
+                            pushToast(e instanceof Error ? e.message : '保存偏好失败', 'danger');
+                          } finally {
+                            setApplyingPresetId(null);
+                          }
+                        }}
+                        className="p-3 rounded-xl border border-[var(--stroke)] bg-white/[0.03] hover:border-[rgba(var(--ink-rgb),0.5)] hover:bg-white/[0.05] text-left space-y-1 cursor-pointer transition-colors disabled:opacity-50"
+                      >
+                        <div className="font-semibold text-white flex items-center justify-between gap-2">
+                          <span>{preset.label}</span>
+                          {applyingPresetId === preset.id ? <Loader2 className="w-3 h-3 animate-spin text-[var(--ink)]" /> : null}
+                        </div>
+                        <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">{preset.desc}</p>
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* 当前各字段前 4 顺位可视化概览 */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {Object.entries(FIELD_LABELS).map(([fk, lbl]) => {
+                      const items = (fieldDrafts[fk] || '')
+                        .split(/[,，\s]+/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      return (
+                        <div key={fk} className="px-3 py-2 rounded-xl bg-white/[0.025] border border-white/[0.06] flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] text-[var(--text-dim)] shrink-0 mr-1">{lbl}</span>
+                          {items.slice(0, 4).map((sid, idx) => (
+                            <span key={`${fk}-${sid}-${idx}`} className="inline-flex items-center gap-1 text-[10.5px]">
+                              {idx > 0 ? <span className="text-[var(--text-faint)]">›</span> : null}
+                              <span className="px-1.5 py-0.5 rounded bg-white/[0.07] text-white/90">
+                                {SOURCE_SHORT_NAMES[sid] || sid}
+                              </span>
+                            </span>
+                          ))}
+                          {items.length > 4 ? (
+                            <span className="text-[10px] text-[var(--text-faint)]">+{items.length - 4}</span>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* 原逗号手敲模式折叠进高级微调，普通用户零打扰 */}
+                  <details className="rounded-xl border border-white/[0.07] bg-white/[0.02] px-3 py-2">
+                    <summary className="cursor-pointer text-[11px] text-[var(--text-dim)] hover:text-white">
+                      逐字段自定义顺序（高级微调）
+                    </summary>
+                    <div className="mt-3 space-y-2.5">
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                        {Object.entries(FIELD_LABELS).map(([fk, lbl]) => (
+                          <label key={fk} className="space-y-1">
+                            <span className="text-[11px] text-[var(--text-dim)]">{lbl}</span>
+                            <input
+                              value={fieldDrafts[fk] || ''}
+                              onChange={(e) => setFieldDrafts((p) => ({ ...p, [fk]: e.target.value }))}
+                              className="w-full px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white font-mono text-[11px]"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                      <div className="flex justify-end">
+                        <PrimaryCta
+                          size="sm"
                           onClick={async () => {
-                            await deleteAffixRule(a.id);
-                            await refetchAffix();
+                            const patch: Record<string, string[]> = {};
+                            for (const [k, v] of Object.entries(fieldDrafts)) {
+                              const arr = v.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+                              if (arr.length > 0) patch[k] = arr;
+                            }
+                            await updateScraperFieldPriority(patch);
+                            pushToast('字段优先级已保存生效', 'accent');
+                            await refetchHealth();
                           }}
-                          className="text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
                         >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
+                          <ShieldCheck className="w-3.5 h-3.5" /> 保存自定义顺序
+                        </PrimaryCta>
+                      </div>
+                    </div>
+                  </details>
+                </div>
+
+                <div className="pt-3 border-t border-[var(--stroke)] space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-white">
+                      文件名广告前后缀 / 噪词清理
+                      <span className="ml-2 text-[11px] font-normal text-[var(--text-dim)]">
+                        自定义与自动 {customAffixes.length} 条 · 内置 {builtinAffixes.length} 条
                       </span>
-                    );
-                  })}
+                    </div>
+                    <GlassCapsule
+                      size="sm"
+                      disabled={affixDiscovering}
+                      onClick={async () => {
+                        setAffixDiscovering(true);
+                        try {
+                          const res = await autoDiscoverAffixRules();
+                          pushToast(
+                            res.added > 0
+                              ? `已自动发现并新增 ${res.added} 条高频广告前后缀规则`
+                              : `已巡检 ${res.total_scanned} 个文件名，暂无新的重复广告前后缀`,
+                            res.added > 0 ? 'accent' : 'info',
+                          );
+                          await refetchAffix();
+                        } catch (e) {
+                          pushToast(e instanceof Error ? e.message : '自动挖掘规则失败', 'danger');
+                        } finally {
+                          setAffixDiscovering(false);
+                        }
+                      }}
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> {affixDiscovering ? '检测中…' : '自动发现新广告词'}
+                    </GlassCapsule>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <select
+                      value={newAffixKind}
+                      onChange={(e) => setNewAffixKind(e.target.value as 'prefix' | 'suffix' | 'contains')}
+                      className="px-2.5 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white text-xs"
+                    >
+                      <option value="prefix" className="bg-[#161215]">前缀</option>
+                      <option value="suffix" className="bg-[#161215]">后缀</option>
+                      <option value="contains" className="bg-[#161215]">任意位置</option>
+                    </select>
+                    <input
+                      value={newAffix}
+                      onChange={(e) => setNewAffix(e.target.value)}
+                      placeholder="添加要剔除的网站前缀、后缀或广告词（如 hhd800.com@、_restored）"
+                      className="flex-1 min-w-[220px] px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                    />
+                    <GlassCapsule
+                      size="sm"
+                      onClick={async () => {
+                        if (!newAffix.trim()) return;
+                        await createAffixRule(newAffix.trim(), newAffixKind);
+                        setNewAffix('');
+                        pushToast('已添加清洗规则', 'accent');
+                        await refetchAffix();
+                      }}
+                    >
+                      添加规则
+                    </GlassCapsule>
+                  </div>
+
+                  {customAffixes.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {customAffixes.map(renderAffixTag)}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-[var(--text-faint)]">当前没有自定义广告词规则，已由内置规则自动清理常见网站水印。</p>
+                  )}
+
+                  {builtinAffixes.length > 0 ? (
+                    <details className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                      <summary className="cursor-pointer text-[11px] text-[var(--text-dim)] hover:text-white">
+                        查看内置清洗规则（{builtinAffixes.length} 条）
+                      </summary>
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {builtinAffixes.map(renderAffixTag)}
+                      </div>
+                    </details>
+                  ) : null}
                 </div>
               </div>
-            </div>
-          ) : null}
+            );
+          })() : null}
           </AdvancedFold>}
     </section>
   );

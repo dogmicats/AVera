@@ -220,7 +220,7 @@ def test_auto_split_policy_and_manual_override(client, monkeypatch):
     ctx.llm.save_config({"profiles": [{"id": "local", "base_url": "http://localhost:11434/v1", "model": "local"}],
                          "task_routes": {"plot_split": "local"}})
     cues = [SubtitleCue(i, i * 5000, i * 5000 + 3000, "Dialogue") for i in range(1, 31)]
-    monkeypatch.setattr(ctx.subtitles, "load_cues", lambda ck: (cues[:29] if ck in ("western", "fc2") else cues, "sha", False))
+    monkeypatch.setattr(ctx.subtitles, "load_cues", lambda ck, *, user_id=1: (cues[:29] if ck in ("western", "fc2") else cues, "sha", False))
     calls = []
 
     def complete(**kwargs):
@@ -237,7 +237,14 @@ def test_auto_split_policy_and_manual_override(client, monkeypatch):
     with ctx.db.user_db() as conn:
         conn.execute("DELETE FROM media_chapters")
     ctx.caretaker.run_job("ai_warmup")
-    assert calls == types[:3]
+    assert calls == []  # Default on-demand policy never opts in historical items.
+    with ctx.db.catalog_db() as conn:
+        conn.execute("UPDATE catalog_sources SET has_external_sub=1")
+    with ctx.db.user_db() as conn:
+        conn.execute("INSERT INTO app_settings(key,value_json,updated_at) VALUES('chapters_backfill_policy',?,'t')",
+                     (json.dumps({"warm_mode": "backfill"}),))
+    ctx.caretaker.run_job("ai_warmup")
+    assert calls == ["anime", "jav"]  # Historical automatic work excludes native Chinese.
     calls.clear()
     ctx.subtitles.start_chapters_backfill(force=True)
     deadline = time.monotonic() + 5
@@ -1024,21 +1031,21 @@ def test_javdb_resilience_avbase_and_rule_migration(client):
     ctx.scraper.breaker.record_failure("r18dev", "stale", immediate_trip=True)
     upgraded = RulePackManager(ctx.db)
     pack = upgraded.active
-    assert pack["version"] == upgraded.list_history()[0]["version"] == "2026.12.13.1"
+    assert pack["version"] == upgraded.list_history()[0]["version"] == "2026.12.23.1"
     assert pack["sources"]["avbase"]["tier"] == 0 and pack["sources"]["avbase"]["enabled"]
     assert pack["sources"]["javdb"] == old["sources"]["javdb"]
     assert pack["field_priority"] == {
         "title": ["jav321", "avbase", "r18dev", "javdb"], "plot": ["javbus"], "community_score": ["r18dev"],
     }
     r18 = pack["sources"]["r18dev"]
-    assert r18["tier"] == 1 and not r18["enabled"] and "按需开启" in r18["label"]
-    assert r18["domains"] == ["https://custom.test"]
+    # The upgrade must preserve an existing explicit opt-in, tier and custom host.
+    assert r18 == {"tier": 0, "enabled": True, "domains": ["https://custom.test"]}
     assert RulePackManager(ctx.db).active == pack
     health = {s["source_id"]: s for s in ctx.scraper.breaker.snapshot_all()}
     assert health["javdb"]["state"] == "tripped"
     r18_health = health["r18dev"]
-    assert r18_health["state"] == "healthy" and r18_health["last_error"] == ""
-    assert r18_health["consecutive_failures"] == r18_health["cooldown_until"] == 0
+    assert r18_health["state"] == "tripped" and r18_health["last_error"] == "stale"
+    assert r18_health["consecutive_failures"] > 0 and r18_health["cooldown_until"] > 0
 
 
 def test_scraper_center_controls_pipeline_outcome_and_recent_sort_by_created_at(client):
@@ -3262,6 +3269,12 @@ def test_translate_plan_real_counts_and_background_policy(client):
             "('TR-002', 'TR-002', '温泉旅館でのしっとり一夜物語', '静かな夜に二人は出会ってしまったのです', 'jav', '2026-12-14', '2026-12-14'),"
             "('TR-003', 'TR-003', '已有中文标题', '这是完整的中文简介。', 'jav', '2026-12-14', '2026-12-14')"
         )
+
+    # Undecided subscription entries are ineligible until explicitly wanted.
+    assert client.get("/api/v1/translate/plan?limit=1", headers=admin).json()["pending_total"] == 0
+    with ctx.db.user_db() as conn:
+        conn.executemany("INSERT INTO watch_later(user_id,canonical_key,created_at) VALUES(1,?,'t')",
+                         [(ck,) for ck in ("TR-001", "TR-002", "TR-003")])
 
     # Even with limit=1, pending_total MUST reflect full library (2), NOT capped at 1!
     plan = client.get("/api/v1/translate/plan?limit=1", headers=admin).json()

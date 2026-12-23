@@ -43,6 +43,7 @@ export type AdminTab =
   | 'members'
   | 'network'
   | 'updates'
+  | 'storage'
   | 'backup'
   | 'pref-layout'
   | 'pref-account'
@@ -78,6 +79,8 @@ const DIRECT_TAB_ALIASES: Record<string, AdminTab> = {
   network: 'network',
   proxy: 'network',
   updates: 'updates',
+  storage: 'storage',
+  disk: 'storage',
   backup: 'backup',
   migration: 'sources',
   'pref-layout': 'pref-layout',
@@ -168,6 +171,7 @@ export const WORKBENCH_GROUPS: WorkbenchNavGroup[] = [
       { key: 'network', label: '网络与共享', icon: Network },
       { key: 'members', label: '多成员管理', icon: Users },
       { key: 'updates', label: '版本更新', icon: RefreshCw },
+      { key: 'storage', label: '空间占用', icon: HardDrive },
       { key: 'backup', label: '备份与维护', icon: Database },
     ],
   },

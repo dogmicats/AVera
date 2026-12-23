@@ -29,6 +29,61 @@ const CHAP_BATCH_OPTIONS = [10, 20, 50, 100];
 const TRANS_BATCH_OPTIONS = [10, 30, 100, 200];
 const VISION_BATCH_OPTIONS = [50, 100, 150, 500];
 
+interface IdleBackfillStats {
+  last_tick_at?: string;
+  today_date?: string;
+  today_vision?: number;
+  today_chapters?: number;
+  today_translate?: number;
+  last_vision_at?: string;
+  last_chapters_at?: string;
+  last_translate_at?: string;
+  last_status?: string;
+}
+
+function formatIdleTime(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function renderIdleStatusLine(
+  enabled: boolean,
+  stats: IdleBackfillStats | undefined,
+  todayCount: number,
+  lastAt: string | undefined,
+  unitLabel: string,
+): React.ReactNode {
+  if (!enabled) {
+    return (
+      <div className="text-[11px] text-[var(--text-faint)]">
+        后台空闲自动补齐未开启（切到「后台补齐」或勾选开关后，每 15 分钟空闲自动推进）
+      </div>
+    );
+  }
+  const t = formatIdleTime(lastAt || stats?.last_tick_at);
+  const statusTag =
+    stats?.last_status === 'yielded_playback'
+      ? '观影避让中'
+      : stats?.last_status === 'offpeak_wait'
+        ? '等待夜间低价时段'
+        : '后台空闲值守中（每 15 分钟）';
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl bg-emerald-500/[0.07] border border-emerald-400/20 px-2.5 py-1.5 text-[11px] tabular-nums">
+      <span className="inline-flex items-center gap-1.5 text-emerald-200">
+        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0" />
+        <span>{statusTag}</span>
+      </span>
+      <span className="text-emerald-100/90">
+        今日自动 +{todayCount} {unitLabel}
+        {t ? ` · 上次 ${t}` : ''}
+      </span>
+    </div>
+  );
+}
+
 export const BatchAiBackfillPanels: React.FC = () => {
   const { pushToast } = useApp();
   const { data: expCap } = useExperienceCapabilities();
@@ -91,6 +146,12 @@ export const BatchAiBackfillPanels: React.FC = () => {
   const visionMovies = Number(vision?.indexed_movies ?? 0);
   const visionWithStills = Number(vision?.catalog_items_with_stills ?? 0);
   const visionCovPct = visionWithStills > 0 ? Math.min(100, Math.round((visionMovies / visionWithStills) * 100)) : 0;
+
+  const chapIdleStats = ((chapStatus as { idle_stats?: IdleBackfillStats } | undefined)?.idle_stats ??
+    (chapEst as { idle_stats?: IdleBackfillStats } | undefined)?.idle_stats);
+  const transIdleStats = ((transStatus as { idle_stats?: IdleBackfillStats } | undefined)?.idle_stats ??
+    (transPlan as { idle_stats?: IdleBackfillStats } | undefined)?.idle_stats);
+  const visionIdleStats = (vision as { idle_stats?: IdleBackfillStats } | undefined)?.idle_stats;
 
   const showPlotBackfill = (expCap.backfill && expCap.plot_split) || chapRunning;
   const showTranslateBackfill = (expCap.backfill && expCap.translate) || transRunning;
@@ -236,6 +297,14 @@ export const BatchAiBackfillPanels: React.FC = () => {
               </label>
             </div>
 
+            {renderIdleStatusLine(
+              policy.warm_mode === 'backfill',
+              chapIdleStats,
+              Number(chapIdleStats?.today_chapters ?? 0),
+              chapIdleStats?.last_chapters_at,
+              '部',
+            )}
+
             {/* 实时进度条 + 最近记录 */}
             {(chapRunning || chapDone > 0) && (
               <div className="space-y-1.5 rounded-xl bg-black/25 border border-white/[0.06] p-2.5 text-[11px]">
@@ -365,8 +434,17 @@ export const BatchAiBackfillPanels: React.FC = () => {
                     key={opt.id}
                     type="button"
                     onClick={async () => {
-                      await saveTranslatePolicy({ warm_mode: opt.id });
-                      pushToast(`中文补译策略已设为「${opt.label}」`, 'accent');
+                      const res = (await saveTranslatePolicy({ warm_mode: opt.id })) as { triggered?: boolean } | undefined;
+                      if (opt.id === 'backfill') {
+                        pushToast(
+                          res?.triggered
+                            ? '已开启「后台补齐」，并立即开始推进待译队列'
+                            : '已开启「后台补齐」，后台空闲将每 15 分钟自动推进',
+                          'accent',
+                        );
+                      } else {
+                        pushToast(`中文补译策略已设为「${opt.label}」`, 'accent');
+                      }
                       await Promise.all([refetchTransStatus(), refetchTransPlan()]);
                     }}
                     className={`px-2 py-0.5 rounded-full border cursor-pointer ${
@@ -392,6 +470,14 @@ export const BatchAiBackfillPanels: React.FC = () => {
                 仅夜间低价时段
               </label>
             </div>
+
+            {renderIdleStatusLine(
+              transPolicy.warm_mode === 'backfill',
+              transIdleStats,
+              Number(transIdleStats?.today_translate ?? 0),
+              transIdleStats?.last_translate_at,
+              '部',
+            )}
 
             {(transRunning || transDone > 0) && (
               <div className="space-y-1.5 rounded-xl bg-black/25 border border-white/[0.06] p-2.5 text-[11px]">
@@ -529,6 +615,14 @@ export const BatchAiBackfillPanels: React.FC = () => {
                 空闲自动补齐
               </label>
             </div>
+
+            {renderIdleStatusLine(
+              vision?.idle_warmup !== false,
+              visionIdleStats,
+              Number(visionIdleStats?.today_vision ?? 0),
+              visionIdleStats?.last_vision_at,
+              '部',
+            )}
 
             {visionRunning && visionBf && (
               <div className="rounded-xl bg-black/25 border border-white/[0.06] p-2.5 text-[11px] space-y-1 text-white/90 tabular-nums">

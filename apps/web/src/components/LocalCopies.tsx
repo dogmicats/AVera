@@ -286,10 +286,9 @@ export const LocalCopySourceLine: React.FC<{
   source: CopySource;
   className?: string;
 }> = ({ source, className = '' }) => {
-  const kindLabel = COPY_SOURCE_KIND_LABEL[source.kind] ?? '片源';
-  const statusText = sanitizeCopyMessage(source.status_text, '');
+  const kindLabel = source.kind === 'local' ? '本地库' : source.kind === 'mounted' ? '云端挂载' : (COPY_SOURCE_KIND_LABEL[source.kind] ?? '片源');
   const reason = sanitizeCopyMessage(source.reason, '');
-  const extraNote = !source.can_save && !source.needs_target && reason && reason !== statusText ? reason : '';
+  const extraNote = !source.can_save && !source.needs_target && reason ? reason : '';
 
   return (
     <div className={`flex flex-wrap items-center gap-1.5 text-[11px] leading-snug ${className}`}>
@@ -303,14 +302,9 @@ export const LocalCopySourceLine: React.FC<{
       >
         {kindLabel}
       </span>
-      {statusText ? (
-        <span className="text-[var(--text-dim)] truncate min-w-0" title={statusText}>
-          {statusText}
-        </span>
-      ) : null}
       {extraNote ? (
         <span className="text-[var(--text-faint)] truncate min-w-0" title={extraNote}>
-          {statusText ? `· ${extraNote}` : extraNote}
+          {extraNote}
         </span>
       ) : null}
     </div>
@@ -402,73 +396,79 @@ export const LocalCopyPrecheckInfo: React.FC<{
   }, [checkKey, canSubmit]);
 
   if (bossMode) return null;
-  const uniqueMethods = Array.from(new Set(methods.map((m) => sanitizeCopyMessage(m, '')).filter(Boolean)));
-  const hasDedicated = uniqueMethods.some((m) => m.includes('专用取回'));
+
+  // 正常空间充足时极简一行展示，不堆砌免责声明与底层传输术语；仅空间不足/异常时高亮提醒并给刷新按钮。
+  const needsAttention = insufficient || blockedError || effectiveState === 'unknown' || unknownSizeCount > 0;
 
   return (
     <div className="space-y-1.5 text-[11px] leading-relaxed">
-      {uniqueMethods.length > 0 ? (
-        <div className="text-[var(--text-dim)] break-words">传输方式：<span className="text-white/90">{uniqueMethods.join('、')}</span></div>
-      ) : null}
-      {hasDedicated ? (
-        <div className="text-[var(--gold)]">暂停或取消只停止本地接收，外部取回可能继续。原片保留。</div>
-      ) : null}
       {targetKey && !transport.isDemoMode() ? (
-        <div
-          role={insufficient || blockedError ? 'alert' : undefined}
-          className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
-            insufficient || effectiveState === 'unauthorized' || effectiveState === 'offline'
-              ? 'border-[var(--danger)] bg-black/35 text-[var(--danger)]'
-              : effectiveState === 'conflict'
-                ? 'border-[var(--gold)] bg-black/35 text-[var(--gold)]'
-                : 'border-[var(--stroke)] bg-white/[0.03] text-[var(--text-dim)]'
-          }`}
-        >
-          <div className="min-w-0 flex-1 space-y-0.5 tabular-nums">
-            {effectiveState === 'loading' ? (
-              <span className="inline-flex items-center gap-1.5"><Loader2 className="w-3 h-3 animate-spin" />正在核查目标可用空间…</span>
-            ) : insufficient && availableBytes !== null ? (
-              <>
-                <div className="font-semibold">
-                  可用空间不足：至少需要 {formatBytes(requiredBytes)}{unknownSizeCount > 0 ? `（另有 ${unknownSizeCount} 份大小未知）` : ''}，当前可用 {formatBytes(availableBytes)}
-                </div>
-                <div className="text-[var(--text-dim)]">已扣除预留与待写入任务。请{canSwitchTarget ? '更换其他保存目标或' : ''}清理空间后刷新。</div>
-              </>
-            ) : effectiveState === 'known' && availableBytes !== null ? (
-              <>
-                <div>
-                  目标可用空间：<span className="text-[var(--ink)] font-medium">{formatBytes(availableBytes)}</span>
-                  <span className="text-[var(--text-faint)]">（已扣除预留与待写入任务）</span>
-                </div>
-                {unknownSizeCount > 0 ? <div className="text-[var(--gold)]">存在大小未知的文件，无法提前保证空间足够，实际开始前会再次核实。</div> : null}
-              </>
-            ) : effectiveState === 'conflict' ? (
-              <span>目标目录已变化，请刷新空间或重新选择本地库。</span>
-            ) : effectiveState === 'unauthorized' ? (
-              <span>当前账号未获空间核查授权，请重新登录管理员账号后刷新空间。</span>
-            ) : effectiveState === 'offline' ? (
-              <span>暂时无法连接服务端核查空间，请检查网络后刷新空间。</span>
-            ) : (
-              <span>目标可用空间暂未获取，实际开始前会再次核实。</span>
-            )}
+        effectiveState === 'loading' ? (
+          <div className="inline-flex items-center gap-1.5 text-[var(--text-dim)]">
+            <Loader2 className="w-3 h-3 animate-spin" />
+            <span>正在核查目标空间…</span>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-            {(insufficient || effectiveState === 'conflict') && canSwitchTarget && onSwitchTarget ? (
-              <GlassCapsule size="sm" disabled={disabled} onClick={onSwitchTarget}>更换目标</GlassCapsule>
-            ) : null}
-            <GlassCapsule
-              size="sm"
-              disabled={disabled || effectiveState === 'loading'}
-              onClick={() => {
-                setResult(null);
-                onVerdictRef.current({ checkKey, canSubmit: false });
-                setRefreshTick((n) => n + 1);
-              }}
-            >
-              <RefreshCw className={`w-3 h-3 ${effectiveState === 'loading' ? 'animate-spin' : ''}`} />刷新空间
-            </GlassCapsule>
+        ) : !needsAttention && effectiveState === 'known' && availableBytes !== null ? (
+          <div className="flex items-center gap-1.5 text-[var(--text-dim)] tabular-nums">
+            <span>目标剩余空间</span>
+            <span className="text-[var(--ink)] font-medium">{formatBytes(availableBytes)}</span>
           </div>
-        </div>
+        ) : (
+          <div
+            role={insufficient || blockedError ? 'alert' : undefined}
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
+              insufficient || effectiveState === 'unauthorized' || effectiveState === 'offline'
+                ? 'border-[var(--danger)] bg-black/35 text-[var(--danger)]'
+                : effectiveState === 'conflict'
+                  ? 'border-[var(--gold)] bg-black/35 text-[var(--gold)]'
+                  : 'border-[var(--stroke)] bg-white/[0.03] text-[var(--text-dim)]'
+            }`}
+          >
+            <div className="min-w-0 flex-1 space-y-0.5 tabular-nums">
+              {insufficient && availableBytes !== null ? (
+                <>
+                  <div className="font-semibold">
+                    目标空间不足：需要 {formatBytes(requiredBytes)}，当前剩余 {formatBytes(availableBytes)}
+                  </div>
+                  <div className="text-[var(--text-dim)]">
+                    请{canSwitchTarget ? '更换保存目标或' : ''}清理空间后刷新。
+                  </div>
+                </>
+              ) : effectiveState === 'known' && availableBytes !== null ? (
+                <>
+                  <div>
+                    目标剩余空间：<span className="text-[var(--ink)] font-medium">{formatBytes(availableBytes)}</span>
+                  </div>
+                  {unknownSizeCount > 0 ? <div className="text-[var(--gold)]">该片大小未知，开始前会再次核实空间。</div> : null}
+                </>
+              ) : effectiveState === 'conflict' ? (
+                <span>目标目录已变化，请刷新或重新选择本地库。</span>
+              ) : effectiveState === 'unauthorized' ? (
+                <span>需要管理员登录才能核查目标空间。</span>
+              ) : effectiveState === 'offline' ? (
+                <span>暂时无法连接服务端核查空间，请稍后刷新。</span>
+              ) : (
+                <span>目标空间暂未获取，开始前会自动核实。</span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              {(insufficient || effectiveState === 'conflict') && canSwitchTarget && onSwitchTarget ? (
+                <GlassCapsule size="sm" disabled={disabled} onClick={onSwitchTarget}>更换目标</GlassCapsule>
+              ) : null}
+              <GlassCapsule
+                size="sm"
+                disabled={disabled}
+                onClick={() => {
+                  setResult(null);
+                  onVerdictRef.current({ checkKey, canSubmit: false });
+                  setRefreshTick((n) => n + 1);
+                }}
+              >
+                <RefreshCw className="w-3 h-3" />刷新空间
+              </GlassCapsule>
+            </div>
+          </div>
+        )
       ) : null}
     </div>
   );
@@ -489,6 +489,7 @@ export const LocalCopyConfirmPanel: React.FC<{
   const [selectedTarget, setSelectedTarget] = useState<string>(() => targets[0]?.library_key ?? '');
   const [spaceVerdict, setSpaceVerdict] = useState<LocalCopyPrecheckVerdict | null>(null);
   const [useMountFallback, setUseMountFallback] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const mountChoice = getMountFallbackChoice(source);
   const hasFallback = Boolean(mountChoice);
@@ -540,20 +541,17 @@ export const LocalCopyConfirmPanel: React.FC<{
   };
 
   return (
-    <div className="mt-2 p-3 rounded-xl bg-black/35 border border-[var(--stroke-hi)] space-y-2.5 text-xs">
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0 space-y-0.5">
-          <div className="font-semibold text-white">确认存到本地库</div>
-          <div className="text-[11px] text-[var(--text-dim)] break-words">
-            版本：<span className="text-white/90">{versionLabel}</span>
-            {displaySize > 0 ? (
-              <span className="text-[var(--ink)] tabular-nums"> · {formatBytes(displaySize)}</span>
-            ) : null}
-          </div>
+    <div className="mt-2 p-3.5 rounded-xl bg-black/40 border border-[var(--stroke-hi)] space-y-3 text-xs">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <span className="font-semibold text-white">保存到本地库</span>
+          {displaySize > 0 ? (
+            <span className="text-[11px] text-[var(--ink)] tabular-nums">{formatBytes(displaySize)}</span>
+          ) : null}
         </div>
         <button
           type="button"
-          aria-label="关闭确认面板"
+          aria-label="关闭保存面板"
           disabled={submitting}
           onClick={handleCancel}
           className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer disabled:opacity-50"
@@ -562,36 +560,48 @@ export const LocalCopyConfirmPanel: React.FC<{
         </button>
       </div>
 
-      <div className="space-y-1.5">
-        <div className="text-[11px] text-[var(--text-dim)]">保存目标（存到 AVera 所在的电脑或 NAS）</div>
-        {targets.length === 1 ? (
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--soft)] border border-[rgba(var(--ink-rgb),0.4)] text-[11px] text-[var(--ink)] font-medium">
-            <HardDrive className="w-3 h-3 shrink-0" />
-            <span>{targets[0].name}</span>
-          </div>
-        ) : targets.length > 1 ? (
-          <div role="group" aria-label="选择目标本地库" className="flex flex-wrap gap-1.5">
-            {targets.map((t) => {
-              const active = selectedTarget === t.library_key;
-              return (
-                <GlassCapsule
-                  key={t.library_key}
-                  size="sm"
-                  active={active}
-                  disabled={submitting}
-                  onClick={() => {
-                    if (!active) { setSpaceVerdict(null); setSelectedTarget(t.library_key); }
-                  }}
-                >
-                  <HardDrive className="w-3 h-3" />
-                  {t.name}
-                </GlassCapsule>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="text-[11px] text-[var(--gold)]">暂无可用的本地库目标目录。</div>
-        )}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <span className="text-[11px] text-[var(--text-dim)] shrink-0">目标库</span>
+          {targets.length === 1 ? (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[var(--soft)] border border-[rgba(var(--ink-rgb),0.4)] text-[11px] text-[var(--ink)] font-medium">
+              <HardDrive className="w-3 h-3 shrink-0" />
+              <span>{targets[0].name}</span>
+            </span>
+          ) : targets.length > 1 ? (
+            <div role="group" aria-label="选择目标本地库" className="flex flex-wrap gap-1.5">
+              {targets.map((t) => {
+                const active = selectedTarget === t.library_key;
+                return (
+                  <GlassCapsule
+                    key={t.library_key}
+                    size="sm"
+                    active={active}
+                    disabled={submitting}
+                    onClick={() => {
+                      if (!active) { setSpaceVerdict(null); setSelectedTarget(t.library_key); }
+                    }}
+                  >
+                    <HardDrive className="w-3 h-3" />
+                    {t.name}
+                  </GlassCapsule>
+                );
+              })}
+            </div>
+          ) : (
+            <span className="text-[11px] text-[var(--gold)]">暂无可用本地库</span>
+          )}
+        </div>
+        <LocalCopyPrecheckInfo
+          checkKey={checkKey}
+          targetKey={selectedTarget}
+          requiredBytes={displaySize > 0 ? displaySize : 0}
+          unknownSizeCount={displaySize > 0 ? 0 : 1}
+          methods={methodList}
+          disabled={submitting}
+          canSwitchTarget={targets.length > 1}
+          onVerdictChange={setSpaceVerdict}
+        />
       </div>
 
       {!defaultCanSave ? (
@@ -599,62 +609,57 @@ export const LocalCopyConfirmPanel: React.FC<{
           role="alert"
           className="rounded-lg border border-[var(--gold)] bg-black/35 px-2.5 py-1.5 text-[11px] text-[var(--gold)] leading-relaxed break-words"
         >
-          {defaultReason || '默认方式当前不可用'}
+          {defaultReason || '默认通道当前不可用'}
           {hasFallback && !fallbackActive
-            ? ' 可手动选择下方的普通复制。'
+            ? '，可在下方切换为普通复制。'
             : !hasFallback
-              ? '，当前不可提交。'
+              ? '，暂无法保存。'
               : ''}
         </div>
       ) : null}
 
       {hasFallback ? (
-        <label
-          className={[
-            'flex items-start gap-2 rounded-lg border px-2.5 py-2 text-[11px] leading-relaxed transition-colors',
-            fallbackActive
-              ? 'border-[var(--accent)] bg-[var(--soft)]'
-              : 'border-[var(--stroke)] bg-white/[0.04] hover:border-[var(--stroke-hi)]',
-            submitting ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer',
-          ].join(' ')}
-        >
-          <input
-            type="checkbox"
-            role="switch"
-            aria-checked={fallbackActive}
-            checked={fallbackActive}
-            disabled={submitting}
-            onChange={(e) => {
-              setSpaceVerdict(null);
-              setUseMountFallback(e.target.checked);
-            }}
-            className="mt-0.5 w-3.5 h-3.5 accent-[var(--accent)] shrink-0 cursor-pointer"
-          />
-          <div className="min-w-0 flex-1 space-y-0.5">
-            <div className="font-medium text-white">本次改用普通挂载复制</div>
-            <div className="text-[var(--text-dim)] break-words">
-              {fallbackActive
-                ? '本次直接读取挂载盘，下次仍用专用取回。'
-                : '速度可能较慢，仅影响这次保存。'}
-            </div>
-          </div>
-        </label>
+        <div>
+          <button
+            type="button"
+            onClick={() => setAdvancedOpen((v) => !v)}
+            className="inline-flex items-center gap-1 text-[11px] text-[var(--text-faint)] hover:text-white cursor-pointer transition-colors"
+          >
+            <ChevronDown className={`w-3 h-3 transition-transform ${advancedOpen || !defaultCanSave || fallbackActive ? 'rotate-180' : ''}`} />
+            <span>高级选项{fallbackActive ? '（已切普通复制）' : ''}</span>
+          </button>
+          {advancedOpen || !defaultCanSave || fallbackActive ? (
+            <label
+              className={[
+                'mt-2 flex items-start gap-2 rounded-lg border px-2.5 py-2 text-[11px] leading-relaxed transition-colors',
+                fallbackActive
+                  ? 'border-[var(--accent)] bg-[var(--soft)]'
+                  : 'border-[var(--stroke)] bg-white/[0.04] hover:border-[var(--stroke-hi)]',
+                submitting ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer',
+              ].join(' ')}
+            >
+              <input
+                type="checkbox"
+                role="switch"
+                aria-checked={fallbackActive}
+                checked={fallbackActive}
+                disabled={submitting}
+                onChange={(e) => {
+                  setSpaceVerdict(null);
+                  setUseMountFallback(e.target.checked);
+                }}
+                className="mt-0.5 w-3.5 h-3.5 accent-[var(--accent)] shrink-0 cursor-pointer"
+              />
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="font-medium text-white">本次改用普通挂载复制</div>
+                <div className="text-[var(--text-dim)] break-words">
+                  默认走高速通道；勾选后仅本次改为直接从挂载盘复制，速度可能较慢。
+                </div>
+              </div>
+            </label>
+          ) : null}
+        </div>
       ) : null}
-
-      <LocalCopyPrecheckInfo
-        checkKey={checkKey}
-        targetKey={selectedTarget}
-        requiredBytes={displaySize > 0 ? displaySize : 0}
-        unknownSizeCount={displaySize > 0 ? 0 : 1}
-        methods={methodList}
-        disabled={submitting}
-        canSwitchTarget={targets.length > 1}
-        onVerdictChange={setSpaceVerdict}
-      />
-
-      <p className="text-[11px] text-[var(--text-faint)] leading-relaxed">
-        此版本将另存到 AVera 所在的电脑或 NAS。原文件和收藏状态都会保留。
-      </p>
 
       {errorText ? (
         <p role="alert" className="text-[11px] text-[var(--danger)]">
@@ -662,26 +667,29 @@ export const LocalCopyConfirmPanel: React.FC<{
         </p>
       ) : null}
 
-      <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1 border-t border-white/[0.06]">
-        <GlassCapsule size="sm" disabled={submitting} onClick={handleCancel}>
-          取消
-        </GlassCapsule>
-        <PrimaryCta
-          size="sm"
-          disabled={submitting || !canSubmitSpace}
-          onClick={() => {
-            if (!submitting && selectedTarget && canSubmitSpace) {
-              if (fallbackActive) {
-                onConfirm(selectedTarget, mountChoice);
-              } else {
-                onConfirm(selectedTarget);
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
+        <span className="text-[11px] text-[var(--text-faint)]">云端原件与收藏状态均保留</span>
+        <div className="flex items-center gap-1.5">
+          <GlassCapsule size="sm" disabled={submitting} onClick={handleCancel}>
+            取消
+          </GlassCapsule>
+          <PrimaryCta
+            size="sm"
+            disabled={submitting || !canSubmitSpace}
+            onClick={() => {
+              if (!submitting && selectedTarget && canSubmitSpace) {
+                if (fallbackActive) {
+                  onConfirm(selectedTarget, mountChoice);
+                } else {
+                  onConfirm(selectedTarget);
+                }
               }
-            }
-          }}
-        >
-          {submitting ? <Loader2 className="w-3 h-3 animate-spin" /> : <HardDrive className="w-3 h-3" />}
-          {submitting ? '提交中…' : '确认存到本地库'}
-        </PrimaryCta>
+            }}
+          >
+            {submitting ? <Loader2 className="w-3 h-3 animate-spin" /> : <HardDrive className="w-3 h-3" />}
+            {submitting ? '提交中…' : '开始保存'}
+          </PrimaryCta>
+        </div>
       </div>
     </div>
   );
@@ -896,6 +904,7 @@ export const LocalCopyJobCard: React.FC<{
   onDiscard?: (job: LocalCopyJob) => Promise<boolean> | void;
   onPlayReady?: (job: LocalCopyJob) => void;
   onOpenItem?: (itemId: number) => void;
+  onDismiss?: () => void;
   selectable?: boolean;
   selected?: boolean;
   onToggleSelect?: (job: LocalCopyJob) => void;
@@ -915,6 +924,7 @@ export const LocalCopyJobCard: React.FC<{
   onDiscard,
   onPlayReady,
   onOpenItem,
+  onDismiss,
   selectable = false,
   selected = false,
   onToggleSelect,
@@ -984,6 +994,27 @@ export const LocalCopyJobCard: React.FC<{
     !canCancelNow &&
     !canDiscardNow;
   const checkingNote = showCheckingNote ? (rawMessage || getLocalCopyCheckingNote(job)) : '';
+
+  // 详情页紧凑模式下，已取消的历史记录只用极简一行提示，可一键关闭，避免审计术语占满版面。
+  if (compact && isCancelled && !canUnlockNow) {
+    return (
+      <div className="flex items-center justify-between gap-2 rounded-lg bg-white/[0.02] border border-white/[0.06] px-2.5 py-1.5 text-[11px] text-[var(--text-faint)]">
+        <span className="truncate">
+          上次保存已取消{job.target_name ? ` · ${job.target_name}` : ''}{updatedAtText ? ` · ${updatedAtText}` : ''}
+        </span>
+        {onDismiss ? (
+          <button
+            type="button"
+            aria-label="关闭这条记录"
+            onClick={onDismiss}
+            className="p-0.5 text-[var(--text-faint)] hover:text-white cursor-pointer shrink-0"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        ) : null}
+      </div>
+    );
+  }
 
   return (
     <div

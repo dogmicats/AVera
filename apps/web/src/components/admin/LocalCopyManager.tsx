@@ -1385,8 +1385,8 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
         </div>
 
         {showHistory && canManage && listData?.batch_history_supported && !bossMode && <CopyHistory scope={userScope} />}
-        {/* 紧凑队列总览：整队快照，不随筛选/搜索改变 */}
-        {canManage && queue ? (
+        {/* 紧凑队列总览：仅在有进行中/排队/暂停/异常任务时展示，全空闲时保持顶部轻盈 */}
+        {canManage && queue && (currentJob || queueWaiting > 0 || queuePaused > 0 || queueFailed > 0) ? (
           <div className="rounded-2xl bg-black/30 border border-[var(--stroke)] p-3 space-y-2.5">
             {currentJob ? (
               <div className="space-y-2">
@@ -2228,7 +2228,6 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                 ? `${counts[BUCKET_TABS.find((t) => t.key === bucket)?.countKey ?? 'all']} 项`
                 : `${jobs.length} 项`
           }
-          subtitle="暂存最多保留 24 小时，能否续传取决于片源支持"
         />
 
         {/* 状态筛选与关键词搜索 */}

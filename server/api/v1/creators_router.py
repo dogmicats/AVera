@@ -106,6 +106,13 @@ class ReparseNonJavPayload(BaseModel):
     library_key: str = ""
 
 
+class ReorganizeCnPayload(BaseModel):
+    dry_run: bool = False
+    use_llm: bool = True
+    backfill_visuals: bool = True
+    visual_limit: int = Field(default=160, ge=0, le=1000)
+
+
 class ClaimFolderPayload(BaseModel):
     library_key: str = ""
     folder: str = ""
@@ -549,6 +556,50 @@ def build_creators_router() -> APIRouter:
         except Exception:
             pass
         return res
+
+    @router.post("/creators/reorganize-cn")
+    def reorganize_cn_influencers_api(
+        payload: ReorganizeCnPayload | None = None,
+        principal: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Two-track CN/Influencer cleanup, long-sentence extraction, variant merge, and local visual backfill."""
+        body = payload or ReorganizeCnPayload()
+        res = ctx.cn_influencer.reorganize_cn_influencers(
+            dry_run=body.dry_run,
+            use_llm=body.use_llm,
+            backfill_visuals=body.backfill_visuals,
+            visual_limit=body.visual_limit,
+        )
+        try:
+            ctx.smart_groups.recompute_all(user_id=principal.user_id)
+        except Exception:
+            pass
+        return res
+
+    @router.get("/creators/cn-feed")
+    def list_cn_feed_api(
+        scope: str = Query(default="all", pattern="^(all|unassigned|assigned)$"),
+        length: str = Query(default="all", pattern="^(all|long|short)$"),
+        sort: str = Query(default="latest", pattern="^(latest|duration_desc|random)$"),
+        q: str = Query(default=""),
+        limit: int = Query(default=48, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Dedicated visual video feed for the 国产/网黄「刷片」tab."""
+        return ctx.cn_influencer.list_cn_feed(
+            user_id=principal.user_id,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+            scope=scope,
+            length=length,
+            sort=sort,
+            q=q,
+            limit=limit,
+            offset=offset,
+            sign_fn=lambda iid: ctx.sign_media_urls(iid),
+        )
 
     # --- Open Non-JAV Metadata Providers Config & Community Creator Packs ---
 

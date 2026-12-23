@@ -63,6 +63,19 @@ interface BatchTaskSummary {
   failed_total: number;
   retryable_keys: string[];
   has_captcha_block?: boolean;
+  blocked_providers?: string[];
+}
+
+interface SubtitleProviderInfo {
+  id?: string;
+  provider_id?: string;
+  name?: string;
+  label?: string;
+  note?: string;
+  enabled?: boolean;
+  status?: 'ready' | 'captcha' | 'limited' | 'error' | string;
+  status_label?: string;
+  status_detail?: string;
 }
 
 interface BatchTaskResultRow {
@@ -176,10 +189,12 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
     setSearchModal(null);
   };
 
-  // JavZimu 验证码状态
+  // JavZimu 验证码状态（支持顶部健康条内联快速验证）
+  const [captchaOpen, setCaptchaOpen] = useState(false);
   const [captchaId, setCaptchaId] = useState('');
   const [captchaImg, setCaptchaImg] = useState('');
   const [captchaCode, setCaptchaCode] = useState('');
+  const [captchaBusy, setCaptchaBusy] = useState(false);
 
   const { data: health, isError: healthFailed, isLoading: checking, refetch: refetchHealth } = useQuery({
     queryKey: ['v1-sub-health', filter, tab === 'missing' ? searchQ : '', healthScope, showCooldown],
@@ -244,16 +259,16 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
     queryKey: ['v1-sub-providers'],
     queryFn: () =>
       transport.request<{
-        providers?: Array<{ id?: string; provider_id?: string; name?: string; label?: string; note?: string; enabled?: boolean }>;
-        items?: Array<{ id?: string; provider_id?: string; name?: string; label?: string; note?: string; enabled?: boolean }>;
+        providers?: SubtitleProviderInfo[];
+        items?: SubtitleProviderInfo[];
       }>('/api/v1/subtitles/providers'),
-    enabled: tab === 'sources',
+    refetchInterval: 30000,
   });
 
   const { data: jzStatus, refetch: refetchJz } = useQuery({
     queryKey: ['v1-sub-javzimu-status'],
     queryFn: () => transport.request<Record<string, unknown>>('/api/v1/subtitles/javzimu/status'),
-    enabled: tab === 'sources',
+    refetchInterval: 30000,
   });
 
   const nativeCn = Number(health?.native_cn ?? 0);
@@ -319,6 +334,112 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
   const openSingleSearch = (ck: string, num: string) => {
     setSearchModal({ ck, number: num, scope });
   };
+
+  const fetchCaptchaChallenge = async () => {
+    setCaptchaOpen(true);
+    setCaptchaBusy(true);
+    try {
+      const r = await transport.request<{ captchaId?: string; image?: string; captcha?: string }>('/api/v1/subtitles/captcha');
+      setCaptchaId(r.captchaId || '');
+      setCaptchaImg(r.image || r.captcha || '');
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : '获取验证码失败', 'danger');
+    } finally {
+      setCaptchaBusy(false);
+    }
+  };
+
+  const submitCaptchaChallenge = async () => {
+    if (!captchaCode.trim()) return;
+    setCaptchaBusy(true);
+    try {
+      const res = await transport.request<{ ok?: boolean; remaining?: number; cleared_cooldown?: number }>('/api/v1/subtitles/captcha', {
+        method: 'POST',
+        body: JSON.stringify({ captchaId, answer: captchaCode.trim(), code: captchaCode.trim() }),
+      });
+      if (res?.ok) {
+        setCaptchaCode('');
+        setCaptchaImg('');
+        setCaptchaId('');
+        setCaptchaOpen(false);
+        const unlocked = res.cleared_cooldown ? `，已解锁 ${res.cleared_cooldown} 部受限影片` : '';
+        pushToast(`验证通过（可用配额 ${res.remaining ?? 20} 次${unlocked}）`, 'accent');
+        await Promise.all([refetchJz(), refetchProviders(), refetchHealth(), refetchTasks()]);
+      } else {
+        pushToast('验证码校验未通过，请重试', 'danger');
+      }
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : '验证码提交失败', 'danger');
+    } finally {
+      setCaptchaBusy(false);
+    }
+  };
+
+  const clearTaskHistory = async () => {
+    setBusy(true);
+    try {
+      const r = await transport.request<{ ok?: boolean; removed?: number }>('/api/v1/subtitles/auto/tasks/clear', {
+        method: 'POST',
+      });
+      setExpandedTaskId(null);
+      pushToast(r?.removed ? `已清理 ${r.removed} 条历史寻字任务` : '暂无可清理的历史记录', 'accent');
+      await refetchTasks();
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : '清理历史记录失败', 'danger');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resolveProviderStatus = (p: SubtitleProviderInfo): {
+    status: 'ready' | 'captcha' | 'limited' | 'error';
+    label: string;
+    detail: string;
+    dotCls: string;
+    boxCls: string;
+  } => {
+    const pid = String(p.provider_id || p.id || '').toLowerCase();
+    let st = String(p.status || '').toLowerCase();
+    if (!st && pid === 'javzimu' && jzStatus && jzStatus.verified === false) {
+      st = 'captcha';
+    }
+    if (st === 'captcha') {
+      return {
+        status: 'captcha',
+        label: p.status_label || '需完成验证',
+        detail: p.status_detail || '点击即可快速输入验证码解锁高速抓字',
+        dotCls: 'bg-amber-400',
+        boxCls: 'border-amber-400/35 bg-amber-500/10 text-amber-100 hover:bg-amber-500/15',
+      };
+    }
+    if (st === 'limited') {
+      return {
+        status: 'limited',
+        label: p.status_label || '限流冷却中',
+        detail: p.status_detail || '触发站点限流，批量任务会自动跳过该源',
+        dotCls: 'bg-amber-400',
+        boxCls: 'border-amber-400/30 bg-amber-500/10 text-amber-200',
+      };
+    }
+    if (st === 'error') {
+      return {
+        status: 'error',
+        label: p.status_label || '暂不可用',
+        detail: p.status_detail || '当前来源连接异常',
+        dotCls: 'bg-rose-400',
+        boxCls: 'border-rose-400/30 bg-rose-500/10 text-rose-200',
+      };
+    }
+    return {
+      status: 'ready',
+      label: p.status_label || '正常可用',
+      detail: p.status_detail || '',
+      dotCls: 'bg-emerald-400',
+      boxCls: 'border-[var(--stroke)] bg-white/[0.04] text-white/90',
+    };
+  };
+
+  const finishedTaskCount = tasks.filter((t) => t.state !== 'running' && t.state !== 'queued').length;
 
   return (
     <section className="glass-card p-5 space-y-4">
@@ -402,7 +523,7 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
               ) : null}
             </div>
             <div className="text-[11px] text-[var(--text-dim)] leading-relaxed">
-              仅处理有片源或想看的非中文影片，单轮最多在线补齐 25 部，全网暂无合格中字的影片自动冷却 14 天不重复抓取。
+              仅处理有片源或想看的非中文影片，未检索过的新片优先；全网无源冷却 14 天，站点受限自动短冷却 6 小时且批量自动跳过受限源，不再卡死队头。
               {autopilot.last_summary ? ` 上次巡检：${autopilot.last_summary}` : ''}
             </div>
           </div>
@@ -468,6 +589,88 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
           {nativeCn > 0 && <span className="rounded-full bg-white/5 px-3 py-1 text-[var(--text-dim)]">已排除 {nativeCn.toLocaleString()} 部原生中文免补字</span>}
         </> : healthFailed ? '无法读取字幕状态，请刷新重试' : '正在读取字幕状态…'}
       </div>
+
+      {/* 实时字幕源健康状态条（无需切页即可一眼看出哪个源受限，并支持内联快速验证） */}
+      {providers.length > 0 ? (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="text-[11px] text-[var(--text-faint)]">字幕源状态</span>
+            {providers.map((p, idx) => {
+              const info = resolveProviderStatus(p);
+              const pid = String(p.provider_id || p.id || idx);
+              const isJz = pid.toLowerCase() === 'javzimu';
+              const interactive = isJz && info.status === 'captcha';
+              const content = (
+                <>
+                  <span className={`h-2 w-2 rounded-full shrink-0 ${info.dotCls}`} />
+                  <span className="font-medium">{p.label || p.name || pid}</span>
+                  <span className="text-[11px] opacity-80">· {info.label}</span>
+                </>
+              );
+              return interactive ? (
+                <button
+                  key={pid}
+                  type="button"
+                  title={info.detail}
+                  onClick={() => void fetchCaptchaChallenge()}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition cursor-pointer ${info.boxCls}`}
+                >
+                  {content}
+                  <span className="ml-0.5 underline underline-offset-2 text-[11px]">立即验证</span>
+                </button>
+              ) : (
+                <span
+                  key={pid}
+                  title={info.detail}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs ${info.boxCls}`}
+                >
+                  {content}
+                </span>
+              );
+            })}
+          </div>
+
+          {captchaOpen ? (
+            <div className="rounded-2xl border border-amber-400/35 bg-amber-500/[0.08] p-3.5 text-xs space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold text-amber-100">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <span>完成 JavZimu 验证后将自动解锁受限影片并恢复高速抓字</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <GlassCapsule size="sm" disabled={captchaBusy} onClick={() => void fetchCaptchaChallenge()}>
+                    换一张
+                  </GlassCapsule>
+                  <GlassCapsule size="sm" onClick={() => setCaptchaOpen(false)}>
+                    收起
+                  </GlassCapsule>
+                </div>
+              </div>
+              {captchaImg ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <img src={captchaImg} alt="验证码" className="h-10 rounded-lg bg-white p-1" />
+                  <input
+                    value={captchaCode}
+                    onChange={(e) => setCaptchaCode(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter' && captchaCode.trim()) void submitCaptchaChallenge(); }}
+                    placeholder="输入图中字符"
+                    className="px-3 py-1.5 rounded-xl bg-white/[0.08] border border-[var(--stroke)] text-white w-36"
+                  />
+                  <PrimaryCta
+                    size="sm"
+                    disabled={captchaBusy || !captchaCode.trim()}
+                    onClick={() => void submitCaptchaChallenge()}
+                  >
+                    {captchaBusy ? '校验中…' : '提交验证'}
+                  </PrimaryCta>
+                </div>
+              ) : (
+                <div className="text-[11px] text-amber-200/80">正在获取验证码图片…</div>
+              )}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Tab 1: 缺字幕影片列表（搜索 + 勾选批量寻字 + 单部在线挑字） */}
       {tab === 'missing' ? (
@@ -610,7 +813,14 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
       {tab === 'tasks' ? (
         <div className="pt-3 border-t border-[var(--stroke)] space-y-4 text-xs">
           <div className="space-y-2">
-            <div className="font-semibold text-white">批量自动寻字任务 ({tasks.length})</div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-semibold text-white">批量自动寻字任务 ({tasks.length})</div>
+              {finishedTaskCount > 0 ? (
+                <GlassCapsule size="sm" disabled={busy} onClick={() => void clearTaskHistory()}>
+                  <Trash2 className="w-3 h-3" /> 清理历史记录 ({finishedTaskCount})
+                </GlassCapsule>
+              ) : null}
+            </div>
             {tasks.length === 0 ? (
               <div className="py-4 text-center text-[var(--text-dim)]">暂无后台寻字记录，可在上方点击「一键补全 50 部新缺字幕」启动。</div>
             ) : (
@@ -638,8 +848,8 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
                           {summary && summary.has_captcha_block ? (
-                            <GlassCapsule size="sm" onClick={() => setTab('sources')}>
-                              <AlertTriangle className="w-3 h-3 text-amber-300" /> 去完成验证
+                            <GlassCapsule size="sm" onClick={() => void fetchCaptchaChallenge()}>
+                              <AlertTriangle className="w-3 h-3 text-amber-300" /> 完成验证
                             </GlassCapsule>
                           ) : null}
                           {summary && summary.retryable_keys.length > 0 && t.state !== 'running' && t.state !== 'queued' ? (
@@ -688,29 +898,36 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
                         />
                       </div>
                       {summary ? (
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
-                          <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-400/25">
-                            已命中 {summary.hit}
-                          </span>
-                          {summary.source_blocked > 0 ? (
-                            <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-200 border border-amber-400/25">
-                              站点受限 {summary.source_blocked}（未冷却，可重试）
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-400/25">
+                              已命中 {summary.hit}
                             </span>
-                          ) : null}
-                          {summary.low_score > 0 ? (
-                            <span className="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-200 border border-sky-400/25">
-                              评分/语种未达标 {summary.low_score}（冷却14天）
-                            </span>
-                          ) : null}
-                          {summary.no_candidates > 0 ? (
-                            <span className="px-2 py-0.5 rounded-full bg-white/[0.06] text-[var(--text-dim)] border border-[var(--stroke)]">
-                              全网无源 {summary.no_candidates}（冷却14天）
-                            </span>
-                          ) : null}
-                          {summary.error > 0 ? (
-                            <span className="px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-200 border border-rose-400/25">
-                              网络异常 {summary.error}（未冷却）
-                            </span>
+                            {summary.source_blocked > 0 ? (
+                              <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-200 border border-amber-400/25">
+                                站点受限 {summary.source_blocked}（短冷却 6 小时）
+                              </span>
+                            ) : null}
+                            {summary.low_score > 0 ? (
+                              <span className="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-200 border border-sky-400/25">
+                                评分/语种未达标 {summary.low_score}（冷却 14 天）
+                              </span>
+                            ) : null}
+                            {summary.no_candidates > 0 ? (
+                              <span className="px-2 py-0.5 rounded-full bg-white/[0.06] text-[var(--text-dim)] border border-[var(--stroke)]">
+                                全网无源 {summary.no_candidates}（冷却 14 天）
+                              </span>
+                            ) : null}
+                            {summary.error > 0 ? (
+                              <span className="px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-200 border border-rose-400/25">
+                                网络异常 {summary.error}（短冷却 6 小时）
+                              </span>
+                            ) : null}
+                          </div>
+                          {summary.blocked_providers && summary.blocked_providers.length > 0 ? (
+                            <div className="text-[11px] text-amber-200/90">
+                              本批自动跳过受限源：{summary.blocked_providers.join('、')}（其余健康源已正常检索）
+                            </div>
                           ) : null}
                         </div>
                       ) : t.note ? (
@@ -719,9 +936,6 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
 
                       {isExpanded ? (
                         <div className="pt-2.5 border-t border-[var(--stroke)] space-y-2.5">
-                          <div className="text-[11px] text-[var(--text-dim)] leading-relaxed">
-                            说明：「全网无源」与「评分/语种未达标」已自动进入 14 天冷却，后续批量与后台自动补字幕会直接跳过、往后推进新片（随时可点右侧「挑字」手动选用）；「站点受限 / 网络异常」未冷却，完成验证或稍后可直接一键重试。
-                          </div>
                           <div className="flex flex-wrap gap-1.5">
                             {[
                               ['all', `全部 (${detailRows.length})`],
@@ -749,6 +963,12 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
                               {filteredRows.map((row, idx) => {
                                 const rm = REASON_META[row.reason_code || 'error'] || REASON_META.error;
                                 const displayNum = row.number || row.canonical_key;
+                                const conciseMiss =
+                                  row.reason_code === 'source_blocked'
+                                    ? row.best_candidate?.score
+                                      ? `其余可用源最高 ${row.best_candidate.score} 分（未达线）`
+                                      : '其余可用源暂无匹配 · 已短冷却 6 小时跳过队头'
+                                    : row.error || '未找到合格字幕';
                                 return (
                                   <div
                                     key={`${row.canonical_key}-${idx}`}
@@ -769,9 +989,8 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
                                         )}
                                       </div>
                                       {!row.ok ? (
-                                        <div className="text-[11px] text-[var(--text-dim)] leading-relaxed">
-                                          {row.error || '未找到合格字幕'}
-                                          {row.next_step ? <span className="text-[var(--text-faint)]"> · {row.next_step}</span> : null}
+                                        <div className="text-[11px] text-[var(--text-dim)] leading-relaxed truncate">
+                                          {conciseMiss}
                                         </div>
                                       ) : row.name ? (
                                         <div className="text-[11px] text-[var(--text-faint)] truncate">{row.name}</div>
@@ -799,23 +1018,21 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
             )}
           </div>
 
-          <div className="pt-3 border-t border-[var(--stroke)] space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-white">待配字幕队列 ({queueItems.length})</span>
-              <GlassCapsule
-                size="sm"
-                onClick={async () => {
-                  const r = await transport.request<{ removed?: number }>('/api/v1/subtitles/queue/clear-dead', { method: 'POST' });
-                  pushToast(`已清理 ${r.removed ?? 0} 条失败/跳过项`, 'accent');
-                  await refetchQueue();
-                }}
-              >
-                清理失败/跳过项
-              </GlassCapsule>
-            </div>
-            {queueItems.length === 0 ? (
-              <div className="text-[var(--text-dim)]">队列清爽，暂无积压。</div>
-            ) : (
+          {queueItems.length > 0 ? (
+            <div className="pt-3 border-t border-[var(--stroke)] space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-white">手动待配队列 ({queueItems.length})</span>
+                <GlassCapsule
+                  size="sm"
+                  onClick={async () => {
+                    const r = await transport.request<{ removed?: number }>('/api/v1/subtitles/queue/clear-dead', { method: 'POST' });
+                    pushToast(`已清理 ${r.removed ?? 0} 条失败/跳过项`, 'accent');
+                    await refetchQueue();
+                  }}
+                >
+                  清理失败/跳过项
+                </GlassCapsule>
+              </div>
               <div className="flex flex-wrap gap-2">
                 {queueItems.slice(0, 30).map((q, i) => (
                   <span
@@ -826,8 +1043,8 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
                   </span>
                 ))}
               </div>
-            )}
-          </div>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -887,16 +1104,31 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
       {/* Tab 4: 字幕源状态与 JavZimu 验证码 */}
       {tab === 'sources' ? (
         <div className="pt-3 border-t border-[var(--stroke)] space-y-3 text-xs">
-          <div className="flex flex-wrap gap-2">
-            {providers.map((p, idx) => (
-              <div
-                key={p.id || p.provider_id || idx}
-                className="px-3 py-2 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center gap-2"
-              >
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                <span className="text-white font-medium">{p.label || p.name || p.provider_id || p.id}</span>
-              </div>
-            ))}
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            {providers.map((p, idx) => {
+              const info = resolveProviderStatus(p);
+              return (
+                <div
+                  key={p.id || p.provider_id || idx}
+                  className={`px-3 py-2.5 rounded-xl border space-y-1 ${info.boxCls}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-white">
+                      {info.status === 'ready' ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      ) : (
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                      )}
+                      {p.label || p.name || p.provider_id || p.id}
+                    </span>
+                    <span className="text-[11px] opacity-90">{info.label}</span>
+                  </div>
+                  {info.detail ? (
+                    <div className="text-[11px] opacity-75 leading-relaxed">{info.detail}</div>
+                  ) : null}
+                </div>
+              );
+            })}
           </div>
 
           <div className="p-3.5 rounded-xl bg-black/25 border border-[var(--stroke)] space-y-2.5">
@@ -904,20 +1136,13 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
               <div>
                 <div className="font-semibold text-white">JavZimu 在线字幕源验证状态</div>
                 <div className="text-[11px] text-[var(--text-dim)] mt-0.5">
-                  {jzStatus?.verified ? '当前已通过验证，可正常高速抓字' : '若遇到人机验证拦截，点右侧获取验证码图完成一次验证即可'}
+                  {jzStatus?.verified ? '当前已通过验证，可正常高速抓字' : '若遇到人机验证拦截，点右侧获取验证码图完成一次验证即可（通过后自动解锁受限影片）'}
                 </div>
               </div>
               <GlassCapsule
                 size="sm"
-                onClick={async () => {
-                  try {
-                    const r = await transport.request<{ captchaId?: string; image?: string; captcha?: string }>('/api/v1/subtitles/captcha');
-                    setCaptchaId(r.captchaId || '');
-                    setCaptchaImg(r.image || r.captcha || '');
-                  } catch (e) {
-                    pushToast(e instanceof Error ? e.message : '获取验证码失败', 'danger');
-                  }
-                }}
+                disabled={captchaBusy}
+                onClick={() => void fetchCaptchaChallenge()}
               >
                 获取验证码
               </GlassCapsule>
@@ -928,29 +1153,16 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
                 <input
                   value={captchaCode}
                   onChange={(e) => setCaptchaCode(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && captchaCode.trim()) void submitCaptchaChallenge(); }}
                   placeholder="输入图中字符"
                   className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white w-36"
                 />
                 <PrimaryCta
                   size="sm"
-                  disabled={!captchaCode.trim()}
-                  onClick={async () => {
-                    try {
-                      const res = await transport.request<{ ok?: boolean; remaining?: number }>('/api/v1/subtitles/captcha', {
-                        method: 'POST',
-                        body: JSON.stringify({ captchaId, answer: captchaCode.trim(), code: captchaCode.trim() }),
-                      });
-                      setCaptchaCode('');
-                      setCaptchaImg('');
-                      setCaptchaId('');
-                      pushToast(res?.ok ? `验证通过（可用配额 ${res.remaining ?? 20} 次）` : '验证码校验未通过，请重试', res?.ok ? 'accent' : 'danger');
-                      await Promise.all([refetchJz(), refetchProviders()]);
-                    } catch (e) {
-                      pushToast(e instanceof Error ? e.message : '验证码提交失败', 'danger');
-                    }
-                  }}
+                  disabled={captchaBusy || !captchaCode.trim()}
+                  onClick={() => void submitCaptchaChallenge()}
                 >
-                  提交验证
+                  {captchaBusy ? '校验中…' : '提交验证'}
                 </PrimaryCta>
               </div>
             ) : null}

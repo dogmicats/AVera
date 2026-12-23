@@ -1507,7 +1507,7 @@ export const LlmDualPoolPanel: React.FC = () => {
  * ========================================================================= */
 export const BackupAndStoragePanel: React.FC = () => {
   const { pushToast } = useApp();
-  const { data: storage, refetch: refetchStorage } = useQuery({ queryKey: ['v1-storage'], queryFn: fetchStorageReport });
+  const { data: storage, refetch: refetchStorage } = useQuery({ queryKey: ['v1-storage'], queryFn: () => fetchStorageReport() });
   const { data: backups = [], refetch: refetchBackups } = useQuery({ queryKey: ['v1-backups'], queryFn: fetchBackupList });
   const { data: rbInfo, refetch: refetchRb } = useQuery({ queryKey: ['v1-rb-info'], queryFn: fetchBackupRollbackInfo });
   const { data: manifest } = useQuery({ queryKey: ['v1-update-manifest'], queryFn: fetchUpdateManifest });

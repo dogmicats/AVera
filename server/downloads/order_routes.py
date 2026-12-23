@@ -1,7 +1,7 @@
 """Scoped download routes. Existing orders retain the approval they were given.
 
-A backup is opt-in, pinned before the first attempt and never tried after a
-timeout, a generic error or any sign of acceptance. A policy update cannot
+A backup is opt-in, pinned before the first attempt and never tried on an
+uncertain receipt or a transport timeout. A policy update cannot
 grant new users or import any old work into the dispatch loop.
 """
 from __future__ import annotations
@@ -108,7 +108,7 @@ def backup_label(value):
 
 
 def backup_note(value):
-    return ("仅当首选服务在发送前明确拒收，才交给 " + backup_label(value) + "。"
+    return ("首选服务明确拒收或回报下载已失败时，自动转交给 " + backup_label(value) + "。"
             if value else "")
 
 
@@ -145,12 +145,64 @@ def handle_rejection(center, c, task, response):
     return backup_refused(c, task) or _move_to_backup(center, c, task, response["reason"])
 
 
-def _move_to_backup(center, c, task, reason, *, terminated=False):
+REMOTE_FAILURES = ("remote_failed", "remote_timeout", "remote_deleted")
+
+
+def _remote_target(center, c, task, *, automatic=False):
+    from server.downloads import observation, remote_cancel
+    from server.downloads.retarget import _conflict
+
+    uid, tid = task["user_id"], task["task_id"]
+    if (not center.dispatch.upgrades_only or task["legacy_order"] is not None
+            or task["issue"] in ("cancel_pending", "cancel_unknown", "stopped_verified")
+            or not observation.linked(c, task, center.plugins._download_providers.get(task["provider"]))):
+        return None
+    if automatic:
+        if task["state"] not in (*observation.LIVE, "needs_review"):
+            return None
+    elif not ((task["state"] == "failed" and task["issue"] in REMOTE_FAILURES)
+              or (task["state"] == "needs_review" and task["issue"] == "library_missing")):
+        return None
+    # Only a manual decision on a terminal receipt may outlive a settled cancellation.
+    if c.execute("SELECT 1 FROM download_cancel_requests WHERE task_id=? "
+                 "AND (? OR status NOT IN ('confirmed','downloaded'))", (tid, automatic)).fetchone():
+        return None
+    if not c.execute("SELECT 1 FROM download_receipts WHERE user_id=? AND task_id=? AND revision=? AND state=?",
+                     (uid, tid, task["revision"], task["state"])).fetchone():
+        return None
+    if task["issue"] == "library_missing":
+        from server.downloads.inboxes import missing_receipt
+        if not missing_receipt(c, task):
+            return None
+    try:
+        if not remote_cancel._authorized(center, c, task):
+            return None
+        intent = c.execute("SELECT * FROM download_intents WHERE user_id=? AND task_id=?", (uid, tid)).fetchone()
+        if not intent or _conflict(c, task, intent):
+            return None
+        return _backup_target(center, c, task)
+    except (KeyError, TypeError, ValueError, PermissionError):
+        # A damaged or obsolete approval must not prevent recording the failure.
+        return None
+
+
+def can_move_to_backup(center, c, task):
+    return bool(_remote_target(center, c, task))
+
+
+def handle_remote_failure(center, c, task, issue, *, automatic=False):
+    if automatic and issue not in REMOTE_FAILURES:
+        return None
+    backup = _remote_target(center, c, task, automatic=automatic)
+    if not backup:
+        return None
+    return _apply_backup(c, task, backup, issue, terminated=True)
+
+
+def _backup_target(center, c, task):
     uid, tid, pid = task["user_id"], task["task_id"], task["provider"]
     if task["target_mark"]:
         grant = task["upgrade_grant"]
-        if center.upgrades.check(c, task):
-            return None
     else:
         if center.selections.check(c, task):
             return None
@@ -159,7 +211,8 @@ def _move_to_backup(center, c, task, reason, *, terminated=False):
     if not row or row["rejected_digest"]:
         return None
     backup = json.loads(row["backup_json"])
-    if not backup or not _same_place(c, uid, backup):
+    if (not backup or not _same_place(c, uid, backup)
+            or not all(isinstance(backup.get(k), str) and backup[k] for k in ("key", "folder", "label", "service"))):
         return None
     target = backup["route"]
     provider, slot = target["provider"], target["destination_key"]
@@ -171,16 +224,37 @@ def _move_to_backup(center, c, task, reason, *, terminated=False):
             or not task["folder_id"] or destination(c, uid, pid, task["account_ref"], q.storage_key(c, task)) != task["folder_id"]):
         return None
     recipient = account(c, uid, provider)
-    if recipient.get("state") not in BOUND:
+    if recipient.get("state") not in BOUND or recipient.get("plugin_id") != target["plugin_id"]:
         return None
     if not c.execute("SELECT 1 FROM download_intents WHERE user_id=? AND task_id=?", (uid,tid)).fetchone():
         return None
+    # This reserves a local queue position only. Dispatch checks freshness again before sending.
+    if task["target_mark"] and center.upgrades.check(c, task) not in ("", "upgrade_wait", "upgrade_recheck"):
+        return None
+    return backup
+
+
+def _move_to_backup(center, c, task, reason, *, terminated=False):
+    backup = _backup_target(center, c, task)
+    if backup:
+        return _apply_backup(c, task, backup, reason, terminated=terminated)
+
+
+def _apply_backup(c, task, backup, reason, *, terminated):
+    uid, tid, pid = task["user_id"], task["task_id"], task["provider"]
+    target = backup["route"]
+    provider = target["provider"]
+    recipient = account(c, uid, provider)
     # Store the rejection, pin the new receiver, and change the existing task
     # as one transaction. No second job and no fallback on an uncertain result.
     rejected = digest(pid, task["request_id"], task["account_ref"], task["folder_id"], reason)
-    c.execute("UPDATE download_order_routes SET rejected_digest=?,changed_at=? WHERE task_id=? AND user_id=?",
-              (rejected, utc_now_iso(), tid, uid))
-    reason_label = ("首选服务已确认终止，按原授权由备用服务接管" if terminated else
+    claimed = c.execute("UPDATE download_order_routes SET rejected_digest=?,changed_at=? "
+                        "WHERE task_id=? AND user_id=? AND rejected_digest=''",
+                        (rejected, utc_now_iso(), tid, uid))
+    if not claimed.rowcount:
+        return None
+    reason_label = ("挂载目录中未找到文件，已按用户选择转至备用网盘" if reason == "library_missing" else
+                    "首选服务已确认终止，按原授权由备用服务接管" if terminated else
                     "首选服务发送前明确拒收" if reason == "unsupported_protocol"
                     else "首选服务提交失败，自动切至备用网盘")
     c.execute("UPDATE download_intents SET folder_key=?,folder_name=?,label=?,rule=?,service=? "
@@ -188,6 +262,7 @@ def _move_to_backup(center, c, task, reason, *, terminated=False):
               (backup["key"], backup["folder"], backup["label"], reason_label,
                backup["service"], tid, uid))
     c.execute("DELETE FROM download_matches WHERE user_id=? AND task_id=?", (uid, tid))
+    c.execute("DELETE FROM download_observations WHERE task_id=?", (tid,))
     c.execute("INSERT OR REPLACE INTO download_receiver_pins(task_id,provider,revision) VALUES(?,?,?)",
               (tid, provider, target["revision"]))
     ref = recipient["account_ref"]
@@ -196,6 +271,7 @@ def _move_to_backup(center, c, task, reason, *, terminated=False):
                     state=q.prerequisite(c, uid, provider, backup["key"]), issue="", request_id="",
                     account_ref=ref, folder_id=destination(c, uid, provider, ref, backup["key"]),
                     checked_at=int(time.time()), not_before=int(time.time()) + 60)
+
 
 def maintenance_revision(center, c, uid):
     """Local-only compare-and-swap, including exact receiver/source versions."""

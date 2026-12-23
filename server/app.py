@@ -127,13 +127,24 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
         finish_jobs = threading.Event()
         interval = ctx.caretaker.watchdog_interval_sec
 
+        idle_task = None
+
+        async def _run_idle() -> None:
+            try:
+                await asyncio.to_thread(ctx.caretaker.run_idle_ai_backfill_tick, stop_event=finish_jobs)
+            except Exception:
+                logging.getLogger("avera.watchdog").exception("Idle AI tick failed")
+
         async def _watchdog_loop() -> None:
+            nonlocal idle_task
             tick = 0
             while not stop_evt.is_set():
                 try:
                     await asyncio.to_thread(ctx.caretaker.evaluate_sla_watchdog)
                     # Run scheduled Caretaker jobs + local incremental discovery + daily auto hot backup on real daemon intervals
                     if interval >= 1.0 and not stop_evt.is_set():
+                        if (idle_task is None or idle_task.done()) and ctx.caretaker.idle_ai_due():
+                            idle_task = asyncio.create_task(_run_idle(), name="avera-idle-ai")
                         if tick > 0:
                             await asyncio.to_thread(ctx.ingest_pipeline.run_incremental_local_scans, stop_event=finish_jobs)
                         if stop_evt.is_set():
@@ -143,11 +154,8 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                             await asyncio.to_thread(ctx.run_periodic_maintenance)
                 except Exception:
                     logging.getLogger("avera.watchdog").exception("Watchdog/scheduler tick failed")
-                if interval >= 1.0 and not stop_evt.is_set():
-                    try:
-                        await asyncio.to_thread(ctx.drama_tracker.tick)
-                    except Exception as exc:
-                        logging.getLogger("avera.watchdog").warning("Drama follow check failed (%s)", type(exc).__name__)
+                # External short-drama board auto-polling is retired by default (Route C:
+                # keep local short-drama library + on-demand episode sniff/download only).
                 if interval >= 1.0 and not stop_evt.is_set():
                     try:
                         await asyncio.to_thread(ctx.site_rules.tick)
@@ -185,6 +193,8 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                 await home.stop()
             # Cancelling to_thread alone still leaves the executor running a full batch.
             finish_jobs.set()
+            if idle_task is not None:
+                await idle_task
             await asyncio.to_thread(ctx.gallery_maintenance.close)
             await asyncio.to_thread(ctx.subtitles.review.close)
             await asyncio.to_thread(ctx.subtitles.stop_auto_tasks)

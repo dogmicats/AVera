@@ -1,6 +1,6 @@
 """Optional one-to-one mapping of cloud download folders to indexed cloud roots.
 
-No traversal, scans, network probes, or opening media on the queue path.
+Discovery runs outside the queue transaction. Listing and matching use only indexed evidence.
 """
 from __future__ import annotations
 
@@ -189,13 +189,67 @@ def _after_pairing(center, c, uid, pid, entry, ref, folder):
         confirm_indexed(center, c, dict(row), entry)
 
 
+def missing_receipt(c, task):
+    return c.execute(
+        "SELECT 1 FROM download_receipts r JOIN download_receipts d "
+        "ON d.user_id=r.user_id AND d.task_id=r.task_id AND d.revision=r.revision-1 "
+        "WHERE r.user_id=? AND r.task_id=? AND r.event='inventory_missing' AND d.state='downloaded' "
+        "AND r.revision=? AND r.state='needs_review'",
+        (task["user_id"], task["task_id"], task["revision"])).fetchone()
+
+
+def refresh(center, task, entry):
+    """Return the exact refreshed mapping, never a global 'scan succeeded' flag."""
+    from server.downloads import observation, reconcile
+    uid, tid = task["user_id"], task["task_id"]
+    if not center.ingest_pipeline:
+        return None
+    with center.db.user_db() as c:
+        c.execute("BEGIN")
+        q.check_user(c, uid)
+        if (not observation.linked(c, task, entry)
+                or q.get_task(c, uid, tid)["revision"] != task["revision"]):
+            return None
+        if (center.dispatch.upgrades_only and not task["target_mark"]
+                and center.selections.check(c, task, submitted=True)):
+            return None
+        if task["state"] == "downloaded":
+            if not c.execute("SELECT 1 FROM download_receipts WHERE user_id=? AND task_id=? "
+                             "AND revision=? AND state='downloaded'", (uid, tid, task["revision"])).fetchone():
+                return None
+        elif task["issue"] != "library_missing" or not missing_receipt(c, task):
+            return None
+        pair = _current_inbox(c, task)
+        if not pair:
+            return None
+        root = _roots(center.db, uid).get(pair[0])
+        if not root or root["digest"] != pair[1]:
+            return None
+    token = reconcile._normalized(task["canonical_key"])
+    if task["canonical_key"].upper().startswith(("RESOURCE:", "NONSTD-")):
+        try:
+            token = reconcile._normalized(filename(task["uri"]) or task["title"])
+        except (ValueError, IndexError):
+            return None
+        if len(token) < 12 or token.isdecimal():
+            return None
+    if center.ingest_pipeline.refresh_arrival(root["key"], root["root"], token):
+        return tuple(pair)
+
+
+def check_indexed(center, c, task, entry, *, inventory=None):
+    """Apply the same decision at startup, on periodic polls and on explicit checks."""
+    linked, issue = match(center, c, task, entry, inventory=inventory)
+    if linked:
+        return q.update(c, task, "indexed", item_id=linked, state="completed", progress=100, issue="", not_before=0), ""
+    if issue == "library_missing" and task["state"] == "downloaded":
+        return q.update(c, task, "inventory_missing", state="needs_review", issue=issue, not_before=0), issue
+    return task, issue
+
+
 def confirm_indexed(center, c, task, entry):
-    """Advance only an already accepted and completed cloud transfer."""
-    linked, _ = match(center, c, task, entry)
-    if not linked:
-        return False
-    q.update(c, task, "indexed", item_id=linked, state="completed", progress=100, issue="", not_before=0)
-    return True
+    updated, _ = check_indexed(center, c, task, entry)
+    return updated["state"] == "completed" and task["state"] == "downloaded"
 
 
 def pin(c, task):
@@ -239,16 +293,21 @@ def _manual_target(c, task):
     return bool(pair and pin and tuple(pair) == tuple(pin))
 
 
-def match(center, c, task, entry, *, fresh=False, manual_target=False, _candidate=False):
+def match(center, c, task, entry, *, inventory=None, manual_target=False, _candidate=False):
     """Read only this account's indexed evidence. Never move a confirmed match."""
+    from server.downloads import reconcile
     uid, tid = task["user_id"], task["task_id"]
+    recheck = task["state"] == "needs_review" and task["issue"] == "library_missing"
+    creator = task["canonical_key"].upper().startswith(("RESOURCE:", "NONSTD-")) and not manual_target
+    if creator and _candidate:
+        return None, "check_library"
     if (task["migration_hold"] or task["paused"] or
             not all(task[key] for key in ("request_id", "account_ref", "folder_id"))):
         return None, "check_library"
     if manual_target:
-        if fresh or not _manual_target(c, task):
+        if not _manual_target(c, task):
             return None, "check_library"
-    elif task["state"] != "downloaded" or not task["remote_id"]:
+    elif (task["state"] != "downloaded" and not recheck) or not task["remote_id"]:
         return None, "check_library"
     if not q.matches(c, uid, task["provider"], entry) or q.receiver_changed(c, task, entry):
         return None, "receiver_changed"
@@ -258,12 +317,17 @@ def match(center, c, task, entry, *, fresh=False, manual_target=False, _candidat
     bound = account(c, uid, task["provider"])
     if bound.get("account_ref") != task["account_ref"] or bound.get("state") not in BOUND:
         return None, "waiting_login"
-    if not manual_target and not fresh and not c.execute(
+    if recheck:
+        # Only the recorded graduation, never an arbitrary ambiguous receipt,
+        # can reuse this attempt's prior cloud completion.
+        if not missing_receipt(c, task):
+            return None, "check_library"
+    elif not manual_target and not c.execute(
             "SELECT 1 FROM download_receipts WHERE user_id=? AND task_id=? AND revision=? AND state='downloaded'",
             (uid, tid, task["revision"])).fetchone():
         return None, "check_library"
     pair = _current_inbox(c, task)
-    if not pair:
+    if not pair and not creator:
         return None, "unmapped"
     seen = c.execute("SELECT library_id,root_digest,source_id,confirmed_at FROM download_matches "
                      "WHERE user_id=? AND task_id=?", (uid, tid)).fetchone()
@@ -272,9 +336,15 @@ def match(center, c, task, entry, *, fresh=False, manual_target=False, _candidat
     # The original reservation is about the remote folder, not an immutable
     # library choice. A later owner correction must still match that exact
     # account and folder. Keep the old evidence until a unique file qualifies.
-    root = _roots(center.db, uid).get(pair[0])
-    if not root or root["digest"] != pair[1]:
+    roots = _roots(center.db, uid)
+    root = roots.get(pair[0]) if pair else None
+    if (pair and (not root or root["digest"] != pair[1])) or (not pair and (seen or not roots)):
         return None, "match_changed"
+
+    def missing():
+        if not pair or inventory != tuple(pair) or manual_target or _candidate:
+            return "check_library"
+        return "library_missing" if recheck else reconcile.missing_issue(c, task)
     intent = c.execute("SELECT original_id,marks_json FROM download_intents WHERE user_id=? AND task_id=?",
                        (uid, tid)).fetchone()
     original = task["original_item_id"] or (intent and intent[0])
@@ -296,20 +366,33 @@ def match(center, c, task, entry, *, fresh=False, manual_target=False, _candidat
     if task["target_mark"]:
         marks.add(task["target_mark"])
     key = task["canonical_key"]
-    visible, args = source_condition(inventory_scope(center.db, uid))
+    hidden = center.smart_groups.get_hidden_item_ids(user_id=uid)
     with center.db.catalog_db() as cat:
-        items = cat.execute("SELECT id,canonical_key FROM catalog_items WHERE canonical_key=? OR number=? LIMIT 2",
-                            (key, key)).fetchall()
-        if len(items) != 1 or items[0]["canonical_key"] != key:
-            return None, "check_library"
-        iid = items[0]["id"]
-        if (original and iid != original) or iid in center.smart_groups.get_hidden_item_ids(user_id=uid):
-            return None, "check_library"
-        rows = cat.execute(
-            "SELECT cs.* FROM catalog_sources cs WHERE cs.item_id=? AND cs.library_key=? AND cs.is_online=1 AND "
-            + visible + " AND (cs.file_size>0 OR cs.is_strm=1) AND cs.created_at>=?",
-            (iid, root["key"], *args, task["created_at"]),
-        ).fetchall()
+        if creator:
+            rows = reconcile.creator_sources(cat, task, roots, hidden, original)
+            if len(rows) != 1:
+                return None, "check_library" if rows else missing()
+            iid = rows[0]["item_id"]
+            lid, root = next((lid, r) for lid, r in roots.items() if r["key"] == rows[0]["library_key"])
+            pair = (lid, root["digest"])
+        else:
+            visible, args = source_condition(inventory_scope(center.db, uid))
+            items = cat.execute("SELECT id,canonical_key FROM catalog_items WHERE canonical_key=? OR number=? LIMIT 2",
+                                (key, key)).fetchall()
+            if not items:
+                return None, missing()
+            if len(items) != 1 or items[0]["canonical_key"] != key:
+                return None, "check_library"
+            iid = items[0]["id"]
+            if (original and iid != original) or iid in hidden:
+                return None, "check_library"
+            rows = cat.execute(
+                "SELECT cs.* FROM catalog_sources cs WHERE cs.item_id=? AND cs.library_key=? AND cs.is_online=1 AND "
+                + visible + " AND (cs.file_size>0 OR cs.is_strm=1) AND cs.created_at>=?",
+                (iid, root["key"], *args, task["created_at"]),
+            ).fetchall()
+            if not rows:
+                return None, missing()
     found = []
     eligible = []
     for row in rows:
@@ -457,7 +540,8 @@ def explain(center, c, uid, tasks):
             item["reason"] = f"已下载到云盘{location}。还没有可用的网盘库，请先添加对应的挂载或 STRM 目录。"
         else:
             item["reason"] = f"已下载到云盘{location}。首次选择它对应的片库后，同一文件夹会自动核对。"
-        item["check_hint"] = "核对只查看已索引的文件，不触发扫描、重下或保存到本地。"
+        item["check_hint"] = ("核对会定向检查关联目录，不会重下或保存到本地。" if mapped else
+                              "尚未关联目录，核对不触发扫描、重下或保存到本地。")
         if row["issue"] in ("", "check_library"):
             task = q.get_task(c, uid, row["task_id"])
             entry = center.plugins.download_providers().get(task["provider"])

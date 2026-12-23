@@ -43,6 +43,10 @@ class InspectInput(CatalogKey):
     refresh: StrictBool = False
 
 
+class RenameInput(CatalogKey):
+    new_title: str = Field(min_length=1, max_length=80)
+
+
 class BoardInput(BaseModel):
     covers_only: bool = False
     cover_key: str = Field(default="", pattern=r"^(?:[0-9a-f]{24})?$")
@@ -64,7 +68,15 @@ class ToggleInput(BaseModel):
 class DramaSniffInput(BaseModel):
     public_sources: list[str] | None = Field(default=None, max_length=5)
     title: str = Field(min_length=1, max_length=120)
+    series_key: str = Field(default="", pattern=r"^(?:[a-f0-9]{24})?$")
     limit: int = Field(default=16, ge=1, le=50)
+
+
+class LocalDramaSniffInput(BaseModel):
+    key: str = Field(pattern=r"^[a-f0-9]{24}$")
+    title: str = Field(default="", max_length=120)
+    public_sources: list[str] | None = Field(default=None, max_length=5)
+    limit: int = Field(default=20, ge=1, le=50)
 
 
 def build_short_drama_router():
@@ -83,6 +95,16 @@ def build_short_drama_router():
     def owned_series(ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
         return drama_watching.library(ctx, user)
 
+    @router.get("/hub")
+    def hub(filter: Literal["all", "serial", "complete", "following", "owned"] = "all",
+            sort: Literal["hot", "recent", "random"] = "hot", q: str = "",
+            ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return drama_watching.hub(ctx, user, filter=filter, sort=sort, q=q)
+
+    @router.post("/library/rename")
+    def rename(body: RenameInput, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return drama_watching.rename_series(ctx, user, body.key, body.new_title)
+
     @router.post("/library/follow")
     def follow_local(body: FollowInput, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
         return drama_watching.library(ctx, user, target=body.key, enabled=body.enabled)
@@ -91,6 +113,21 @@ def build_short_drama_router():
     def acknowledge_local(body: LibrarySeenInput, ctx: AppContext = Depends(get_ctx),
                           user: AuthPrincipal = Depends(_private_view)):
         return drama_watching.library(ctx, user, target=body.key, revision=body.revision)
+
+    @router.post("/library/sniff")
+    def sniff_local_drama(
+        body: LocalDramaSniffInput,
+        ctx: AppContext = Depends(get_ctx),
+        user: AuthPrincipal = Depends(_private_view),
+    ):
+        return drama_watching.sniff_local(
+            ctx,
+            user,
+            body.key,
+            title=body.title,
+            public_sources=body.public_sources,
+            limit=body.limit,
+        )
 
     @router.get("")
     def browse(ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
@@ -172,13 +209,24 @@ def build_short_drama_router():
         title = body.title.strip()
         if not title:
             raise HTTPException(422, "请提供短剧名称")
-        return ctx.sniffer.sniff_creator_resources(
+        result = ctx.sniffer.sniff_creator_resources(
             title,
             kind="short_drama",
             limit=body.limit,
             plugin_manager=ctx.plugins,
             allow_public_fallback=True, user_id=user.user_id, public_sources=body.public_sources,
         )
+        # The offer service annotates rows in place. Never share a ticket with
+        # another request if a discovery provider reuses a cached result.
+        if "items" in result:
+            result = {**result, "items": [dict(item) for item in result["items"]]}
+            for item in result["items"]:
+                item.pop("download_ticket", None)
+        if user.role == "admin" or user.can_download is not False:
+            result = ctx.downloads.links.offer_discovery(user.user_id, result)
+        if body.series_key:
+            return drama_watching.annotate_local_sniff(ctx, user, body.series_key, result)
+        return result
 
     @router.post("/catalog/episodes")
     def inspect(body: InspectInput, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):

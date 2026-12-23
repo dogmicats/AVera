@@ -18,6 +18,8 @@ from server.db.connection import DatabaseManager, utc_now_iso
 _MIRROR_SETTINGS_KEY = "scraper_mirror_pools_v1"
 
 DEFAULT_MIRROR_POOLS: dict[str, list[str]] = {
+    "airav": ["https://airav.wiki", "https://airav.io"],
+    "fc2hub": ["https://javten.com", "https://fc2hub.com"],
     "javbus": [
         "https://www.javbus.com",
         "https://www.busjav.blog",
