@@ -37,6 +37,7 @@ _UPGRADE_HTTP_ART_HOSTS = frozenset({
     "pics.dmm.co.jp", "awsimgsrc.dmm.co.jp", "www.jav321.com", "image.mgstage.com",
 })
 _STILL_PATH_RE = re.compile(r"(?:jp-\d+\.|\bcap_e_|/samples?/|/extrafanart/)", re.I)
+_DMM_THUMB_RE = re.compile(r"^https?://(?:pics|awsimgsrc)\.dmm\.co\.jp/[^?#]+ps\.jpe?g$", re.I)
 _LANDSCAPE_COVER_RE = re.compile(r"(?:pl\.(?:jpe?g|png|webp)|pl\.w\d+\.webp|/pics/cover/[^/]+_b\.|pb_e_)", re.I)
 _NAMES = {"rss_forum": "RSS 订阅", "manual_mcp": "手动添加", "userscript_import": "浏览器伴侣",
           "actor_radar": "演员与系列追更", "western_radar": "演员与厂牌追更",
@@ -72,11 +73,18 @@ def is_still_artwork_url(value: str) -> bool:
     return bool(_STILL_PATH_RE.search(urlsplit(value).path))
 
 
+def is_fallback_cover(value: str) -> bool:
+    return isinstance(value, str) and (bool(_DMM_THUMB_RE.fullmatch(value)) or is_still_artwork_url(value))
+
+
 def cover_rank(value: str) -> tuple[int, int]:
     """Lower tuple = better cover for 16:9 pool cards (HD landscape > portrait cover > still)."""
     if not isinstance(value, str) or not value:
         return (9, 9)
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return (9, 9)
     host = (parsed.hostname or "").lower()
     path = parsed.path or ""
     if _STILL_PATH_RE.search(path):
@@ -99,6 +107,11 @@ def cover_rank(value: str) -> tuple[int, int]:
         "www.jav321.com": 5,
     }.get(host, 6)
     return (tier, host_pref)
+
+
+def ranked_covers(entry, clean):
+    candidates = (clean(entry.get(field)) for field in ("cover_url", "fanart_url", "poster_url", "cover"))
+    return sorted(dict.fromkeys(url for url in candidates if url), key=cover_rank)
 
 
 def artwork(value, key):
@@ -129,7 +142,8 @@ def artwork(value, key):
         return raw if re.fullmatch(path, raw) else ""
     if len(raw) > 1024 or not _ART.fullmatch(raw):
         return ""
-    path = urlsplit(raw).path
+    parsed = urlsplit(raw)
+    path = parsed.path
     if "//" in path or any(v in (".", "..") for v in path.split("/")):
         return ""
     low_path = path.lower()
@@ -137,6 +151,12 @@ def artwork(value, key):
         return ""
     if any(n != key and not codes_equivalent(n, key) for n in extract_all_numbers(path)):
         return ""
+    # DMM's zero-padded jacket names have no separator, so the ordinary
+    # number extractor misses e.g. snis00170pl.jpg on an SNIS-151 record.
+    if parsed.hostname in ("pics.dmm.co.jp", "awsimgsrc.dmm.co.jp"):
+        jacket = re.search(r"/([a-z]{2,8})(\d{2,5})p[ls]\.jpe?g$", low_path)
+        if jacket and key.startswith(jacket[1].upper() + "-") and not codes_equivalent(jacket[1] + jacket[2], key):
+            return ""
     return raw
 
 
@@ -217,20 +237,13 @@ def normalized_fields(entry, key):
     if set(extract_all_numbers(title)) - {key}:
         return {}
     from server.scraper.source_checks import safe_facts
-    rec = _record(safe_facts(entry, key))
+    rec = _record(safe_facts(entry, key), clean_cover=lambda url: artwork(url, key))
     for k in ("actors", "tags"):
         rec[k] = [v for v in rec[k] if text(v)]
     for k in ("title", "plot", "studio", "publisher", "director", "original_title", "series"):
         rec[k] = text(rec[k], 8000 if k == "plot" else 480)
     if number_key(title) == key or title.casefold() in ("n/a", "unknown", "未知", "暂无标题", key.casefold()):
         rec["title"] = ""
-    cover_candidates = []
-    for raw_u in (entry.get("cover_url"), entry.get("fanart_url"), entry.get("poster_url"), entry.get("cover")):
-        clean_u = artwork(raw_u, key)
-        if clean_u and clean_u not in cover_candidates:
-            cover_candidates.append(clean_u)
-    cover_candidates.sort(key=cover_rank)
-    rec["cover"] = cover_candidates[0] if cover_candidates else ""
     stills_out = []
     for u in rec["stills"]:
         clean_u = artwork(u, key)
@@ -258,12 +271,13 @@ def remember(c, uid, key, fields, credit, now, *, historical=False, existing_onl
             continue
         existing_val = info.get(k)
         if existing_val:
-            # Allow upgrading a legacy broken still fallback (jp-N.jpg) to a real HD cover.
+            # Replace only a fallback image with better artwork for this same work.
             if k == "cover" and isinstance(existing_val, str) and existing_val.startswith("/api/v1/pool/art/"):
                 old_tok = existing_val.rsplit("/", 1)[-1]
                 old_raw = (info.get("pictures") or {}).get(old_tok, "")
                 new_norm = artwork(value, key)
-                if not (old_raw and is_still_artwork_url(old_raw) and new_norm and not is_still_artwork_url(new_norm)):
+                if not (is_fallback_cover(old_raw) and new_norm and cover_rank(new_norm) < cover_rank(old_raw)
+                        and not is_still_artwork_url(new_norm)):
                     continue
             else:
                 continue
