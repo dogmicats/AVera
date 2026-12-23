@@ -307,11 +307,18 @@ export function describeSourceHealth(health: SourceSyncHealth): DescribedSourceH
   };
 }
 
+function isContinuingSync(sync?: { last_status?: string | null; last_error?: string | null } | null): boolean {
+  if (!sync) return false;
+  if (sync.last_status === 'continuing') return true;
+  const err = String(sync.last_error || '');
+  return Boolean(err && /系统将接着查|无需重试/.test(err));
+}
+
 export function getFeedIssuePriority(feed: PoolIntakeFeed): number {
   const health = normalizeSourceHealth(feed.sync?.health);
   if (health) return getHealthSeverity(health);
   const sync = feed.sync;
-  if (!sync) return 0;
+  if (!sync || isContinuingSync(sync)) return 0;
   if (sync.last_error || sync.last_status === 'error' || sync.last_status === 'failed') return 55;
   if (sync.kind === 'plugin_job' && sync.last_ok_at && isFeedLegacyStale(sync.last_ok_at, sync.sla_minutes)) return 20;
   return 0;
@@ -637,7 +644,8 @@ export const FeedSyncStatus: React.FC<FeedSyncStatusProps> = ({
   } else {
     // 无 health 时的准确兼容展示：绝不把 last_seen 或 last_sync_at 冒充源站成功。
     const safeErr = sanitizeHealthText(sync.last_error);
-    const hasErr = Boolean(sync.last_error) || sync.last_status === 'error' || sync.last_status === 'failed';
+    const continuing = isContinuingSync(sync);
+    const hasErr = !continuing && (Boolean(sync.last_error) || sync.last_status === 'error' || sync.last_status === 'failed');
     const lastOkClock = formatHealthClock(sync.last_ok_at);
     const lastOkRel = formatHealthRelativeTime(sync.last_ok_at);
     const lastSyncClock = formatHealthClock(sync.last_sync_at);
@@ -645,9 +653,17 @@ export const FeedSyncStatus: React.FC<FeedSyncStatusProps> = ({
     const lastSeenClock = formatHealthClock(feed.last_seen);
     const lastSeenRel = formatHealthRelativeTime(feed.last_seen);
     const safeSummary = sanitizeHealthText(sync.last_summary);
-    const legacyStale = sync.kind === 'plugin_job' && !hasErr && Boolean(sync.last_ok_at) && isFeedLegacyStale(sync.last_ok_at, sync.sla_minutes);
+    const legacyStale = sync.kind === 'plugin_job' && !hasErr && !continuing && Boolean(sync.last_ok_at) && isFeedLegacyStale(sync.last_ok_at, sync.sla_minutes);
 
-    if (hasErr) {
+    if (continuing) {
+      tone = 'info';
+      isAbnormal = false;
+      statusBadge = '分批续查中';
+      mainParts.push(safeErr || '仍有较早的作品未查完，系统会自动继续检查');
+      if (lastOkClock) {
+        mainParts.push(`上次同步：${lastOkClock}（${lastOkRel}）`);
+      }
+    } else if (hasErr) {
       tone = 'danger';
       isAbnormal = true;
       statusBadge = '同步异常';
