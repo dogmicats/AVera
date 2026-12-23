@@ -88,6 +88,7 @@ import {
   NetworkAndScraperAdvanced,
 } from '@/components/admin/ScraperQualityOrganizerPanels';
 import { BackupAndStoragePanel, LlmProfilePool, PluginsAndMcpPanel } from '@/components/admin/PluginsMcpBackupPanels';
+import { StorageCenterPanel } from '@/components/admin/StorageCenterPanel';
 import { OfflineSourceNotice } from '@/components/admin/R18OfflinePanel';
 import { ScraperCenterPanel } from '@/components/admin/ScraperCenterPanel';
 import { TaskLogsPanel } from '@/components/admin/TaskLogsPanel';
@@ -145,7 +146,8 @@ const ADMIN_SETTINGS_INDEX: SettingSearchEntry[] = [
   { id: 'system-users', title: '多成员管理与权限', desc: '新建/停用其他成员、分配可见片库、查看全服在线设备并踢下线', section: '系统 · 多成员管理', keywords: ['成员', '多成员', '用户', '账号', '密码', '权限', '分库', '设备', '踢下线', '登录', '外网', '隐藏', 'user', 'session', 'auth'], action: { kind: 'tab', tab: 'members' } },
   { id: 'system-proxy', title: '网络与局域网共享', desc: '家庭影音服务器、手机连接、局域网发现与网络代理', section: '系统 · 网络代理', keywords: ['网络', '代理', 'http', 'socks', 'proxy', 'clash', 'vpn', '端口', '局域网', '共享', '家庭', '手机', '扫码'], action: { kind: 'tab', tab: 'network' } },
   { id: 'system-updates', title: '服务器版本与自动更新', desc: '查看新版、安排空闲升级或恢复上一版本', section: '系统 · 版本更新', keywords: ['版本', '更新', '升级', '回退', '预约', 'update'], action: { kind: 'tab', tab: 'updates' } },
-  { id: 'system-backup', title: '备份存储与演员合并', desc: '手动/自动备份数据库、查看缓存空间与合并演员曾用名', section: '系统 · 备份存储', keywords: ['备份', '恢复', '数据库', '存储', '缓存', '清理缓存', '空间', '合并', '演员', 'backup', 'storage'], action: { kind: 'tab', tab: 'backup' } },
+  { id: 'system-storage', title: '空间占用与数据库体检', desc: '查看数据库各表体积、剧照缓存、残留旧库备份并一键安全瘦身', section: '系统 · 空间占用', keywords: ['空间', '占用', '磁盘', '数据库', '体积', '瘦身', '清理缓存', '存储', 'storage', 'disk', 'vacuum'], action: { kind: 'tab', tab: 'storage' } },
+  { id: 'system-backup', title: '备份维护与演员合并', desc: '手动/自动备份数据库、导出导入记录与合并演员曾用名', section: '系统 · 备份与维护', keywords: ['备份', '恢复', '数据库', '合并', '演员', 'backup'], action: { kind: 'tab', tab: 'backup' } },
   { id: 'connect', title: '服务器地址与账号切换', desc: '修改局域网/公网连接地址或切换当前登录账号', section: '个人 · 连接切换', keywords: ['服务器', '地址', '切号', '切换账号', '局域网', '公网', 'connect', 'server'], action: { kind: 'connect' } },
   { id: 'personal-appearance', title: '外观、卡片标题与主题色', desc: '自定义海报卡片标题模板、宝石主题色、列数与首页模块', section: '个人 · 外观', keywords: ['个人偏好', '偏好', '外观', '主题', '颜色', '卡片', '标题', '卡片标题', '模板', '列数', '首页模块', '个人设置', 'preferences', 'appearance', 'theme', 'card', 'layout'], action: { kind: 'tab', tab: 'pref-layout' } },
   { id: 'personal-account', title: '我的账号、改密码与本人设备', desc: '修改本人显示名称、头像、登录密码与管理本人在线设备', section: '个人 · 我的账号', keywords: ['个人偏好', '偏好', '账号', '我的账号', '个人资料', '昵称', '头像', '改密码', '密码', '在线设备', '账号安全', 'account', 'profile', 'password'], action: { kind: 'tab', tab: 'pref-account' } },
@@ -470,6 +472,7 @@ export const AdminConsolePage: React.FC = () => {
         {tab === 'updates' ? (
           <ServerUpdatePanel key={getAccountSessionKey(authUser, transportCfg)} />
         ) : null}
+        {tab === 'storage' ? <StorageCenterPanel /> : null}
         {tab === 'backup' ? <BackupAndMaintenanceTab /> : null}
         {prefSub ? (
           <PersonalPreferences

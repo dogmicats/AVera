@@ -1214,7 +1214,14 @@ def test_cloud_mount_anti_ban_warmup_and_4m_block_cache_playback(tmp_path: Path,
         assert app.state.ctx.play_cache.upstream_reads == 1
         assert app.state.ctx.play_cache.cache_hits == 4
 
-        # 8. .strm playback returns direct 302 redirect (zero server proxying)
+        # 8. Reject an out-of-library placeholder even with a stored URL, then exercise
+        # the original direct redirect with a real reference inside this library.
+        blocked = client.get(f"/api/v1/media/play/{strm_id}?mode=direct", headers=hdrs, follow_redirects=False)
+        assert blocked.status_code == 409 and "location" not in blocked.headers
+        placeholder = film_dir / "MIDE-776.strm"
+        placeholder.write_text("https://cdn.example.invalid/mide776.mp4", encoding="utf-8")
+        with app.state.ctx.db.catalog_db() as cconn:
+            cconn.execute("UPDATE catalog_sources SET file_path=? WHERE id=?", (str(placeholder), strm_id))
         r_strm = client.get(f"/api/v1/media/play/{strm_id}?mode=direct", headers=hdrs, follow_redirects=False)
         assert r_strm.status_code == 302
         assert r_strm.headers["location"] == "https://cdn.example.invalid/mide776.mp4"

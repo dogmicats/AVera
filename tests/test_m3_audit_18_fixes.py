@@ -668,6 +668,9 @@ def test_item16_data_hygiene_comments_fts_and_stale_actors(tmp_path: Path, monke
         "translate_field",
         lambda _txt, _f, ignore_window=False, **_kw: {"ok": True, "status": "translated", "text": "新人出道秘密物语", "cached": False},
     )
+    assert not any(r["canonical_key"] == "TR-001" for r in ctx.translator.scan_candidates())
+    with ctx.db.user_db() as conn:
+        conn.execute("INSERT INTO watch_later(user_id,canonical_key,created_at) VALUES(1,'TR-001',?)", (utc_now_iso(),))
     tres = ctx.translator.backfill_batch(limit=5, ignore_window=True)
     assert tres["translated"] >= 1
     with ctx.db.catalog_db() as cconn:

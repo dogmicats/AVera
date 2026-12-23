@@ -1092,16 +1092,38 @@ export interface StorageBlock {
   label: string;
   desc?: string;
   used_mb: number;
+  files?: number;
   limit_mb?: number | null;
+  budget_mb?: number;
   cleanable?: boolean;
+  risk_level?: 'safe' | 'low' | 'protected' | string;
+  origin?: string;
+  clean_consequence?: string;
+  clean_label?: string;
   status?: 'ok' | 'near' | 'over' | string;
+}
+
+export interface StorageDbTableStat {
+  name: string;
+  label: string;
+  used_mb: number;
+  rows?: number;
+}
+
+export interface StorageDbBreakdown {
+  catalog?: { total_mb: number; tables: StorageDbTableStat[] };
+  user?: { total_mb: number; tables: StorageDbTableStat[] };
 }
 
 export interface StorageReport {
   ok: boolean;
   total_mb: number;
+  free_mb?: number;
   free_gb?: number;
+  reclaimable_mb?: number;
+  protected_mb?: number;
   blocks: StorageBlock[];
+  db_breakdown?: StorageDbBreakdown;
 }
 
 export interface SavedView {

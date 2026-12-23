@@ -32,12 +32,13 @@ from server.ai.siglip_models import ModelStore
 from server.media.image_proxy import ALLOWED_IMAGE_EXTS, is_safe_public_url, referer_for_url
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
 from server.ai.palette import PaletteService, classify_palette_mood
 from server.config import ProxyRouter, mask_secret
+from server.ai.idle import idle_stats
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.db.text_norm import norm_query
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
@@ -955,7 +956,8 @@ class VisionIntelligenceService:
         return None
 
     def index_item_stills(self, canonical_key: str, *, allow_remote: bool = False,
-                          cancel: threading.Event | None = None, pending: set[str] | None = None) -> dict[str, Any]:
+                          cancel: threading.Event | None = None, pending: set[str] | None = None,
+                          should_stop: Callable[[], bool] | None = None) -> dict[str, Any]:
         """Index official stills. Prefer the configured encoder, then local SigLIP, then HSV."""
         with self.db.catalog_db() as cconn:
             row = cconn.execute(
@@ -990,7 +992,7 @@ class VisionIntelligenceService:
         for idx, url in enumerate(stills[:20]):
             if pending is not None and url not in pending:
                 continue
-            if cancel is not None and cancel.is_set():
+            if (cancel is not None and cancel.is_set()) or (should_stop and should_stop()):
                 break
             sfw_score = 0.85 if idx < 2 else (0.55 if idx < 5 else 0.25)
             raw_bytes = self._read_local_or_cached_still_bytes(url, allow_remote=allow_remote)
@@ -2485,6 +2487,7 @@ class VisionIntelligenceService:
             "ok": True,
             "enabled": bool(cfg.get("enabled", True)),
             "idle_warmup": bool(cfg.get("idle_warmup", True)),
+            "idle_stats": idle_stats(self.db),
             **local,
             "local_ready": local["ready"], "external_configured": bool(ml_cfg.get("enabled")),
             "onboard_dismissed": cfg["onboard_dismissed"],
@@ -2610,9 +2613,42 @@ class VisionIntelligenceService:
                     selected[ck] = (str(row["number"] or ck), pending)
         return selected, reserve, skipped_cloud
 
-    def _start_vision_batch(self, limit: int, *, automatic: bool = False) -> dict[str, Any]:
+    def idle_vision_batch(self, should_stop: Callable[[], bool]) -> tuple[int, int]:
+        cfg = self.get_vision_engine_settings()
+        if not cfg["idle_warmup"] or should_stop() or not self._vision_start_lock.acquire(blocking=False):
+            return 0, 0
+        try:
+            if self._gallery_reviewing or getattr(self, "_vision_bf_running", False):
+                return 0, 0
+            if not self.get_ml_config()["enabled"] and not self.local_encoder.status(cfg["enabled"])["ready"]:
+                return 0, 0
+            # Reserve under the same lock as manual starts, then release it before inference.
+            run, batch = self._prepare_vision_batch(25, automatic=True, should_stop=should_stop)
+        finally:
+            self._vision_start_lock.release()
+        if run:
+            run()
+        return batch["indexed"], batch["errors"]
 
+    def _start_vision_batch(self, limit: int, *, automatic: bool = False) -> dict[str, Any]:
+        run, _ = self._prepare_vision_batch(limit, automatic=automatic)
+        if not run:
+            return {"ok": True, "nothing_to_do": True, "scheduled": 0, **self.vision_status()}
+        try:
+            threading.Thread(target=run, name="avera-vision-backfill", daemon=True).start()
+        except Exception:
+            self._vision_bf_state["running"] = self._vision_bf_running = False
+            raise
+        return {"ok": True, **self.vision_status()}
+
+    def _prepare_vision_batch(self, limit: int, *, automatic: bool,
+                              should_stop: Callable[[], bool] | None = None):
         self._vision_bf_stop = threading.Event()
+        stop = self._vision_bf_stop
+
+        def cancelled():
+            return stop.is_set() or bool(should_stop and should_stop())
+
         batch: dict[str, Any] = {
             "running": True, "total": 0, "done": 0, "indexed": 0, "skipped_cloud": 0, "errors": 0, "current_number": "",
         }
@@ -2630,7 +2666,7 @@ class VisionIntelligenceService:
         # A second check often follows a just-completed automatic warmup.
         # No new job means no replacement for the last real progress report.
         if not targets and not skipped_cloud and not batch["errors"]:
-            return {"ok": True, "nothing_to_do": True, "scheduled": 0, **self.vision_status()}
+            return None, batch
         self._vision_bf_state = batch
         self._vision_bf_running = True
         def _worker() -> None:
@@ -2639,7 +2675,7 @@ class VisionIntelligenceService:
                 promoted: dict[str, tuple[str, list[str]]] = {}
                 while remaining and batch["done"] < batch["total"]:
                     self.yield_to_playback()
-                    if self._vision_bf_stop.is_set():
+                    if cancelled():
                         break
                     ck = next(iter(remaining))
                     if batch["done"] % 5 != 4:
@@ -2665,18 +2701,19 @@ class VisionIntelligenceService:
                                 ck = choice
                                 break
                     num, stills = promoted.pop(ck) if ck in promoted else remaining.pop(ck)
-                    if self._vision_bf_stop.is_set():
+                    if cancelled():
                         break
                     self._vision_bf_state["current_number"] = num
                     try:
                         for su in stills[:6]:
-                            if self._vision_bf_stop.is_set():
+                            if cancelled():
                                 break
                             self.probe_image_dims(su, allow_remote=not automatic and su.lower().startswith(("http://", "https://")))
-                        if self._vision_bf_stop.is_set():
+                        if cancelled():
                             break
                         res = self.index_item_stills(ck, allow_remote=not automatic,
-                                                     cancel=self._vision_bf_stop, pending=set(stills))
+                                                     cancel=stop, pending=set(stills),
+                                                     **({"should_stop": should_stop} if should_stop else {}))
                         if res.get("ok"):
                             self._vision_bf_state["indexed"] += int(res.get("indexed") or 0)
                     except Exception:
@@ -2687,8 +2724,7 @@ class VisionIntelligenceService:
                 batch["current_number"] = ""
                 self._vision_bf_running = False
 
-        threading.Thread(target=_worker, name="avera-vision-backfill", daemon=True).start()
-        return {"ok": True, **self.vision_status()}
+        return _worker, batch
 
     def find_similar_stills(
         self,

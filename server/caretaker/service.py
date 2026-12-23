@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
+import time
 import threading
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+from server.ai.idle import TRACKS, llm_gate, record_tick
 from server.ai.llm_core import LLMFuseTrippedError
 from server.ai.palette import PaletteService
-from server.ai.subtitles import MIN_PLOT_LINES, NATIVE_CN_TYPES, SubtitlePlotService, is_auto_plot_split_eligible
+from server.ai.subtitles import NATIVE_CN_TYPES, SubtitlePlotService
 from server.ai.vision import VisionIntelligenceService
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.media.classifier import catalog_content_type
@@ -152,7 +155,7 @@ def _result(job_id: str, stats: dict, fallback: str = "") -> str:
     if job_id == "ai_warmup":
         return _changes(stats, (("palettes_warmed", "提取配色", "部"), ("stills_indexed", "处理剧照", "张"),
                                 ("stills_tagged", "标注剧照", "张"),
-                                ("chapters_analyzed", "生成章节", "部")), "没有新增图片或章节")
+                                ("chapters_analyzed", "生成章节", "部"), ("translated", "翻译", "项")), "没有新增图片或章节")
     if job_id == "file_organizer" and "enabled_libraries" in stats:
         if not stats["enabled_libraries"]:
             return "还没有可整理的片库"
@@ -270,6 +273,10 @@ class CaretakerService:
         self.search_curate = search_curate
         self.pool = pool
         self.ingest_pipeline = ingest_pipeline
+        self._idle_lock = threading.Lock()
+        self._idle_due = time.monotonic() + 900
+        self.translator.playback_active = self._playing
+        self.subtitles.playback_active = self._playing
         self.plugin_manager = plugin_manager
         self.watchdog_interval_sec = 60.0
         self.creator_visuals = None
@@ -884,6 +891,85 @@ class CaretakerService:
                 )
         return {"ok": False, "job_id": job_id, "summary": message, "error": message}
 
+    def _playing(self) -> bool:
+        return self.ingest_pipeline is not None and self.ingest_pipeline.playback_active()
+
+    def idle_ai_due(self) -> bool:
+        return time.monotonic() >= self._idle_due and not self._idle_lock.locked()
+
+    def run_idle_ai_backfill_tick(self, *, stop_event: threading.Event | None = None) -> dict[str, Any]:
+        counts = dict.fromkeys(TRACKS, 0)
+        if not self._idle_lock.acquire(blocking=False):
+            return {"status": "busy", **counts}
+        interrupted = ""
+        waiting = False
+        failed = False
+
+        def stopped() -> bool:
+            nonlocal interrupted
+            if stop_event is not None and stop_event.is_set():
+                interrupted = "stopped"
+            elif not interrupted and self._playing():
+                interrupted = "yielded_playback"
+                self.ingest_pipeline.yield_to_playback()
+            return bool(interrupted)
+
+        try:
+            for track in TRACKS:
+                if stopped():
+                    break
+                try:
+                    if track == "vision":
+                        counts[track], errors = self.vision.idle_vision_batch(stopped)
+                        failed |= bool(errors)
+                        continue
+                    if track == "chapters":
+                        policy = self.subtitles.get_chapters_policy()
+                        gate = llm_gate(self.subtitles.llm, "plot_split", policy)
+                    else:
+                        policy = self.translator.get_translate_policy()
+                        gate = self.translator.idle_gate(policy)
+                    if gate != "ready":
+                        waiting |= gate == "offpeak_wait"
+                        continue
+                    if track == "chapters":
+                        result = self.subtitles.start_chapters_backfill(
+                            limit=10, automatic=True, auto_find_subtitles=False, should_stop=stopped,
+                        )
+                        if result.get("already_running"):
+                            continue
+                        counts[track] = result["ok_count"]
+                        failed |= bool(result["errors"])
+                        if result.get("fuse_tripped"):
+                            interrupted = "fuse_tripped"
+                    else:
+                        def stop_translation():
+                            return stopped() or self.translator.idle_gate(self.translator.get_translate_policy()) != "ready"
+
+                        result = self.translator.backfill_batch(
+                            limit=20, ignore_window=not policy["offpeak_only"], should_stop=stop_translation,
+                        )
+                        counts[track] = result["translated"] + result["cache_hits"]
+                        failed |= bool(result.get("failed"))
+                        if result.get("stopped_reason") and not interrupted:
+                            if result.get("fuse_tripped"):
+                                interrupted = "fuse_tripped"
+                            elif not result.get("failed"):
+                                interrupted = "paused"
+                except LLMFuseTrippedError:
+                    interrupted = "fuse_tripped"
+                except Exception as exc:
+                    failed = True
+                    logging.getLogger(__name__).warning("Idle %s failed (%s)", track, type(exc).__name__)
+            stopped()
+            status = interrupted or ("error" if failed else "ran" if any(counts.values())
+                                     else "offpeak_wait" if waiting else "idle")
+            stats = record_tick(self.db, counts, status)
+            return {"status": status, **counts, "idle_stats": stats}
+        finally:
+            self._idle_due = time.monotonic() + 900
+            self._idle_lock.release()
+
     def run_job(self, job_id: str, *, stop_event: threading.Event | None = None) -> dict[str, Any]:
         # Do not advance the job cursor or its SLA until a batch actually finishes.
         interrupted = {"ok": False, "interrupted": True, "summary": "退出前暂停，下次巡检时继续。"}
@@ -1040,16 +1126,13 @@ class CaretakerService:
             # Real LLM metadata backfill when background auto-backfill policy is enabled & LLM ready
             tpol = self.translator.get_translate_policy()
             cands = self.translator.scan_candidates(limit=20)
-            if (
-                tpol.get("warm_mode") == "backfill"
-                and cands
-                and self.translator.llm.is_configured("translate")
-                and not self.translator.llm.cfg.paused
-            ):
+            if cands and self.translator.idle_gate(tpol) == "ready" and not self._playing():
                 try:
                     bres = self.translator.backfill_batch(
                         limit=min(20, len(cands)),
                         ignore_window=not bool(tpol.get("offpeak_only", False)),
+                        should_stop=lambda: self._playing() or bool(stop_event and stop_event.is_set())
+                        or self.translator.idle_gate(self.translator.get_translate_policy()) != "ready",
                     )
                     translated_n = int(bres.get("translated") or 0) + int(bres.get("cache_hits") or 0)
                     if bres.get("details"):
@@ -1298,66 +1381,13 @@ class CaretakerService:
             details = [{"canonical_key": g["canonical_key"], "reclaimable_bytes": g["reclaimable_bytes"]} for g in scan["groups"][:10]]
 
         elif job_id == "ai_warmup":
-            from server.domains.queue_scope import auto_queue_eligible_keys
-
+            tick = self.run_idle_ai_backfill_tick(stop_event=stop_event)
+            if tick["status"] == "stopped":
+                return interrupted
+            if tick["status"] in ("busy", "yielded_playback") or self._playing():
+                return {"ok": True, "job_id": job_id, "summary": "后台任务已让行", "stats": tick}
             w_pal = self.palettes.warm_missing(limit=40)
-            eligible_keys = auto_queue_eligible_keys(self.db)
-            cursor = self._get_job_cursor(job_id)
-            with self.db.catalog_db() as cconn:
-                rows = cconn.execute(
-                    "SELECT id, canonical_key, content_type FROM catalog_items WHERE id > ? ORDER BY id ASC LIMIT 40",
-                    (cursor,),
-                ).fetchall()
-                if not rows and cursor > 0:
-                    cursor = 0
-                    rows = cconn.execute(
-                        "SELECT id, canonical_key, content_type FROM catalog_items ORDER BY id ASC LIMIT 40"
-                    ).fetchall()
-            next_cursor = int(rows[-1]["id"]) if rows else 0
-            stills_n = 0
-            chapters_n = 0
-            cpol = self.subtitles.get_chapters_policy()
-            chapters_backfill_on = cpol.get("warm_mode") == "backfill"
-            ignore_window = not bool(cpol.get("offpeak_only", False))
-            llm = getattr(self.subtitles, "llm", None)
-            llm_ok = bool(
-                chapters_backfill_on
-                and llm
-                and llm.is_configured("plot_split")
-                and not llm.cfg.paused
-                and not llm._circuit_tripped
-            )
-            skip_ch_cks: set[str] = set()
-            if llm_ok and rows:
-                with self.db.user_db() as uconn:
-                    done_ok, no_plot, no_sub_recent = self.subtitles._chapters_cooldown_keys(uconn)
-                    skip_ch_cks = done_ok | no_plot | no_sub_recent
-            for r in rows:
-                if stop_event is not None and stop_event.is_set():
-                    return interrupted
-                ck = str(r["canonical_key"])
-                if ck not in eligible_keys:
-                    continue
-                res = self.vision.index_item_stills(ck)
-                stills_n += int(res.get("indexed") or 0)
-                # Historical chapter backfill cursor (bounded to 8/run when chapters_backfill_policy.warm_mode == 'backfill'; NEVER pre-runs Story Mode!)
-                if (llm_ok and chapters_n < 8 and ck not in skip_ch_cks
-                        and is_auto_plot_split_eligible(r["content_type"])):
-                    try:
-                        cues, _sha, _ao = self.subtitles.load_cues(ck)
-                        if len(cues) >= MIN_PLOT_LINES:
-                            cres = self.subtitles.analyze_chapters(ck, ignore_window=ignore_window)
-                            if cres.get("fuse_tripped"):
-                                llm_ok = False
-                            elif cres.get("ok") and cres.get("status") == "ok":
-                                chapters_n += 1
-                                skip_ch_cks.add(ck)
-                                details.append({"canonical_key": ck, "action": "chapters_analyzed"})
-                    except LLMFuseTrippedError:
-                        llm_ok = False
-                    except Exception:
-                        pass
-            affected = int(w_pal["warmed"]) + stills_n + chapters_n
+            affected = int(w_pal["warmed"]) + tick["vision"] + tick["chapters"] + tick["translate"]
             tagged_n = 0
             try:
                 from server.ai.gallery import tagger as gallery_tagger
@@ -1372,11 +1402,12 @@ class CaretakerService:
             affected += tagged_n
             stats = {
                 "palettes_warmed": w_pal["warmed"],
-                "stills_indexed": stills_n,
+                "stills_indexed": tick["vision"],
                 "stills_tagged": tagged_n,
-                "chapters_analyzed": chapters_n,
-                "chapters_warm_mode": cpol.get("warm_mode"),
-                "cursor_id": next_cursor,
+                "chapters_analyzed": tick["chapters"],
+                "chapters_warm_mode": self.subtitles.get_chapters_policy()["warm_mode"],
+                "translated": tick["translate"],
+                "idle_status": tick["status"],
             }
 
         elif job_id == "file_organizer":

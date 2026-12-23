@@ -2257,25 +2257,44 @@ export async function toggleLlmPause(paused: boolean): Promise<void> {
   });
 }
 
-export async function fetchStorageReport(): Promise<StorageReport> {
+export async function fetchStorageReport(forceRefresh = false): Promise<StorageReport> {
   if (demo()) return DEMO_STORAGE;
+  const qs = forceRefresh ? '?refresh=1' : '';
   const raw = await transport.request<{
     ok?: boolean;
     total_mb?: number;
+    free_mb?: number;
     free_gb?: number;
+    reclaimable_mb?: number;
+    protected_mb?: number;
     blocks?: StorageReport['blocks'];
     kinds?: StorageReport['blocks'];
-  }>('/api/v1/storage');
+    db_breakdown?: StorageReport['db_breakdown'];
+  }>(`/api/v1/storage${qs}`);
+  const freeMb = raw.free_mb !== undefined ? Number(raw.free_mb) : undefined;
+  const freeGb =
+    raw.free_gb !== undefined
+      ? Number(raw.free_gb)
+      : freeMb !== undefined
+        ? Math.round((freeMb / 1024) * 10) / 10
+        : undefined;
   return {
     ok: Boolean(raw.ok ?? true),
     total_mb: Number(raw.total_mb ?? 0),
-    free_gb: raw.free_gb,
+    free_mb: freeMb,
+    free_gb: freeGb,
+    reclaimable_mb: raw.reclaimable_mb !== undefined ? Number(raw.reclaimable_mb) : undefined,
+    protected_mb: raw.protected_mb !== undefined ? Number(raw.protected_mb) : undefined,
     blocks: raw.blocks ?? raw.kinds ?? [],
+    db_breakdown: raw.db_breakdown,
   };
 }
 
-export async function cleanStorageBlock(key: string, days = 0): Promise<{ freed_mb?: number }> {
-  if (demo()) return { freed_mb: 128 };
+export async function cleanStorageBlock(
+  key: string,
+  days = 0,
+): Promise<{ ok?: boolean; freed_mb?: number; kept?: number; removed?: number }> {
+  if (demo()) return { ok: true, freed_mb: 128 };
   return transport.request('/api/v1/storage/clean', {
     method: 'POST',
     body: JSON.stringify({ key, days }),
