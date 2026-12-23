@@ -2292,12 +2292,16 @@ export async function fetchStorageReport(forceRefresh = false): Promise<StorageR
 
 export async function cleanStorageBlock(
   key: string,
-  days = 0,
+  days?: number,
 ): Promise<{ ok?: boolean; freed_mb?: number; kept?: number; removed?: number }> {
   if (demo()) return { ok: true, freed_mb: 128 };
+  const payload: { key: string; days?: number } = { key };
+  if (typeof days === 'number' && Number.isFinite(days) && days > 0) {
+    payload.days = Math.floor(days);
+  }
   return transport.request('/api/v1/storage/clean', {
     method: 'POST',
-    body: JSON.stringify({ key, days }),
+    body: JSON.stringify(payload),
   });
 }
 

@@ -79,7 +79,7 @@ export const StorageCenterPanel: React.FC = () => {
     if (confirmText && !window.confirm(confirmText)) return;
     setBusyKey(key);
     try {
-      const r = await cleanStorageBlock(key, 0);
+      const r = await cleanStorageBlock(key);
       const freed = Number(r.freed_mb ?? 0);
       const keptHint = typeof r.kept === 'number' ? `（已保留最近 ${r.kept} 份）` : '';
       pushToast(

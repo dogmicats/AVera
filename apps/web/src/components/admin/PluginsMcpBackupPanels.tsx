@@ -1533,7 +1533,7 @@ export const BackupAndStoragePanel: React.FC = () => {
                 <GlassCapsule
                   size="sm"
                   onClick={async () => {
-                    const r = await cleanStorageBlock(b.key, 0);
+                    const r = await cleanStorageBlock(b.key);
                     pushToast(`已清理「${b.label}」，释放 ${(r.freed_mb ?? 0).toFixed(1)} MB`, 'accent');
                     await refetchStorage();
                   }}
