@@ -9,7 +9,8 @@ from pathlib import PurePosixPath
 from server.ingest.inventory import source_condition
 from server.media.cloud_guard import configured_cloud_mount, is_path_on_cloud_mount
 from server.media.classifier import (
-    normalize_content_type, short_drama_folder, short_series_parts, short_series_span, short_series_extra,
+    normalize_content_type, short_drama_folder, short_folder_title, short_series_parts, short_series_span,
+    short_series_extra,
 )
 from server.rbac import resolve_allowed_library_keys
 
@@ -63,6 +64,7 @@ def _files(ctx, user, wanted):
             "ci.content_type,cs.duration_sec,cs.media_info_json,ci.episode_group_key,ci.plot,ci.release_date,ci.tags_json "
             "FROM catalog_sources cs JOIN catalog_items ci ON ci.id=cs.item_id "
             f"WHERE {sources} AND cs.file_path!='' "
+            "AND ci.content_type IN ('','comic_3d') "
             "AND (ci.content_type='comic_3d' OR cs.library_key IN (SELECT value FROM json_each(?)) "
             "OR instr(cs.file_path,'短剧') OR instr(cs.file_path,'短劇')) "
             "AND NOT EXISTS (SELECT 1 FROM group_members gm JOIN smart_groups sg ON sg.id=gm.group_id "
@@ -76,21 +78,22 @@ def _files(ctx, user, wanted):
                 continue
             path = PurePosixPath(row["file_path"].replace("\\", "/"))
             if (row["library_key"] not in libraries and not short_drama_folder(str(path.parent))
-                    and not (personal and row["content_type"] == "comic_3d" and row["episode_group_key"])):
+                    and not (personal and row["content_type"] == "comic_3d")):
                 continue
-            title, season = _title(row["series"])
+            locked = '"series"' in row["locked_fields_json"]
+            series = row["series"].strip() if locked else short_folder_title(row["series"])[0]
+            title, season = _title(series)
             if short_series_extra(path.stem):
                 continue
             ep = short_series_span(path.name, str(path.parent))
             if not ep:
                 if (personal and row["content_type"] == "comic_3d" and row["episode_group_key"]
-                        and title and "series" not in row["locked_fields_json"]):
+                        and title):
                     stored = re.fullmatch(r"(?:S(\d+))?E(\d+)", str(row["episode_no"] or ""), re.I)
-                    if stored:
+                    if stored and 0 < int(stored[2]) <= 999:
                         file_season = int(stored[1]) if stored[1] else season
                         number = int(stored[2])
-                        display = str(row["series"] or "").strip() or path.parent.name
-                        version = dict(row, span="", display=display, mounted=mounted)
+                        version = dict(row, span="", display=series, mounted=mounted)
                         matches[title].append((file_season, number, version))
                         continue
                 if title and (personal or title in wanted):
@@ -107,18 +110,19 @@ def _files(ctx, user, wanted):
                 file_season = int(stored[1])
             group_key = parsed
             display = short_series_parts(raw)[0]
-            if title and title != parsed and (personal or title in wanted or "series" in row["locked_fields_json"]):
-                if (personal and row["content_type"] == "comic_3d" and row["episode_group_key"]
-                        and "series" not in row["locked_fields_json"]):
+            if locked and title:
+                group_key, display = title, series
+            elif title and title != parsed and (personal or title in wanted):
+                if personal and row["content_type"] == "comic_3d" and row["episode_group_key"]:
                     group_key = title
-                    display = str(row["series"] or "").strip() or short_series_parts(raw)[0]
+                    display = series
                 else:
                     # Never replace a deliberate attribution or use a conflicting file as positive evidence.
                     uncertain.update(((title, season), (parsed, file_season)))
                     continue
-            if not personal and parsed not in wanted:
+            if not personal and group_key not in wanted:
                 continue
-            if season and file_season and season != file_season:
+            if not locked and season and file_season and season != file_season:
                 uncertain.add((parsed, file_season))
                 continue
             span = f"{numbers[0]}–{numbers[-1]}" if len(numbers) > 1 else ""

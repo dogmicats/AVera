@@ -4,12 +4,15 @@ from __future__ import annotations
 from collections import defaultdict
 import hashlib
 import json
+import unicodedata
 
 from fastapi import HTTPException
 
 from server.domains import playback_history
 from server.domains.library_art import reader_art
+from server.domains.local_metadata import refresh_local_fts
 from server.ingest.drama_library import _files, _missing, _versions, _title
+from server.media.classifier import short_folder_title
 from server.rbac import resolve_allowed_library_keys
 
 
@@ -55,6 +58,14 @@ def _render(name, rows, uncertain, history, watches):
     for season, num, row in rows:
         grouped[season, num].append(row)
     slots = set(grouped)
+    # Keep a legacy folder's range label while the declared set is still incomplete.
+    # It never determines identity, playable counts or missing episodes.
+    first_row = rows[0][2]
+    legacy = first_row["series"]
+    if legacy.startswith(("【", "[")) and "@" not in legacy and '"series"' not in first_row["locked_fields_json"]:
+        clean, bounds = short_folder_title(legacy)
+        if bounds and _title(clean)[0] == name and not set(range(bounds[0], bounds[1] + 1)) <= {n for _, n in slots}:
+            title = legacy
     # Only declare gaps *within* an observed season. No invented end of season.
     last = defaultdict(int)
     for season, num in slots:
@@ -142,17 +153,22 @@ def _describe(ctx, groups, catalog, records, user_id=None):
     for record in records:
         if not record.get("reference"):
             by_name[_title(record["title"])[0]].append(record)
+    # Only read already-generated frames for visible episodes. Never open a
+    # video or queue extraction while serving the library or hub.
+    art = {}
+    if user_id:
+        keys = list({r["canonical_key"] for rows in groups.values() for _, _, r in rows if not r["poster_path"]})
+        for start in range(0, len(keys), 900):
+            art.update(reader_art(ctx.db, user_id, keys[start:start + 900]))
     for name, (_, item, _) in catalog.items():
         rows = [r for _, _, r in groups[name]]
         image = next((r["item_id"] for r in rows if r["poster_path"]), None)
         item.update(basis="片库分集", listed=0, poster_url=ctx.sign_media_urls(image)["thumb_md"] if image else "")
-        if not item["poster_url"] and user_id:
-            art = reader_art(ctx.db, user_id, [r["canonical_key"] for r in rows])
+        if not item["poster_url"] and art:
             for row in rows:
                 poster_url = (art.get(row["canonical_key"]) or (None,))[0]
                 if poster_url:
-                    item["poster_url"] = (ctx.qb._pub_url(poster_url)
-                                          if hasattr(ctx, "qb") and ctx.qb else poster_url)
+                    item["poster_url"] = ctx.public_image_url(poster_url)
                     break
         # Only present shared metadata as series facts. Episode-specific plots stay on the episode.
         for field, label in (("plot", "plot"), ("release_date", "year"), ("tags_json", "genre")):
@@ -226,7 +242,7 @@ def join_discovery(ctx, user, records):
             rec["poster_url"] = group["poster_url"]
 
 
-def library(ctx, user, *, target="", enabled=None, revision=None, directory=None):
+def library(ctx, user, *, target="", enabled=None, revision=None, directory=None, last_seen=None):
     matches, uncertain, _ = _files(ctx, user, None)
     # A compilation has no chapter offsets. Keep that file in the ordinary
     # library rather than offering multiple buttons leading to the same start.
@@ -263,4 +279,45 @@ def library(ctx, user, *, target="", enabled=None, revision=None, directory=None
     ), reverse=True)]
     from server.ingest.discovery_search import allowed_listing
     items = [item for item in items if allowed_listing(item)]
+    if last_seen is not None:
+        last_seen.update((item["key"], stamps[0]) for stamps, item, _ in catalog.values())
     return dict(items=items, unread=sum(i["unread"] for i in items))
+
+
+def rename_series(ctx, user, key, new_title):
+    if user.role != "admin":
+        raise HTTPException(403, "只有管理员可以修改片库剧名。")
+    title = new_title.strip()
+    name, _ = _title(title)
+    if not name or len(new_title) > 80 or any(unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in new_title):
+        raise HTTPException(422, "剧名须为 1 至 80 字，且不能包含控制字符。")
+    # Reserve the catalog writer before looking up visible versions so another
+    # rename, scan or private-group edit cannot change the set under our feet.
+    with ctx.db.catalog_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        items = library(ctx, user, directory=[])["items"]
+        item = next((i for i in items if i["key"] == key), None)
+        if not item:
+            raise HTTPException(404, "片库里暂时找不到这部剧。")
+        ids = {v["item_id"] for ep in item["episodes"] for v in ep["versions"]}
+        for iid in ids:
+            row = conn.execute("SELECT locked_fields_json FROM catalog_items WHERE id=?", (iid,)).fetchone()
+            locks = json.loads(row[0] or "[]")
+            if "series" not in locks:
+                locks.append("series")
+            conn.execute("UPDATE catalog_items SET series=?,locked_fields_json=? WHERE id=?",
+                         (title, json.dumps(locks, ensure_ascii=False), iid))
+            refresh_local_fts(conn, iid)
+    ctx.query_builder.invalidate_snapshot()
+    return dict(ok=True, old_key=key, new_key=_digest(name), title=title, updated_items=len(ids))
+
+
+def hub(ctx, user, *, filter="all", sort="hot", q=""):
+    from server.domains.drama_hub import aggregate
+    from server.ingest.discovery_search import allowed_listing
+
+    saved = ctx.drama_tracker.read(user)
+    records = [r for r in saved["items"] if allowed_listing(r)]
+    last_seen = {}
+    local = library(ctx, user, directory=records, last_seen=last_seen)
+    return aggregate(ctx, user, saved, records, local, last_seen, filter, sort, q)

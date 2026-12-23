@@ -190,6 +190,63 @@ export function fetchCreatorsV1(params: {
   return transport.request<Page<CreatorV1> & {review_count?: number}>(`/api/v1/creators?${query}`);
 }
 
+export interface CnFeedItemV1 {
+  id: number;
+  canonical_key: string;
+  title: string;
+  raw_title: string;
+  duration_sec: number;
+  file_size: number;
+  resolution: string;
+  poster: string;
+  has_poster: boolean;
+  arrived_at: string;
+  creators: Array<{ id: number; name: string }>;
+  has_creator: boolean;
+  tags: string[];
+}
+
+export function fetchCnFeedV1(params: {
+  scope?: 'all' | 'unassigned' | 'assigned';
+  length?: 'all' | 'long' | 'short';
+  sort?: 'latest' | 'duration_desc' | 'random';
+  q?: string;
+  limit?: number;
+  offset?: number;
+}) {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== '') query.set(key, String(value));
+  }
+  return transport.request<Page<CnFeedItemV1>>(`/api/v1/creators/cn-feed?${query}`);
+}
+
+export interface ReorganizeCnResponse {
+  ok: boolean;
+  dry_run: boolean;
+  dictionary_size?: number;
+  summary: {
+    discover_synced: number;
+    removed_garbage: number;
+    rescued_creators: number;
+    merged_variants: number;
+    covers_generated: number;
+    avatars_generated: number;
+  };
+}
+
+export function reorganizeCnInfluencersV1(payload?: {
+  dry_run?: boolean;
+  use_llm?: boolean;
+  backfill_visuals?: boolean;
+  visual_limit?: number;
+}) {
+  return transport.request<ReorganizeCnResponse>('/api/v1/creators/reorganize-cn', {
+    method: 'POST',
+    body: JSON.stringify(payload ?? { dry_run: false, use_llm: true, backfill_visuals: true, visual_limit: 160 }),
+  });
+}
+
 export type CreatorDetailOrder = 'default' | 'latest_source' | 'release';
 
 export function fetchCreatorDetailV1(
@@ -1235,6 +1292,8 @@ export interface CreatorDiscoverProfile {
   trend_score?: number;
   trend_badge?: string;
   last_seen_at?: string;
+  ready_release_count?: number;
+  sample_releases?: CreatorSniffItem[];
 }
 
 export interface CreatorDiscoverSourceOption {
@@ -1270,7 +1329,7 @@ export interface CreatorDiscoverSourcesInfo {
 }
 
 export async function fetchCreatorDiscoverV1(params?: {
-  mode?: 'recommended' | 'recent' | 'following';
+  mode?: 'recommended' | 'hot' | 'recent' | 'following' | 'random';
   scope?: 'unowned' | 'owned' | 'all';
   category?: string;
   style?: string;
@@ -1827,6 +1886,373 @@ export function assignLibraryFile(itemId: number, target: string, file: FileCand
     `/api/v1/catalog/items/${itemId}/files`,
     { method: 'POST', body: JSON.stringify({ target, source_id: file.id, version: file.version, undo }) },
   );
+}
+
+/* =========================================================================
+ * Source Correction (识别错了？一键纠错与精确撤销)
+ * ========================================================================= */
+
+export interface SourceCorrectionCreatorRef {
+  id: number;
+  name: string;
+  creator_kind?: string;
+}
+
+export interface SourceCorrectionSourceInfo {
+  id: number;
+  item_id: number;
+  canonical_key: string;
+  title: string;
+  number: string;
+  content_type: string;
+  file_name: string;
+  folder_name: string;
+  library_key: string;
+  library_name: string;
+  file_size: number;
+  duration_sec: number;
+  version: string;
+  is_online: boolean;
+  is_strm: boolean;
+  manual_assigned: boolean;
+  version_count_on_item: number;
+  item_stamp: string;
+}
+
+export interface SourceCorrectionContextResponse {
+  ok: boolean;
+  source: SourceCorrectionSourceInfo;
+  current_creators: SourceCorrectionCreatorRef[];
+  suggested_term: string;
+  siblings_summary: {
+    total_other_files: number;
+    distinct_other_items: number;
+    has_mixed_creators: boolean;
+    folder_label: string;
+  };
+}
+
+export interface SourceCorrectionWorkCandidate {
+  item_id: number;
+  canonical_key: string;
+  number: string;
+  title: string;
+  content_type: string;
+  poster_url: string;
+  source_count: number;
+  impact_text: string;
+}
+
+export interface SourceCorrectionCreatorCandidate {
+  creator_id: number;
+  name: string;
+  aliases: string[];
+  creator_kind: string;
+  item_count: number;
+  impact_text: string;
+}
+
+export interface SourceCorrectionSibling {
+  source_id: number;
+  item_id: number;
+  title: string;
+  file_name: string;
+  poster_url: string;
+  current_creators: Array<{ id: number; name: string }>;
+  protected: boolean;
+  protected_reason: string;
+  item_stamp: string;
+  source_version: string;
+}
+
+export interface SourceCorrectionPreviewResponse {
+  ok: boolean;
+  source_version: string;
+  item_stamp: string;
+  parsed_number: string;
+  multi_version_warning: string;
+  work_candidates: SourceCorrectionWorkCandidate[];
+  creator_candidates: SourceCorrectionCreatorCandidate[];
+  can_create_creator: {
+    allowed: boolean;
+    clean_name: string;
+    reason: string;
+  };
+  siblings?: SourceCorrectionSibling[];
+  folder_package_key: string;
+  can_save_folder_rule: boolean;
+}
+
+export interface SourceCorrectionApplyPayload {
+  action: 'move_to_work' | 'set_creator';
+  source_version: string;
+  item_stamp?: string;
+  target_item_id?: number;
+  target_creator_id?: number;
+  create_creator_name?: string;
+  replace_creator_id?: number | null;
+  extra_item_ids?: number[];
+  extra_item_stamps?: Record<string, string>;
+  save_folder_rule?: boolean;
+}
+
+export interface SourceCorrectionApplyResponse {
+  ok: boolean;
+  op_id: number;
+  changed_items: number;
+  protected_items: number;
+  unselected_items: number;
+  receipt_text: string;
+  target_url: string;
+}
+
+export async function fetchSourceCorrectionContextV1(sourceId: number): Promise<SourceCorrectionContextResponse> {
+  return transport.request(`/api/v1/catalog/sources/${sourceId}/correction-context`);
+}
+
+export async function previewSourceCorrectionV1(
+  sourceId: number,
+  payload: { term: string; include_siblings?: boolean; replace_creator_id?: number | null },
+): Promise<SourceCorrectionPreviewResponse> {
+  return transport.request(`/api/v1/catalog/sources/${sourceId}/correction-preview`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function applySourceCorrectionV1(
+  sourceId: number,
+  payload: SourceCorrectionApplyPayload,
+): Promise<SourceCorrectionApplyResponse> {
+  return transport.request(`/api/v1/catalog/sources/${sourceId}/correction-apply`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function undoSourceCorrectionV1(
+  opId: number,
+): Promise<{ ok: boolean; op_id: number; receipt_text: string }> {
+  return transport.request(`/api/v1/catalog/corrections/${opId}/undo`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+/* =========================================================================
+ * Short Dramas Unified Hub (短剧独立频道：在看片库 + 热门短剧 + 追更动态)
+ * ========================================================================= */
+
+export interface DramaLibraryVersion {
+  item_id: number;
+  source_id: number;
+  file_key: string;
+  canonical_key: string;
+  label: string;
+  online: boolean;
+  position: number;
+  duration: number;
+  finished: boolean;
+  episode_label: string;
+  where: string;
+  unread: boolean;
+}
+
+export interface DramaLibraryEpisode {
+  season: number;
+  number: number;
+  label: string;
+  missing: boolean;
+  listed?: boolean;
+  versions: DramaLibraryVersion[];
+}
+
+export interface DramaLibraryItem {
+  key: string;
+  title: string;
+  revision: string;
+  following: boolean;
+  unread: number;
+  total: number;
+  available: number;
+  missing: string;
+  note: string;
+  poster_url?: string;
+  plot?: string;
+  year?: string;
+  genre?: string;
+  alias?: string;
+  basis?: string;
+  listed?: number;
+  status?: string;
+  directory_key?: string;
+  resume: DramaLibraryVersion | null;
+  next: DramaLibraryVersion | null;
+  first: DramaLibraryVersion | null;
+  episodes: DramaLibraryEpisode[];
+}
+
+export interface DramaHubSourceRef {
+  key: string;
+  source: string;
+  source_name: string;
+  status: string;
+  episode_count: number;
+  reference: boolean;
+}
+
+export interface DramaHubCard {
+  key: string;
+  merged_keys: string[];
+  title: string;
+  poster_url: string;
+  cover_state: string;
+  status: string;
+  reported: number;
+  complete: boolean;
+  rank: number;
+  sources: DramaHubSourceRef[];
+  episodes: Array<{ number: number; season?: number; page_url?: string }>;
+  following: boolean;
+  following_key: string;
+  revision: number;
+  new_numbers: number[];
+  unread: number;
+  local_key: string;
+  local_available: number;
+  local_total: number;
+  local_missing: string;
+  local_resume: DramaLibraryVersion | null;
+}
+
+export interface DramaBoardSummary {
+  source: string;
+  name: string;
+  count: number;
+  checking?: boolean;
+  checked_at?: string;
+  warning?: string;
+  issue?: string;
+  retry?: string;
+  cover_missing?: number;
+  cover_retryable?: number;
+  cover_pending?: boolean;
+}
+
+export interface DramaHubResponse {
+  ok: boolean;
+  library_items: DramaLibraryItem[];
+  library_unread: number;
+  hot_items: DramaHubCard[];
+  hot_total: number;
+  updates: DramaHubCard[];
+  updates_unread: number;
+  boards_meta: {
+    active: boolean | null;
+    enabled: boolean;
+    checking: boolean;
+    total_boards: number;
+    healthy_boards: number;
+    warning_boards: number;
+    can_manage: boolean;
+    supports_site_rules: boolean;
+    custom_feeds_count: number;
+    boards: DramaBoardSummary[];
+  };
+}
+
+export async function fetchDramaHubV1(params?: {
+  filter?: 'all' | 'serial' | 'complete' | 'following' | 'owned';
+  sort?: 'hot' | 'recent' | 'random';
+  q?: string;
+}): Promise<DramaHubResponse> {
+  const sp = new URLSearchParams();
+  if (params?.filter && params.filter !== 'all') sp.set('filter', params.filter);
+  if (params?.sort && params.sort !== 'hot') sp.set('sort', params.sort);
+  if (params?.q?.trim()) sp.set('q', params.q.trim());
+  const qs = sp.toString();
+  return transport.request(`/api/v1/short-dramas/hub${qs ? `?${qs}` : ''}`, { cache: 'no-store' });
+}
+
+export async function renameDramaSeriesV1(
+  key: string,
+  newTitle: string,
+): Promise<{ ok: boolean; old_key: string; new_key: string; title: string; updated_items: number }> {
+  return transport.request('/api/v1/short-dramas/library/rename', {
+    method: 'POST',
+    body: JSON.stringify({ key, new_title: newTitle }),
+  });
+}
+
+export async function toggleLocalDramaFollowV1(key: string, enabled: boolean) {
+  return transport.request('/api/v1/short-dramas/library/follow', {
+    method: 'POST',
+    body: JSON.stringify({ key, enabled }),
+  });
+}
+
+export async function markLocalDramaSeenV1(key: string, revision: string) {
+  return transport.request('/api/v1/short-dramas/library/seen', {
+    method: 'POST',
+    body: JSON.stringify({ key, revision }),
+  });
+}
+
+export async function toggleCatalogDramaFollowV1(key: string, enabled: boolean) {
+  return transport.request('/api/v1/short-dramas/catalog/follow', {
+    method: 'POST',
+    body: JSON.stringify({ key, enabled }),
+  });
+}
+
+export async function markCatalogDramaSeenV1(key: string, revision: number) {
+  return transport.request('/api/v1/short-dramas/catalog/seen', {
+    method: 'POST',
+    body: JSON.stringify({ key, revision }),
+  });
+}
+
+export async function inspectCatalogDramaEpisodesV1(key: string, refresh = true) {
+  return transport.request('/api/v1/short-dramas/catalog/episodes', {
+    method: 'POST',
+    body: JSON.stringify({ key, refresh }),
+  });
+}
+
+export async function refreshDramaBoardsV1() {
+  return transport.request('/api/v1/short-dramas/catalog/refresh', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function toggleDramaBoardsEnabledV1(enabled: boolean) {
+  return transport.request('/api/v1/short-dramas/catalog/setting', {
+    method: 'POST',
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export async function retryDramaBoardV1(payload: {
+  source: string;
+  covers_only?: boolean;
+  cover_key?: string;
+}) {
+  return transport.request('/api/v1/short-dramas/catalog/retry', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function sniffDramaResourcesV1(payload: {
+  title: string;
+  public_sources?: string[];
+  limit?: number;
+}): Promise<CreatorSniffResponse> {
+  return transport.request('/api/v1/short-dramas/catalog/sniff', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export interface SniffLinkItem {

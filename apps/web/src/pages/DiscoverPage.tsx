@@ -63,6 +63,7 @@ import {
 import {
   fetchAnalyzedFilmsV1,
   fetchCreatorDiscoverV1,
+  fetchDramaHubV1,
   fetchVirtualFacets,
   type CreatorDiscoverProfile,
 } from '@/api/averaV1';
@@ -106,7 +107,7 @@ const VIEW_TITLES: Record<Exclude<DiscoverView, 'hub'>, string> = {
   prefix: '番号前缀字典',
   swipe: '划卡盲盒',
   self_facet: '自建虚拟分类',
-  creators: '热门创作者',
+  creators: '热门国产/网黄',
   dramas: '热门短剧',
 };
 
@@ -468,37 +469,9 @@ export const DiscoverPage: React.FC = () => {
     staleTime: 60_000,
   });
 
-  const { data: hubDramasLibRes } = useQuery({
-    queryKey: ['discover-hub-dramas-library', authUser?.id ?? authUser?.user_id],
-    queryFn: () =>
-      transport.request<{
-        items?: Array<{
-          key: string;
-          title: string;
-          following?: boolean;
-          total?: number;
-          available?: number;
-          poster_url?: string;
-        }>;
-      }>('/api/v1/short-dramas/library'),
-    enabled: view === 'hub' && !transport.isDemoMode(),
-    staleTime: 120_000,
-    retry: false,
-  });
-
-  const { data: hubDramasRes } = useQuery({
-    queryKey: ['discover-hub-dramas', authUser?.id ?? authUser?.user_id],
-    queryFn: () =>
-      transport.request<{
-        items?: Array<{
-          key: string;
-          title: string;
-          following?: boolean;
-          episode_count?: number;
-          poster_url?: string;
-          library?: { owned_count?: number };
-        }>;
-      }>('/api/v1/short-dramas'),
+  const { data: hubDramaData } = useQuery({
+    queryKey: ['discover-hub-dramas-v2', authUser?.id ?? authUser?.user_id],
+    queryFn: () => fetchDramaHubV1({ sort: 'hot' }),
     enabled: view === 'hub' && !transport.isDemoMode(),
     staleTime: 120_000,
     retry: false,
@@ -506,7 +479,7 @@ export const DiscoverPage: React.FC = () => {
 
   const { data: hubCreatorsRes } = useQuery({
     queryKey: ['discover-hub-creators', authUser?.id ?? authUser?.user_id],
-    queryFn: () => fetchCreatorDiscoverV1({ limit: 48, offset: 0 }),
+    queryFn: () => fetchCreatorDiscoverV1({ mode: 'hot', scope: 'all', limit: 48, offset: 0 }),
     enabled: view === 'hub' && !transport.isDemoMode(),
     staleTime: 120_000,
     retry: false,
@@ -520,6 +493,7 @@ export const DiscoverPage: React.FC = () => {
       poster_url: string;
       owned_count: number;
       episode_count: number;
+      source_count: number;
       isLocal: boolean;
     };
     const out: DramaCard[] = [];
@@ -530,7 +504,7 @@ export const DiscoverPage: React.FC = () => {
       seen.add(k);
       out.push(d);
     };
-    for (const it of Array.isArray(hubDramasLibRes?.items) ? hubDramasLibRes.items : []) {
+    for (const it of Array.isArray(hubDramaData?.library_items) ? hubDramaData.library_items : []) {
       pushDrama({
         key: String(it.key || ''),
         title: String(it.title || '').trim() || '未命名短剧',
@@ -538,27 +512,29 @@ export const DiscoverPage: React.FC = () => {
         poster_url: String(it.poster_url || '').trim(),
         owned_count: Number(it.available || 0),
         episode_count: Number(it.total || it.available || 0),
+        source_count: 1,
         isLocal: true,
       });
     }
-    for (const it of Array.isArray(hubDramasRes?.items) ? hubDramasRes.items : []) {
+    for (const it of Array.isArray(hubDramaData?.hot_items) ? hubDramaData.hot_items : []) {
       pushDrama({
-        key: String(it.key || ''),
+        key: String(it.local_key || it.key || ''),
         title: String(it.title || '').trim() || '未命名短剧',
         following: it.following === true,
         poster_url: String(it.poster_url || '').trim(),
-        owned_count: Number(it.library?.owned_count || 0),
-        episode_count: Number(it.episode_count || 0),
-        isLocal: false,
+        owned_count: Number(it.local_available || 0),
+        episode_count: Number(it.reported || it.episodes?.length || 0),
+        source_count: Array.isArray(it.sources) ? it.sources.length : 1,
+        isLocal: Boolean(it.local_key),
       });
     }
     out.sort((a, b) => {
-      const sa = (a.poster_url ? 8 : 0) + (a.following ? 4 : 0) + (a.owned_count > 0 ? 2 : 0);
-      const sb = (b.poster_url ? 8 : 0) + (b.following ? 4 : 0) + (b.owned_count > 0 ? 2 : 0);
+      const sa = (a.poster_url ? 10 : 0) + (a.following ? 5 : 0) + (a.isLocal ? 3 : 0) + (a.source_count > 1 ? 2 : 0);
+      const sb = (b.poster_url ? 10 : 0) + (b.following ? 5 : 0) + (b.isLocal ? 3 : 0) + (b.source_count > 1 ? 2 : 0);
       return sb - sa;
     });
     return out.slice(0, 4);
-  }, [hubDramasLibRes, hubDramasRes]);
+  }, [hubDramaData]);
 
   // 严禁回退到通用演员表（避免男优与动画厂牌混入「热门创作者」）
   const hubCreators = useMemo(() => {
@@ -1461,17 +1437,17 @@ export const DiscoverPage: React.FC = () => {
                   <div className="flex items-center gap-4 text-xs">
                     <button
                       type="button"
-                      onClick={() => navigate('/library/dramas')}
+                      onClick={() => navigate('/dramas?tab=library')}
                       className="text-[var(--text-dim)] hover:text-white cursor-pointer transition-colors"
                     >
-                      我的短剧
+                      在看片库
                     </button>
                     <button
                       type="button"
-                      onClick={() => switchView('dramas')}
+                      onClick={() => navigate('/dramas?tab=hot')}
                       className="inline-flex items-center gap-0.5 text-[var(--ink)] hover:underline cursor-pointer"
                     >
-                      全部短剧 <ChevronRight className="w-3.5 h-3.5" />
+                      进入短剧 <ChevronRight className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </div>
@@ -1485,8 +1461,8 @@ export const DiscoverPage: React.FC = () => {
                           key={`${d.isLocal ? 'loc' : 'hot'}-${d.key}`}
                           onClick={() =>
                             d.isLocal && d.key
-                              ? navigate(`/library/dramas/${encodeURIComponent(d.key)}`)
-                              : switchView('dramas')
+                              ? navigate(`/dramas/${encodeURIComponent(d.key)}`)
+                              : navigate('/dramas?tab=hot')
                           }
                           className="group relative aspect-[16/10] rounded-xl overflow-hidden border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer bg-[#171320] transition-all"
                         >
@@ -1519,7 +1495,7 @@ export const DiscoverPage: React.FC = () => {
                   </div>
                 ) : (
                   <div
-                    onClick={() => switchView('dramas')}
+                    onClick={() => navigate('/dramas?tab=hot')}
                     className="flex-1 min-h-[140px] rounded-xl border border-white/[0.06] bg-white/[0.015] p-5 flex items-center justify-between gap-4 cursor-pointer hover:border-[rgba(var(--ink-rgb),0.45)] transition-colors"
                   >
                     <div className="space-y-1">
@@ -1531,16 +1507,16 @@ export const DiscoverPage: React.FC = () => {
                 )}
               </div>
 
-              {/* 右栏：热门创作者真实橱窗 */}
+              {/* 右栏：热门国产/网黄真实橱窗 */}
               <div className="rounded-2xl border border-white/[0.08] bg-white/[0.02] p-5 flex flex-col justify-between gap-4">
                 <div className="flex items-center justify-between gap-3">
-                  <h2 className="text-base font-bold text-white tracking-tight">热门创作者</h2>
+                  <h2 className="text-base font-bold text-white tracking-tight">热门国产/网黄</h2>
                   <button
                     type="button"
-                    onClick={() => switchView('creators')}
+                    onClick={() => navigate('/influencers?tab=hot')}
                     className="inline-flex items-center gap-0.5 text-xs text-[var(--ink)] hover:underline cursor-pointer"
                   >
-                    全部榜单 <ChevronRight className="w-3.5 h-3.5" />
+                    进入国产/网黄 <ChevronRight className="w-3.5 h-3.5" />
                   </button>
                 </div>
 
@@ -1598,8 +1574,8 @@ export const DiscoverPage: React.FC = () => {
                     className="flex-1 min-h-[140px] rounded-xl border border-white/[0.06] bg-white/[0.015] p-5 flex items-center justify-between gap-4 cursor-pointer hover:border-[rgba(var(--ink-rgb),0.45)] transition-colors"
                   >
                     <div className="space-y-1">
-                      <div className="text-sm font-semibold text-white">发掘近期高热创作者</div>
-                      <p className="text-xs text-[var(--text-dim)]">支持一键搜源、追更提醒与直达本地作品</p>
+                      <div className="text-sm font-semibold text-white">逛逛热门国产/网黄</div>
+                      <p className="text-xs text-[var(--text-dim)]">支持一键搜源、关注追新与直达本地作品</p>
                     </div>
                     <ChevronRight className="w-4 h-4 text-[var(--ink)] shrink-0" />
                   </div>
@@ -2303,8 +2279,8 @@ export const DiscoverPage: React.FC = () => {
           {view === 'creators' ? <CreatorDiscoverView isAdmin={isAdmin} /> : null}
           {view === 'dramas' ? <>
             <div className="mb-3 flex items-center flex-wrap gap-2">
-              <GlassCapsule size="sm" onClick={() => navigate('/library/dramas')}>我的短剧 · 接着看</GlassCapsule>
-              <span className="text-xs text-[var(--text-dim)]">看片库已有的剧集，设置新集到库提醒</span>
+              <GlassCapsule size="sm" onClick={() => navigate('/dramas')}>进入全新短剧频道</GlassCapsule>
+              <span className="text-xs text-[var(--text-dim)]">在看续播、全网热榜合流与一键下载都在短剧频道</span>
             </div>
             <ShortDramaView isAdmin={isAdmin} browse={browseDrama} />
           </> : null}

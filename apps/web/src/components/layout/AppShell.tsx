@@ -159,17 +159,21 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       smartGroups.filter((g) => g.visibility_mode !== 'private' && g.pinned !== false),
     [smartGroups],
   );
-  // 严控侧栏注意力预算：绝不堆砌 8 个大类，仅在有实际内容时放出「我的短剧 / 创作者」两个独立专有入口
+  // 严控侧栏注意力预算：短剧频道常驻（承接在看、全网热榜与追更），国产/网黄在有内容时展示
   const sidebarFormatHubs = React.useMemo(() => {
     const cats = librarySummary?.content_types ?? [];
     const hubs: Array<{ key: string; label: string; to: string; icon: React.ComponentType<{ className?: string }>; count?: number }> = [];
     const dramaCount = librarySummary?.owned_counts?.comic_3d ?? 0;
-    if (dramaCount > 0) {
-      hubs.push({ key: 'dramas', label: '我的短剧', to: '/library/dramas', icon: Clapperboard, count: dramaCount });
-    }
+    hubs.push({
+      key: 'dramas',
+      label: '短剧',
+      to: '/dramas',
+      icon: Clapperboard,
+      count: dramaCount > 0 ? dramaCount : undefined,
+    });
     const creatorCat = cats.find((c) => c.key === 'cn_selfie' && c.count > 0);
     if (creatorCat) {
-      hubs.push({ key: 'cn_selfie', label: '创作者', to: '/library?ct=cn_selfie', icon: Sparkles, count: creatorCat.count });
+      hubs.push({ key: 'cn_selfie', label: '国产/网黄', to: '/influencers', icon: Sparkles, count: creatorCat.count });
     }
     return hubs;
   }, [librarySummary]);
@@ -590,8 +594,9 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                       {sidebarFormatHubs.map(({ key, label, to, icon: Icon, count }) => {
                         const active =
                           key === 'dramas'
-                            ? location.pathname.startsWith('/library/dramas')
-                            : location.pathname === '/library' && activeCategoryKey === 'cn_selfie';
+                            ? location.pathname.startsWith('/dramas') || location.pathname.startsWith('/library/dramas')
+                            : location.pathname.startsWith('/influencers') ||
+                              (location.pathname === '/library' && activeCategoryKey === 'cn_selfie');
                         return (
                           <button
                             key={key}

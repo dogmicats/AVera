@@ -623,17 +623,41 @@ def short_series_parts(value: str) -> tuple[str, int]:
     return title, 0
 
 
+_SHORT_PREFIX = re.compile(
+    r"^(?:(?:[a-z0-9-]+\.)+[a-z]{2,12}@|(?:[a-z0-9-]+\.)+(?:cc|com|org|net|tv)-"
+    r"|(?:97d\s+org|2048\s+cc|sis001|auto[ _]create)?@"
+    r"|[【\[]\s*(?:AI|成人)?(?:短|漫)[剧劇]\s*[】\]])\s*", re.I
+)
+_SHORT_RANGE = re.compile(r"(?<!\d)(\d{1,3})\s*[-~～至]\s*(\d{1,3})(?:集|全集)?$")
+
+
+def short_folder_title(value: str) -> tuple[str, tuple[int, int] | None]:
+    """Clean legacy folder metadata, retaining its declared range separately."""
+    title = _short_prefix_free(value)
+    match = _SHORT_RANGE.search(title)
+    if match and match.start() and 0 < int(match[1]) < int(match[2]):
+        return title[:match.start()].rstrip(" ._-"), (int(match[1]), int(match[2]))
+    return title, None
+
+
+def _short_prefix_free(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value).strip()
+    while match := _SHORT_PREFIX.match(value):
+        value = value[match.end():]
+    return value
+
+
 def parse_short_episode(filename: str, parent_dir: str = "") -> dict[str, Any] | None:
     """Refine the existing series parser for files in a short-drama library only."""
-    stem = unicodedata.normalize("NFKC", Path(filename).stem).strip()
+    stem = _short_prefix_free(Path(filename).stem)
     while stem and (match := _SHORT_QUALITY.search(stem)):
         stem = stem[:match.start()].rstrip(" ._-")
     if not stem or short_series_extra(stem) or _SHORT_SKIP.search(stem) or _EP_COMPILATION_RANGE_RE.search(stem):
         return None
     folders = [s for s in parent_dir.replace("\\", "/").split("/") if s]
-    parent, folder_season = short_series_parts(folders[-1] if folders else "")
+    parent, folder_season = short_series_parts(short_folder_title(folders[-1])[0] if folders else "")
     if not parent and folder_season and len(folders) >= 2:
-        parent = folders[-2]
+        parent = short_folder_title(folders[-2])[0]
     # The general parser supports fractional specials and part numbers. Neither is a numbered episode here.
     marker = re.search(r"(?i)(?:(?<![a-z])(?:S\d{1,3}[ ._-]*E|EP?(?:isode)?[ ._-]*)|第\s*)(\d{1,4}|[零一二三四五六七八九十百两兩]{1,5})(?:\s*[话話集回])?(?=$|[\s._\-【\[(（])", stem)
     raw = re.sub(r"(?<=\D)\.(\d{1,3})$", r" \1", stem)
