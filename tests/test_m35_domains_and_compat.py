@@ -504,6 +504,33 @@ def test_m35c_search_stats_tier_storage_cast_prefs_qr_and_dual_id(tmp_path: Path
     assert det2["canonical_key"] == "SSIS-407"
 
 
+def test_storage_breakdown_labels_and_index_sizes():
+    import sqlite3
+    from contextlib import closing
+    from server.domains.storage_usage import MIB, breakdown
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.executescript("""
+            PRAGMA page_size = 16384;
+            CREATE TABLE pq_titles (title TEXT UNIQUE);
+            CREATE INDEX by_title_length ON pq_titles(length(title));
+            INSERT INTO pq_titles VALUES ('片名');
+            CREATE TABLE radar_card_media (id INTEGER PRIMARY KEY);
+        """)
+        report, _, _ = breakdown(conn)
+        tables = {t["name"]: t for t in report["tables"]}
+        assert {k: v["label"] for k, v in tables.items()} == {
+            "pq_titles": "订阅片名索引", "radar_card_media": "追更封面缓存",
+        }
+        assert tables["pq_titles"]["rows"] == 1
+        if not report["estimated"]:
+            size = conn.execute(
+                "SELECT sum(pgsize) FROM dbstat WHERE name IN "
+                "('pq_titles', 'sqlite_autoindex_pq_titles_1', 'by_title_length')"
+            ).fetchone()[0]
+            assert tables["pq_titles"]["used_mb"] == round(size / MIB, 2)
+
+
 def test_storage_refresh_and_safe_cleanup_both_routes(tmp_path):
     import os
     from server.domains.storage_usage import DERIVED, MIB
@@ -559,7 +586,7 @@ def test_storage_refresh_and_safe_cleanup_both_routes(tmp_path):
     assert set(full["db_breakdown"]) == {"catalog", "user"}
     for entry in full["db_breakdown"].values():
         assert entry["total_mb"] > 0 and 0 < len(entry["tables"]) <= 10
-        assert all(t["label"] and t["rows"] >= 0 for t in entry["tables"])
+        assert all(t["label"] and t["label"] != t["name"] and t["rows"] >= 0 for t in entry["tables"])
     assert block(full, "ai_models")["used_mb"] == 2
     assert block(full, "derived_media_cache")["used_mb"] == len(DERIVED) / 8
     assert block(full, "scrape_raw_cache")["used_mb"] >= 2

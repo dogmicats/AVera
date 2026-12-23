@@ -24,31 +24,23 @@ import {
 import { formatBytes } from '@/adapters/player';
 import {
   buildQualityExportUrl,
-  createAffixRule,
   createPathMapping,
-  deleteAffixRule,
   deletePathMapping,
-  fetchAffixRules,
   fetchLanDiscoveryConfig,
   fetchPathMappings,
   fetchProxies,
   fetchQualityRedundant,
   fetchRecycleBin,
-  fetchScraperSourcesHealth,
   fetchV1Libraries,
   purgeRecycleBinV1,
   recycleRedundantBatch,
   recycleRedundantSource,
-  resetScraperSource,
   restoreRecycledFile,
-  runManualScrape,
   saveProxies,
-  speedTestScraperMirrors,
   testProxyChannel,
   updateLanDiscoveryConfig,
 } from '@/api/averaV1';
 import { CategorySourceConfigPanel } from '@/components/admin/CategorySourceConfigPanel';
-import { MediaSlimmerCard } from '@/components/admin/MigrationAndCaretakerPanels';
 import { OrganizerLocalCopiesPanel } from '@/components/LocalCopies';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { useApp } from '@/state/appStore';
@@ -121,8 +113,6 @@ const CleanupSections: React.FC = () => {
     } catch { /* ignore */ }
     return refetchBinQuery();
   };
-  const { data: mappings = [], refetch: refetchMap } = useQuery({ queryKey: ['v1-path-maps'], queryFn: fetchPathMappings });
-  const { data: affixes = [], refetch: refetchAffix } = useQuery({ queryKey: ['v1-affixes'], queryFn: fetchAffixRules });
 
   // 洗版批量筛选、分页与多选状态
   const [washTab, setWashTab] = useState<'all' | 'duplicate_same_tier' | 'quality_upgrade' | 'local_writable' | 'cloud_ro'>('all');
@@ -131,12 +121,6 @@ const CleanupSections: React.FC = () => {
   const [washPage, setWashPage] = useState(1);
   const [selectedSourceIds, setSelectedSourceIds] = useState<number[]>([]);
   const [batchBusy, setBatchBusy] = useState(false);
-
-  const [mapName, setMapName] = useState('');
-  const [mapSrc, setMapSrc] = useState('');
-  const [mapDst, setMapDst] = useState('');
-  const [mapSmb, setMapSmb] = useState('');
-  const [newAffix, setNewAffix] = useState('');
 
   const groups = useMemo(() => (Array.isArray(redundant?.groups) ? redundant.groups : []), [redundant]);
   const binItems = Array.isArray(bin?.items) ? bin.items : [];
@@ -640,85 +624,17 @@ const CleanupSections: React.FC = () => {
 
       {/* 3b. 手动入库（仅管理员有可用本地目标或历史记录时折叠展示，复用同一队列） */}
       <OrganizerLocalCopiesPanel />
-
-      {/* 4. 剧照与缓存无损瘦身 */}
-      <MediaSlimmerCard />
-
-      {/* 5. 底部折叠专家区：桌面端共享盘直通映射 */}
-      <AdvancedFold
-        title="高级：桌面端局域网共享盘直通映射"
-        subtitle="日常无需配置；仅在桌面客户端需要直接读取本机共享盘时展开"
-        badge={`${mappings.length} 条映射`}
-      >
-
-        {/* 桌面 SMB 路径映射 */}
-        <div className="space-y-2">
-          <div className="text-xs font-semibold text-white">桌面端局域网 SMB 直通映射</div>
-          {mappings.map((m) => (
-            <div key={m.id} className="px-3 py-2 rounded-xl bg-white/[0.04] flex items-center justify-between text-xs">
-              <span className="truncate text-white/90">
-                <strong>{m.name}</strong>：{m.source_prefix} → {m.desktop_smb_prefix || m.target_prefix}
-              </span>
-              <button type="button" onClick={async () => { await deletePathMapping(m.id); await refetchMap(); }} className="text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer">
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          ))}
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-xs">
-            <input value={mapName} onChange={(e) => setMapName(e.target.value)} placeholder="名称" className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
-            <input value={mapSrc} onChange={(e) => setMapSrc(e.target.value)} placeholder="容器路径 (/media)" className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
-            <input value={mapSmb} onChange={(e) => setMapSmb(e.target.value)} placeholder="本机盘符或 SMB (Z:\Media)" className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
-            <GlassCapsule
-              size="sm"
-              disabled={!mapName.trim() || !mapSrc.trim()}
-              onClick={async () => {
-                await createPathMapping({
-                  name: mapName.trim(),
-                  source_prefix: mapSrc.trim(),
-                  target_prefix: mapDst.trim() || mapSrc.trim(),
-                  desktop_smb_prefix: mapSmb.trim(),
-                  priority: 100,
-                });
-                setMapName(''); setMapSrc(''); setMapDst(''); setMapSmb('');
-                pushToast('SMB 路径映射已保存', 'accent');
-                await refetchMap();
-              }}
-            >
-              添加映射
-            </GlassCapsule>
-          </div>
-        </div>
-
-        {/* 文件名清洗前后缀规则 */}
-        <div className="space-y-2 pt-2 border-t border-[var(--stroke)]">
-          <div className="text-xs font-semibold text-white">文件名清洗规则 ({affixes.length})</div>
-          <div className="flex gap-2 text-xs">
-            <input value={newAffix} onChange={(e) => setNewAffix(e.target.value)} placeholder="剔除网站前缀/广告词（如 hhd800.com@）" className="flex-1 px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
-            <GlassCapsule size="sm" onClick={async () => { if (!newAffix.trim()) return; await createAffixRule(newAffix.trim()); setNewAffix(''); await refetchAffix(); }}>
-              添加
-            </GlassCapsule>
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {affixes.map((a) => (
-              <span key={a.id} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.06] text-[11px] text-white/90">
-                {a.pattern}
-                <button type="button" onClick={async () => { await deleteAffixRule(a.id); await refetchAffix(); }} className="text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer">×</button>
-              </span>
-            ))}
-          </div>
-        </div>
-      </AdvancedFold>
     </>
   );
 };
 
 /* =========================================================================
- * 系统高级折叠组件（四通道代理 + 刮削源健康测试），被「系统」页签按需折叠调用
+ * 网络代理、局域网发现与桌面端共享盘映射
  * ========================================================================= */
 export const NetworkAndScraperAdvanced: React.FC = () => {
   const { pushToast } = useApp();
   const { data: proxies, refetch: refetchProxies } = useQuery({ queryKey: ['v1-proxies'], queryFn: fetchProxies });
-  const { data: health, refetch: refetchHealth } = useQuery({ queryKey: ['v1-scraper-health'], queryFn: fetchScraperSourcesHealth });
+  const { data: mappings = [], refetch: refetchMap } = useQuery({ queryKey: ['v1-path-maps'], queryFn: fetchPathMappings });
   const { data: lanCfg, refetch: refetchLanCfg, isError: networkError } = useQuery({
     queryKey: ['v1-lan-discovery-cfg'], queryFn: fetchLanDiscoveryConfig,
     refetchInterval: query => query.state.data?.home?.enabled ? 20000 : false,
@@ -728,6 +644,9 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
   const [lanAdvUrl, setLanAdvUrl] = useState('');
   const [lanWanUrl, setLanWanUrl] = useState('');
   const [lanShareWan, setLanShareWan] = useState(false);
+  const [mapName, setMapName] = useState('');
+  const [mapSrc, setMapSrc] = useState('');
+  const [mapSmb, setMapSmb] = useState('');
 
   useEffect(() => {
     if (lanCfg) {
@@ -742,8 +661,6 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
   const [aiProxy, setAiProxy] = useState('');
   const [bypassHosts, setBypassHosts] = useState('');
   const [proxyTestMsg, setProxyTestMsg] = useState('');
-  const [manualNum, setManualNum] = useState('');
-  const [scrapeMsg, setScrapeMsg] = useState('');
 
   useEffect(() => {
     if (proxies) {
@@ -752,8 +669,6 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
       setBypassHosts((proxies.local_bypass_hosts || []).join(', '));
     }
   }, [proxies]);
-
-  const healthList = Object.entries((health?.health as Record<string, Record<string, unknown>>) || {});
 
   return (
     <div className="space-y-5 text-xs">
@@ -774,13 +689,17 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
           <PrimaryCta
             size="sm"
             onClick={async () => {
-              await saveProxies({
-                scraper_proxy: scraperProxy.trim(),
-                ai_proxy: aiProxy.trim(),
-                local_bypass_hosts: bypassHosts.split(',').map((s) => s.trim()).filter(Boolean),
-              });
-              pushToast('代理设置已保存', 'accent');
-              await refetchProxies();
+              try {
+                await saveProxies({
+                  scraper_proxy: scraperProxy.trim(),
+                  ai_proxy: aiProxy.trim(),
+                  local_bypass_hosts: bypassHosts.split(',').map((s) => s.trim()).filter(Boolean),
+                });
+                pushToast('代理设置已保存', 'accent');
+                await refetchProxies();
+              } catch (e) {
+                pushToast(e instanceof Error ? e.message : '保存代理设置失败', 'danger');
+              }
             }}
           >
             保存代理
@@ -815,10 +734,14 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
             size="sm"
             active={lanCfg?.enabled !== false}
             onClick={async () => {
-              const next = !(lanCfg?.enabled !== false);
-              await updateLanDiscoveryConfig({ enabled: next });
-              pushToast(next ? '已开启局域网自动发现' : '已关闭局域网自动发现', 'accent');
-              await refetchLanCfg();
+              try {
+                const next = !(lanCfg?.enabled !== false);
+                await updateLanDiscoveryConfig({ enabled: next });
+                pushToast(next ? '已开启局域网自动发现' : '已关闭局域网自动发现', 'accent');
+                await refetchLanCfg();
+              } catch (e) {
+                pushToast(e instanceof Error ? e.message : '更新自动发现开关失败', 'danger');
+              }
             }}
           >
             {lanCfg?.enabled !== false ? '自动发现：已开启' : '自动发现：已关闭'}
@@ -857,20 +780,81 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
           <PrimaryCta
             size="sm"
             onClick={async () => {
-              await updateLanDiscoveryConfig({
-                server_name: lanName.trim() || undefined,
-                advertise_url: lanAdvUrl.trim(),
-                wan_url: lanWanUrl.trim(),
-                share_wan_url: lanShareWan,
-              });
-              pushToast('局域网发现设置已保存', 'accent');
-              await refetchLanCfg();
+              try {
+                await updateLanDiscoveryConfig({
+                  server_name: lanName.trim() || undefined,
+                  advertise_url: lanAdvUrl.trim(),
+                  wan_url: lanWanUrl.trim(),
+                  share_wan_url: lanShareWan,
+                });
+                pushToast('局域网发现设置已保存', 'accent');
+                await refetchLanCfg();
+              } catch (e) {
+                pushToast(e instanceof Error ? e.message : '保存局域网设置失败', 'danger');
+              }
             }}
           >
             保存设置
           </PrimaryCta>
         </div>
       </div>}
+
+      <div className="pt-2">
+        <AdvancedFold
+          title="高级：桌面端局域网共享盘直通映射"
+          subtitle="日常无需配置；仅在桌面客户端需要直接读取本机共享盘时展开"
+          badge={`${mappings.length} 条映射`}
+        >
+          <div className="space-y-2">
+            {mappings.map((m) => (
+              <div key={m.id} className="px-3 py-2 rounded-xl bg-white/[0.04] flex items-center justify-between text-xs">
+                <span className="truncate text-white/90">
+                  <strong>{m.name}</strong>：{m.source_prefix} → {m.desktop_smb_prefix || m.target_prefix}
+                </span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await deletePathMapping(m.id);
+                    await refetchMap();
+                  }}
+                  className="text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-xs">
+              <input value={mapName} onChange={(e) => setMapName(e.target.value)} placeholder="名称" className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
+              <input value={mapSrc} onChange={(e) => setMapSrc(e.target.value)} placeholder="服务端路径 (/media)" className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
+              <input value={mapSmb} onChange={(e) => setMapSmb(e.target.value)} placeholder="本机盘符或共享路径 (Z:\Media)" className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
+              <GlassCapsule
+                size="sm"
+                disabled={!mapName.trim() || !mapSrc.trim()}
+                onClick={async () => {
+                  try {
+                    await createPathMapping({
+                      name: mapName.trim(),
+                      source_prefix: mapSrc.trim(),
+                      target_prefix: mapSrc.trim(),
+                      desktop_smb_prefix: mapSmb.trim(),
+                      priority: 100,
+                    });
+                    setMapName('');
+                    setMapSrc('');
+                    setMapSmb('');
+                    pushToast('共享盘直通映射已保存', 'accent');
+                    await refetchMap();
+                  } catch (e) {
+                    pushToast(e instanceof Error ? e.message : '保存路径映射失败', 'danger');
+                  }
+                }}
+              >
+                添加映射
+              </GlassCapsule>
+            </div>
+          </div>
+        </AdvancedFold>
+      </div>
     </div>
   );
 };
