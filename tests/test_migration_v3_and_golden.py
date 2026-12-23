@@ -358,13 +358,13 @@ def test_pyproject_dockerfile_flat_layout_builds_cleanly(tmp_path: Path) -> None
 
     dockerfile_txt = (REPO_ROOT / "deploy" / "Dockerfile").read_text(encoding="utf-8")
     readme_file = str((pyproj.get("project") or {}).get("readme") or "")
-    if readme_file:
-        assert readme_file in dockerfile_txt, f"Dockerfile must COPY {readme_file} referenced by pyproject.toml"
+    assert readme_file == "README.md"
+    assert readme_file in dockerfile_txt, f"Dockerfile must COPY {readme_file} referenced by pyproject.toml"
 
     if importlib.util.find_spec("setuptools") is not None:
         stage = tmp_path / "docker_app"
         stage.mkdir()
-        for fname in ("pyproject.toml", "VERSION", "AGENTS.md"):
+        for fname in ("pyproject.toml", "VERSION", readme_file):
             shutil.copy2(REPO_ROOT / fname, stage / fname)
         for drel in ("server", "packages", "apps/web", "apps/userscript", "plugins-examples"):
             shutil.copytree(

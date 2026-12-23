@@ -13,9 +13,10 @@ import time
 from types import SimpleNamespace
 
 import httpx
-import numpy as np
-from PIL import Image
 import pytest
+from PIL import Image
+
+np = pytest.importorskip("numpy")
 
 from server.ai import siglip_engine as se
 from server.ai import siglip_models as sm

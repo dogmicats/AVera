@@ -1,0 +1,316 @@
+"""Offline checks for AVera publication material. No remote actions or account access."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+from html.parser import HTMLParser
+from pathlib import Path
+import re
+import shutil
+import sys
+from urllib.parse import unquote, urlsplit
+
+ROOT = Path(__file__).resolve().parents[1]
+SITE = ROOT / "showcase"
+PAGES = ("index", "features", "experience", "guide", "help", "release", "404")
+# Approval applies to individual files. Do not bulk-update these values on a directory.
+ART = {
+    "avera.png": "2a50273741529ff695025fac22015a53585b221491f00e5791cff88d4ea44110",
+    "debut.webp": "a0f425114f62948f8caadbc5560f82a0f85467ba075c4601df4b50397f996f1b",
+    "glance.webp": "137f020ad1f3dbb524f4a3632c482213861ec64a76849ef2710f1e26973f5a90",
+    "campus.webp": "12f6dfb9f9898538e38935eca3d844e462fb688e1f4f4018558ce732a72bcb7b",
+    "screening.webp": "e96e6e047b43a0e80ad3b1ab78aa1f7c5bdc1ed2aabd037b02fdd59f4bc06203",
+    "social.jpg": "97ba64e2130ec738e268add1ba1ec0532c4f5e30be4326c3a192a78aed40d784",
+    "record.png": "beffaa858e0327bce6ccbedecf812192e45733236f6ee842f5d413c2e89da8ff",
+    "scene.png": "8eab4d50fe3635f6c95203ad8467fa18eec0a1cc242eb917a956e05d36ab77f1",
+    "novel.png": "b9476bd563849670c8f32784d264ddead49f85ae5edc192187cdaf1110797046",
+    "archive.webp": "9b29ccab63eb7edb60de07f3950d42ae1fa4a8ab160cc3a57e0c85b9798606d2",
+    "login.png": "56dc052ad28b5d2fefb867fb9e6442c25da788b45a91a37dd36f6d08161d8bb1",
+    "library.png": "e71dcf445a32a18d790027658bb908ffbb67e8496a8a4377f7ff283cb327598a",
+    "filters.png": "9bffb8a9a8898c0ec5e5a6b98bfb93ecbd0dbc8a76056b97402b3aca247835b5",
+    "group.png": "08cd0fb9f791cb1056e84db075aca4a4949f48a5f0ab760b667563e46135832b",
+    "group-detail.png": "3ce1aeb91ae8102c8053e6977def58369ffe094b2b539132b3096e3127a0045d",
+    "memory.png": "b21c5d8bfa426b16897810bf3b3a7f3b138161ba447512bfb149efbab42eb096",
+    "radar.png": "dc39f5ddf0f7454cce0050b3ba7d386df0bba3aceec7da59702a21a7f9b8dac6",
+    "actor-photos-mobile.png": "af61e0ce19412d1eea64210f5577e1f32a449ea60b5872078241d8f9f62ea638",
+    "actor-photos.png": "63dbde31494f83548f59923af785dafcb89c89072e71ef9a373245b848e6d7b3",
+    "actor-stills-mobile.png": "b3bad5fbc6e22f80d909026823481df1dcb68a11d46f42aa99cd530973c7f902",
+    "actor-stills.png": "cceede36fdf5f458b1c4b36e6b4c9a439d732694bf456caada6251de9d2d77e1",
+    "search-any-mobile.png": "8938678c4d6df8dacb6047d6a18313e4656ff4deb94960b55d1a432d9806f21e",
+    "search-any.png": "f4403c49a69c037ba1b6c8a2750e95497158248e382483f96b79abf82f7f0843",
+    "search-mobile.png": "ec6c63fe25364a3ec38e390d6ceaf5146812cbc270cb6c460cae92672944f71d",
+    "search-relaxed-mobile.png": "e6c6dd2d138b2aa1488fd213baa7ebb32c363ad8fac9d362c52c3874aca0e733",
+    "search-relaxed.png": "eabe78c4d1acaab79ac4bfdc0d4c3227385dbc9011f60b58589293b5f2982320",
+    "search-speech-mobile.png": "04aa52352f9f3295f5d819cb265add103d96a70432bb6eccccca8a7a0176d609",
+    "search-speech.png": "2177d0aca6d94d637998343969f0f74b3553591cbd359f7ddfc3901ded12daee",
+    "search-words-mobile.png": "d35bcdaa5fcc9285866b7b9af584f1855100efa520e2513951ece56e930a5232",
+    "search-words.png": "5c638ba0c690b1f90e85a05514ab81d3f90c75ba09f012bbaa039a3836fc3678",
+    "search.png": "1d81fca207c234835512c86da33fbd4e16f81c14b31a5daac9265c6387c90adb",
+    "shortcuts.png": "9e434da66f31201effe63440b797e6891ab97235ad872e16c03e78674f38979d",
+    "themes.png": "d2417e2dbc1225dc63b40f2aaff60ed28a9a48ec650e8bbc30cd12b673a8e513",
+    # Selected NAS views. The narrow-screen files were captured separately.
+    "auto-subtitle.png": "9f9392ce0c56f284486e9245296d7a2bccb50b0c18feaa65b376c1bda876afe5",
+    "blind-actor.png": "44c4dc9aaa84414a7081664a25d24b5a333e465a8f6edb8f327af6eb524f0a76",
+    "career-mobile.png": "86d0fd2b3190e20a04b5065a094d614216f6c0477f087d17a7f39d9b6e9ce92d",
+    "career-rich.png": "064184277b15839940408e2c4ee68f1c72c4e288f57ab96044351ee79fb866c2",
+    "caretaker-mobile.png": "ffe0e0de9caef84d90c9ed4732bef4e50b02127582be92131b1874ccdbb53cd7",
+    "caretaker.png": "e894a3295ea9df2b629d968f43afeb09f1b57bc85a08853d026f1ac96a8085a8",
+    "catalogue-only.png": "96c50f336292a81d98b3bca1941230e806c299a681a58e3eb6a22d5f095f72a7",
+    "channels.png": "c4cd077b81b180f94fbc8c56d768929e3db82c470fec311119c7066de00a28cc",
+    "daily-proof.png": "fc29607ec011b2bd6a84a9aed8a8a8e4344e60045d3259686184986d46fb1b91",
+    "daily-title.png": "40dcfa35011ae14ec1d4a1890a1b3dbca5beb796be807de5865be547a79d75c6",
+    "dialogue-mobile.png": "8595b5252bce28a2521cebe4d7bf7a699a7ee77949ce7f1eeaf341b540edf0c0",
+    "dialogue.png": "773f68f9171590c99845f3b50757403c3d9d7763559d6e7d73c1a1c6735ee8c0",
+    "files-mobile.png": "5bd854d75121d8cc80c310ceed368cdf1d94db9f14a96f4d552b34485ab2590b",
+    "files.png": "0f2b1ee337b870ecd4dda310d2d1ab498d67bb8d493868318e0f7e0fbcba8c96",
+    "filters-mobile.png": "8526089ddffa7a9b1ae239616664d560d1dbbdfdae45bb3036cf096ab8b77489",
+    "highlights.png": "94e506f8fa03273651c116e4618573a5edd9ff4b5b33e0709466f466bdea08cc",
+    "hub-mobile.png": "eb9eba3d309cf14461601c96d62ae77e07a37f8483b0b2f7b5030688a22d5a11",
+    "hub-types.png": "8397c199e59a1c37cd6c17dd786f00810c4c158de1c6e6f23d63755e89c49313",
+    "intake-mobile.png": "d310911f8dc617bdf4dade708db4d6c1e8cf6336b0a3bcfd9de93d18db2c3977",
+    "jot.png": "6b7f787e2e6c74268f58410bec9703f4027c8b117124ede4f3397392eb10ee03",
+    "more-filters.png": "422966f5550b7e01c36ab90dabf1a2d5f83ac6c2d9ec7cd44a584f45c58485ec",
+    "outfits-mobile.png": "6d0cb403b0298ebdc859696743d60f56e90938342d9e38850f41e61f77b4b0df",
+    "outfits.png": "85fdbc7df7290c17ba9dedb91a410ffb75fb8fc5e6337b6bfcaf31cc44df3b6b",
+    "paired-mobile.png": "c4f6b353260d016da633d7a6b8adb2dc8e8994b828af1e8b23dc9f0c795ff601",
+    "paired.png": "ae180386e38f66e569d147b1b8dd4b180d384115e7d216c862f24b4cb4d57111",
+    "partners-mobile.png": "9b013dd4c0d388e19de2e6c30e1b73a6d3376ad0bc5cf05717163bb50f986bf1",
+    "partners.png": "92398b84168c50773d2eb88a647c75cfddfd6b9550051b5acd85661e4394ec81",
+    "pick-version.png": "8fb9489ccbc08d3c1997fcb5b3acaaec076cd0b38fc46afac887b48f571fcd72",
+    "play-14.png": "8ca5ea57fda3d980ef8919a67903138e61e3346ce8526dd79555b3097c9627f3",
+    "plot.png": "167c75bba509b1083c1382a36ba3b0dba9171ce207f013926e7bb8463104eebc",
+    "portrait-mobile.png": "53cbd8504d01cb046fd0d2ae0476696fa2096313bc4189563e7b043ffc74f0ce",
+    "portrait-safe.png": "4e435d7308e8a22f1ff4fd2ca0cbf22b3d9860d4440ea2dd51fb295e129ba1bc",
+    "score.png": "5edd1a4032a8929fb6b919d37eb1a7e4be866c2ddc0398e1f710d4c7a8ee33e6",
+    "shorts.png": "3553b4ad3f70b5989c3c295ff76c7ef4d47fd608f589fc42a9dd01454e7e0d74",
+    "similar-choice.png": "de15f8da91b674ea246325b4a0aa150cf64ef75c3ba122d922c0af4c72ea634a",
+    "similar-results.png": "413de3cd2f6ba4195a627235ba0d3c1191d39d92af01abb7b08706b67dd1885a",
+    "source-intake.png": "f4cf7d6e983a788eb158ae9ff6bfad776b76d04c33b94ccdb9b1ecb72a8142c5",
+    "source-only.png": "2903a89cd6f6d1f1b5a0fa72c247cac8ef0cd994f251a43f9dc45fde6a13838e",
+    "source-tabs.png": "ae8e6194cdde215b5ed736dd43853fb6e55d970763f6f98b7853d29fddaaa3ba",
+    "subscribe-mobile.png": "df1368729c24af714a1bd397ec418a1fa928a69d850bc8c89f936794177497b3",
+    "subscribe.png": "5de3c20b609e843b95afb1e46f9c2a575892c339bac8b6546a32617f5b934cc9",
+    "subtitles.png": "11f74cea7b02157f385d0011e8b3878563f55fc003dd18d774e71b75853ab5f2",
+    "taste-mobile.png": "c05b38b0fda8c570b6a85abb4661af09a9334c79864bbcc588a83bdb0f42f88f",
+    "taste.png": "f20fd6df7a56e0fa6bbba8008a0804da5168dcd81421321960b7d6569178e7e3",
+    "tonight-mobile.png": "559e78cd9a195402e2b3012c0df54f21d19b5823effe1474cd2160b5308fabbb",
+    "tonight-samples.png": "380859ed6a4ec3e78fe2f0bea1ed071a794c0ed425d68345cf55d97043048003",
+    "track-mobile.png": "8b768c478a6464843c7ccc2c10adcc2489fafa240500cf8493bca07f4bcba67e",
+    "track-nav.png": "311dcd59e29b53256b9da15fa9d6192b94ef78866416c63c27572d9dd3e44d47",
+    "version-mobile.png": "686c02518780b11d9c49b201d3d501493e78e2d2967e6a3985ba767de8df85f0",
+    "waiting.png": "ead87fc22b4ed3158e569bd7f3ba8edcf71cf789aa9f758025d85516e9b939a0",
+    # NAS Web connection settings. Crops exclude endpoints, credentials and account identifiers.
+    "mcp-entry.png": "e71d2f3adba55d3d74af59bf4d864b3aca1fbb15e374893aa7aa1bff80f35c73",
+    "mcp-grants.png": "33d895eb357e7d789a04fbeeaad3a1d2cbd6912e71dd219fbd7825bbd5e4e57b",
+    "mcp-mobile.png": "c9e3a10a3c91726522f8566d0e19f8d32ac456ec41a08a0ff3c46901e8caebd4",
+    # 2026-12-18 NAS Web additions: companion reader (IPX-643 00:15, title blurred, off-site watermark covered),
+    # in-player subtitle translation drawer crop, and admin overview crop (excluding top bar account & private plugin row).
+    "companion-novel.png": "e222ee176047603920976000091cea039910a585674b5573a94a5fe34fdf40b8",
+    "sub-translate.png": "89caa076b0b10ac501e36ad7a80d36f609253b17fd7f595b16415e300ec805a9",
+    "admin-overview.png": "7b9eb771005bd3207cc7bd602403564b530147bd59778a5fcf241b38ae43bc14",
+}
+# Reviewed, non-explicit IPX-643 excerpts. Publication rights are a separate launch check.
+CLIPS = {
+    "home.mp4": "a38ad50cc01eb73cddfca7b6f2ab01fe52efaf9506c7d51c90138a7decedc2cb",
+    "call.mp4": "156cb29c0fcdabcdf80e961e173daece183ffd8ef69df87ba7f75e14f474fc4e",
+    "promise.mp4": "80bb983dc06915deb8061799074a6720eb1a490d8cec399137c2a109f1626bbc",
+}
+FILES = {f"{name}.html" for name in PAGES} | {
+    f"assets/{name}" for name in (*ART, *CLIPS, "site.js", "site.css", "chapters.css",
+                                  "folio.js", "folio.css", "shelf.css", "tokens.css")
+}
+MARKDOWN = ("README.md", "publishing/START.md", "publishing/RELEASE.md",
+            "publishing/COMMUNITY.md", "publishing/NOTICES.md", "publishing/LAUNCH.md",
+            "publishing/ART.md")
+PRIVATE = re.compile(
+    r"(?i)(?:\.avera-local|\.avera-sandbox|file:///|[a-z]:[\\/]+users[\\/]+|"
+    r"\b(?:localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)\b|"
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:authorization|cookie)\s*:\s*\S+)"
+)
+
+
+def require(ok: bool, reason: str) -> None:
+    if not ok:
+        raise ValueError(reason)
+
+
+class Page(HTMLParser):
+    def __init__(self, name: str):
+        super().__init__()
+        self.name = name
+        self.ids: set[str] = set()
+        self.refs: list[str] = []
+        self.tags: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        self.tags.append(tag)
+        if "id" in values:
+            ident = values["id"]
+            require(bool(ident) and ident not in self.ids, f"{self.name}: duplicate/empty id")
+            self.ids.add(ident)
+        if tag == "img":
+            require("alt" in values and bool(values.get("src")), f"{self.name}: image description missing")
+        if tag == "base":
+            require(self.name == "404.html" and values.get("href") == "/AVera/", "unexpected base")
+            return
+        if "srcset" in values:
+            require(tag == "source" and re.fullmatch(r"assets/[a-z-]+[.]png", values["srcset"]),
+                    f"{self.name}: expected one local responsive image")
+        for key in ("src", "href", "poster", "srcset"):
+            if key not in values:
+                continue
+            ref = values[key]
+            require(bool(ref), f"{self.name}: empty reference")
+            if tag != "a":
+                require(not urlsplit(ref).scheme and not ref.startswith("/"),
+                        f"{self.name}: expected a local asset")
+            self.refs.append(ref)
+        if "aria-controls" in values:
+            self.refs.extend("#" + item for item in values["aria-controls"].split())
+
+
+def check_site() -> None:
+    disk = set()
+    require(SITE.is_dir() and not SITE.is_symlink(), "invalid site directory")
+    for item in SITE.rglob("*"):
+        require(not item.is_symlink() and not getattr(item, "is_junction", lambda: False)(),
+                "links not allowed in site")
+        if item.is_dir():
+            require(item == SITE / "assets", "unreviewed directory in site")
+            continue
+        require(item.is_file() and item.stat().st_nlink == 1, "expected an ordinary file")
+        disk.add(item.relative_to(SITE).as_posix())
+    require(disk == FILES, f"site inventory differs ({len(FILES-disk)} missing, {len(disk-FILES)} extra)")
+    for name, expected in ART.items():
+        raw = (SITE / "assets" / name).read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == expected, f"review new asset first: {name}")
+        require(not any(x in raw for x in (b"Exif\x00\x00", b"eXIf", b"iTXt", b"zTXt", b"tEXt",
+                                          b"http://ns.adobe.com/xap/")), f"check metadata: {name}")
+        if name == "social.jpg":
+            require(len(raw) < 1_000_000, "GitHub preview exceeds the size limit")
+    for name, expected in CLIPS.items():
+        raw = (SITE / "assets" / name).read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == expected, f"review new film first: {name}")
+        require(raw[4:8] == b"ftyp" and 0 < raw.find(b"moov") < raw.find(b"mdat"),
+                f"invalid or non-streamable clip: {name}")
+        require(len(raw) < 4_000_000, f"review clip size: {name}")
+    text = {file: (SITE / file).read_text(encoding="utf-8")
+            for file in FILES if file.endswith((".html", ".js", ".css"))}
+    for name, content in text.items():
+        # This one non-clickable address was supplied for the installation tutorial.
+        # Other locations, links, ports and repeated occurrences remain subject to review.
+        if name == "guide.html":
+            example = "例如 <code>http://192.168.1.10:8780</code>。"
+            content = content.replace(example, "", 1)
+        require(not PRIVATE.search(content), f"{name}: review local data before publication")
+    require(text["assets/tokens.css"] == (ROOT / "packages/design-tokens/generated/tokens.css").read_text(
+        encoding="utf-8"), "copy the current token export, do not edit it")
+    license_text = (ROOT / "LICENSE").read_text(encoding="utf-8").strip()
+    require(bool(license_text) and license_text in text["release.html"],
+            "review the project license in the website")
+    docs = {}
+    for name in PAGES:
+        file = name + ".html"
+        page = docs[file] = Page(file)
+        page.feed(text[file])
+        page.close()
+        require(all(page.tags.count(tag) == 1 for tag in ("main", "title", "h1")),
+                f"{file}: main/title/heading")
+    for name, page in docs.items():
+        for ref in page.refs:
+            u = urlsplit(ref)
+            if u.scheme or u.netloc:
+                require(u.scheme == "https" and u.netloc in {
+                    "github.com", "dogmicats.github.io", "docs.github.com"
+                }, f"{name}: review external destination")
+                continue
+            target = unquote(u.path) or name
+            require(target in FILES, f"{name}: unresolved site path {target}")
+            if u.fragment:
+                require(target in docs and unquote(u.fragment) in docs[target].ids,
+                        f"{name}: unresolved fragment in {target}")
+    print(f"Site: {len(PAGES)} pages, {len(ART)} reviewed images, {len(CLIPS)} reviewed excerpts, "
+          f"{sum(len(p.refs) for p in docs.values())} references, "
+          f"{sum((SITE / n).stat().st_size for n in FILES):,} bytes")
+
+
+def check_markdown() -> None:
+    # Both publishing surfaces use the same reviewed files, including README images.
+    referenced_art = set()
+    count = 0
+    for doc in MARKDOWN:
+        src = ROOT / doc
+        body = src.read_text(encoding="utf-8")
+        refs = re.findall(r'\]\(([^)\s]+)\)|(?:src|href)="([^"]+)"', body)
+        for md, html in refs:
+            u = urlsplit(md or html)
+            if u.scheme or u.netloc:
+                require(u.scheme == "https", f"{doc}: unexpected link type")
+                continue
+            file = (src.parent / unquote(u.path)).resolve() if u.path else src
+            require(file.is_relative_to(ROOT) and file.is_file(), f"{doc}: missing file {u.path}")
+            if file.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".mp4"}:
+                require(file.parent == (SITE / "assets").resolve() and (file.name in ART or file.name in CLIPS),
+                        f"{doc}: unreviewed media {u.path}")
+                referenced_art.add(file.name)
+            if u.fragment:
+                target = file.read_text(encoding="utf-8")
+                anchor = unquote(u.fragment)
+                require(f'id="{anchor}"' in target or f'<a name="{anchor}"></a>' in target,
+                        f"{doc}: missing explicit anchor #{u.fragment}")
+            count += 1
+    print(f"Markdown: {len(MARKDOWN)} documents, {len(referenced_art)} shared media, {count} local references")
+
+
+def release_versions() -> None:
+    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    base = version.split("-", 1)[0]
+    keys = {
+        "pyproject.toml": r'^version\s*=\s*"([^"]+)"',
+        "apps/web/package.json": r'"version":\s*"([^"]+)"',
+        "apps/desktop/package.json": r'"version":\s*"([^"]+)"',
+        "apps/desktop/src-tauri/Cargo.toml": r'^version\s*=\s*"([^"]+)"',
+        "apps/desktop/src-tauri/tauri.conf.json": r'"version":\s*"([^"]+)"',
+        "apps/harmony/AppScope/app.json5": r'"versionName":\s*"([^"]+)"',
+        "apps/mobile/pubspec.yaml": r'^version:\s*([^\s+]+)',
+        "apps/userscript/avera-companion.user.js": r'@version\s+(\S+)',
+    }
+    problems = []
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        problems.append("VERSION: stable release version not set")
+    for file, pattern in keys.items():
+        content = (ROOT / file).read_text(encoding="utf-8")
+        match = re.search(pattern, content, re.M)
+        if not match or match.group(1) != base:
+            line = content.count("\n", 0, match.start()) + 1 if match else "?"
+            problems.append(f"{file}:{line} does not match the stable release version")
+    require(not problems, "\n".join(problems))
+    print("Stable version fields agree. Still verify tags, built artifacts, signatures and build numbers.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release", action="store_true", help="also require stable version alignment")
+    parser.add_argument("--export", type=Path, help="copy only the reviewed website into a new directory")
+    args = parser.parse_args()
+    check_site()
+    check_markdown()
+    if args.release:
+        release_versions()
+    if args.export:
+        target = args.export.resolve()
+        require(not target.is_relative_to(SITE), "export outside showcase")
+        target.mkdir(parents=True, exist_ok=False)
+        (target / "assets").mkdir()
+        for file in sorted(FILES):
+            shutil.copyfile(SITE / file, target / file)
+        print(f"Exported {len(FILES)} reviewed files")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError) as exc:
+        sys.exit(f"Publication check stopped: {exc}")

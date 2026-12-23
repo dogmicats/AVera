@@ -209,7 +209,7 @@ struct SettingsConnectionPage {
   private async connectManualServer(): Promise<void> {
     const raw: string = this.manualAddr.trim();
     if (raw.length === 0) {
-      this.step1Err = '请输入服务器地址，例如 192.168.3.20:8780 或 https://你的域名';
+      this.step1Err = '请输入服务器地址，例如 192.168.1.50:8780 或 https://你的域名';
       return;
     }
     const defaultScheme: string = raw.indexOf(':') >= 0 || /^\d+\.\d+\.\d+\.\d+/.test(raw) ? 'http' : 'https';

@@ -1,0 +1,592 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="AVera 是一款运行在你自己 Windows 电脑或 NAS 上的私人成人影音库——把散落硬盘的视频收拢成完整的作品档案，让收藏、挑片与重温都成为享受。它以作品和元数据为核心，让 AI 读懂画面与剧情，把选片变成有情趣的看片前戏，也能接入你常用的 AI 助手一起打理片库。">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <meta property="og:title" content="AVera · AI 时代的私人影音库">
+  <meta property="og:description" content="AVera 是一款运行在你自己 Windows 电脑或 NAS 上的私人成人影音库——把散落硬盘的视频收拢成完整的作品档案，让收藏、挑片与重温都成为享受。它以作品和元数据为核心，让 AI 读懂画面与剧情，把选片变成有情趣的看片前戏，也能接入你常用的 AI 助手一起打理片库。">
+  <meta property="og:site_name" content="AVera">
+  <meta property="og:url" content="https://dogmicats.github.io/AVera/">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:image" content="https://dogmicats.github.io/AVera/assets/social.jpg">
+  <meta property="og:image:alt" content="AVera · AI 时代的私人影音库，播放器、视觉小说与全库搜索实拍">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
+  <title>AVera · AI 时代的私人影音库</title>
+  <link rel="icon" href="assets/avera.png" type="image/png">
+  <link rel="stylesheet" href="assets/tokens.css">
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/chapters.css">
+  <link rel="stylesheet" href="assets/folio.css">
+  <link rel="stylesheet" href="assets/shelf.css">
+  <script defer src="assets/site.js"></script>
+  <script defer src="assets/folio.js"></script>
+</head>
+<body class="page-index" id="top">
+<a class="skip" href="#main">跳到正文</a>
+<header class="mast">
+  <div class="wrap mast-inner">
+    <a class="brand" href="index.html" aria-label="AVera 首页"><img src="assets/avera.png" alt="" width="40" height="40">AVera</a>
+    <nav id="nav" aria-label="主导航">
+      <a aria-current="page" href="index.html">首页</a>
+      <a href="features.html">功能导览</a>
+      <a href="guide.html">上手教程</a>
+      <a href="help.html">常见问题</a>
+      <a href="release.html">发布进度</a>
+    </nav>
+    <a class="git" href="https://github.com/dogmicats/AVera" aria-label="在 GitHub 查看 AVera 项目"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="currentColor" stroke="none" d="M12 .9A11.3 11.3 0 0 0 8.43 22.93c.57.1.77-.25.77-.55v-2.12c-3.15.68-3.81-1.33-3.81-1.33-.51-1.31-1.26-1.66-1.26-1.66-1.03-.7.07-.69.07-.69 1.14.08 1.74 1.16 1.74 1.16 1.01 1.73 2.65 1.23 3.3.94.1-.73.4-1.23.73-1.51-2.51-.29-5.16-1.26-5.16-5.6 0-1.24.44-2.25 1.16-3.04-.11-.29-.5-1.44.12-3 0 0 .95-.31 3.11 1.16a10.74 10.74 0 0 1 5.66 0c2.16-1.47 3.11-1.16 3.11-1.16.62 1.56.23 2.71.11 3 .73.79 1.17 1.8 1.17 3.04 0 4.35-2.65 5.31-5.17 5.59.41.35.77 1.04.77 2.1v3.12c0 .3.2.65.78.54A11.3 11.3 0 0 0 12 .9Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg></a>
+    <button hidden class="nav-toggle" aria-expanded="false" aria-controls="nav" aria-label="打开导航"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h18M3 17h18"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5l14 14M19 5 5 19"/></svg></button>
+  </div>
+</header>
+<main id="main">
+<section class="overview" id="hero-overview" aria-label="AVera 概览">
+  <div class="wrap overview-grid">
+    <div class="overview-copy">
+      <p class="kicker"><i></i>AV in the Next Era</p>
+      <h1 tabindex="-1">AI 时代的<br><em>私人影音库</em></h1>
+      <p class="overview-tagline">开箱即用<span>·</span>读懂每一幕<span>·</span>越用越懂你</p>
+      <p class="overview-lede">AVera 是一款运行在你自己 Windows 电脑或 NAS 上的私人成人影音库——把散落硬盘的视频收拢成完整的作品档案，让收藏、挑片与重温都成为享受。它以作品和元数据为核心，让 AI 读懂画面与剧情，把「选片」本身也做成有情趣的看片前戏；你还可以把片库敞开给常用的 <span class="keep">AI 助手</span>，一起打理甚至扩展出专属新玩法。</p>
+      <div class="actions">
+        <a href="#modules" class="btn primary"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"><path d="M7 4.5 20 12 7 19.5z" fill="currentColor"/></svg> 浏览五大功能</a>
+        <a class="btn ghost" href="features.html">完整功能导览 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
+      </div>
+    </div>
+    <div class="overview-board">
+      <a class="overview-shot overview-player" href="assets/play-14.png" aria-label="放大查看播放器和剧情章节" data-zoom>
+        <img src="assets/play-14.png" alt="带播放画面、底部时间轴与右侧剧情章节列表的播放器界面" width="1980" height="1133" fetchpriority="high" decoding="async">
+      </a>
+      <a class="overview-shot overview-novel" href="assets/novel.png" aria-label="放大查看带插图的视觉小说首章" data-zoom>
+        <img src="assets/novel.png" alt="带插图的视觉小说首章界面" width="1128" height="2573" decoding="async">
+      </a>
+      <a class="overview-shot overview-search" href="assets/search.png" aria-label="放大查看全库搜索的关键词、按描述找和六种搜索范围" data-zoom>
+        <img src="assets/search.png" alt="全库搜索有关键词和按描述找两种方式，搜索范围包括影片、演员、标签、系列、片商和导演" width="1344" height="236" decoding="async">
+      </a>
+    </div>
+  </div>
+</section>
+<section class="hero module-stage" id="modules" aria-label="AVera 五项核心功能">
+  <div class="scene-bar-wrap" hidden>
+    <div class="scene-bar wrap">
+      <div role="tablist" aria-label="切换五大核心板块" class="filmstrip">
+        <button type="button" role="tab" class="frame" id="tab-0" aria-controls="library" aria-selected="true" data-scene="scene-0">
+          <img alt="" src="assets/debut.webp" width="1520" height="836">
+          <span><b>01 建库</b><small>刮削 · 追更 · 洗版</small></span>
+        </button>
+        <button type="button" role="tab" class="frame" id="tab-1" aria-controls="enrich" aria-selected="false" tabindex="-1" data-scene="scene-4">
+          <img alt="" src="assets/archive.webp" width="1920" height="950">
+          <span><b>02 丰富档案</b><small>字幕 · 画廊 · 剧情</small></span>
+        </button>
+        <button type="button" role="tab" class="frame" id="tab-2" aria-controls="journey" aria-selected="false" tabindex="-1" data-scene="scene-1">
+          <img alt="" src="assets/campus.webp" width="2048" height="1366">
+          <span><b>03 挑片</b><small>搜索 · 筛选 · 盲盒</small></span>
+        </button>
+        <button type="button" role="tab" class="frame" id="tab-3" aria-controls="watch" aria-selected="false" tabindex="-1" data-scene="scene-3">
+          <img alt="" src="assets/screening.webp" width="1920" height="1080">
+          <span><b>04 看片</b><small>章节 · 视觉小说</small></span>
+        </button>
+        <button type="button" role="tab" class="frame" id="tab-4" aria-controls="taste" aria-selected="false" tabindex="-1" data-scene="scene-2">
+          <img alt="" src="assets/glance.webp" width="1512" height="1080">
+          <span><b>05 足迹与偏好</b><small>高光 · 批注 · 推荐</small></span>
+        </button>
+      </div>
+      <div class="frame-nav">
+        <span class="counter"><strong>01</strong> / 05</span>
+        <button type="button" class="round" aria-label="上一板块" data-move="-1"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg></button>
+        <button type="button" class="round" aria-label="下一板块" data-move="1"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+      </div>
+    </div>
+  </div>
+  <noscript><nav class="wrap basic-sections" aria-label="五项功能"><a href="#library-title">01 建库</a><a href="#enrich-title">02 丰富档案</a><a href="#journey-title">03 挑片</a><a href="#watch-title">04 看片</a><a href="#taste-title">05 足迹与偏好</a></nav></noscript>
+  <section id="library" class="module-panel" role="tabpanel" aria-labelledby="tab-0">
+    <article class="scene" id="scene-0">
+      <img class="backdrop" src="assets/debut.webp" alt="凉森玲梦穿着藏蓝色西装，神情沉静，嘴角微微扬起" loading="lazy" width="1520" height="836">
+      <div class="wrap pitch">
+        <div class="pitch-copy">
+          <p class="kicker"><i></i>01 <span>·</span> 建库</p>
+          <h2>作品为主体，<br><em>元数据为核心资产。</em></h2>
+          <p class="lede">元数据才是核心资产，视频只是挂在作品下的可替换片源。没收到视频也能先建档追更，洗版、换盘或拔掉冷盘都不影响作品本身。</p>
+          <div class="actions">
+            <a class="scene-shot" href="assets/source-tabs.png" aria-label="放大查看 NAS 网页实拍，片库的片源筛选" data-zoom>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="m21 15-5-5L5 19"/></svg>
+              <span>片源筛选实拍</span>
+              <svg class="shot-cue" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <img class="shot-source" src="assets/source-tabs.png" alt="片库可按有片源、仅资料和全部条目浏览" width="585" height="62" loading="lazy" decoding="async">
+            </a>
+            <a class="btn ghost" href="features.html#import">建库指南 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
+          </div>
+        </div>
+      </div>
+    </article>
+    <div class="wrap module-body library">
+      <div class="module-intro">
+        <div class="intro-copy">
+          <h2 id="library-title"><span>告别文件夹折腾，</span><em>入库、追更与洗版一步到位。</em></h2>
+          <p><span class="clause">传统的本地管理方式大多从硬盘文件出发——没下载进不了库，还常为了按演员或题材整理文件夹而顾此失彼（按演员放，双人共演就会陷入死循环）。</span><span class="clause">AVera 在前辈工具的基础上改以<strong>「作品」为本体</strong>：元数据才是核心资产，视频只是挂在作品下、随时可增减替换的片源。</span></p>
+        </div>
+        <aside class="intro-card" aria-label="作品状态与片源状态分离">
+          <p class="intro-card-head">底层把四件事彻底分开 · 可同时拥有不同答案</p>
+          <dl class="intro-points">
+            <div>
+              <dt>喜欢这部作品吗？</dt>
+              <dd>收藏、评分与片单始终跟着作品走，换版删片不动。</dd>
+            </div>
+            <div>
+              <dt>收过这部作品吗？</dt>
+              <dd>移动冷盘、离线硬盘归档的文件同样算数。</dd>
+            </div>
+            <div>
+              <dt>现在能直接看吗？</dt>
+              <dd>区分此刻可播的本地、网盘或 STRM 片源。</dd>
+            </div>
+            <div>
+              <dt>收到满意版本了吗？</dt>
+              <dd>洗版条件钉死在同一份视频上，绝不误报。</dd>
+            </div>
+          </dl>
+          <p class="intro-card-note">已收藏、已有片、现在也能看的作品，依然可留在洗版清单里，静候本地 4K 中字版入库。</p>
+        </aside>
+      </div>
+  <div class="proof-row dossier">
+    <article class="prose">
+      <h3>没收片源，照样进库与查缺</h3>
+      <p>还没收到视频的作品，依然可以拥有完整资料、加入收藏，并参与演员作品统计、共演筛选与系列查缺。切到<strong>「仅资料」</strong>，就能把像 <span class="catalog-number">SDDE-545</span> 这类标着<strong>「仅有资料」</strong>的缺片一网打尽。</p>
+      <div class="evidence">
+        <figure class="shot">
+        <a class="magnify" href="assets/catalogue-only.png" data-zoom aria-label="放大查看 SDDE-545、IPZ-972、ABP-788 在片库中都标着「仅有资料」"><img src="assets/catalogue-only.png" alt="SDDE-545、IPZ-972、ABP-788 在片库中都标着「仅有资料」" width="938" height="419" loading="lazy" decoding="async"></a>
+      </figure>
+      </div>
+    </article>
+    <article class="prose">
+      <h3>换版、拔冷盘，作品档案纹丝不动</h3>
+      <p>同一部片的多个画质版本、网盘和 STRM 都挂在同一份作品档案下。<strong>元数据、收藏、评分、片单、剧照与章节</strong>跟着作品走；播放进度与批注精准绑定各自的原文件。像 <span class="catalog-number">IPX-643</span> 下挂着两份视频，哪怕一份离线，整页档案照样完整。</p>
+      <div class="evidence">
+        <figure class="shot">
+        <a class="magnify" href="assets/files.png" data-zoom aria-label="放大查看 IPX-643 的文件页，同一部作品下有两份视频，其中一份暂不可用"><picture><source media="(max-width: 680px)" srcset="assets/files-mobile.png" width="662" height="783"><img src="assets/files.png" alt="IPX-643 的文件页，同一部作品下有两份视频，其中一份暂不可用" width="1550" height="705" loading="lazy" decoding="async"></picture></a>
+      </figure>
+      </div>
+    </article>
+  </div>
+  <div class="proof-row accent-row wait-showcase" id="origins">
+    <div class="prose" id="wait-version">
+      <p class="nas-eyebrow">入库 · 追更 · 洗版追踪</p>
+      <h3 id="origins-title">扫盘搬家一键上手，洗版资源自动追踪</h3>
+      <p>支持本地视频自动刮削、优先沿用已有 NFO、<strong>三步搬家向导</strong>（Emby / Jellyfin / Jvedio / Amane）、批量粘贴番号与<strong>追更雷达</strong>（区分「补齐历史」与「仅追新作」，挑片时磁力与电驴一视同仁）。平时只读不碰硬盘；哪天想把本地文件理整齐，也能按文件夹单独放开，先预览再改名归类或导出封面简介，换下的旧版先进回收站随时可还原。</p>
+      <p>想升级画质或中字？在待审池里设好<strong>「等特定版本」</strong>（例如「本地 4K 中字」），系统会自动追踪并嗅探可洗版资源，且条件必须落在<strong>同一份视频</strong>上——已有 4K 无字和 720p 中字绝不误报。</p>
+      <p><strong>下载中心</strong>不默认配置下载器：零配置可先收藏、搜索并批量复制磁力与 ED2K 链接，按需通过右侧抽屉式设置接入插件或可选工具，支持通道失败自动转备用队列与到盘核验入库。</p>
+    </div>
+    <figure class="shot">
+      <a class="magnify" href="assets/waiting.png" data-zoom aria-label="放大查看等特定版本，已选只等本地文件、有中文字幕和至少 4K"><img src="assets/waiting.png" alt="等特定版本，已选只等本地文件、有中文字幕和至少 4K" width="477" height="249" loading="lazy" decoding="async"></a>
+    </figure>
+  </div>
+  <div class="morelinks"><a href="features.html#import">目录接入与旧库搬家 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a><a href="features.html#follow">订阅与追更雷达 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a><a href="features.html#wait">洗版条件与下载中心 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></div>
+    </div>
+  </section>
+  <section id="enrich" class="module-panel" role="tabpanel" aria-labelledby="tab-1" hidden>
+    <article class="scene" id="scene-4">
+      <img class="backdrop" src="assets/archive.webp" alt="IPX-643，桃乃木かな饰演的加奈和弟弟说话" width="1920" height="950" loading="lazy">
+      <div class="wrap pitch">
+        <div class="pitch-copy">
+          <p class="kicker"><i></i>02 <span>·</span> 丰富档案</p>
+          <h2>一份作品档案，<br><em>细到每一幕。</em></h2>
+          <p class="lede">AVera 会从多个来源补齐资料，再用 AI 分析剧照和字幕。演员换过哪些造型、某段剧情从哪里开始，翻开作品档案就能看到。</p>
+          <div class="actions">
+            <a class="scene-shot" href="assets/scene.png" aria-label="放大查看 NAS 网页实拍，IPX-643 的剧情章节「姐弟困境」" data-zoom>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="m21 15-5-5L5 19"/></svg>
+              <span>剧情章节实拍</span>
+              <svg class="shot-cue" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <img class="shot-source" src="assets/scene.png" alt="IPX-643 的第一幕，姐弟困境" width="764" height="176" loading="lazy" decoding="async">
+            </a>
+            <a class="btn ghost" href="features.html#subtitles">丰富档案指南 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
+          </div>
+        </div>
+      </div>
+    </article>
+    <div class="wrap module-body library">
+      <div class="module-intro">
+        <div class="intro-copy">
+          <h2 id="enrich-title"><span>补齐外站缺口，</span><em>造型衣橱与剧情章节自己「长」出来。</em></h2>
+          <p><span class="clause">外站原有的标题、简介和标签是很好的基础，但对深度收藏还远远不够——演员页常缺少写真与剧照脉络，女菩萨、推特大神等国产网黄作品与成人 AI 短剧更是难有现成资料页。</span><span class="clause">AVera 先多源聚合用好原有资料，顺手补齐<strong>演员公开写真、已核实社媒与剧照瀑布流</strong>；更让 AI 亲自看剧照、读字幕，把原本没有的<span class="keep"><strong>造型与人设衣橱</strong></span>和<span class="keep"><strong>剧情章节</strong></span>从影片里自己「长」出来。</span></p>
+        </div>
+        <aside class="intro-card" aria-label="丰富档案核心能力">
+          <p class="intro-card-head">一部作品自动长出四层立体档案</p>
+          <dl class="intro-points">
+            <div>
+              <dt>字幕验真与 AI 补译</dt>
+              <dd>读正文淘汰假中字和乱码，无中字找日语原轴按需精译。</dd>
+            </div>
+            <div>
+              <dt>剧照视觉与人设衣橱</dt>
+              <dd>本地识别造型与氛围，自动汇集演员写真与衣橱脉络。</dd>
+            </div>
+            <div>
+              <dt>AI 剧情章节拆解</dt>
+              <dd>读字幕按幕梳理剧情，自动跳过片头广告并生成导览图。</dd>
+            </div>
+            <div>
+              <dt>全类型 NSFW 兼容</dt>
+              <dd>JAV、欧美、里番、国产网黄与成人 AI 短剧各按习惯整理。</dd>
+            </div>
+          </dl>
+        </aside>
+      </div>
+  <div class="paired-proofs" id="auto-enrich">
+    <article>
+      <h3>直接检查字幕正文，无中字还能找日语原轴</h3>
+      <p>本地缺字幕时自动中、日、英多源搜索并实时显示每家找到了什么，挑字幕会直接读过候选正文，<strong>自动淘汰假中字、缺段和乱码</strong>；搜不到中字时可寻找日语原轴，在播放页核对完整度并按需 AI 精译为中文或中日双语（独立成轨不覆盖原轨）。切换版本时同名字幕跟着走，手动关掉也会一直记住。</p>
+      <figure class="shot">
+        <a class="magnify" href="assets/score.png" data-zoom aria-label="放大查看 IPX-643 多源在线搜索的两份字幕，均标为「正文已验」，分别为 84 分和 54 分"><img src="assets/score.png" alt="IPX-643 多源在线搜索的两份字幕，均标为「正文已验」，分别为 84 分和 54 分" width="921" height="324" loading="lazy" decoding="async"></a>
+        <figcaption>两份候选均匹配 <span class="catalog-number">IPX-643</span>：98% 含中文得 <strong>84 分</strong>，疑似乱码仅 <strong>54 分</strong>。</figcaption>
+      </figure>
+    </article>
+    <article id="feature-pick">
+      <h3>剧照视觉归类与 AI 剧情章节</h3>
+      <p>内置 <strong>SigLIP 2</strong> 本地模型（无需独显、多核 CPU 按需运行，内存紧自动切轻量模式）读懂剧照造型与氛围，点中一张图还能继续叠加条件、排掉不想要的，顺手存成自动纳新的私人频道；接入大模型后还能读字幕拆解剧情章节（自动跳过片头防盗与预告），截出带时间的导览图。</p>
+      <figure class="shot">
+        <a class="magnify" href="assets/scene.png" data-zoom aria-label="放大查看 IPX-643 的第一幕「姐弟困境」，章节导览图标有 00:11"><img src="assets/scene.png" alt="IPX-643 的第一幕「姐弟困境」，章节导览图标有 00:11" width="764" height="176" loading="lazy" decoding="async"></a>
+        <figcaption><span class="catalog-number">IPX-643</span> 第一幕「姐弟困境」落在 00:11，点图直达那一幕。</figcaption>
+      </figure>
+    </article>
+  </div>
+  <div class="proof-row co-stars" id="cast">
+    <div class="prose">
+      <p class="nas-eyebrow">立体演员档案</p>
+      <h3>写真、衣橱、生涯曲线与跨库存共演查缺</h3>
+      <p>同一个演员的简体、繁体和日文写法会自动认成同一个人，网站临时打不开也会自动换源补齐资料和封面。演员页不只是头像与简介，还汇集<strong>动态头像、公开写真、带动态预览的剧照瀑布流、按造型反查的人设衣橱与生涯出品曲线</strong>；因为作品档案独立于本地硬盘，点开桃乃木かな与中田一平的共演，连还没收到片源的 <span class="catalog-number">IPX-708</span> 也标着<strong>「仅有资料」</strong>留在里面，一眼看清漏收了哪部。</p>
+    </div>
+    <figure class="shot">
+      <a class="magnify" href="assets/paired.png" data-zoom aria-label="放大查看选中中田一平后显示的 6 部共演作品，含仅有资料的 IPX-708 和 IPX-643"><picture><source media="(max-width: 680px)" srcset="assets/paired-mobile.png" width="926" height="1085"><img src="assets/paired.png" alt="选中中田一平后显示的 6 部共演作品，含仅有资料的 IPX-708 和 IPX-643" width="1550" height="477" loading="lazy" decoding="async"></picture></a>
+    </figure>
+  </div>
+  <div class="formats" id="formats">
+    <p class="nas-eyebrow">全类型 NSFW</p>
+    <h3>不同类型的 NSFW 内容，怎么管？</h3>
+    <dl>
+      <div><dt>JAV</dt><dd>按番号归档，关联演员、系列和厂牌，中字版与破解版在同一页选。</dd></div>
+      <div><dt>欧美</dt><dd>按工作室追新作，演员换了厂牌也能在她的档案里一起翻。</dd></div>
+      <div><dt>里番</dt><dd>按系列和集数排好，追番时对着目录查漏了哪一集。</dd></div>
+      <div><dt>国产 / <span class="format-part">网黄</span></dt><dd>独立频道与自生长博主词典，自动按人归拢本地自拍与跨平台作品并分离本人头像与作品预览，支持热门网黄榜、按「新到片源」或「发行时间」排序以及片源误识别一键纠错。</dd></div>
+      <div><dt>短剧</dt><dd>专注本地片库整剧分季选集与续追，自动标出缺集并支持按分集差额搜片，单集可切换版本并分别续播，新集到库自动提醒且与正片严格隔离。</dd></div>
+    </dl>
+  </div>
+  <div class="morelinks"><a href="features.html#subtitles">字幕补译与片库管家 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a><a href="features.html#cast">演员写真、衣橱与曲线 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a><a href="features.html#similar">视觉画廊与相似画面 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a><a href="features.html#categories">全类型整理详解 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></div>
+    </div>
+  </section>
+  <section id="journey" class="module-panel" role="tabpanel" aria-labelledby="tab-2" hidden>
+    <article class="scene" id="scene-1">
+      <img class="backdrop" src="assets/campus.webp" alt="青空光在窗边微笑的写真" loading="lazy" width="2048" height="1366">
+      <div class="wrap pitch">
+        <div class="pitch-copy">
+          <p class="kicker"><i></i>03 <span>·</span> 挑片</p>
+          <h2>片子越收越多，<br><em>今晚看哪部？</em></h2>
+          <p class="lede">记得片名就搜关键词，也可以直接说想看什么。只记得一个镜头，就按画面或剧情找。没想法时，试试每日推荐和划卡盲盒。</p>
+          <div class="actions">
+            <a class="scene-shot" href="assets/filters.png" aria-label="放大查看 NAS 网页实拍，片库里按观看状态、发行年份和评分筛选" data-zoom>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="m21 15-5-5L5 19"/></svg>
+              <span>片库筛选实拍</span>
+              <svg class="shot-cue" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <img class="shot-source" src="assets/filters.png" alt="片库里按观看状态、发行年份和评分筛选" width="750" height="175" loading="lazy" decoding="async">
+            </a>
+            <a class="btn ghost" href="features.html#choose">挑片指南 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
+          </div>
+        </div>
+      </div>
+    </article>
+    <div class="wrap module-body library">
+      <div class="module-intro">
+        <div class="intro-copy">
+          <h2 id="journey-title"><span>把选片做成看片前戏，</span><em>精准直达，也能逛出兴致。</em></h2>
+          <p>心里有偏爱的造型、氛围或剧情，用完善搜索（精准、模糊与 <strong>AI 自然语言细读</strong>）、多维<strong>高级筛选 / 自定义分组</strong>、按剧照找相似画面与剧情桥段检索就能直达；没明确目标时逛逛<strong>每日推荐、划卡盲盒与刷一刷</strong>，挑中几部还能放进<strong>今晚候选</strong>并排预览正片画面再开播。</p>
+        </div>
+        <aside class="intro-card" aria-label="四种挑片方式">
+          <p class="intro-card-head">四种挑片姿势 · 按此刻心情切换</p>
+          <dl class="intro-points">
+            <div>
+              <dt>多维搜索与 AI 细读</dt>
+              <dd>关键词组合与自然语言拆条件，按需启用 AI 细读。</dd>
+            </div>
+            <div>
+              <dt>筛选存为自定义分组</dt>
+              <dd>任意筛选直接挂上首页，像传统媒体库一样自由浏览。</dd>
+            </div>
+            <div>
+              <dt>按剧照、台词与书架找片</dt>
+              <dd>喜欢某张剧照存成私人频道，搜台词直跳开播点，写好的小说摆上故事书架。</dd>
+            </div>
+            <div>
+              <dt>推荐、盲盒与今晚候选</dt>
+              <dd>每日推荐、划卡盲盒与刷一刷，挑中几部并排预览定案。</dd>
+            </div>
+          </dl>
+        </aside>
+      </div>
+  <div class="paired-proofs" id="finder">
+    <article>
+      <h3>关键词、自然语言搜片与自定义分组</h3>
+      <p>同一个搜索框支持多词组合与本地自然语言拆条件（如「想看桃乃木的2021年中字片」，可逐项放宽条件，按需再启用 AI 细读）；任意高级筛选还能<strong>保存为分组</strong>，像传统媒体库一样挂在首页自由浏览。</p>
+      <figure class="shot">
+        <a class="magnify" href="assets/search-speech.png" data-zoom aria-label="放大查看全库搜索的按描述找模式，支持移除单个条件并按需启用 AI 细读"><picture><source media="(max-width: 680px)" srcset="assets/search-speech-mobile.png" width="620" height="335"><img src="assets/search-speech.png" alt="全库搜索的按描述找模式，支持移除单个条件并按需启用 AI 细读" loading="lazy" decoding="async" width="1344" height="284"></picture></a>
+        <figcaption>本地拆出桃乃木かな、2021 年、中字三项条件，去掉「中字」即刻放宽范围。</figcaption>
+      </figure>
+    </article>
+    <article id="by-lines">
+      <h3 id="line-search">搜剧情桥段，直达对应章节</h3>
+      <p>想看偏爱的剧情套路，可以直接检索全库拆解好的章节标题、梗概与提炼的代表台词。搜「养育」命中 <span class="catalog-number">IPX-643</span> 第一幕「姐弟困境」，命中代表台词时精准定位到 <strong>00:14</strong> 开播。</p>
+      <figure id="line-hits" class="shot">
+        <a class="magnify" href="assets/dialogue.png" data-zoom aria-label="放大查看全库搜索「养育」，桥段结果命中 IPX-643 第一幕的 00:14"><picture><source media="(max-width: 680px)" srcset="assets/dialogue-mobile.png" width="791" height="437"><img src="assets/dialogue.png" alt="全库搜索「养育」，桥段结果命中 IPX-643 第一幕的 00:14" width="1344" height="440" loading="lazy" decoding="async"></picture></a>
+        <figcaption>检索章节梗概与代表台词，直跳正片对应时间点。</figcaption>
+      </figure>
+    </article>
+  </div>
+  <section class="chapter-block" aria-labelledby="browse-title">
+    <header class="subhead">
+      <div><p class="nas-eyebrow">看片前戏</p><h3 id="browse-title"><span>每日推荐、划卡盲盒</span><span>与今晚候选</span></h3></div>
+      <p>没明确目标时，翻翻附带理由的每日推荐、玩划卡盲盒（抽片或抽演员），或在「刷一刷」滑正片片段；挑中几部放进「今晚候选」，并排预览正片画面立刻定案。</p>
+    </header>
+    <div class="choices">
+      <article id="draw-cards">
+        <figure class="shot">
+        <a class="magnify" href="assets/blind-actor.png" data-zoom aria-label="放大查看划卡盲盒切换到划卡选演员，抽到桃乃木かな，收录作品 92 部"><img src="assets/blind-actor.png" alt="划卡盲盒切换到划卡选演员，抽到桃乃木かな，收录作品 92 部" width="978" height="695" loading="lazy" decoding="async"></a>
+        <figcaption>划卡盲盒　/　抽片或抽演员</figcaption>
+      </figure>
+      </article>
+      <article id="daily-picks">
+        <figure class="shot">
+        <a class="magnify" href="assets/daily-proof.png" data-zoom aria-label="放大查看今日推荐理由逐部列出同片商、新入库天数和评分等依据"><img src="assets/daily-proof.png" alt="今日推荐理由逐部列出同片商、新入库天数和评分等依据" width="1008" height="726" loading="lazy" decoding="async"></a>
+        <figcaption>每日推荐　/　看看每部片为什么入选</figcaption>
+      </figure>
+      </article>
+      <article id="compare-tonight">
+        <figure class="shot">
+        <a class="magnify" href="assets/tonight-samples.png" data-zoom aria-label="放大查看今晚候选的三部影片中，IPX-643 与 IPZZ-061 都展开了正片取样，各有四张带时间的正片取样"><picture><source media="(max-width: 680px)" srcset="assets/tonight-mobile.png" width="480" height="1262"><img src="assets/tonight-samples.png" alt="今晚候选的三部影片中，IPX-643 与 IPZZ-061 同时展开，各有四张带时间的正片取样" width="1536" height="1052" loading="lazy" decoding="async"></picture></a>
+        <figcaption>今晚候选　/　并排预览正片画面</figcaption>
+      </figure>
+      </article>
+    </div>
+    <div class="morelinks"><a href="features.html#choose">组合搜索与自定义分组 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a><a href="features.html#similar">跨片找相似画面 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a><a href="features.html#explore">刷一刷与今晚候选详解 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></div>
+  </section>
+    </div>
+  </section>
+  <section id="watch" class="module-panel" role="tabpanel" aria-labelledby="tab-3" hidden>
+    <article class="scene" id="scene-3">
+      <img class="backdrop" src="assets/screening.webp" alt="枫花恋在办公室里回头" loading="lazy" width="1920" height="1080">
+      <div class="wrap pitch">
+        <div class="pitch-copy">
+          <p class="kicker"><i></i>04 <span>·</span> 看片</p>
+          <h2>先读懂故事，<br><em>再步入每一幕。</em></h2>
+          <p class="lede">以视觉小说与剧情章节为起点，开播前就能提前步入作品的叙事与氛围；进入影院按幕跳看或一键「只看剧情」，图文与正片无缝贯通。</p>
+          <div class="actions">
+            <a class="btn primary" href="#novel"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h7a3 3 0 0 1 3 3v12a2 2 0 0 0-2-2H2z"/><path d="M22 5h-7a3 3 0 0 0-3 3v12a2 2 0 0 1 2-2h8z"/></svg> 试读第一章</a>
+            <a class="btn ghost" href="features.html#play">看片指南 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
+          </div>
+        </div>
+      </div>
+    </article>
+    <div class="wrap module-body library">
+      <div class="module-intro">
+        <div class="intro-copy">
+          <h2 id="watch-title"><span>看正片，</span><em>也能读小说。</em></h2>
+          <p>好的体验不只从点下播放键开始：通过<strong>剧情章节</strong>与<strong>沉浸式视觉小说</strong>，你在开播前就能提前进入故事与情绪；播放页支持多版本选播、按幕跳看、进度条预览、<strong>「只看剧情」</strong>与同屏<strong>「伴读小说」</strong>，图文与正片无缝贯通。</p>
+        </div>
+        <aside class="intro-card" aria-label="看片与视觉小说核心体验">
+          <p class="intro-card-head">开播前酝酿 · 正片中无缝贯通</p>
+          <dl class="intro-points">
+            <div>
+              <dt>沉浸式视觉小说</dt>
+              <dd>原片作插画、多视角重读同一场戏，点插画直跳对应瞬间。</dd>
+            </div>
+            <div>
+              <dt>播放页同屏伴读</dt>
+              <dd>文字随正片自动高亮滚动，点章节时间也能反向跳播。</dd>
+            </div>
+            <div>
+              <dt>按幕跳看与只看剧情</dt>
+              <dd>两小时长片按幕展开，支持多版本切换与一键「只看剧情」。</dd>
+            </div>
+            <div>
+              <dt>字幕记忆与 mpv 直连</dt>
+              <dd>切版时同名字幕跟着走、记住你的开关偏好，跨设备无缝接续播放进度。</dd>
+            </div>
+          </dl>
+        </aside>
+      </div>
+  <section class="chapter-block" id="novel" aria-labelledby="novel-name">
+    <header class="subhead">
+      <div><p class="nas-eyebrow"><span class="catalog-number">IPX-643</span>　/　视觉小说交互试读</p><h3 id="novel-name">《十日之约》第一章</h3></div>
+      <p>以原片画面作插画、用细腻的文学叙事将 <span class="catalog-number">IPX-643</span> 的 18 幕重构为十章图文轻小说，并支持<strong>多重视角交织重读同一场戏</strong>。读到心动之处，<strong>轻触下方任意一幅插画即可试播对应的原片瞬间</strong>。</p>
+    </header>
+    <div class="reading" id="novel-first">
+      <figure>
+        <div class="leaf-crop">
+          <div class="leaf">
+            <img src="assets/novel.png" alt="《十日之约》原页，题记「她数着日子，却忘了数自己。」第一章「十日」" width="1128" height="2573" loading="lazy" decoding="async">
+            <a id="still-1" href="assets/home.mp4" data-play="00:11" aria-label="播放原片选段 00:11，加奈在整理被褥"></a>
+            <a id="still-2" href="assets/call.mp4" data-play="01:52" aria-label="播放原片选段 01:52，加奈接电话"></a>
+            <a id="still-3" href="assets/promise.mp4" data-play="03:32" aria-label="播放原片选段 03:32，加奈和弟弟说话"></a>
+          </div>
+        </div>
+        <figcaption><a href="assets/novel.png" class="raw-page" data-zoom><img class="a11y-status" src="assets/novel.png" alt="《十日之约》第一章完整页面" width="1128" height="2573" loading="lazy" decoding="async">放大看第一章原页 ↗</a></figcaption>
+      </figure>
+      <article class="transcript" aria-labelledby="novel-chapter">
+        <h4 id="novel-chapter">十日</h4>
+        <p>加奈把弟弟的鞋摆正，鞋尖朝外，像他明天还要出门。</p>
+        <p>七年前父母走后，她退了学，在便利店站到深夜，回来给弟弟热饭。他那时还小，会趴在桌上等她。后来他长大了，碗筷留在水槽里，人不见踪影。她没问过钱去了哪里，只当是年轻人手松。直到那天他跪在玄关，说偷了钱，被黑道的人发现了。</p>
+        <p>「虽然是叫我一个人去道歉，但要是去了肯定会被杀掉吧。」</p>
+        <details id="rest-of-chapter">
+          <summary><span>继续读第一章</span><span>收起后文</span></summary>
+          <p>他说这话时没抬头。加奈看见他后颈的汗，把衣领洇出一圈深色。她把自己的外套披到他肩上，说走吧。</p>
+          <p>那间屋子比她想的安静。榻榻米上摆着茶，老师坐在矮桌后面，先看她的手，再看她的眼睛。她把手收进袖口，他笑了一下，没说什么。弟弟跪在旁边，背挺得笔直，像在等判决。</p>
+          <p>「能不能原谅我的弟弟呢？」</p>
+          <p>老师端起茶，吹了吹浮沫。「啊？算了，等会儿再说吧。」</p>
+          <p>他放下杯子，目光越过弟弟，落在她身上。「喂，只有这十天，你要当我的女人。」</p>
+          <p>加奈听见自己笑了一声。她不知道自己为什么笑，大概是弟弟的呼吸声太响了。她算了一下，十天，比七年短得多。</p>
+          <blockquote>「我认可你的提案。」</blockquote>
+          <p>老师站起来，从她手里抽走手机，放进自己口袋。动作很轻，像收走一件已经属于他的东西。</p>
+          <p>「不用担心。」他说，「你老实点的话，我可不会对不起你的。可以吧？」</p>
+          <p>加奈点头。弟弟还跪着，她没看他。</p>
+        </details>
+      </article>
+    </div>
+  </section>
+  <section class="proof-row accent-row" id="companion-read" aria-labelledby="companion-title">
+    <div class="prose">
+      <p class="nas-eyebrow">边播边读 · 伴读小说</p>
+      <h3 id="companion-title">播放页同屏伴读，文字跟着画面走</h3>
+      <p>点开播放页顶栏的<strong>「伴读小说」</strong>，网页端右侧同屏展开，手机端横竖屏自动避让画面与字幕。随正片播放自动高亮并滚动到当前章节，点小说里的章节时间也能反向跳播；伴读只读取已生成的本地稿件，不会额外消耗模型额度。</p>
+      <p>写好的小说与选稿台会分开摆进发现页的<strong>「故事书架」</strong>随时开读；生成新稿时支持<strong>边写边读</strong>（随时从顶栏「写作记录」回到进度），阅读器还支持自定义纸张字号与三档无声高清<strong>短动图插画</strong>。</p>
+    </div>
+    <figure class="shot">
+      <a class="magnify" href="assets/companion-novel.png" data-zoom aria-label="放大查看 IPX-643 播放页同屏打开伴读小说，左侧播至 00:15，右侧自动高亮《十日之约》第一章"><img src="assets/companion-novel.png" alt="IPX-643 播放页同屏打开伴读小说，左侧播至 00:15，右侧自动高亮《十日之约》第一章" width="1024" height="919" loading="lazy" decoding="async"></a>
+      <figcaption><span class="catalog-number">IPX-643</span> 同屏伴读：左侧播至 00:15，右侧自动跟随《十日之约》第一章并支持切换已保存风格。</figcaption>
+    </figure>
+  </section>
+  <div class="morelinks"><a href="features.html#play">版本选择与播放器详解 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a><a href="features.html#novel">视觉小说与伴读指南 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a><a href="features.html#controls">快捷键与主题 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></div>
+    </div>
+  </section>
+  <section id="taste" class="module-panel" role="tabpanel" aria-labelledby="tab-4" hidden>
+    <article class="scene" id="scene-2">
+      <img class="backdrop" src="assets/glance.webp" alt="相泽南望向镜头，身后透着蓝色的光" loading="lazy" width="1512" height="1080">
+      <div class="wrap pitch">
+        <div class="pitch-copy">
+          <p class="kicker"><i></i>05 <span>·</span> 足迹与偏好</p>
+          <h2>你的片库，<br><em>越用越懂你。</em></h2>
+          <p class="lede">看片截下的画面和随手批注都收在足迹里，想重看随时能按原版本找回。每日推荐会参考你的偏好，探索比例也能自己调。</p>
+          <div class="actions">
+            <a class="scene-shot" href="assets/memory.png" aria-label="放大查看 NAS 网页实拍，足迹中的高光截帧与时间轴批注" data-zoom>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="m21 15-5-5L5 19"/></svg>
+              <span>足迹批注实拍</span>
+              <svg class="shot-cue" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <img class="shot-source" src="assets/memory.png" alt="足迹中的高光截帧与时间轴批注" width="798" height="172" loading="lazy" decoding="async">
+            </a>
+            <a class="btn ghost" href="features.html#memory">足迹与推荐指南 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
+          </div>
+        </div>
+      </div>
+    </article>
+    <div class="wrap module-body library">
+      <div class="module-intro">
+        <div class="intro-copy">
+          <h2 id="taste-title"><span>留下观影足迹，</span><em>让推荐更合口味。</em></h2>
+          <p>观影过程中随时留下专属记忆——<strong>评分、评论、时间轴亮点标记、截帧与动图</strong>。具体版本上的观看记忆自动关联所看文件，日后准确回到那一幕；作品层面的长期收藏与评分则不断雕琢每日推荐，探索比例由你掌控。</p>
+        </div>
+        <aside class="intro-card" aria-label="观影足迹与口味画像亮点">
+          <p class="intro-card-head">记录留得住 · 推荐懂分寸</p>
+          <dl class="intro-points">
+            <div>
+              <dt>截帧、动图与一键封面</dt>
+              <dd>按 <kbd>S</kbd> 随时截帧或存动图，也能把心动画面直接设为封面。</dd>
+            </div>
+            <div>
+              <dt>带原版本的时间轴批注</dt>
+              <dd>随手「记一笔」自动绑定所看文件，日后准确回到那一幕。</dd>
+            </div>
+            <div>
+              <dt>足迹画册随时搜回</dt>
+              <dd>在「我的 → 足迹」翻高光画册，或按关键词秒找旧笔记。</dd>
+            </div>
+            <div>
+              <dt>口味画像自由调尺度</dt>
+              <dd>在「更懂我 / 均衡 / 多惊喜」间随时微调每日推荐比例。</dd>
+            </div>
+          </dl>
+        </aside>
+      </div>
+  <div class="proof-row saved" id="feature-log">
+    <div>
+      <div class="prose" id="score-head">
+        <p class="nas-eyebrow">足迹与口味画像</p>
+        <h3 id="log-head">截帧记一笔，推荐越用越合口味</h3>
+        <p>电脑按 <kbd>S</kbd> 截帧（也能一键将当前帧设为作品封面），或在「记一笔」里记下带时间与原版本的高光批注，日后在<strong>「我的 → 足迹」</strong>翻画册或按关键词搜回笔记、直跳原片那一幕。</p>
+        <p id="recommend-title">每日推荐综合参考你的收藏、评分与观影记录，在「我的 → 统计 → 口味画像」里可自由切换<strong>「更懂我」「均衡」或「多惊喜」</strong>，随时微调探索比例。</p>
+      </div>
+      <div class="evidence">
+        <figure id="next-films" class="shot">
+          <a class="magnify" href="assets/taste.png" data-zoom aria-label="放大查看口味画像中的每日推荐，已选均衡，探索惊喜比例为 25%"><picture><source media="(max-width: 680px)" srcset="assets/taste-mobile.png" width="587" height="696"><img src="assets/taste.png" alt="口味画像中的每日推荐，已选均衡，探索惊喜比例为 25%" width="1619" height="417" loading="lazy" decoding="async"></picture></a>
+        </figure>
+      </div>
+    </div>
+    <figure class="shot">
+      <a class="magnify" href="assets/jot.png" data-zoom aria-label="放大查看 IPX-643 的播放器侧栏，章节列表下方能在 01:52 记一笔，自动带上版本信息"><img src="assets/jot.png" alt="IPX-643 的播放器侧栏，章节列表下方能在 01:52 记一笔，自动带上版本信息" width="461" height="552" loading="lazy" decoding="async"></a>
+    </figure>
+  </div>
+  <div class="morelinks"><a href="features.html#memory">找回高光截帧与批注 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a><a href="features.html#taste">口味画像与推荐设置 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></div>
+    </div>
+  </section>
+</section>
+<section id="ai-native" class="ai-band zone library" aria-labelledby="ai-native-title">
+  <div class="wrap">
+  <div class="split-head with-mood">
+    <img class="head-mood mood-ai" src="assets/avera.png" alt="" aria-hidden="true" loading="lazy" decoding="async" width="256" height="256">
+    <div>
+      <p class="eyebrow">AI Native · MCP</p>
+      <h2 id="ai-native-title"><span>接上你的 AI 助手，</span><em>直接管理片库。</em></h2>
+    </div>
+    <p>作为 <strong>AI 原生</strong>影音库，AVera 通过标准远程 MCP 将片库能力按你的授权开放给常用 AI 助手——不只是对话查片，更能直接替你订阅新作、建智能片单、排查刮削问题，甚至编写私有插件扩展更强的玩法。</p>
+  </div>
+  <div class="proof-row accent-row mcp-row">
+    <div class="prose">
+      <h3>AI 助手能做什么？</h3>
+      <p><strong>只读</strong>　「帮我找几部还没看过的中字片。」助手会对照片库里的中字标记和你的观看记录，列出片名和番号。</p>
+      <p><strong>整理片库</strong>　接着说「把这两个条件存成智能片单。」新收的中字片会自动加入，看完的会自动移出。助手对收藏、稍后再看和评分的改动都留有记录，随时可<strong>逐条核对并撤销</strong>，不会覆盖你之后的手动选择。</p>
+      <p><strong>管理服务</strong>　单独开启插件写入后，用大白话提需求就能让助手帮你写私有插件——比如直接说「我知道 XXX.XXX.XX 这个站点一直在更新破解版和磁力链接，希望能导入我的 AVera 待审池，让我知道哪些我还没有，再自行选择要留下哪些」，助手就会按内置 SDK 写好插件草稿，经你审核确认后试跑启用。</p>
+      <div class="morelinks"><a href="features.html#mcp">查看 MCP 接入与权限教程 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></div>
+    </div>
+    <figure class="shot">
+      <a class="magnify" href="assets/mcp-grants.png" data-zoom aria-label="放大查看连接外部 AI（MCP）的「2 授予访问权限」面板，含连接名称与只读、整理片库、管理服务三档权限"><picture><source media="(max-width: 680px)" srcset="assets/mcp-mobile.png" width="360" height="446"><img src="assets/mcp-grants.png" alt="连接外部 AI（MCP）的「2 授予访问权限」面板，可填连接名称并在只读、整理片库、管理服务三档权限中选择" width="560" height="434" loading="lazy" decoding="async"></picture></a>
+    </figure>
+  </div>
+  </div>
+</section>
+<section class="wrap zone line" aria-labelledby="start-title">
+  <div class="split-head">
+    <div><p class="eyebrow">安装与接入</p><h2 id="start-title">把片库装在哪儿？</h2></div>
+    <p>摆脱对本地目录结构的依赖后，原片目录默认只读就能搭起整座片库，不折腾改名搬运（想整理硬盘时也能先预览再放开执行）；一台 NAS 多人共用时按账号分开保存记录，并支持软件内预约升级与失败自动退回旧版。</p>
+  </div>
+  <div class="entry-pair">
+    <a href="guide.html#windows"><span class="entry-icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="currentColor" stroke="none" d="M2 4.8 10 3.6v7.6H2zm9.5-1.4L22 2v9.2H11.5zM2 12.7h8v7.7l-8-1.2zm9.5 0H22V22l-10.5-1.4z"/></svg></span><div><h3>Windows 电脑</h3><p>解压后在本机运行，浏览器就是片库。</p></div><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
+    <a href="guide.html#nas"><span class="entry-icon"><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" width="18" height="7" y="3" rx="2"/><rect x="3" width="18" height="7" y="14" rx="2"/><path d="M7 6.5h.2m0 11H7M11 6.5h7m-7 11h7"/></svg></span><div><h3>家里的 NAS</h3><p>用 Docker 接入影片目录，手机和电脑都能看。</p></div><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
+  </div>
+  <div class="morelinks"><a href="features.html">完整功能导览 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a><a href="features.html#maintenance">核对重复版本 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a><a href="release.html">查看发布进度 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a><a href="help.html">常见问题 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></div>
+</section>
+</main>
+<footer class="footer">
+  <div class="wrap">
+    <div class="foot-top">
+      <a class="brand" href="index.html" aria-label="AVera 首页"><img src="assets/avera.png" alt="" width="40" height="40">AVera</a>
+      <nav aria-label="页尾导航">
+        <a href="features.html">功能导览</a><a href="guide.html">上手教程</a><a href="help.html#privacy">隐私与反馈</a><a href="release.html">发布进度</a>
+      </nav>
+      <a class="round" href="#top" aria-label="回到顶部"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V4M5 11l7-7 7 7"/></svg></a>
+    </div>
+    <div class="foot-end">
+      <span>18+ · 私人影音库</span>
+      <span>© 2026 AVera Contributors · <a href="release.html#license">MIT License</a></span>
+    </div>
+  </div>
+</footer>
+</body>
+</html>

@@ -33,5 +33,11 @@ jobs:
       - name: Frozen Invariants Gate
         run: python tools/check_frozen.py
 
+      - name: MCP Surface Gate
+        run: python tools/check_mcp_surface.py
+
+      - name: Publishing Gate
+        run: python publishing/check.py
+
       - name: Run Unit, Migration & Golden Tests
         run: pytest -v

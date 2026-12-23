@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "avera-server"
 version = "0.3.5"
 description = "AVera unified private media management and AI curation brain"
-readme = "AGENTS.md"
+readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
