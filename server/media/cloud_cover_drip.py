@@ -136,31 +136,41 @@ class CloudCoverDripWorker:
 
     def _queue(self, state):
         from collections import Counter
+        from server.domains.cn_discovery import pack_key
         from server.domains.creators import _NOT_PRIVATE
         keys, roots = get_cloud_mount_scope(self.db)
         if not keys and not roots:
             return [], 0, {}
         with self.db.user_db() as c:
-            ready = {r[0] for r in c.execute("SELECT canonical_key FROM temp_cover WHERE ready=1 AND user_id=1")}
-            ready.update(r[0] for r in c.execute(
+            frames = {key: sid for key, sid in c.execute(
+                "SELECT canonical_key,file_id FROM temp_cover WHERE ready=1 AND user_id=1")}
+            ready = {r[0] for r in c.execute(
                 "SELECT canonical_key FROM meta_override WHERE user_id=1 AND cover<>'' "
-                "UNION SELECT key FROM cover_override WHERE user_id=1 AND kind IN ('film','item') AND url<>''"))
+                "UNION SELECT key FROM cover_override WHERE user_id=1 AND kind IN ('film','item') AND url<>''")}
         with self.db.catalog_db() as c:
             rows = c.execute(
                 "SELECT ci.id item_id,ci.canonical_key,ci.content_type,ci.series,ci.poster_path,ci.fanart_path,"
                 "ci.locked_fields_json,cs.id source_id,cs.file_path,cs.library_key,cs.file_size,cs.updated_at,"
+                "ci.title, "
                 "(SELECT min(actor_id) FROM item_actors WHERE item_id=ci.id) actor "
                 "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id=ci.id "
                 "WHERE cs.is_online=1 AND cs.is_strm=0 AND cs.file_path<>'' AND "
                 "ci.content_type IN ('comic_3d','cn_selfie','cn','cn_studio','western','anime','clip') "
                 f"AND {_NOT_PRIVATE} ORDER BY ci.id DESC,cs.id").fetchall()
+        # A frame bound to another source must neither count nor be overwritten.
+        ready.update(r["canonical_key"] for r in rows
+                     if frames.get(r["canonical_key"]) == r["source_id"])
         covered = Counter()
+        represented = set()
         waiting, reasons, pending, seen = [], Counter(), set(), set()
         for row in rows:
             iid = row["item_id"]
             series = row["series"]
+            pack = pack_key(row) if row["content_type"] == "cn_selfie" else None
             group = ("series", series) if series else ("actor", row["actor"])
             if row["canonical_key"] in ready or row["poster_path"] or row["fanart_path"]:
+                if pack:
+                    represented.add(pack)
                 if iid not in seen:
                     covered[group] += 1
                     seen.add(iid)
@@ -169,6 +179,9 @@ class CloudCoverDripWorker:
             if lib not in keys and not is_path_on_cloud_mount(row["file_path"], roots):
                 continue
             pending.add(iid)
+            if row["canonical_key"] in frames:
+                reasons["source_changed"] += 1
+                continue
             if {"poster", "cover", "poster_path", "fanart", "fanart_path"}.intersection(json.loads(row["locked_fields_json"])):
                 reasons["locked"] += 1
                 continue
@@ -180,15 +193,26 @@ class CloudCoverDripWorker:
             if state.get("cooldowns", {}).get(lib, 0) > time.time():
                 reasons["cooldown"] += 1
                 continue
-            waiting.append(dict(row, group=group, token=token))
+            waiting.append(dict(row, group=group, token=token, pack=pack))
         def priority(r):
+            # Prioritize a first image for three slots, keeping the fourth for other works.
+            # A failing member backs off individually. The next member stays eligible.
+            if (state.get("attempts", 0) % 4 in (0, 1, 2)
+                    and r["pack"] and r["pack"] not in represented):
+                return -2
+            if (state.get("attempts", 0) % 4 == 3 and r["content_type"] == "cn_selfie"
+                    and not r["actor"] and not r["series"]):
+                return -1
             n = covered[r["group"]]
             if r["series"] and not n:
                 return 0
             if r["actor"] and r["content_type"] == "cn_selfie" and n < 3:
                 return 1 + n
             return 4 if r["content_type"] in ("comic_3d", "cn_selfie") else 5
-        waiting.sort(key=priority)
+        def rank(r):
+            score = priority(r)
+            return score, bool(r["pack"] in represented), r["file_size"] if score == -2 else 0
+        waiting.sort(key=rank)
         return waiting, len(pending), dict(reasons)
 
     def pick_next_candidate(self):
@@ -265,6 +289,8 @@ class CloudCoverDripWorker:
                     if busy():
                         return yield_sample()
                     action = self._install(row, candidate, directory)
+                    if action == "changed":
+                        errors[row["token"]] = dict(reason="changed", retry=now + 86400)
                     state.update(last_status=action, count=state["count"] + int(action == "extracted"))
                     streaks.pop(lib, None)
                     self._save_state(state)
@@ -301,11 +327,11 @@ class CloudCoverDripWorker:
             current = c.execute(
                 "SELECT 1 FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id=ci.id "
                 "WHERE cs.id=? AND ci.id=? AND ci.canonical_key=? AND cs.file_path=? AND cs.updated_at=? "
-                "AND cs.library_key=? AND cs.file_size=? AND cs.is_online=1 AND cs.is_strm=0 "
+                "AND cs.library_key=? AND cs.file_size=? AND cs.is_online=1 AND cs.is_strm=0 AND ci.content_type=? AND ci.title=? "
                 "AND ci.poster_path='' AND ci.fanart_path='' "
                 f"AND ci.locked_fields_json=? AND {_NOT_PRIVATE}",
                 tuple(row[k] for k in ("source_id", "item_id", "canonical_key", "file_path", "updated_at",
-                                      "library_key", "file_size", "locked_fields_json"))).fetchone()
+                                      "library_key", "file_size", "content_type", "title", "locked_fields_json"))).fetchone()
             if not current:
                 return "changed"
             with self.db.user_db() as u:

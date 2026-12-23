@@ -766,7 +766,6 @@ class CaretakerService:
             # 1. Built-in live public release/seeder trend aggregator (fast parallel RSS + top-8 immediate visuals)
             try:
                 from server.domains.creator_trends_live import (
-                    collect_missing_visual_hints,
                     fetch_live_creator_trends,
                     purge_invalid_live_trends,
                 )
@@ -792,16 +791,17 @@ class CaretakerService:
                         source_plugin="builtin_live_trends",
                         visuals=visuals,
                     )
-                    live_ingested = int(ing.get("ingested") or len(live_items))
+                    live_ingested = int(ing.get("ingested", len(live_items)))
                     live_report = {
-                        "source": "全网实时热度",
+                        "source": "全网实时热度", "ok": bool(ing.get("ok")), "plugin_id": "builtin_live_trends",
                         "feeds_fetched": live.get("feeds_fetched", 0),
                         "releases_scanned": live.get("releases_scanned", 0),
                         "ingested": live_ingested,
                         "purged_invalid": purged_invalid,
                     }
             except Exception:
-                pass
+                live_report = {"source": "公开榜单", "plugin_id": "builtin_live_trends", "ok": False, "ingested": 0,
+                               "detail": "本次更新未完成，已保留上次结果，请稍后重试"}
             # 2. Also run any plugin-contributed creator trend providers
             result = self.plugin_manager.run_creator_trend_providers() if self.plugin_manager else {
                 "ok": True, "plugins_run": 0, "ingested": 0, "source_reports": [],
@@ -825,7 +825,10 @@ class CaretakerService:
 
             # 3. Non-blocking background backfill for remaining live & curated missing visuals
             # Keeps HTTP refresh response snappy (<10s) while real release previews stream in!
-            if not getattr(self, "_creator_visual_bg_running", False):
+            from server.ingest import cn_directory, cn_portraits
+            with self.db.user_db() as conn:
+                work_previews = cn_directory.get(conn, cn_portraits.ENABLED, False)
+            if work_previews and not getattr(self, "_creator_visual_bg_running", False):
                 self._creator_visual_bg_running = True
                 if hasattr(visuals, "set_resolving"):
                     visuals.set_resolving(True)
@@ -853,14 +856,16 @@ class CaretakerService:
                             ref_map = {ck: refs for ck, (_av, _prevs, refs) in hints.items() if refs}
                             visuals.offer_plugin_images(img_map, allow_scene_previews=True, referers=ref_map)
                             visuals.schedule_warmup(list(hints.keys()), limit=len(hints))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning("Creator preview refresh failed (%s)", type(exc).__name__)
                     finally:
                         self._creator_visual_bg_running = False
                         if hasattr(visuals, "set_resolving"):
                             visuals.set_resolving(False)
 
                 threading.Thread(target=_bg_resolve, name="creator-visual-bg", daemon=True).start()
+            if hasattr(visuals, "schedule_discovery"):
+                result["discovery_queued"] = visuals.schedule_discovery()
         return {**result, "visuals_queued": queued}
 
     def _plugin_failed(self, job_id: str, started: str) -> dict[str, Any]:

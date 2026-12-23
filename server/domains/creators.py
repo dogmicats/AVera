@@ -2399,10 +2399,15 @@ def ingest_creator_trends(
     source_plugin = _clean_text(source_plugin, 64)
     if source_plugin and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", source_plugin):
         raise ValueError("请检查热榜插件标识")
+    live_images = source_kind == "live_trend" and source_plugin == "builtin_live_trends"
     entries = []
     for raw in items:
         try:
             entry = _normalize_trend(raw)
+            if live_images:
+                refs = raw.get("_referers")
+                if isinstance(refs, dict):
+                    entry["_referers"] = {u: _external_url(refs[u]) for u in entry["preview_images"] if u in refs}
         except (ValueError, TypeError, OverflowError):
             continue
         entries.append(entry)
@@ -2424,11 +2429,6 @@ def ingest_creator_trends(
     added = updated = 0
     images = {}
     referers_by_key: dict[str, dict[str, str]] = {}
-    raw_referers = {
-        _identity(str(r.get("canonical_name") or "")): dict(r.get("_referers") or {})
-        for r in items
-        if isinstance(r, dict) and isinstance(r.get("_referers"), dict)
-    }
     now = utc_now_iso()
     with db.user_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -2436,6 +2436,13 @@ def ingest_creator_trends(
             key = e["canonical_key"]
             row = conn.execute("SELECT * FROM creator_discover_entries WHERE canonical_key=?", (key,)).fetchone()
             old = _discovery_row(row) if row else {}
+            if old and e["kind"] and (old["kind"] == "cn_studio") != (e["kind"] == "cn_studio"):
+                continue
+            if old and old["handles"] and e["handles"]:
+                def handles(values):
+                    return {s.strip().lstrip("@").casefold() for s in values}
+                if handles(old["handles"]).isdisjoint(handles(e["handles"])):
+                    continue
             if row:
                 updated += 1
             else:
@@ -2469,23 +2476,20 @@ def ingest_creator_trends(
             )
             if not old.get("dismissed"):
                 images[key] = (e["avatar_url"], e["preview_images"])
-                if raw_referers.get(key):
-                    referers_by_key[key] = raw_referers[key]
+                if e.get("_referers"):
+                    referers_by_key[key] = e["_referers"]
     queued = 0
     if visuals and images:
         if hasattr(visuals, "offer_plugin_images"):
-            try:
-                visuals.offer_plugin_images(
-                    images,
-                    allow_scene_previews=(source_kind == "live_trend"),
-                    referers=referers_by_key,
-                )
-            except TypeError:
+            if live_images:
+                visuals.offer_plugin_images(images, allow_scene_previews=True, referers=referers_by_key)
+            else:
                 visuals.offer_plugin_images(images)
         supplied = [k for k, (avatar, previews) in images.items() if avatar or previews]
         queued = visuals.schedule_warmup([*supplied, *images], limit=max(16, len(supplied)))
-    result = {"ok": not items or bool(entries), "added": added, "updated": updated, "ingested": len(entries),
-              "rejected": len(items) - len(entries), "visuals_queued": queued}
+    accepted = added + updated
+    result = {"ok": not items or bool(accepted), "added": added, "updated": updated, "ingested": accepted,
+              "rejected": len(items) - accepted, "visuals_queued": queued}
     if result["rejected"]:
         result["detail"] = "部分资料无效，已跳过。请检查名称、分类、字段类型和公开图片地址后重新同步"
     return result
@@ -2624,7 +2628,6 @@ def _source_facts(conn, cards, allowed):
 
 def _local_previews(conn: sqlite3.Connection, page: list[dict], *, wall: bool = False,
                     cloud_roots: list[str] | None = None, personal=None) -> None:
-    from server.media.cloud_guard import is_path_on_cloud_mount
     from server.media.scene_art import still_refs
     # These IDs have already passed the same library visibility check as owned_count.
     ids = {iid for item in page for iid in item["_works"]}
@@ -2648,14 +2651,7 @@ def _local_previews(conn: sqlite3.Connection, page: list[dict], *, wall: bool = 
                                       if ref and not ref.startswith(("//", "\\", "http:", "https:"))]
             else:
                 posters[row["id"]] = [row["poster_path"], row["fanart_path"], *_parse_aliases_json(row["extrafanart_json"])]
-    def usable(ref):
-        try:
-            path = Path(ref)
-            return (path.is_absolute() and not is_path_on_cloud_mount(ref, cloud_roots or [])
-                    and not is_path_on_cloud_mount(path.resolve(), cloud_roots or [])
-                    and path.is_file() and path.stat().st_size > 0)
-        except (OSError, RuntimeError, ValueError):
-            return False
+    from server.domains.visual_assets import usable
 
     for item in page:
         works = sorted(item.pop("_works"), reverse=True)
@@ -2668,7 +2664,7 @@ def _local_previews(conn: sqlite3.Connection, page: list[dict], *, wall: bool = 
                     if checked >= 24 or (picked and len(extra) >= 3):
                         break
                     checked += 1
-                    if ref not in reader_refs and not usable(ref):
+                    if ref not in reader_refs and not usable(ref, cloud_roots or []):
                         continue
                 if ref and ref not in local and not ref.lower().startswith(("http:", "https:", "//")):
                     if not picked:
@@ -2688,6 +2684,9 @@ def discover_popular_creators(
     allowed_library_keys: set[str] | None = None, visuals=None, mode: str = "recommended",
 ) -> dict[str, Any]:
     with db.user_db() as conn:
+        from server.domains.cn_discovery import pin_key, uid
+        from server.ingest.cn_directory import get
+        pinned = get(conn, pin_key(user_id), {})
         profiles = [_discovery_row(r) for r in conn.execute(
             "SELECT * FROM creator_discover_entries WHERE dismissed=0 ORDER BY rowid")]
         subscribed = creator_subscription_ids(conn, user_id)
@@ -2695,6 +2694,11 @@ def discover_popular_creators(
     profiles = [p for p in profiles if allowed_listing(dict(title=p["canonical_name"], category=p["style_tags"],
                 tags=p["recent_highlights"], description=p["bio"]))]
     profiles = [p for p in profiles if p["source_kind"] != "live_trend" or not creator_review.uncertain(p["canonical_name"])]
+    if category == "people" or category in creator_review.KINDS:
+        from server.ingest.cn_directory import eligible
+        profiles = [p for p in profiles if p["kind"] in creator_review.KINDS and eligible(p["canonical_name"])]
+        if category == "people":
+            category = "all"
     taste, performers = _creator_taste(db, user_id, allowed_library_keys, profiles)
     styles = list(dict.fromkeys(s for p in profiles for s in p["style_tags"]))
     valid_styles = set(styles)
@@ -2774,17 +2778,26 @@ def discover_popular_creators(
             return qualified_image(url, owner) and (not visuals or not hasattr(visuals, "cached_path")
                                           or bool(visuals.cached_path(url)))
 
-        from server.ingest import creator_public as _creator_public
+        from server.ingest import creator_public
         from server.ingest.discovery_search import matches as _release_matches
-        with db.user_db() as uconn:
-            recent_public = list(_creator_public.recent(uconn))
+        from server.ingest.cn_identity import image_map
+        from server.ingest.cn_portraits import pictures
+        with db.user_db() as user_conn:
+            archive = image_map(user_conn, visuals, page)
+            secondary = pictures(user_conn, visuals, page)
+            work_previews = visuals.work_previews(user_conn, page) if hasattr(visuals, "work_previews") else {}
+            recent_public = [r for r in creator_public.recent(user_conn) if allowed_listing(r)]
 
         for item in page:
             item.pop("_rank")
+            item["pin_key"] = uid("person", item["canonical_key"])
+            item["pinned"] = item["pin_key"] in pinned
             local_avatar = item.pop("_avatar")
             art = item["avatar_url"] if cached(item["avatar_url"], item["canonical_key"]) else ""
-            item["avatar_url"] = art if art.startswith(ASSET_PREFIX + "c5") else local_avatar or art
-            item["preview_images"] = [u for u in item["preview_images"] if cached(u, item["canonical_key"])][:3]
+            item["avatar_url"] = art if art.startswith(ASSET_PREFIX + "c5") else local_avatar or art or archive.get(item["canonical_key"], "")
+            key = item["canonical_key"]
+            previews = dict.fromkeys([*item["preview_images"], *work_previews.get(key, [])])
+            item["preview_images"] = [u for u in previews if cached(u, key)][:3]
             # Attach instant cached public releases so users can download right from the profile sheet
             terms = [t for t in dict.fromkeys([item["canonical_name"], *(item.get("aliases") or [])[:3],
                                                *(h.lstrip("@") for h in (item.get("handles") or [])[:2])]) if len(t.strip()) >= 2]
@@ -2804,10 +2817,20 @@ def discover_popular_creators(
         if any(p["_works"] for p in page):
             from server.media.cloud_guard import get_cloud_mount_scope
             _, roots = get_cloud_mount_scope(db)
-            _local_previews(conn, page, wall=True, cloud_roots=roots, personal=reader_art(db, user_id))
+            from server.domains.visual_assets import creator_art
+            personal = creator_art(db, conn, user_id, allowed_library_keys, page)
+            _local_previews(conn, page, wall=True, cloud_roots=roots, personal=personal)
         else:
             for item in page:
                 item.pop("_works", None)
+    for item in page:
+        fallback = secondary.get(item["canonical_key"])
+        if fallback:
+            kind, image = fallback
+            if kind == "avatar" and not item["avatar_url"]:
+                item["avatar_url"] = image
+            elif kind == "cover" and not item["preview_images"] and image != item["avatar_url"]:
+                item["preview_images"] = [image]
     if visuals:
         missing = [p["canonical_key"] for p in page if not p["owned_count"] and
                    (not p["avatar_url"] or len(p["preview_images"]) < 2)]

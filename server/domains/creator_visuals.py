@@ -163,11 +163,14 @@ class CreatorVisualsService:
         self._pending_files: Counter[str] = Counter()
         self._batch = threading.local()
         self._stop = threading.Event()
+        self._discovery_job = None
+        self.discovery_deferred = False
         self.warmup = None
         self._retry_after: dict[str, float] = {}
         self._hints: dict[str, tuple[str, list[str]]] = {}
         self._hint_meta: dict[str, dict[str, Any]] = {}
         self._resolving: bool = False
+        self._work_previews: dict[str, tuple[list, list[str]]] = {}
         self._prune_cache()
 
     @staticmethod
@@ -193,10 +196,16 @@ class CreatorVisualsService:
     def _fetch(self, url: str, limit: int, *, referer: str = ""):
         view = sites(self.db)
         url = view.asset(url)
-        headers = {**_HEADERS, "Referer": referer} if referer else _HEADERS
+        from server.ingest.cn_portraits import FIXED_HOSTS
+        host = urlsplit(url).netloc
+        profile_api = host in {"api.fxtwitter.com", "api.vxtwitter.com", "api.fansly.com", "apiv3.fansly.com"}
+        fixed = profile_api or host in FIXED_HOSTS or view.match(url, view.overrides)
+        headers = {"Accept": "application/json", "User-Agent": "AVera (public profile metadata)"} if profile_api else _HEADERS
+        if referer and not fixed:
+            headers = {**headers, "Referer": referer}
         return vision.public_fetch(self.proxy_router, url, timeout=6.0, limit=limit,
                                    headers=headers, transport=self.transport,
-                                   **({"follow_redirects": False} if view.match(url, view.overrides) else {}))
+                                   follow_redirects=not fixed)
 
     def cache_remote_image(self, url: str, *, require_face: bool = True) -> tuple[str, float] | None:
         return self._cache_candidate(url, require_face, set())
@@ -345,6 +354,12 @@ class CreatorVisualsService:
             refs = {url for avatar, previews in conn.execute(
                 "SELECT avatar_url,preview_images_json FROM creator_discover_entries"
             ) for url in (avatar, *json.loads(previews))}
+            from server.ingest.cn_directory import INDEX, get
+            from server.ingest.cn_archive import INDEX as archive_index
+            from server.ingest.cn_identity import INDEX as identity_index
+            from server.ingest.cn_portraits import INDEX as portraits_index
+            for index in (INDEX, archive_index, identity_index, portraits_index):
+                refs.update(r.get("image", "") for r in get(conn, index, {}).get("entries", []))
         for _, length, path in sorted(files):
             if ASSET_PREFIX + path.name in refs or path.name in self._pending_files:
                 continue
@@ -396,6 +411,19 @@ class CreatorVisualsService:
         finally:
             self._unpin(pending)
 
+    def work_previews(self, conn, page):
+        """Release artwork is a revocable overlay, never a profile portrait."""
+        from server.domains.creator_trends_live import _preview_targets
+        from server.ingest.cn_identity import _rev
+        with self._lock:
+            saved = {p["canonical_key"]: self._work_previews[p["canonical_key"]] for p in page
+                     if p["canonical_key"] in self._work_previews}
+        if not saved:
+            return {}
+        rows = _preview_targets(conn)
+        return {key: urls for key, (revision, urls) in saved.items()
+                if key in rows and not self._locked(rows[key]) and _rev(rows[key]) == revision}
+
     def _collect(self, row, plugin_avatar, plugin_previews, pending, force, *,
                  allow_scene_previews: bool = False, referers: dict[str, str] | None = None):
         people = row["kind"] != "cn_studio"
@@ -425,8 +453,7 @@ class CreatorVisualsService:
 
         seen: set[str] = set()
 
-        def collect(urls, *, require_face_override: bool | None = None):
-            need_face = people if require_face_override is None else require_face_override
+        def collect(urls, *, need_face=people):
             for url in urls:
                 if self._stop.is_set() or len(found) >= 3:
                     return
@@ -442,22 +469,34 @@ class CreatorVisualsService:
                 if result:
                     found[result[0]] = result[1]
 
+        if allow_scene_previews:
+            # Keep the worker's legacy thumbnail result, but never write a
+            # release still to the profile or reuse it as a face candidate.
+            from server.ingest.cn_identity import _rev
+            collect(plugin_previews or [], need_face=False)
+            previews = list(found)
+            if not previews or self._stop.is_set():
+                return {"ok": False, "avatar_url": "", "preview_images": []}
+            key = row["canonical_key"]
+            with self._lock:
+                self._work_previews.pop(key, None)
+                if len(self._work_previews) >= 200:
+                    self._work_previews.pop(next(iter(self._work_previews)))
+                self._work_previews[key] = (_rev(row), previews)
+            return {"ok": True, "avatar_url": previews[0], "preview_images": previews}
+
         if not force:
             reuse_cached()
-        all_urls = [u for u in [plugin_avatar, *(plugin_previews or [])] if u]
-        collect(all_urls)
-        # For verified release preview stills / official banners (e.g. masked creators or release contact sheets),
-        # fall back to non-face-gated caching only when explicitly authorized by a verified provider.
-        if allow_scene_previews and len(found) < 3 and all_urls:
-            seen.clear()
-            collect(all_urls, require_face_override=False)
-        # A caption and a detected face do not establish ownership.
-        # Only a provider for this profile can supply new pictures.
+        previous_urls = set(found)
+        collect([plugin_avatar])
+        avatar = next((url for url in found if url not in previous_urls), "")
+        collect(plugin_previews or [])
         if force:
             reuse_cached()
         if not found or self._stop.is_set():
             return {"ok": False, "avatar_url": "", "preview_images": []}
-        avatar = max(found, key=found.get)
+        if not avatar and row["avatar_url"] in found:
+            avatar = row["avatar_url"]
         previews = list(found)[:3]
         now = utc_now_iso()
         with self.db.user_db() as conn:
@@ -521,6 +560,7 @@ class CreatorVisualsService:
                 if self._ready(row):
                     with self._lock:
                         self._hints.pop(key, None)
+                        self._hint_meta.pop(key, None)
                     continue
                 with self._lock:
                     if key not in self._hints:
@@ -543,6 +583,11 @@ class CreatorVisualsService:
             meta = self._hint_meta.pop(key, {})
         complete = False
         try:
+            if meta.get("allow_scene_previews"):
+                from server.domains.creator_trends_live import _preview_targets
+                with self.db.user_db() as conn:
+                    if key not in _preview_targets(conn):
+                        return
             result = self.fetch_visuals_for_entry(
                 key,
                 plugin_avatar=avatar,
@@ -568,13 +613,47 @@ class CreatorVisualsService:
         with self._lock:
             self._resolving = bool(active)
 
+    def discovery_running(self):
+        return bool(self._discovery_job and not self._discovery_job.done())
+
+    def schedule_discovery(self):
+        with self._lock:
+            if self._stop.is_set() or self.discovery_running():
+                return False
+            self.discovery_deferred = False
+            self._discovery_job = self._executor.submit(self._discovery_batch)
+            return True
+
+    def _discovery_batch(self):
+        from server.domains.cn_assets import batch, busy
+        from server.ingest import cn_directory, cn_archive, cn_identity, cn_portraits
+        import logging
+        def interrupted():
+            return self._stop.is_set() or bool(self.warmup and (
+                self.warmup.paused("creators") or
+                (getattr(self.warmup, "is_playing", None) and self.warmup.is_playing())))
+        for task in (lambda: cn_identity.refresh(self.db, self, stop=lambda: interrupted() or busy(self.db)),
+                     lambda: batch(self.db, self.cache_dir.parent, stop=interrupted),
+                     lambda: cn_portraits.refresh(self.db, self, stop=lambda: interrupted() or busy(self.db)),
+                     lambda: cn_archive.refresh(self.db, self, stop=lambda: interrupted() or busy(self.db)),
+                     lambda: cn_directory.refresh(self.db, self)):
+            try:
+                if interrupted() or busy(self.db):
+                    self.discovery_deferred = True
+                    break
+                if task().get("state") in ("paused", "busy"):
+                    self.discovery_deferred = True
+                    break
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Creator maintenance deferred (%s)", type(exc).__name__)
+
     def warming_count(self) -> int:
         with self._lock:
             return len(self._inflight)
 
     def is_warming(self) -> bool:
         with self._lock:
-            return bool(self._inflight) or self._resolving
+            return bool(self._inflight) or self._resolving or self.discovery_running()
 
     def close(self) -> None:
         with self._lock:

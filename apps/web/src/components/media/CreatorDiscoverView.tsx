@@ -43,6 +43,7 @@ import {
   PrimaryCta,
   SkeletonBlock,
 } from '@/components/ui/GlassKit';
+import { IndependentFeed, Pin } from './IndependentFeed';
 import { useApp } from '@/state/appStore';
 
 export type CreatorDiscoverMode = 'recommended' | 'hot' | 'recent' | 'following' | 'random';
@@ -79,6 +80,8 @@ const MODE_META: ReadonlyArray<{ key: CreatorDiscoverMode; label: string }> = [
 ];
 
 type DiscoverProfileCompat = CreatorDiscoverProfile & {
+  pin_key?: string;
+  pinned?: boolean;
   source_kind?: string;
   profile_label?: string;
   display_bio?: string;
@@ -175,7 +178,17 @@ function friendlyActionError(err: unknown, fallback: string): string {
   return fallback;
 }
 
-export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
+export function CreatorDiscoverView(props:CreatorDiscoverViewProps) {
+  const {authUser}=useApp();
+  const viewer=String(authUser?.id ?? 'guest')+':'+authUser?.role;
+  if(props.fetchDiscover || props.discoverMode || props.onOpenOwnedCreator) return <CreatorBoard {...props}/>;
+  return <IndependentFeed key={viewer} admin={props.isAdmin} viewer={viewer}>
+    {(group, initial)=><CreatorBoard key={group+initial} {...props} group={group} initial={initial}/>}
+  </IndependentFeed>;
+}
+
+const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:string}> = ({
+  group, initial,
   isAdmin,
   embedded = false,
   onOpenOwnedCreator,
@@ -213,7 +226,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
   const [category, setCategory] = useState<string>('all');
   const [style, setStyle] = useState<string>('');
   const [source, setSource] = useState<string>('all');
-  const [localQ, setLocalQ] = useState<string>('');
+  const [localQ, setLocalQ] = useState<string>(initial||'');
   const [limit, setLimit] = useState<number>(PAGE_SIZE);
   const [adminToolsOpen, setAdminToolsOpen] = useState<boolean>(false);
   const [bioExpanded, setBioExpanded] = useState<boolean>(false);
@@ -416,6 +429,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
       source,
       effectiveQ,
       limit,
+      group,
     ],
     enabled: canFetchMode,
     queryFn: () =>
@@ -433,7 +447,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
         : fetchCreatorDiscoverV1({
             mode: activeMode,
             scope,
-            category,
+            category: group === 'cn_studio' ? 'cn_studio' : category === 'all' && group ? 'people' : category,
             style,
             source,
             q: effectiveQ,
@@ -512,14 +526,22 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
     });
   };
 
-  const resolvePreviewUrls = (c: CreatorDiscoverProfile): string[] => {
+  const resolveAvatarUrl = (c: CreatorDiscoverProfile): string => {
+    const trimmed = String(c.avatar_url || '').trim();
+    if (!trimmed) return '';
+    const resolved = transport.resolveMediaUrl(trimmed);
+    return resolved && !failedUrls.has(resolved) ? resolved : '';
+  };
+
+  const resolveWorkPreviews = (c: CreatorDiscoverProfile, avatarUrl = ''): string[] => {
     const seen = new Set<string>();
     const out: string[] = [];
-    for (const raw of [c.avatar_url, ...(c.preview_images || [])]) {
+    for (const raw of c.preview_images || []) {
       const trimmed = String(raw || '').trim();
       if (!trimmed) continue;
       const resolved = transport.resolveMediaUrl(trimmed);
       if (!resolved || seen.has(resolved) || failedUrls.has(resolved)) continue;
+      if (avatarUrl && resolved === avatarUrl) continue;
       seen.add(resolved);
       out.push(resolved);
       if (out.length >= 3) break;
@@ -652,7 +674,8 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
   const activeDisplayName = currentProfile
     ? (currentProfile.display_name || currentProfile.canonical_name || '').trim() || '未命名网黄'
     : '';
-  const activePreviews = currentProfile ? resolvePreviewUrls(currentProfile) : [];
+  const activeAvatarUrl = currentProfile ? resolveAvatarUrl(currentProfile) : '';
+  const activePreviews = currentProfile ? resolveWorkPreviews(currentProfile, activeAvatarUrl) : [];
   const activeBio = currentProfile ? (currentProfile.display_bio || currentProfile.bio || '').trim() : '';
   const activePlatform = currentProfile ? resolveCleanPlatform(currentProfile) : '';
   const activeAliases = currentProfile
@@ -920,7 +943,10 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
         {isAdmin && adminToolsOpen ? (
           <div className="rounded-2xl border border-white/[0.09] bg-white/[0.03] p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
             <div className="flex flex-wrap items-center gap-3">
-              <CoverReview key={authKey} missing={items.filter((it) => !resolvePreviewUrls(it).length)} />
+              <CoverReview key={authKey} missing={items.filter((it) => {
+                const ava = resolveAvatarUrl(it);
+                return !resolveWorkPreviews(it, ava).length && !ava;
+              })} />
               <PublicSources value={publicSources} onChange={setPublicSources} />
             </div>
             <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-dim)]">
@@ -983,7 +1009,8 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
               const cardKey = c.canonical_key || c.canonical_name;
               const isOwned = c.owned_count > 0;
               const isLive = c.source_kind === 'live_trend' || c.source === 'live_trend' || c.source === 'plugin';
-              const previews = resolvePreviewUrls(c);
+              const avatarUrl = resolveAvatarUrl(c);
+              const previews = resolveWorkPreviews(c, avatarUrl);
               const displayName = (c.display_name || c.canonical_name || '').trim() || '未命名网黄';
               const platformText = resolveCleanPlatform(c);
               const primaryHandle = (c.handles?.[0] || '').trim();
@@ -1008,7 +1035,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                       : 'border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.5)]',
                   ].join(' ')}
                 >
-                  {/* 统一 16:10 视觉头图区 */}
+                  {/* 统一 16:10 视觉头图区（作品预览优先，不将独立头像混充作品图） */}
                   <div
                     onClick={() => openProfile(c)}
                     className="relative aspect-[16/10] w-full overflow-hidden bg-[#15111D] cursor-pointer"
@@ -1018,7 +1045,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                         <div className="col-span-2 h-full overflow-hidden">
                           <img
                             src={previews[0]}
-                            alt={displayName}
+                            alt=""
                             loading="lazy"
                             onError={() => markImageFailed(previews[0])}
                             className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
@@ -1125,19 +1152,31 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                     ) : null}
                   </div>
 
-                  {/* 卡片信息体 */}
+                  {/* 卡片信息体（保留独立头像，不与作品图混淆） */}
                   <div
                     onClick={() => openProfile(c)}
                     className="p-3.5 pb-2.5 flex-1 flex flex-col gap-2 cursor-pointer min-w-0"
                   >
-                    <div className="space-y-0.5 min-w-0">
-                      <h3 className="text-sm font-bold text-white leading-snug truncate group-hover:text-[var(--ink)] transition-colors">
-                        {displayName}
-                      </h3>
-                      <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-dim)] truncate">
-                        {platformText ? <span className="truncate">{platformText}</span> : null}
-                        {platformText && primaryHandle ? <span className="opacity-40">·</span> : null}
-                        {primaryHandle ? <span className="font-mono text-white/70 truncate">{primaryHandle}</span> : null}
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      {avatarUrl ? (
+                        <img
+                          key={avatarUrl}
+                          src={avatarUrl}
+                          alt=""
+                          loading="lazy"
+                          onError={() => markImageFailed(avatarUrl)}
+                          className="w-8 h-8 rounded-full object-cover object-top border border-[var(--stroke)] bg-[var(--card-hi)] shrink-0 mt-0.5"
+                        />
+                      ) : null}
+                      <div className="space-y-0.5 min-w-0 flex-1">
+                        <h3 className="text-sm font-bold text-white leading-snug truncate group-hover:text-[var(--ink)] transition-colors">
+                          {displayName}
+                        </h3>
+                        <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-dim)] truncate">
+                          {platformText ? <span className="truncate">{platformText}</span> : null}
+                          {platformText && primaryHandle ? <span className="opacity-40">·</span> : null}
+                          {primaryHandle ? <span className="font-mono text-white/70 truncate">{primaryHandle}</span> : null}
+                        </div>
                       </div>
                     </div>
 
@@ -1173,6 +1212,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                   {/* 底部操作条：看本地 / 找片源 + 关注 */}
                   <div className="px-3.5 py-2.5 border-t border-white/[0.06] bg-black/20 flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 min-w-0">
+                      {group === 'people' && c.pin_key && <Pin id={c.pin_key} saved={!!c.pinned} />}
                       {isOwned && c.creator_id ? (
                         <button
                           type="button"
@@ -1254,39 +1294,60 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
           >
             {/* 顶部身份头 */}
             <div className="flex items-start justify-between gap-3">
-              <div className="space-y-1 min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-lg font-bold text-white leading-snug break-words">
-                    {activeDisplayName}
-                  </h3>
-                  {currentProfile.owned_count > 0 ? (
-                    <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/25 text-emerald-200 border border-emerald-400/40 shrink-0 tabular-nums">
-                      已入库 · {currentProfile.owned_count} 部
-                    </span>
-                  ) : null}
-                  {currentProfile.trend_badge ? (
-                    <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-rose-500/20 text-rose-200 border border-rose-400/35 shrink-0">
-                      {currentProfile.trend_badge}
-                    </span>
-                  ) : null}
-                </div>
-                {activePlatform || activeAliases.length > 0 || currentProfile.handles?.length ? (
-                  <div className="text-xs text-[var(--text-dim)] flex flex-wrap items-center gap-x-2 gap-y-1">
-                    {activePlatform ? <span>{activePlatform}</span> : null}
-                    {activeAliases.length > 0 ? (
-                      <>
-                        {activePlatform ? <span className="opacity-40">·</span> : null}
-                        <span className="break-words">别名：{activeAliases.join(' / ')}</span>
-                      </>
+              <div className="flex items-start gap-3 min-w-0 flex-1">
+                {activeAvatarUrl ? (
+                  <button
+                    type="button"
+                    aria-label="放大头像"
+                    onClick={() =>
+                      openLightbox([{ url: activeAvatarUrl, title: activeDisplayName }], 0)
+                    }
+                    className="w-12 h-12 sm:w-14 sm:h-14 rounded-full overflow-hidden border border-[var(--stroke)] hover:border-[var(--ink)] bg-[var(--card-hi)] shrink-0 cursor-pointer"
+                  >
+                    <img
+                      src={activeAvatarUrl}
+                      alt=""
+                      onError={() => markImageFailed(activeAvatarUrl)}
+                      className="w-full h-full object-cover object-top"
+                    />
+                  </button>
+                ) : null}
+                <div className="space-y-1 min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-lg font-bold text-white leading-snug break-words">
+                      {activeDisplayName}
+                    </h3>
+                    {currentProfile.owned_count > 0 ? (
+                      <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/25 text-emerald-200 border border-emerald-400/40 shrink-0 tabular-nums">
+                        已入库 · {currentProfile.owned_count} 部
+                      </span>
                     ) : null}
-                    {currentProfile.handles?.length ? (
-                      <>
-                        {activePlatform || activeAliases.length > 0 ? <span className="opacity-40">·</span> : null}
-                        <span className="font-mono text-white/85 break-all">{currentProfile.handles.join(' ')}</span>
-                      </>
+                    {currentProfile.trend_badge ? (
+                      <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-rose-500/20 text-rose-200 border border-rose-400/35 shrink-0">
+                        {currentProfile.trend_badge}
+                      </span>
                     ) : null}
                   </div>
-                ) : null}
+                  {activePlatform || activeAliases.length > 0 || currentProfile.handles?.length ? (
+                    <div className="text-xs text-[var(--text-dim)] flex flex-wrap items-center gap-x-2 gap-y-1">
+                      {activePlatform ? <span>{activePlatform}</span> : null}
+                      {activeAliases.length > 0 ? (
+                        <>
+                          {activePlatform ? <span className="opacity-40">·</span> : null}
+                          <span className="break-words">别名：{activeAliases.join(' / ')}</span>
+                        </>
+                      ) : null}
+                      {currentProfile.handles?.length ? (
+                        <>
+                          {activePlatform || activeAliases.length > 0 ? (
+                            <span className="opacity-40">·</span>
+                          ) : null}
+                          <span className="font-mono text-white/85 break-all">{currentProfile.handles.join(' ')}</span>
+                        </>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
               </div>
               <button
                 type="button"
@@ -1298,7 +1359,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
               </button>
             </div>
 
-            {/* 实景预览图画廊（点击灯箱放大） */}
+            {/* 优先展示作品预览图（点击灯箱放大，不与独立头像混淆） */}
             {activePreviews.length > 0 ? (
               <div
                 className={[
@@ -1318,12 +1379,12 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                       openLightbox(
                         activePreviews.map((u) => ({
                           url: u,
-                          title: activeDisplayName,
+                          title: `${activeDisplayName} · 作品预览`,
                         })),
                         idx,
                       )
                     }
-                    aria-label={`放大第 ${idx + 1} 张预览图`}
+                    aria-label={`放大第 ${idx + 1} 张作品预览图`}
                     className="aspect-[3/4] rounded-2xl overflow-hidden bg-black/50 border border-white/15 hover:border-[var(--ink)] cursor-pointer group"
                   >
                     <img

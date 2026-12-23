@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -141,10 +142,14 @@ def _extract_creator_from_release(
 
     # 1. Unified offline influencer signal extractor (handles known dictionary, real @handles, role anchors, clean brackets)
     sig = extract_influencer_signal(cleaned, known_dict=known_dict or {})
-    if sig.get("kind") == "creator" and sig.get("name"):
+    if sig.get("type") == "studio":
+        return "", [], default_kind, default_platform
+    if sig.get("type") == "creator" and sig.get("name"):
         cand = _clean_candidate_name(sig["name"])
         if cand:
             aliases = [a for a in (sig.get("aliases") or []) if _clean_candidate_name(a.lstrip("@"))]
+            if sig.get("proof") == "at_handle":
+                aliases.append("@" + cand)
             plat = default_platform
             low = cleaned.lower()
             if "fansly" in low:
@@ -265,14 +270,14 @@ def _make_client_kw(
         headers["Referer"] = referer
     kw: dict[str, Any] = {
         "timeout": timeout_sec,
-        "follow_redirects": True,
+        "follow_redirects": False,
+        "trust_env": False,
         "headers": headers,
     }
     if transport is not None:
         kw["transport"] = transport
     elif proxy_router is not None:
         _ch, px = proxy_router.resolve(url, channel="scraper_proxy")
-        kw["trust_env"] = False
         if px:
             kw["proxy"] = px
     return kw
@@ -307,6 +312,8 @@ def _resolve_image_host_page(
 ) -> tuple[str, str]:
     """Resolve an image-host viewer page (imagetwist/imgbox/pixhost/ibb/postimg) to (direct_img_url, referer)."""
     try:
+        if not _is_viewer_host(page_url) or urlsplit(page_url).username is not None:
+            return "", ""
         kw = _make_client_kw(page_url, proxy_router=proxy_router, transport=transport, timeout_sec=timeout_sec)
         with httpx.Client(**kw) as hc:
             resp = hc.get(page_url)
@@ -341,7 +348,7 @@ def extract_sukebei_view_images(
     max_images: int = 2,
 ) -> list[tuple[str, str]]:
     """Fetch a Sukebei `/view/{id}` page and return [(image_url, referer), ...] from its release description."""
-    if not view_url or "/view/" not in view_url:
+    if not re.fullmatch(r"https://sukebei\.nyaa\.si/view/[0-9]+", view_url or ""):
         return []
     try:
         kw = _make_client_kw(view_url, proxy_router=proxy_router, transport=transport, timeout_sec=timeout_sec)
@@ -423,6 +430,8 @@ def fetch_fansly_public_profile(
                         return u
             return ""
 
+        if str(acc.get("username") or "").casefold() != handle.casefold():
+            return None
         avatar = _pick_media_url(acc.get("avatar"))
         banner = _pick_media_url(acc.get("banner"))
         followers = int(acc.get("followCount") or 0)
@@ -430,7 +439,8 @@ def fetch_fansly_public_profile(
         if not avatar and not banner:
             return None
         return {
-            "username": str(acc.get("username") or handle),
+            "username": str(acc["username"]),
+            "account": "fansly:" + str(acc.get("id") or ""),
             "display_name": str(acc.get("displayName") or "").strip(),
             "avatar_url": avatar,
             "banner_url": banner,
@@ -445,25 +455,24 @@ def purge_invalid_live_trends(db: Any) -> int:
     """Remove historical `live_trend` entries whose names fail the clean-influencer gatekeeper."""
     if db is None:
         return 0
+    from server.domains.creator_visuals import CreatorVisualsService
     removed = 0
     with db.user_db() as conn:
         rows = conn.execute(
-            "SELECT canonical_key, canonical_name FROM creator_discover_entries "
+            "SELECT canonical_key, canonical_name, avatar_url, updated_at FROM creator_discover_entries "
             "WHERE source_kind='live_trend' AND dismissed=0"
         ).fetchall()
         bad_keys = [
-            r["canonical_key"]
+            (r["canonical_key"], r["avatar_url"], r["updated_at"])
             for r in rows
-            if not _clean_candidate_name(r["canonical_name"])
+            if not CreatorVisualsService._locked(r) and not _clean_candidate_name(r["canonical_name"])
         ]
         if bad_keys:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                "DELETE FROM creator_discover_entries WHERE source_kind='live_trend' "
-                "AND canonical_key IN (SELECT value FROM json_each(?))",
-                (json.dumps(bad_keys, ensure_ascii=False),),
-            )
-            removed = len(bad_keys)
+            removed = conn.executemany(
+                "DELETE FROM creator_discover_entries WHERE source_kind='live_trend' AND dismissed=0 "
+                "AND canonical_key=? AND avatar_url=? AND updated_at=?", bad_keys,
+            ).rowcount
     return removed
 
 
@@ -506,6 +515,56 @@ def _bilingual_dedup_key(name: str) -> str:
     return low
 
 
+def _credited_work(title, name, kind):
+    from server.ingest.cn_directory import eligible
+    if not eligible(title) or re.search(r"多人|合集|联动|同框|[、&＋+]", title):
+        return False
+    credit, _, category, _ = _extract_creator_from_release(title, "cn_selfie", "")
+    return category == kind and credit.casefold() == name.casefold()
+
+
+def _release_images(view_urls, proxy_router, transport):
+    previews, referers = [], {}
+    for url in view_urls[:2]:
+        for image, ref in extract_sukebei_view_images(
+            url, proxy_router=proxy_router, transport=transport, timeout_sec=4.5, max_images=2,
+        ):
+            if image not in previews:
+                previews.append(image)
+                if ref:
+                    referers[image] = ref
+            if len(previews) == 3:
+                break
+        if len(previews) == 3:
+            break
+    return ("", previews, referers) if previews else None
+
+
+def _preview_targets(conn):
+    """Only public, corroborated names may leave the server for work lookups."""
+    from server.ingest import cn_directory, cn_identity, cn_portraits
+    if not cn_directory.get(conn, cn_portraits.ENABLED, False):
+        return {}
+    rows = {row["canonical_key"]: row for row, _, _ in cn_portraits._targets(conn)}
+    for row, (_, _, fan, _) in cn_identity._candidates(conn):
+        if fan:
+            rows[row["canonical_key"]] = row
+    from server.domains.creator_visuals import CreatorVisualsService
+    return {k: row for k, row in rows.items() if not CreatorVisualsService._locked(row)}
+
+
+def _verified_fansly(conn):
+    from server.ingest import cn_directory, cn_identity
+    if not cn_directory.get(conn, cn_identity.ENABLED, False):
+        return {}
+    entries = cn_directory.get(conn, cn_identity.INDEX, {}).get("entries", [])
+    current = {e["key"]: e for e in entries if e["account"].startswith("fansly:")
+               and e["checked"] >= time.time() - 7 * cn_identity.DAY}
+    return {row["canonical_key"]: (fan, current[row["canonical_key"]]["account"])
+            for row, (_, _, fan, _) in cn_identity._candidates(conn)
+            if fan and current.get(row["canonical_key"], {}).get("rev") == cn_identity._rev(row)}
+
+
 def fetch_live_creator_trends(
     proxy_router: Any = None,
     *,
@@ -519,8 +578,8 @@ def fetch_live_creator_trends(
     """Fetch real-time trending creators from live public RSS seeder/release heat + real release visuals."""
     view = sites(db or proxy_router)
     known_dict = _load_known_dict(db)
-    agg: dict[str, dict[str, Any]] = {}
-    bilingual_to_key: dict[str, str] = {}
+    agg: dict[tuple[str, str], dict[str, Any]] = {}
+    bilingual_to_key: dict[tuple[str, str], tuple[str, str]] = {}
     fetched_feeds = 0
     total_releases = 0
 
@@ -545,29 +604,32 @@ def fetch_live_creator_trends(
                 total_releases += len(res[2])
             feed_results.append(res)
 
+    from server.ingest.creator_public import valid_hash
     indexed: list[dict[str, Any]] = []
-    seen_releases: set[tuple[str, str]] = set()
+    seen_releases: set[str | tuple[str, str]] = set()
     for default_kind, default_platform, releases in feed_results:
         for rel in releases:
-            release_key = (rel["title"].strip().casefold(), rel["size_text"])
-            if release_key in seen_releases:
+            release = rel["hash"].lower() if valid_hash(rel.get("hash")) else (
+                rel["title"].strip().casefold(), rel["size_text"])
+            if release in seen_releases:
                 continue
-            seen_releases.add(release_key)
+            seen_releases.add(release)
+            # A missing credit must not discard the publication itself.
+            indexed.append(rel)
             name, aliases, kind, platform = _extract_creator_from_release(
                 rel["title"], default_kind, default_platform, known_dict=known_dict,
             )
             if not name:
                 continue
-            indexed.append(rel)
             raw_key = to_simplified_zh(name).casefold()
-            bi_key = _bilingual_dedup_key(name)
+            bi_key = (kind, _bilingual_dedup_key(name))
             # Merge bilingual order variants ('Tokar 浵卡' == '浵卡Tokar') or handle+alias ('yuumeilyn 虞梅' -> 'yuumeilyn')
-            key = bilingual_to_key.get(bi_key, raw_key)
+            key = bilingual_to_key.get(bi_key, (kind, raw_key))
             if key not in agg:
                 parts = re.findall(r"[a-z0-9_]{4,}", raw_key)
                 for p_tok in parts:
-                    if p_tok in agg:
-                        key = p_tok
+                    if (kind, p_tok) in agg:
+                        key = (kind, p_tok)
                         aliases = [*aliases, name]
                         break
             ent = agg.get(key)
@@ -599,7 +661,8 @@ def fetch_live_creator_trends(
             if clean_t and clean_t not in ent["titles"] and len(ent["titles"]) < 5:
                 ent["titles"].append(clean_t)
             vu = str(rel.get("view_url") or "").strip()
-            if vu and vu not in ent["view_urls"] and len(ent["view_urls"]) < 3:
+            if (vu and vu not in ent["view_urls"] and len(ent["view_urls"]) < 3
+                    and _credited_work(rel["title"], ent["canonical_name"], kind)):
                 ent["view_urls"].append(vu)
 
     # Rank by real release activity + seeder heat
@@ -614,48 +677,44 @@ def fetch_live_creator_trends(
 
     selected = ranked[:max_creators]
 
+    public_rows, accounts = {}, {}
+    if db and resolve_visuals and selected and max_visual_lookups > 0:
+        with db.user_db() as conn:
+            public_rows = _preview_targets(conn)
+            accounts = _verified_fansly(conn)
+
     def _resolve_entry_visuals(
         canonical_name: str,
-        handles: list[str] | set[str],
+        kind: str,
         platform: str,
         view_urls: list[str],
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[tuple[str, str], dict[str, Any]]:
         key = to_simplified_zh(canonical_name).casefold()
-        avatar = ""
         previews: list[str] = []
         referers: dict[str, str] = {}
         followers = 0
         official_about = ""
 
-        handle_candidates: list[str] = [h.lstrip("@") for h in handles]
-        if platform.lower() in ("fansly", "onlyfans") and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{2,28}", canonical_name):
-            handle_candidates.append(canonical_name)
-        for cand_h in list(dict.fromkeys(handle_candidates))[:2]:
-            fp = fetch_fansly_public_profile(cand_h, proxy_router=proxy_router, transport=transport, timeout_sec=4.0)
-            if fp:
-                avatar = fp["avatar_url"] or avatar
-                if fp["banner_url"]:
-                    previews.append(fp["banner_url"])
+        # Account portraits are supplied only by cn_identity.image_map, which
+        # rechecks the opt-in, account binding and revision at display time.
+        if key in accounts and platform.lower() == "fansly":
+            handle, account = accounts[key]
+            fp = fetch_fansly_public_profile(handle, proxy_router=proxy_router, transport=transport, timeout_sec=4.0)
+            if fp and fp.get("account") == account:
                 followers = fp["followers"]
                 official_about = fp["about"]
-                break
+                if key in public_rows and fp["banner_url"]:
+                    previews.append(fp["banner_url"])
 
-        for vu in view_urls[:2]:
-            if len(previews) >= 3:
-                break
-            imgs = extract_sukebei_view_images(
-                vu, proxy_router=proxy_router, transport=transport, timeout_sec=4.5, max_images=2,
-            )
-            for img_url, ref in imgs:
-                if img_url not in previews:
-                    previews.append(img_url)
-                    if ref:
-                        referers[img_url] = ref
-                if not avatar:
-                    avatar = img_url
+        if key not in public_rows or public_rows[key]["kind"] != kind:
+            view_urls = []
+        release = _release_images(view_urls, proxy_router, transport)
+        if release:
+            _, shots, referers = release
+            previews.extend(shots)
 
-        return key, {
-            "avatar_url": avatar,
+        return (kind, key), {
+            "avatar_url": "",
             "preview_images": previews[:3],
             "referers": referers,
             "followers": followers,
@@ -663,26 +722,26 @@ def fetch_live_creator_trends(
         }
 
     # Resolve real subject-attributed visuals (Fansly official API + Sukebei release /view/{id} previews)
-    visual_hints: dict[str, dict[str, Any]] = {}
+    visual_hints: dict[tuple[str, str], dict[str, Any]] = {}
     remaining_view_targets: list[dict[str, Any]] = []
-    if resolve_visuals and selected and max_visual_lookups > 0:
+    if public_rows or accounts:
         targets = selected[:max_visual_lookups]
         with ThreadPoolExecutor(max_workers=4) as pool:
             for k, info in pool.map(
                 lambda pair: _resolve_entry_visuals(
-                    pair[1]["canonical_name"], pair[1]["handles"], pair[1]["platform"], pair[1]["view_urls"],
+                    pair[1]["canonical_name"], pair[1]["kind"], pair[1]["platform"], pair[1]["view_urls"],
                 ),
                 targets,
             ):
-                if info["avatar_url"] or info["preview_images"]:
+                if info["followers"] or info["about"] or info["preview_images"]:
                     visual_hints[k] = info
         for _heat, ent in selected[max_visual_lookups:]:
-            if ent["view_urls"] or ent["handles"] or ent["platform"].lower() in ("fansly", "onlyfans"):
+            row = public_rows.get(to_simplified_zh(ent["canonical_name"]).casefold())
+            if row and row["kind"] == ent["kind"] and ent["view_urls"]:
                 remaining_view_targets.append({
                     "canonical_key": to_simplified_zh(ent["canonical_name"]).casefold(),
                     "canonical_name": ent["canonical_name"],
-                    "handles": sorted(ent["handles"]),
-                    "platform": ent["platform"],
+                    "kind": ent["kind"],
                     "view_urls": list(ent["view_urls"]),
                 })
 
@@ -690,7 +749,7 @@ def fetch_live_creator_trends(
     today_label = dt.datetime.now(dt.timezone.utc).strftime("%m-%d")
     for rank_idx, (heat, ent) in enumerate(selected, start=1):
         key = to_simplified_zh(ent["canonical_name"]).casefold()
-        vh = visual_hints.get(key) or {}
+        vh = visual_hints.get((ent["kind"], key)) or {}
         style_tags = _extract_style_tags(ent["titles"], ent["platform"])
         score = min(98.0, round(62.0 + min(36.0, heat / 12.0), 1))
         tier = "近期活跃"
@@ -727,7 +786,7 @@ def fetch_live_creator_trends(
         "ok": True,
         "feeds_fetched": fetched_feeds,
         "_public_releases": indexed,
-        "_visual_hints": visual_hints,
+        "_visual_hints": {key: info for (_, key), info in visual_hints.items()},
         "_remaining_view_targets": remaining_view_targets,
         "releases_scanned": total_releases,
         "items": items,
@@ -745,42 +804,7 @@ def resolve_view_targets_batch(
         return {}
 
     def _one(t: dict[str, Any]) -> tuple[str, tuple[str, list[str], dict[str, str]] | None]:
-        ck = str(t.get("canonical_key") or "").strip()
-        cname = str(t.get("canonical_name") or "").strip()
-        handles = [str(h).lstrip("@") for h in (t.get("handles") or []) if str(h).strip()]
-        plat = str(t.get("platform") or "")
-        view_urls = [str(u).strip() for u in (t.get("view_urls") or []) if str(u).strip()]
-        avatar = ""
-        previews: list[str] = []
-        referers: dict[str, str] = {}
-
-        if plat.lower() in ("fansly", "onlyfans"):
-            for cand in list(dict.fromkeys([*handles, cname]))[:2]:
-                if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{2,28}", cand):
-                    fp = fetch_fansly_public_profile(cand, proxy_router=proxy_router, transport=transport, timeout_sec=3.5)
-                    if fp:
-                        avatar = fp["avatar_url"] or avatar
-                        if fp["banner_url"]:
-                            previews.append(fp["banner_url"])
-                        break
-
-        for vu in view_urls[:2]:
-            if len(previews) >= 3:
-                break
-            imgs = extract_sukebei_view_images(
-                vu, proxy_router=proxy_router, transport=transport, timeout_sec=4.5, max_images=2,
-            )
-            for img_url, ref in imgs:
-                if img_url not in previews:
-                    previews.append(img_url)
-                    if ref:
-                        referers[img_url] = ref
-                if not avatar:
-                    avatar = img_url
-
-        if not avatar and not previews:
-            return ck, None
-        return ck, (avatar, previews[:3], referers)
+        return t["canonical_key"], _release_images(t["view_urls"], proxy_router, transport)
 
     out: dict[str, tuple[str, list[str], dict[str, str]]] = {}
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -798,29 +822,17 @@ def collect_missing_visual_hints(
     max_entries: int = 28,
     visuals: Any = None,
 ) -> dict[str, tuple[str, list[str], dict[str, str]]]:
-    """Resolve real release previews / Fansly portraits for any discover entries (live + curated) still missing visuals."""
+    """Backfill release stills only for permitted, publicly credited subjects."""
     if db is None or max_entries <= 0:
         return {}
-    from server.domains.creator_visuals import qualified_image
+    from server.ingest.cn_directory import eligible, get
+    from server.ingest.cn_portraits import ENABLED
 
-    missing_rows: list[dict[str, Any]] = []
     with db.user_db() as conn:
-        for row in conn.execute(
-            "SELECT canonical_key, canonical_name, aliases_json, handles_json, kind, platform, avatar_url, preview_images_json "
-            "FROM creator_discover_entries WHERE dismissed=0 "
-            "ORDER BY CASE WHEN source_kind='live_trend' THEN 0 ELSE 1 END, "
-            "trend_score DESC, "
-            "CASE tier WHEN '殿堂级' THEN 0 WHEN '顶流热门' THEN 1 WHEN '口碑精选' THEN 2 ELSE 3 END, canonical_key"
-        ):
-            ck = row["canonical_key"]
-            has_ok = qualified_image(row["avatar_url"], ck) and (
-                not visuals or not hasattr(visuals, "cached_path") or bool(visuals.cached_path(row["avatar_url"]))
-            )
-            if has_ok:
-                continue
-            missing_rows.append(dict(row))
-            if len(missing_rows) >= max_entries:
-                break
+        rows = sorted(_preview_targets(conn).values(),
+                      key=lambda row: (row["source_kind"] != "live_trend", -row["trend_score"], row["canonical_key"]))
+        missing_rows = [row for row in rows if not row["avatar_url"]
+                        and not json.loads(row["preview_images_json"])][:max_entries]
 
     if not missing_rows:
         return {}
@@ -830,57 +842,25 @@ def collect_missing_visual_hints(
     def _lookup_one(row: dict[str, Any]) -> tuple[str, tuple[str, list[str], dict[str, str]] | None]:
         ck = row["canonical_key"]
         name = str(row["canonical_name"] or "").strip()
-        handles = [str(h).lstrip("@") for h in json.loads(row["handles_json"] or "[]") if str(h).strip()]
-        aliases = [str(a).strip() for a in json.loads(row["aliases_json"] or "[]") if str(a).strip()]
-        avatar = ""
-        previews: list[str] = []
-        referers: dict[str, str] = {}
-
-        # 1. Try Fansly public profile for handles / OnlyFans creators
-        if row["kind"] in ("onlyfans", "twitter_creator"):
-            for cand in list(dict.fromkeys([*handles, name]))[:2]:
-                if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{2,28}", cand):
-                    fp = fetch_fansly_public_profile(cand, proxy_router=proxy_router, transport=transport, timeout_sec=3.5)
-                    if fp:
-                        avatar = fp["avatar_url"] or avatar
-                        if fp["banner_url"]:
-                            previews.append(fp["banner_url"])
-                        break
-
-        # 2. Query Sukebei RSS for this creator's own releases -> extract real release preview images
-        if len(previews) < 2:
-            search_term = next((t for t in [name, *aliases] if len(t) >= 2), "")
-            if search_term:
-                rss_url = view.url("sukebei", f"https://sukebei.nyaa.si/?page=rss&q={quote_plus(search_term)}&c=2_2")
-                try:
-                    kw = _make_client_kw(rss_url, proxy_router=proxy_router, transport=transport, timeout_sec=5.0)
-                    with httpx.Client(**view.client_options("sukebei", rss_url, kw)) as hc:
-                        resp = hc.get(rss_url)
-                    if resp.status_code == 200:
-                        rels = parse_sukebei_rss_items(resp.text)
-                        rels.sort(key=lambda r: (-int(r.get("seeders") or 0), -int(r.get("downloads") or 0)))
-                        for rel in rels[:2]:
-                            vu = str(rel.get("view_url") or "").strip()
-                            if not vu:
-                                continue
-                            imgs = extract_sukebei_view_images(
-                                vu, proxy_router=proxy_router, transport=transport, timeout_sec=4.0, max_images=2,
-                            )
-                            for img_url, ref in imgs:
-                                if img_url not in previews:
-                                    previews.append(img_url)
-                                    if ref:
-                                        referers[img_url] = ref
-                                if not avatar:
-                                    avatar = img_url
-                            if len(previews) >= 2:
-                                break
-                except Exception:
-                    pass
-
-        if not avatar and not previews:
+        if not eligible(name):
             return ck, None
-        return ck, (avatar, previews[:3], referers)
+        with db.user_db() as conn:
+            if not get(conn, ENABLED, False):
+                return ck, None
+        rss_url = view.url("sukebei", f"https://sukebei.nyaa.si/?page=rss&q={quote_plus(name)}&c=2_2")
+        try:
+            kw = _make_client_kw(rss_url, proxy_router=proxy_router, transport=transport, timeout_sec=5.0)
+            with httpx.Client(**view.client_options("sukebei", rss_url, kw)) as hc:
+                resp = hc.get(rss_url)
+            if resp.status_code != 200:
+                return ck, None
+            rels = parse_sukebei_rss_items(resp.text)
+        except (httpx.HTTPError, ValueError, OSError):
+            return ck, None
+        rels.sort(key=lambda r: (-r["seeders"], -r["downloads"]))
+        urls = [rel["view_url"] for rel in rels if rel["view_url"] and
+                _credited_work(rel["title"], name, row["kind"])]
+        return ck, _release_images(urls, proxy_router, transport)
 
     out: dict[str, tuple[str, list[str], dict[str, str]]] = {}
     with ThreadPoolExecutor(max_workers=5) as pool:
