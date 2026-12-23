@@ -294,6 +294,16 @@ class AppContext:
             proxy_router=self.proxy_router,
             llm_core=self.llm,
         )
+        from server.domains.jav_actor_enrichment import JavActorEnrichmentService
+
+        self.jav_actor_enrichment = JavActorEnrichmentService(
+            self.db,
+            scraper=self.scraper,
+            creator_enrichment=self.creator_enrichment,
+            creator_packs=self.creator_packs,
+            assets_dir=settings.assets_dir,
+            proxy_router=self.proxy_router,
+        )
         self.events = ClientEventHub(self.db)
         self.lib_housekeeping = LibraryHousekeepingService(self.db)
         self.jvedio = JvedioImporter(self.db)
@@ -321,6 +331,7 @@ class AppContext:
         # Wire scraper + signer + creator_enrichment into caretaker, search_curate & ingest_pipeline
         setattr(self.caretaker, "scraper", _BackgroundScraper(self.triage, "caretaker"))
         setattr(self.caretaker, "creator_enrichment", self.creator_enrichment)
+        setattr(self.caretaker, "jav_actor_enrichment", self.jav_actor_enrichment)
         setattr(self.caretaker, "proxy_router", self.proxy_router)
         setattr(self.caretaker, "assets_dir", settings.assets_dir)
         setattr(self.caretaker, "path_mapper", self.path_mapper)
