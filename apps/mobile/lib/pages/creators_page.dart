@@ -3069,7 +3069,7 @@ class _CreatorsPageState extends State<CreatorsPage>
         children: [
           Column(
             children: [
-              NavHeader(title: '创作者', subtitle: _subtitleText()),
+              NavHeader(title: '国产/网黄', subtitle: _subtitleText()),
               Padding(
                 padding: const EdgeInsets.fromLTRB(
                   AveraTokens.pagePad,

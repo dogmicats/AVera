@@ -431,7 +431,7 @@ class _ProfilePageState extends State<ProfilePage> {
                 if (app.isLoggedIn && app.isAdmin)
                   _row(
                     Icons.public_outlined,
-                    '站点规则',
+                    '站点网址修复',
                     '站点换址、检查更新和撤回',
                     () => Navigator.of(context).push(
                       MaterialPageRoute(builder: (_) => const SiteRulesPage()),
@@ -439,8 +439,8 @@ class _ProfilePageState extends State<ProfilePage> {
                   ),
                 _row(
                   Icons.subtitles_outlined,
-                  '在线字幕工作台',
-                  '健康度巡检 · 双源自动补全',
+                  '字幕管理',
+                  '健康度巡检 · 自动补全中文字幕',
                   () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SubtitleWorkbenchPage())),
                 ),
                 if (app.canDownload)

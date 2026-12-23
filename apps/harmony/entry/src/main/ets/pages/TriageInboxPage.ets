@@ -139,7 +139,7 @@ struct TriageInboxPage {
       const txt: string = await ApiClient.getTriageDiagnostics(item.id);
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, txt);
       await pasteboard.getSystemPasteboard().setData(data);
-      this.toast('已复制脱敏诊断包');
+      this.toast('已复制排障报告（不含隐私信息）');
     } catch (_err) {
       this.toast('复制失败（需要管理员权限）');
     }

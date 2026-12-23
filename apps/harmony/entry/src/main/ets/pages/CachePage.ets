@@ -38,6 +38,24 @@ interface ServerKind {
   desc: string;
 }
 
+interface DbTableStat {
+  name: string;
+  label?: string;
+  used_mb: number;
+  rows: number;
+}
+
+interface DbBreakdownPart {
+  total_mb: number;
+  tables: DbTableStat[];
+  estimated?: boolean;
+}
+
+interface DbBreakdown {
+  catalog_db?: DbBreakdownPart;
+  user_db?: DbBreakdownPart;
+}
+
 interface ServerReport {
   ok: boolean;
   kinds: ServerKind[];
@@ -46,6 +64,7 @@ interface ServerReport {
   stale_play_mb: number;
   stale_play_dirs: string[];
   free_mb: number;
+  db_breakdown?: DbBreakdown;
 }
 
 interface SetResp {
@@ -64,9 +83,13 @@ interface CleanResp {
   report?: ServerReport;
 }
 
-class CleanReq {
+class CleanPlayReq {
   key: string = '';
-  age_days: number = -1;
+  age_days: number = 0;
+}
+
+class CleanKeyReq {
+  key: string = '';
 }
 
 interface PlaySplit {
@@ -110,6 +133,11 @@ struct CachePage {
   @State serverFreeMb: number = 0;
   @State stalePlayMb: number = 0;
   @State serverNote: string = '';
+  @State catalogDbMb: number = 0;
+  @State catalogDbTables: DbTableStat[] = [];
+  @State userDbMb: number = 0;
+  @State userDbTables: DbTableStat[] = [];
+  @State dbOpen: boolean = false;
   @State pRemoteUsed: number = 0;
   @State pRemoteBudget: number = 0;
   @State pLocalUsed: number = 0;
@@ -207,6 +235,18 @@ struct CachePage {
     return `${mb.toFixed(1)} MB`;
   }
 
+  private applyServerReport(r: ServerReport): void {
+    this.serverKinds = r.kinds === undefined || r.kinds === null ? [] : r.kinds;
+    this.serverTotalMb = r.total_mb === undefined ? 0 : r.total_mb;
+    this.serverFreeMb = r.free_mb === undefined ? 0 : r.free_mb;
+    this.stalePlayMb = r.stale_play_mb === undefined ? 0 : r.stale_play_mb;
+    const db = r.db_breakdown;
+    this.catalogDbMb = db?.catalog_db?.total_mb ?? 0;
+    this.catalogDbTables = db?.catalog_db?.tables ?? [];
+    this.userDbMb = db?.user_db?.total_mb ?? 0;
+    this.userDbTables = db?.user_db?.tables ?? [];
+  }
+
   private async loadServer(): Promise<void> {
     if (!Store.I.ready) {
       return;
@@ -214,10 +254,7 @@ struct CachePage {
     try {
       const text: string = await httpGet(`${Store.I.user}/api/user/storage`, Store.I.token);
       const r: ServerReport = JSON.parse(text) as ServerReport;
-      this.serverKinds = r.kinds === undefined || r.kinds === null ? [] : r.kinds;
-      this.serverTotalMb = r.total_mb === undefined ? 0 : r.total_mb;
-      this.serverFreeMb = r.free_mb === undefined ? 0 : r.free_mb;
-      this.stalePlayMb = r.stale_play_mb === undefined ? 0 : r.stale_play_mb;
+      this.applyServerReport(r);
       this.serverNote = '';
       this.loadPlaySplit();
     } catch (err) {
@@ -264,10 +301,7 @@ struct CachePage {
       const text: string = await httpPut(`${Store.I.user}/api/user/storage`, Store.I.token, body);
       const r: SetResp = JSON.parse(text) as SetResp;
       if (r.report !== undefined && r.report !== null) {
-        this.serverKinds = r.report.kinds === undefined ? [] : r.report.kinds;
-        this.serverTotalMb = r.report.total_mb === undefined ? 0 : r.report.total_mb;
-        this.serverFreeMb = r.report.free_mb === undefined ? 0 : r.report.free_mb;
-        this.stalePlayMb = r.report.stale_play_mb === undefined ? 0 : r.report.stale_play_mb;
+        this.applyServerReport(r.report);
       }
       if (k.key === 'play') {
         this.loadPlaySplit();
@@ -283,16 +317,21 @@ struct CachePage {
   private async doCleanServer(key: string, ageDays: number = -1): Promise<void> {
     this.busy = true;
     try {
-      const req: CleanReq = new CleanReq();
-      req.key = key;
-      req.age_days = ageDays;
-      const text: string = await httpPost(`${Store.I.user}/api/user/storage/clean`, Store.I.token, JSON.stringify(req));
+      let body: string;
+      if (key === 'play' && ageDays > 0) {
+        const req: CleanPlayReq = new CleanPlayReq();
+        req.key = key;
+        req.age_days = ageDays;
+        body = JSON.stringify(req);
+      } else {
+        const req: CleanKeyReq = new CleanKeyReq();
+        req.key = key;
+        body = JSON.stringify(req);
+      }
+      const text: string = await httpPost(`${Store.I.user}/api/user/storage/clean`, Store.I.token, body);
       const r: CleanResp = JSON.parse(text) as CleanResp;
       if (r.report !== undefined && r.report !== null) {
-        this.serverKinds = r.report.kinds === undefined ? [] : r.report.kinds;
-        this.serverTotalMb = r.report.total_mb === undefined ? 0 : r.report.total_mb;
-        this.serverFreeMb = r.report.free_mb === undefined ? 0 : r.report.free_mb;
-        this.stalePlayMb = r.report.stale_play_mb === undefined ? 0 : r.report.stale_play_mb;
+        this.applyServerReport(r.report);
       }
       if (key === 'play' || key === 'stale-play') {
         this.loadPlaySplit();
@@ -976,6 +1015,90 @@ struct CachePage {
     setPageFullScreen(getContext(this), true);
   }
 
+  @Builder
+  private ServerDbBreakdownCard() {
+    Column({ space: 0 }) {
+      Row({ space: 10 }) {
+        SettingsIconTile({ icon: $r('sys.symbol.externaldrive'), tileSize: 32, iconSize: 15 })
+        Column({ space: 2 }) {
+          Text('数据库占用明细')
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.TEXT)
+          Text(`主片库 ${this.humanMb(this.catalogDbMb)} · 个人与分析库 ${this.humanMb(this.userDbMb)}`)
+            .fontSize(11)
+            .fontColor(Theme.TEXT_FAINT)
+            .fontFeature('"tnum" 1')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        Text(this.dbOpen ? '收起' : '展开')
+          .fontSize(12)
+          .fontColor(Theme.ACCENT_INK)
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+      .onClick(() => {
+        this.dbOpen = !this.dbOpen;
+      })
+
+      if (this.dbOpen) {
+        SettingsRowDivider({ indent: 14 })
+        Column({ space: 10 }) {
+          if (this.catalogDbTables.length > 0) {
+            Text(`主片库（${this.humanMb(this.catalogDbMb)}）`)
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.TEXT_DIM)
+              .width('100%')
+            ForEach(this.catalogDbTables.slice(0, 6), (t: DbTableStat) => {
+              Row() {
+                Text(t.label && t.label.length > 0 ? t.label : t.name)
+                  .fontSize(12)
+                  .fontColor(Theme.TEXT)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+                Text(`${this.humanMb(t.used_mb)} · ${t.rows} 条`)
+                  .fontSize(11)
+                  .fontColor(Theme.TEXT_DIM)
+                  .fontFeature('"tnum" 1')
+              }.width('100%')
+            }, (t: DbTableStat) => `cdb-${t.name}`)
+          }
+          if (this.userDbTables.length > 0) {
+            Text(`个人与分析库（${this.humanMb(this.userDbMb)}）`)
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.TEXT_DIM)
+              .width('100%')
+              .margin({ top: 4 })
+            ForEach(this.userDbTables.slice(0, 6), (t: DbTableStat) => {
+              Row() {
+                Text(t.label && t.label.length > 0 ? t.label : t.name)
+                  .fontSize(12)
+                  .fontColor(Theme.TEXT)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+                Text(`${this.humanMb(t.used_mb)} · ${t.rows} 条`)
+                  .fontSize(11)
+                  .fontColor(Theme.TEXT_DIM)
+                  .fontFeature('"tnum" 1')
+              }.width('100%')
+            }, (t: DbTableStat) => `udb-${t.name}`)
+          }
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14, top: 10, bottom: 13 })
+      }
+    }
+    .width('100%')
+    .backgroundColor(Theme.CARD)
+    .border({ width: 0.75, color: Theme.STROKE })
+    .borderRadius(Theme.R_CARD)
+  }
+
   build() {
     Navigation(this.navStack) {
       Stack({ alignContent: Alignment.Top }) {
@@ -990,6 +1113,9 @@ struct CachePage {
             this.ServerHeroCard()
             if (this.serverKinds.length > 0 || this.stalePlayMb > 5) {
               this.ServerBreakdownCard()
+            }
+            if (this.catalogDbTables.length > 0 || this.userDbTables.length > 0) {
+              this.ServerDbBreakdownCard()
             }
 
             // 这台手机
