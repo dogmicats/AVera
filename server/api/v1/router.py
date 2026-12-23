@@ -106,6 +106,7 @@ def _viewer_source(source: dict[str, Any]) -> dict[str, Any]:
     for field in ("part_group", "part_number", "part_count", "source_title", "file_fact"):
         if field in source:
             safe[field] = source[field]
+    safe["duration_sec"] = source["file_fact"]["seconds"] or 0
     safe["filename"] = source_filename(source["file_path"])
     # Providers also store diagnostics such as emby_raw_path inside media_info.
     info = source["media_info"]
@@ -1929,14 +1930,16 @@ def build_v1_router() -> APIRouter:
 
             from server.domains.file_facts import details as file_details
             facts = file_details(
-                cconn, int(r["id"]), srcs, allowed_libs,
+                cconn, int(r["id"]), srcs, allowed_libs, db=ctx.db,
                 preview=principal.is_admin and principal.auth_mode in ("cookie", "bearer"),
             )
         parts = part_fields(srcs)
         for s in srcs:
             s["file_fact"] = facts[s["id"]]
-            if s["is_strm"] or s["file_fact"].get("origin"):
+            use_facts = s["is_strm"] or s["file_fact"].get("origin")
+            if use_facts:
                 s["file_size"] = s["file_fact"]["bytes"] or 0
+            if use_facts or s["duration_sec"] <= 0:
                 s["duration_sec"] = s["file_fact"]["seconds"] or 0
             s.update(parts.get(s["id"], {}))
             lcfg = json.loads(s.pop("library_config_json", "{}") or "{}")

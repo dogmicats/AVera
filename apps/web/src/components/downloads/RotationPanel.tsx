@@ -37,15 +37,31 @@ function LaneStrip({
   return (
     <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs sm:text-sm">
       <div className="flex flex-wrap items-center gap-2 min-w-0">
-        <span className="font-semibold text-[var(--ink)]">{lane.name}</span>
-        {lane.busy != null ? (
-          <span className="text-[var(--text-dim)] tabular-nums">
-            正在下 <strong className="text-[var(--text-primary)]">{lane.busy}</strong> · 排队{' '}
-            <strong className="text-[var(--text-primary)]">{lane.waiting ?? 0}</strong>
-          </span>
-        ) : (
-          <span className="text-[var(--text-dim)]">同步状态中…</span>
-        )}
+        <span className="font-semibold text-[var(--ink)]">
+          {lane.name.replace(/\s*[（(]OpenList[)）]/gi, '').trim()}
+        </span>
+        {(() => {
+          const busyN = typeof lane.busy === 'number' ? lane.busy : 0;
+          const waitN = typeof lane.waiting === 'number' ? lane.waiting : 0;
+          const quotaN = typeof lane.waiting_quota === 'number' ? lane.waiting_quota : 0;
+          if (busyN > 0 || waitN > 0) {
+            return (
+              <span className="text-[var(--text-dim)] tabular-nums">
+                正在下 <strong className="text-[var(--text-primary)]">{busyN}</strong> · 排队{' '}
+                <strong className="text-[var(--text-primary)]">{waitN}</strong>
+                {quotaN > 0 ? <span className="ml-1.5 text-[var(--gold)]">· {quotaN} 个等额度</span> : null}
+              </span>
+            );
+          }
+          if (quotaN > 0) {
+            return (
+              <span className="text-[var(--gold)] tabular-nums">
+                等待额度恢复（{quotaN}）
+              </span>
+            );
+          }
+          return <span className="text-[var(--text-faint)]">当前空闲</span>;
+        })()}
         {stalledCount > 0 && (
           <button
             type="button"

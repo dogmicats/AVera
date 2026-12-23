@@ -818,7 +818,7 @@ class MediaExperienceDomainService:
                         with self.db.catalog_db() as conn:
                             conn.execute(
                                 "UPDATE catalog_sources SET duration_sec=?,video_width=?,video_height=? "
-                                "WHERE id=? AND duration_sec=0 AND is_strm=0 AND is_online=1 AND file_size=?",
+                                "WHERE id=? AND duration_sec<=0 AND is_strm=0 AND is_online=1 AND file_size=?",
                                 (measured, int(meta.get("width", 0)), int(meta.get("height", 0)), fid, after.st_size),
                             )
                 completed = self._build_preview_sprite(fid, src_path, measured)
@@ -2114,9 +2114,13 @@ class MediaExperienceDomainService:
 
             from server.scraper.recycle_state import visible_sources
             srcs = visible_sources(cconn, canonical_key, srcs)
+            visible = [s for s in srcs if allowed_library_keys is None or str(s["library_key"] or "") in allowed_library_keys]
+            facts = {}
+            if any(s["duration_sec"] <= 0 and not s["is_strm"] for s in visible):
+                from server.domains.file_facts import details
+                facts = details(cconn, iid, visible, allowed_library_keys, db=self.db)
 
         out: list[dict[str, Any]] = []
-        visible = [s for s in srcs if allowed_library_keys is None or str(s["library_key"] or "") in allowed_library_keys]
         parts = part_fields(visible)
         for s in visible:
             sid = int(s["id"])
@@ -2126,13 +2130,16 @@ class MediaExperienceDomainService:
             mi = json.loads(s["media_info_json"] or "{}")
             urls = sign_play_fn(sid) if sign_play_fn else {}
             avail = bool(s["is_online"])
+            duration = s["duration_sec"]
+            if duration <= 0 and not s["is_strm"]:
+                duration = facts[sid]["seconds"] or 0
             out.append({
                 "key": f"f{sid}",
                 "file_id": sid,
                 **parts.get(sid, {}),
                 "name": name,
                 "size": int(s["file_size"] or 0),
-                "duration": round(float(s["duration_sec"] or 0), 1),
+                "duration": round(float(duration or 0), 1),
                 "definition": str(mi.get("definition") or ("4K" if "4K" in vtags else "")),
                 "has_subtitle": bool(s["has_external_sub"]) or ("中字" in vtags),
                 "library": lib_names.get(str(s["library_key"]), str(s["library_key"] or "")),

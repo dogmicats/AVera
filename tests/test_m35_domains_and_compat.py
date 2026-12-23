@@ -502,3 +502,116 @@ def test_m35c_search_stats_tier_storage_cast_prefs_qr_and_dual_id(tmp_path: Path
         cconn.execute("UPDATE catalog_items SET legacy_metadata_id = ? WHERE canonical_key = 'IPZZ-200'", (ids["SSIS-407"],))
     det2 = client.get(f"/api/user/item/{ids['SSIS-407']}", headers=hdr).json()
     assert det2["canonical_key"] == "SSIS-407"
+
+
+def test_storage_refresh_and_safe_cleanup_both_routes(tmp_path):
+    import os
+    from server.domains.storage_usage import DERIVED, MIB
+
+    client, ctx = _make_client(tmp_path)
+    headers = _login(client)
+    db = ctx.db
+    assets = ctx.settings.assets_dir
+    service = ctx.search_stats_tier
+
+    def put(path, size=MIB):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * size)
+        return path
+
+    def report(prefix="v1", refresh=False):
+        response = client.get(f"/api/{prefix}/storage", params={"refresh": int(refresh)}, headers=headers)
+        assert response.status_code == 200
+        return response.json()
+
+    def clean(key, prefix="v1"):
+        response = client.post(f"/api/{prefix}/storage/clean", json={"key": key}, headers=headers)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["ok"], result
+        return result
+
+    def block(data, key):
+        return next(k for k in data["kinds"] if k["key"] == key)
+
+    baseline = report()
+    old = put(db.db_dir / "pre_deploy_bak_2020" / "nested" / "catalog.db")
+    bak = put(db.db_dir / "user.db.bak.2020")
+    protected = [put(db.db_dir / "r18dev" / "archive.bak"), put(assets / "models" / "model.bin"),
+                 put(db.db_dir / "keep.db"), put(assets / "photos" / "keep.jpg")]
+    assert report("user") == baseline
+    assert block(report("user", True), "db_stale_backups")["used_mb"] == 2
+    for name in DERIVED:
+        put(assets / name / "nested" / "cache.bin", MIB // 8)
+    zips = []
+    for i in range(6):
+        path = put(service.backups_dir / f"{9-i}.zip")
+        os.utime(path, (1000000000+i, 1000000000+i))
+        zips.append(path)
+    protected.append(put(service.backups_dir / "manual.db"))
+    with db.catalog_db() as conn:
+        conn.execute("INSERT INTO scrape_raw_cache(source_id,canonical_key,payload_json,fetched_at) VALUES(?,?,?,?)",
+                     ("test", "sample", "a" * (2*MIB), utc_now_iso()))
+        conn.execute("INSERT INTO catalog_items(canonical_key,title,created_at,updated_at) VALUES('keep','保护',?,?)",
+                     (utc_now_iso(), utc_now_iso()))
+    full = report(refresh=True)
+    assert full["blocks"] == full["kinds"]
+    assert set(full["db_breakdown"]) == {"catalog", "user"}
+    for entry in full["db_breakdown"].values():
+        assert entry["total_mb"] > 0 and 0 < len(entry["tables"]) <= 10
+        assert all(t["label"] and t["rows"] >= 0 for t in entry["tables"])
+    assert block(full, "ai_models")["used_mb"] == 2
+    assert block(full, "derived_media_cache")["used_mb"] == len(DERIVED) / 8
+    assert block(full, "scrape_raw_cache")["used_mb"] >= 2
+    assert abs(sum(g["used_mb"] for g in full["groups"]) - full["total_mb"]) < 0.03
+    active = sum(p.stat().st_size for p in (db.catalog_path, db.user_path))
+    assert abs(block(full, "db")["used_mb"] - active / MIB) < 0.01
+    assert client.post("/api/v1/storage/clean", json={"key": "ai_models"}, headers=headers).status_code == 409
+
+    assert clean("db_stale_backups", "user")["freed_mb"] == 2
+    assert not old.exists() and not bak.exists() and not old.parents[1].exists()
+    assert block(report(), "db_stale_backups")["files"] == 0
+    trim = clean("backup_keep3")
+    assert trim["kept"] == 3 and trim["freed_mb"] == 3
+    assert [p for p in zips if p.exists()] == zips[-3:]
+    assert clean("backup_keep3")["removed"] == 0
+    assert clean("derived_media_cache", "user")["removed"] == len(DERIVED)
+    put(assets / "thumbs" / "a.jpg")
+    put(assets / "gifs" / "b.gif")
+    assert clean("clean_temp")["removed"] == 2
+    result = clean("scrape_raw_cache")
+    assert result["removed_rows"] == 1 and result["freed_mb"] > 1
+    assert block(report("user"), "scrape_raw_cache")["used_mb"] == 0
+    assert all(p.is_file() for p in (db.catalog_path, db.user_path, *protected))
+    with db.catalog_db() as conn:
+        assert conn.execute("SELECT count(*) FROM scrape_raw_cache").fetchone()[0] == 0
+        assert conn.execute("SELECT title FROM catalog_items WHERE canonical_key='keep'").fetchone()[0] == "保护"
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+def test_scrape_cache_recovery_after_blocked_vacuum(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    _, ctx = _make_client(tmp_path)
+    connect = ctx.db.catalog_db
+    with connect() as conn:
+        conn.execute("INSERT INTO scrape_raw_cache(source_id,canonical_key,payload_json,fetched_at) VALUES('s','k',?,'t')",
+                     ("x" * 1048576,))
+
+    @contextmanager
+    def restricted():
+        with connect() as conn:
+            # SQLite denies VACUUM without permission to attach its temporary database.
+            import sqlite3
+            conn.set_authorizer(lambda op, *_: sqlite3.SQLITE_DENY if op == sqlite3.SQLITE_ATTACH else sqlite3.SQLITE_OK)
+            yield conn
+
+    with monkeypatch.context() as m:
+        m.setattr(ctx.db, "catalog_db", restricted)
+        result = ctx.search_stats_tier.clean_storage("scrape_raw_cache")
+        assert not result["ok"] and result["removed_rows"] == 1 and not result["freed_mb"]
+        assert "空间尚未完全回收" in result["error"]
+    retry = ctx.search_stats_tier.clean_storage("scrape_raw_cache")
+    assert retry["ok"] and retry["removed_rows"] == 0 and retry["freed_mb"] > 0
+    with connect() as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"

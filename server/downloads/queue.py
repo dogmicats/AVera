@@ -33,6 +33,7 @@ REASONS = {
     "submitted": "已提交，等待确认",
     "running": "正在下载",
     "downloaded": "已下载到云盘。等待片库识别目标文件与版本。",
+    "library_missing": "云盘已回报完成超过 2 小时，但挂载目录中未发现对应文件（可能被网盘屏蔽或未落盘），可核对后移出或转备用网盘",
     "needs_review": "结果未确定，请在接收端核对，暂不重发",
     "failed": "接收工具明确未接受，请检查设置",
     "completed": "已确认片库中有可用片源",
@@ -538,7 +539,7 @@ def enqueue(c, payload: dict, *, origin: str, legacy=False, provider_plugin="", 
 REVIEW_KIND = """CASE
     WHEN state='failed' THEN 'failed'
     WHEN state!='needs_review' THEN NULL
-    WHEN migration_hold OR paused OR issue IN ('cancel_unknown','stopped_verified') THEN 'manual'
+    WHEN migration_hold OR paused OR issue IN ('cancel_unknown','stopped_verified','library_missing') THEN 'manual'
     WHEN EXISTS (SELECT 1 FROM download_inventory_reviews r
         WHERE r.task_id=download_tasks.task_id AND r.user_id=download_tasks.user_id
         AND r.revision=download_tasks.revision AND (r.status='pending' OR
@@ -587,9 +588,12 @@ def fetch(c, *, user_id: int, task_ids=None, limit=100, offset=0, tab="all", int
         where += " AND (" + GROUP + ")=?"
         args.append(section)
         total = c.execute("SELECT count(*) FROM download_tasks WHERE "+where,args).fetchone()[0]
+    order = "priority DESC,legacy_order IS NULL,legacy_order,id"
+    if tab == "active" or section:
+        order = "state='downloaded'," + order
     rows = c.execute(
         "SELECT *, " + REVIEW_KIND + " AS review_kind FROM download_tasks WHERE " + where +
-        " ORDER BY priority DESC,legacy_order IS NULL,legacy_order,id LIMIT ? OFFSET ?",
+        " ORDER BY " + order + " LIMIT ? OFFSET ?",
         (*args, max(1, min(500, int(limit))), max(0, int(offset))),
     )
     return {"items": [present(dict(r), internal=internal) for r in rows], "total": total, "counts": by_tab,

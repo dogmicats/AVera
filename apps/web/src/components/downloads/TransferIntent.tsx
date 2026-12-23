@@ -9,7 +9,7 @@ export function TransferIntent({
   booked?: boolean;
   historical?: boolean;
 }) {
-  const service = value.service?.trim() || '';
+  const service = (value.service?.trim() || '').replace(/\s*[（(]OpenList[)）]/gi, '').trim();
   const folder = value.folder?.trim() || '';
   const explanation = value.explanation?.trim() || '';
   const fallback = value.fallback?.trim() || '';

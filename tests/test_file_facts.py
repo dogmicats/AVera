@@ -29,6 +29,113 @@ def browse(client, **opts):
     return res.json()["items"]
 
 
+def test_mounted_duration_across_details_and_streams_without_rescan(api):
+    from test_source_clues import viewer
+    client, ctx = api
+    guest = viewer(client)
+    key = "XVSR-914"
+    with ctx.db.catalog_db() as c:
+        library(c, "cloud", "/cloud", True)
+        mid = upsert_catalog_item(c, canonical_key=key, title=key, runtime_sec=999)
+        sid = media(c, mid, "/cloud/main.mp4", 100, 0, lib="cloud")
+    with ctx.db.user_db() as c:
+        chapters = [{"end_ms": n * 10000} for n in range(1, 17)]
+        chapters.extend([{"end_sec": "bad"}, {"end_sec": -10}, {"source_id": sid + 1, "end_sec": 800}])
+        c.execute("INSERT INTO media_chapters(canonical_key,chapters_json,updated_at) VALUES(?,?,?)",
+                  (key, json.dumps(chapters), utc_now_iso()))
+
+    def check(seconds, evidence):
+        file, = client.get(f"/api/user/item/{mid}").json()["files"]
+        source, = client.get(f"/api/v1/catalog/items/{key}").json()["sources"]
+        public, = client.get(f"/api/v1/catalog/items/{key}", headers=guest).json()["sources"]
+        assert public["duration_sec"] == seconds and "file_path" not in public
+        assert file["duration"] == source["duration_sec"] == seconds
+        assert file["file_fact"] == source["file_fact"]
+        assert file["file_fact"]["seconds"] == seconds
+        assert file["file_fact"]["evidence"] == evidence
+        assert file["file_fact"]["measured"] == (evidence in {"measured", "file"})
+        for url in (f"/api/user/streams/local/{mid}", f"/api/v1/streams/{key}"):
+            stream, = client.get(url).json()["items"]
+            assert stream["file_id"] == sid and stream["duration"] == seconds
+
+    check(160, "chapters")
+    with ctx.db.catalog_db() as c:
+        c.execute("INSERT INTO video_fingerprints(source_id,item_id,duration_sec,computed_at) VALUES(?,?,180,?)",
+                  (sid, mid, utc_now_iso()))
+    check(180, "measured")
+    with ctx.db.catalog_db() as c:
+        assert c.execute("SELECT duration_sec FROM catalog_sources WHERE id=?", (sid,)).fetchone()[0] == 0
+        c.execute("UPDATE catalog_sources SET duration_sec=200 WHERE id=?", (sid,))
+    check(200, "file")
+
+
+def test_duration_is_scoped_to_edition_even_when_other_library_is_hidden(api):
+    _, ctx = api
+    with ctx.db.catalog_db() as c:
+        library(c, "home")
+        library(c, "other")
+        mid = upsert_catalog_item(c, canonical_key="CUT-101", title="Cuts")
+        other = upsert_catalog_item(c, canonical_key="CUT-102", title="Other")
+        a = media(c, mid, "/fixtures/main.mp4", 100, -1)
+        b = media(c, mid, "/other/alt.mp4", 200, 0, lib="other")
+        c.executemany("INSERT INTO video_fingerprints(source_id,item_id,duration_sec,computed_at) VALUES(?,?,?,?)",
+                      [(a, other, 99, utc_now_iso()), (b, mid, 123, utc_now_iso())])
+    with ctx.db.user_db() as c:
+        c.execute("INSERT INTO media_chapters(canonical_key,chapters_json,updated_at) VALUES(?,?,?)",
+                  ("CUT-101", '[{"end_sec":500}]', utc_now_iso()))
+    streams = ctx.media_exp.list_streams("CUT-101")["items"]
+    assert {s["file_id"]: s["duration"] for s in streams} == {a: 0, b: 123}
+    assert ctx.media_exp.list_streams("CUT-101", allowed_library_keys={"home"})["items"][0]["duration"] == 0
+    with ctx.db.catalog_db() as c:
+        c.execute("UPDATE catalog_sources SET file_size=201 WHERE id=?", (b,))
+    assert all(s["duration"] == 0 for s in ctx.media_exp.list_streams("CUT-101")["items"])
+
+
+def test_probe_backfills_only_unknown_real_source_durations(api):
+    from server.domains.file_facts import record
+    _, ctx = api
+    with ctx.db.catalog_db() as c:
+        library(c, "home")
+        mid = upsert_catalog_item(c, canonical_key="PROBE-100", title="Probe")
+        for name, original, probe, expected in [
+            ("zero.mp4", 0, 31, 31), ("negative.mp4", -1, 32, 32), ("known.mp4", 45, 33, 45),
+            ("invalid.mp4", 0, -1, 0), ("stub.strm", 0, 34, 0),
+        ]:
+            sid = media(c, mid, name, 100, original, is_strm=name.endswith(".strm"))
+            record(c, sid, {"duration_sec": probe}, 1)
+            assert c.execute("SELECT duration_sec FROM catalog_sources WHERE id=?", (sid,)).fetchone()[0] == expected
+
+
+@pytest.mark.parametrize("single", [True, False])
+def test_fingerprint_backfills_only_unchanged_file(api, tmp_path, monkeypatch, single):
+    from server.media import vhash
+    _, ctx = api
+    with ctx.db.catalog_db() as c:
+        library(c, "home", tmp_path)
+        mid = upsert_catalog_item(c, canonical_key="HASH-101", title="Fingerprint", content_type="clip")
+        for name, seconds in [("unknown.mp4", 0), ("known.mp4", 42), ("changed.mp4", 0)]:
+            path = tmp_path / name
+            path.write_bytes(b"x" * 100)
+            media(c, mid, str(path), 100, seconds)
+
+    def probe(path, **kwargs):
+        if path.name == "changed.mp4":
+            with ctx.db.catalog_db() as c:
+                c.execute("UPDATE catalog_sources SET file_size=101 WHERE file_path=?", (str(path),))
+        return dict(ok=True, duration_sec=123, width=320, height=180, fps=25, bitrate_kbps=1,
+                    codec="h264", vhash_hex="ab", keyframe_seq=[], preview_frames=[], watermark_penalty=0)
+
+    monkeypatch.setattr(vhash, "compute_video_vhash", probe)
+    service = vhash.PerceptualDedupService(ctx.db, tmp_path)
+    result = service.index_single_item("HASH-101") if single else service.index_local_fingerprints()
+    assert result["indexed"] == 2
+    with ctx.db.catalog_db() as c:
+        assert [tuple(r) for r in c.execute(
+            "SELECT s.duration_sec,f.duration_sec FROM catalog_sources s LEFT JOIN video_fingerprints f "
+            "ON f.source_id=s.id WHERE s.item_id=? ORDER BY s.id", (mid,)
+        )] == [(123, 123), (42, 123), (0, None)]
+
+
 def test_repeat_replacement_survives_catalog_upgrade_and_resets_only_its_own_facts(tmp_path):
     import sqlite3
     from contextlib import closing

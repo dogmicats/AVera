@@ -2226,10 +2226,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     async def compat_sub_captcha_post(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
         try:
-            prov = ctx.subtitles.javzimu_provider()
             answer = str(body.get("answer") or body.get("code") or "").strip()
             cid = str(body.get("captchaId") or body.get("captcha_id") or "").strip()
-            return prov.verify_captcha(cid or getattr(prov, "_last_captcha_id", ""), answer)
+            return ctx.subtitles.submit_javzimu_captcha(cid, answer)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -2629,8 +2628,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.get("/storage")
-    def compat_storage(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.search_stats_tier.storage_report()
+    def compat_storage(refresh: bool = False, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.storage_report(force_refresh=refresh)
 
     @router.put("/storage")
     async def compat_storage_put(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -2657,7 +2656,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             if age_int < 0:
                 raise HTTPException(status_code=400, detail="age_days/days 不能为负数")
         try:
-            return ctx.search_stats_tier.clean_storage(str(body.get("key") or ""), age_days=age_int)
+            return await asyncio.to_thread(ctx.search_stats_tier.clean_storage, str(body.get("key") or ""), age_days=age_int)
         except PermissionError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:

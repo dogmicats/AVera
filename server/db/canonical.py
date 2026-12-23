@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from server.db.ltx import ltx_filename_tags
-from server.media.metadata_common import without_numbered_hosts
+from server.media.metadata_common import anime_location, without_numbered_hosts
 
 AD_PREFIXES = (
     "hhd800.com@", "bbs2048.org@", "2048论坛@fun2048.com", "fun2048.com@", "icao.me@", "22-sht.me",
@@ -328,7 +328,7 @@ def parse_media_identity(
     explicit_number: str = "",
 ) -> ParsedMediaIdentity:
     """Resolve canonical_key, disc_part, and version_tags from filename and optional NFO number."""
-    p = Path(str(file_path))
+    p = Path(str(file_path).replace("\\", "/"))
     stem = p.stem
     parent_name = p.parent.name if p.parent else ""
     combined_for_tags = f"{parent_name} {stem}"
@@ -346,8 +346,9 @@ def parse_media_identity(
                 version_tags=version_tags,
             )
 
-    # Try filename stem first, then parent folder name
-    for candidate in (stem, parent_name):
+    # A fansub distribution identifier is not a JAV product number.
+    candidates = () if anime_location(str(p.parent), p.name) else (stem, parent_name)
+    for candidate in candidates:
         cleaned = without_numbered_hosts(_clean_candidate(candidate))
         for pat in (_FC2_RE, _HEYZO_RE, _DATE_UNCENSORED_RE, _BARE_DATE_UNCENSORED_RE, _TOKYO_HOT_RE):
             if pat.search(cleaned):

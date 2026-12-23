@@ -789,3 +789,55 @@ def test_stage1_optional_auto_organize_on_tier0(tmp_path: Path) -> None:
         assert moved_files[0] != src_vid and moved_files[0].parent.name == "JUQ-888"
         assert ctx.ingest_pipeline.today_metrics()["auto_organized"] >= 1
 
+
+def test_watchdog_backfills_existing_library_without_daily_job(tmp_path):
+    """Force just the 900-second deadline due, with no caretaker job due and no UI warmup."""
+    app = _make_app(tmp_path)
+    ctx = app.state.ctx
+    media = tmp_path / "demo.mp4"
+    media.write_bytes(b"local")
+    media.with_suffix(".chs.srt").write_bytes(_build_srt(36))
+    still = tmp_path / "still.jpg"
+    Image.effect_noise((720, 480), 80).convert("RGB").save(still)
+    with ctx.db.catalog_db() as conn:
+        iid = conn.execute(
+            "INSERT INTO catalog_items(canonical_key,number,title,content_type,extrafanart_json,created_at,updated_at) "
+            "VALUES('DEMO-1','DEMO-1','テスト日本語タイトル','jav',?,'t','t')", (json.dumps([str(still)]),)
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO catalog_sources(item_id,library_key,provider,file_path,has_external_sub,created_at,updated_at) "
+            "VALUES(?,'demo','local',?,1,'t','t')", (iid, str(media)),
+        )
+    with ctx.db.user_db() as conn:
+        conn.execute("UPDATE caretaker_jobs SET schedule_mode='manual'")
+        for key in ("chapters_backfill_policy", "translate_policy_v1"):
+            conn.execute("INSERT INTO app_settings(key,value_json,updated_at) VALUES(?,?,'t')",
+                         (key, json.dumps({"warm_mode": "backfill"})))
+    ctx.vision.save_ml_config(ml_base_url="https://vision.test", protocol="openai")
+    ctx.vision._transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"embedding": [0.1, 0.9]}))
+    ctx.llm.save_config(LLMConfig(base_url="https://model.test/v1", model="test"))
+    responses = iter([json.dumps({"summary": "章节摘要", "chapters": [
+        {"start_line": 1, "end_line": 36, "quote_line": 3, "kind": "plot", "title": "见面"},
+    ]}), "测试标题"])
+    ctx.llm._transport = httpx.MockTransport(lambda req: httpx.Response(
+        200, json={"choices": [{"message": {"content": next(responses)}}],
+                   "usage": {"prompt_tokens": 10, "completion_tokens": 10}},
+    ))
+    ctx.caretaker._idle_due = 0
+    with TestClient(app):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            stats = ctx.translator.get_translate_backfill_status()["idle_stats"]
+            if stats["last_tick_at"]:
+                break
+            time.sleep(0.05)
+        assert stats["last_status"] == "ran", stats
+        assert (stats["today_vision"], stats["today_chapters"], stats["today_translate"]) == (1, 1, 1)
+        assert not ctx.caretaker.idle_ai_due()
+        with ctx.db.user_db() as conn:
+            assert conn.execute("SELECT status FROM media_chapters").fetchone()[0] == "ok"
+            assert conn.execute("SELECT COUNT(*) FROM still_embeddings").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM story_scripts").fetchone()[0] == 0
+        with ctx.db.catalog_db() as conn:
+            assert conn.execute("SELECT title FROM catalog_items").fetchone()[0] == "测试标题"
+            assert conn.execute("SELECT title FROM catalog_fts").fetchone()[0] == "测试标题"

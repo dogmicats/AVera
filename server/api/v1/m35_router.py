@@ -1201,8 +1201,8 @@ def build_m35_router() -> APIRouter:
     # --- Storage, Cast Tokens, Crash, Update Manifest, Radar Poll ---
 
     @router.get("/storage")
-    def v1_storage(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.search_stats_tier.storage_report()
+    def v1_storage(refresh: bool = False, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.storage_report(force_refresh=refresh)
 
     @router.put("/storage")
     async def v1_storage_put(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1219,7 +1219,7 @@ def build_m35_router() -> APIRouter:
         body = await request.json()
         age_int = _parse_age_days_strict(body)
         try:
-            return ctx.search_stats_tier.clean_storage(str(body.get("key") or ""), age_days=age_int)
+            return await asyncio.to_thread(ctx.search_stats_tier.clean_storage, str(body.get("key") or ""), age_days=age_int)
         except PermissionError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
@@ -1406,7 +1406,7 @@ def build_m35_router() -> APIRouter:
         cid = str((body or {}).get("captchaId") or "").strip()
         ans = str((body or {}).get("answer") or (body or {}).get("code") or "").strip()
         try:
-            return ctx.subtitles.javzimu_provider().verify_captcha(cid, ans)
+            return ctx.subtitles.submit_javzimu_captcha(cid, ans)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -1429,6 +1429,10 @@ def build_m35_router() -> APIRouter:
     @router.get("/subtitles/auto/tasks")
     def v1_sub_auto_tasks(limit: int = 50, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         return ctx.subtitles.auto_list_tasks(limit=limit)
+
+    @router.post("/subtitles/auto/tasks/clear")
+    def v1_sub_auto_clear(_admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.auto_clear_tasks()
 
     @router.get("/subtitles/auto/task")
     def v1_sub_auto_task(id: int = Query(...), _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

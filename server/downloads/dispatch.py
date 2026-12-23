@@ -42,7 +42,7 @@ def _progress(value):
 
 
 def _receipt(task, answer, *, query):
-    """Only a definite refusal before acceptance may go back on the send queue."""
+    """Normalize provider replies for display. Failover requires separate raw evidence."""
     state, accepted = answer.get("state"), task["remote_id"]
     if (task["account_ref"] != answer.get("account_ref", task["account_ref"])
             or "request_id" in answer and answer["request_id"] != task.get("request_id")):
@@ -194,9 +194,10 @@ class Dispatch:
         with self.db.user_db() as c:
             rows = c.execute(
                 "SELECT t.user_id,t.provider,t.task_id FROM download_tasks t "
-                "JOIN download_inboxes b ON b.user_id=t.user_id AND b.provider=t.provider "
-                "AND b.account_ref=t.account_ref AND b.folder_id=t.folder_id "
                 "WHERE t.state='downloaded' AND t.migration_hold=0 AND t.paused=0 "
+                "AND (t.canonical_key LIKE 'RESOURCE:%' OR t.canonical_key LIKE 'NONSTD-%' OR EXISTS ("
+                "SELECT 1 FROM download_inboxes b WHERE b.user_id=t.user_id AND b.provider=t.provider "
+                "AND b.account_ref=t.account_ref AND b.folder_id=t.folder_id)) "
                 "AND t.request_id<>'' AND t.remote_id<>'' ORDER BY t.checked_at,t.id LIMIT ?",
                 (min(64, max(1, limit)),),
             ).fetchall()
@@ -420,6 +421,9 @@ class Dispatch:
             iid = None if upgrade or intent or query else self._in_library(task)
             entry = self.center.plugins.download_providers().get(provider)
             scoped_selection = self.upgrades_only and not upgrade and task["origin"] in ("pool", "saved")
+            inventory = None
+            if task["state"] == "downloaded" or task["issue"] == "library_missing":
+                inventory = inboxes.refresh(self.center, task, entry)
             if scoped_selection and not query:
                 with self.db.user_db() as c:
                     if self.center.selections.check(c, task):
@@ -446,15 +450,17 @@ class Dispatch:
                 if scoped_selection:
                     issue = self.center.selections.check(c, task, submitted=query)
                     if issue:
+                        if task["issue"] == "library_missing":
+                            return task
                         if query:
                             return _delay(c, task, 300, issue="query_later")
                         if issue == "selection_wait":
                             return _delay(c, task, 90, issue=issue)
                         return _delay(c, task, 0, state="failed", issue=issue)
-                if task["state"] == "downloaded":
-                    linked, issue = inboxes.match(self.center, c, task, entry)
-                    if linked:
-                        return _delay(c, task, 0, item_id=linked, state="completed", progress=100, issue="")
+                if task["state"] == "downloaded" or task["issue"] == "library_missing":
+                    updated, issue = inboxes.check_indexed(self.center, c, task, entry, inventory=inventory)
+                    if updated["state"] != "downloaded":
+                        return updated
                     return _delay(c, task, 300, issue=issue)
                 if upgrade and not query:
                     seen = self.center.upgrades.edition(uid, task["canonical_key"], task["target_mark"],
@@ -559,7 +565,8 @@ class Dispatch:
             except Unavailable:
                 response = dict(state="unavailable")
             if query:
-                return self._observed(task, entry, lease, response)
+                result = self._observed(task, entry, lease, response)
+                return self._arrival(result, entry)
             changes = _receipt(task, response, query=False)
             with self.db.user_db() as c:
                 c.execute("BEGIN IMMEDIATE")
@@ -573,13 +580,25 @@ class Dispatch:
                         return next_task
                 delay = {"waiting_quota": 1800, "waiting_space": 900, "waiting_login": 300,
                          "downloaded": 180, "needs_review": 600}.get(changes.get("state"), 60)
-                if changes.get("state") == "downloaded":
-                    linked, issue = inboxes.match(self.center, c, {**current, **changes}, entry, fresh=True)
-                    if linked:
-                        changes.update(item_id=linked, state="completed", issue="")
-                    else:
-                        changes["issue"] = issue
-                return _delay(c, current, delay, **changes)
+                result = _delay(c, current, delay, **changes)
+            return self._arrival(result, entry)
+
+    def _arrival(self, task, entry):
+        # Persist the cloud receipt before any mount I/O. A crash here leaves a
+        # downloaded order for the next poll, never a sendable reservation.
+        if task["state"] != "downloaded":
+            return task
+        inventory = inboxes.refresh(self.center, task, entry)
+        with self.db.user_db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            q.check_user(c, task["user_id"])
+            current = q.get_task(c, task["user_id"], task["task_id"])
+            if current["revision"] != task["revision"]:
+                return current
+            updated, issue = inboxes.check_indexed(self.center, c, current, entry, inventory=inventory)
+            if updated["state"] != "downloaded":
+                return updated
+            return _delay(c, current, 180, issue=issue)
 
     def _observed(self, task, entry, lease, answer):
         uid, pid = task["user_id"], task["provider"]
@@ -618,12 +637,15 @@ class Dispatch:
             if changes is None:
                 changes = _receipt(task, answer, query=True)
             effective = changes.get("state", task["state"])
-            if effective == "downloaded":
-                linked, issue = inboxes.match(self.center, c, {**current, **changes}, entry, fresh=True)
-                if linked:
-                    changes.update(item_id=linked, state="completed", issue="")
-                else:
-                    changes["issue"] = issue
+            if effective == "failed" and changes.get("issue") in order_routes.REMOTE_FAILURES:
+                # _receipt fills missing identifiers and normalizes unknown issues
+                # for display. Neither default constitutes a terminal receipt.
+                if (answer.get("remote_id") != current["remote_id"] or answer.get("issue") != changes["issue"]
+                        or answer.get("retry_pending", False) is not False
+                        or answer.get("file_created", False) is not False
+                        or answer.get("confirmed", True) is not True or answer.get("final", True) is not True):
+                    changes = dict(state="needs_review", issue="")
+                    effective = "needs_review"
             if effective in obs.LIVE:
                 delay = obs.record(c, task, entry, answer)
                 obs.snapshot(c, task, entry, answer)
@@ -637,4 +659,8 @@ class Dispatch:
                     c.execute("DELETE FROM download_observations WHERE task_id=?", (task["task_id"],))
                 if entry.get("queue_scope"):
                     c.execute("DELETE FROM download_queue_evidence WHERE user_id=? AND provider=?", (uid, pid))
+            if effective == "failed" and changes.get("issue") in order_routes.REMOTE_FAILURES:
+                moved = order_routes.handle_remote_failure(self.center, c, current, changes["issue"], automatic=True)
+                if moved:
+                    return moved
             return _delay(c, current, delay, **changes)

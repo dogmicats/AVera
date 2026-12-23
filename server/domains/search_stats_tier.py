@@ -13,6 +13,7 @@ import re
 import secrets
 import shutil
 import time
+import threading
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable
@@ -20,6 +21,7 @@ from typing import Any, Callable
 from server.config import FINISH_RATIO, VERSION
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.db.text_norm import DATA_DIR as _DATA_DIR, norm_query
+from server.domains import storage_usage as storage
 from server.domains.discovery import stable_facet_id
 from server.domains.query_builder import UnifiedQueryBuilder, _best_score_of
 from server.domains.keyword import words
@@ -136,6 +138,7 @@ class SearchStatsTierService:
         self.assets_dir = Path(assets_dir)
         self.backups_dir = Path(backups_dir)
         self.play_cache = play_cache
+        self._storage_lock = threading.RLock()
         self._pinyin_map: dict[str, tuple[str, str]] = {}
         self._builtin_aliases: list[tuple[str, str, str]] = []
         self.image_url_fn: Callable[[str], str] | None = None
@@ -1953,11 +1956,14 @@ class SearchStatsTierService:
     # ==================================================================
 
     def invalidate_storage_cache(self) -> None:
-        self._storage_cache_at = 0.0
-        self._storage_cache_val = None
+        with self._storage_lock:
+            self._storage_cache_at = 0.0
+            self._storage_cache_val = None
 
     @staticmethod
     def _dir_stats(path: Path) -> tuple[int, int]:
+        if storage.linked(path):
+            return 0, 0
         if path.is_file():
             try:
                 return path.stat().st_size, 1
@@ -2114,9 +2120,13 @@ class SearchStatsTierService:
         return defaults
 
     def storage_report(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        with self._storage_lock:
+            return self._storage_report(force_refresh=force_refresh)
+
+    def _storage_report(self, *, force_refresh: bool) -> dict[str, Any]:
         cached_at = float(getattr(self, "_storage_cache_at", 0.0) or 0.0)
         cached_val = getattr(self, "_storage_cache_val", None)
-        if not force_refresh and cached_val is not None and (time.monotonic() - cached_at) < 15.0:
+        if not force_refresh and cached_val is not None and (time.monotonic() - cached_at) < 45.0:
             return cached_val
 
         budgets = self._storage_budgets()
@@ -2134,7 +2144,19 @@ class SearchStatsTierService:
         frames_b, frames_n = self._dir_stats(self.assets_dir / "frames")
         backup_b, backup_n = self._dir_stats(self.backups_dir)
         sub_b, sub_n = self._dir_stats(self.assets_dir / "subtitles")
-        db_b, db_n = self._dir_stats(self.db.db_dir)
+        with self.db.catalog_db() as conn:
+            catalog, raw_b, raw_rows = storage.breakdown(conn)
+        with self.db.user_db() as conn:
+            user, _, _ = storage.breakdown(conn)
+
+        def measure(paths):
+            sizes = [self._dir_stats(path) for path in paths]
+            return sum(b for b, _ in sizes), sum(n for _, n in sizes)
+
+        db_b, db_n = measure(storage.active_files(self.db))
+        stale_b, stale_n = measure(storage.stale_backups(self.db.db_dir))
+        derived_b, derived_n = measure(self.assets_dir / name for name in storage.DERIVED)
+        models_b, models_n = measure([self.assets_dir / "models", self.db.db_dir / "r18dev"])
 
         specs: list[dict[str, Any]] = [
             {
@@ -2152,7 +2174,7 @@ class SearchStatsTierService:
             {
                 "key": "img_proxy",
                 "label": "在线图片缓存",
-                "path": self.assets_dir / "img_proxy_cache",
+                "bytes": img_proxy_b, "files": img_proxy_n,
                 "cleanable": True,
                 "risk_level": "safe",
                 "origin": "浏览剧照和远程封面时临时缓存的图片",
@@ -2163,7 +2185,7 @@ class SearchStatsTierService:
             {
                 "key": "img",
                 "label": "封面缩略图缓存",
-                "path": self.assets_dir / "thumbs",
+                "bytes": thumbs_b, "files": thumbs_n,
                 "cleanable": True,
                 "risk_level": "safe",
                 "origin": "加快片库翻页生成的封面小图",
@@ -2186,7 +2208,7 @@ class SearchStatsTierService:
             {
                 "key": "frames",
                 "label": "进度条与高光预览图",
-                "path": self.assets_dir / "frames",
+                "bytes": frames_b, "files": frames_n,
                 "cleanable": True,
                 "risk_level": "low",
                 "origin": "进度条拖动预览图与自截高光画面",
@@ -2197,7 +2219,7 @@ class SearchStatsTierService:
             {
                 "key": "backup",
                 "label": "历史自动备份",
-                "path": self.backups_dir,
+                "bytes": backup_b, "files": backup_n,
                 "cleanable": True,
                 "risk_level": "low",
                 "origin": "系统定时生成的备份与恢复前存档",
@@ -2232,7 +2254,7 @@ class SearchStatsTierService:
             {
                 "key": "subtitles",
                 "label": "字幕文件",
-                "path": self.assets_dir / "subtitles",
+                "bytes": sub_b, "files": sub_n,
                 "cleanable": False,
                 "risk_level": "protected",
                 "origin": "迁入或下载保存的外挂字幕",
@@ -2253,9 +2275,33 @@ class SearchStatsTierService:
                 "clean_label": "受保护",
             },
             {
+                "key": "db_stale_backups", "label": "部署与维护残留旧库备份",
+                "bytes": stale_b, "files": stale_n, "cleanable": True, "risk_level": "safe",
+                "origin": "部署和维护时额外保留的旧数据库副本", "desc": "旧库副本，不含当前片库或自动备份压缩包",
+                "clean_consequence": "删除后无法再从这些旧副本回滚。", "clean_label": "清理旧库备份",
+            },
+            {
+                "key": "derived_media_cache", "label": "动态封面与预览缓存",
+                "bytes": derived_b, "files": derived_n, "cleanable": True, "risk_level": "safe",
+                "origin": "本地生成的动态封面、肖像和片段预览", "desc": "动态预览、分析和缩略图缓存",
+                "clean_consequence": "下次使用时按需重建，首次加载可能较慢。", "clean_label": "清理预览缓存",
+            },
+            {
+                "key": "ai_models", "label": "离线模型与元数据",
+                "bytes": models_b, "files": models_n, "cleanable": False, "risk_level": "protected",
+                "origin": "本地分析模型和离线资料库", "desc": "供本地识别与资料匹配使用",
+                "clean_consequence": "清理缓存时保留。", "clean_label": "受保护",
+            },
+            {
+                "key": "scrape_raw_cache", "label": "刮削原始网页缓存",
+                "bytes": raw_b, "files": 0, "cleanable": True, "risk_level": "safe",
+                "origin": "已计入片库的原始网页缓存", "desc": "保留已整理的影片资料，仅清除抓取时暂存的原文",
+                "clean_consequence": "清理时会压缩数据库，可能暂时影响写入。", "clean_label": "清理并压缩",
+            },
+            {
                 "key": "db",
                 "label": "片库与个人记录",
-                "path": self.db.db_dir,
+                "bytes": db_b, "files": db_n,
                 "cleanable": False,
                 "risk_level": "protected",
                 "origin": "全部影片信息、收藏、评分与观看记录",
@@ -2271,18 +2317,16 @@ class SearchStatsTierService:
         reclaimable_b = 0
         protected_b = 0
         for sp in specs:
-            if "bytes" in sp:
-                used_b = int(sp["bytes"])
-                files_n = int(sp["files"])
-            else:
-                used_b, files_n = self._dir_stats(sp["path"])
-            tot_b += used_b
-            tot_f += files_n
+            used_b, files_n = sp["bytes"], sp["files"]
+            key = sp["key"]
+            # The raw cache is drill-down inside db, not a second file on disk.
+            if key != "scrape_raw_cache":
+                tot_b += used_b
+                tot_f += files_n
             if sp["cleanable"] and sp["risk_level"] == "safe":
                 reclaimable_b += used_b
             if not sp["cleanable"]:
-                protected_b += used_b
-            key = sp["key"]
+                protected_b += max(0, used_b - raw_b) if key == "db" else used_b
             b_mb = budgets.get(key, 0)
             if b_mb <= 0:
                 status = "ok"
@@ -2294,6 +2338,8 @@ class SearchStatsTierService:
                 status = "ok"
             kinds.append({
                 "key": key,
+                **({"included_in": "db", "rows": raw_rows} if key == "scrape_raw_cache" else {}),
+                **({"trim_action": "backup_keep3"} if key == "backup" else {}),
                 "label": sp["label"],
                 "used_mb": round(used_b / 1048576.0, 2),
                 "files": files_n,
@@ -2313,10 +2359,10 @@ class SearchStatsTierService:
         # 4 ultra-clean user-facing groups (zero developer folder jargon!)
         media_art_b = res_split["ref_bytes"] + res_split["cache_bytes"] + posters_b + stills_b
         media_art_n = res_split["ref_files"] + res_split["cache_files"] + posters_n + stills_n
-        temp_cache_b = (play_b1 + play_b2) + thumbs_b + img_proxy_b + frames_b
-        temp_cache_n = (play_n1 + play_n2) + thumbs_n + img_proxy_n + frames_n
-        core_personal_b = db_b + sub_b + (photos_b1 + photos_b2)
-        core_personal_n = db_n + sub_n + (photos_n1 + photos_n2)
+        temp_cache_b = (play_b1 + play_b2) + thumbs_b + img_proxy_b + frames_b + derived_b
+        temp_cache_n = (play_n1 + play_n2) + thumbs_n + img_proxy_n + frames_n + derived_n
+        core_personal_b = db_b + models_b + sub_b + (photos_b1 + photos_b2)
+        core_personal_n = db_n + models_n + sub_n + (photos_n1 + photos_n2)
         # Estimate lossless WebP + orphan/dup slimming savings (~70% on uncompressed legacy resources > 50 MB)
         est_slim_save_mb = round((res_split["cache_bytes"] * 0.72 + res_split["ref_bytes"] * 0.55) / 1048576.0, 1)
 
@@ -2350,21 +2396,21 @@ class SearchStatsTierService:
                 "desc": "包含网盘播片预读块、界面小缩略图、远程图片代理缓存与进度条预览帧，全部受容量上限自动管控。",
                 "consequence": "随时可安全清空，零数据丢失；清完后下次浏览或播放会自动按需重新生成。",
                 "sub_items": [
-                    by_kind[k] for k in ("play", "img", "img_proxy", "frames") if k in by_kind
+                    by_kind[k] for k in ("play", "img", "img_proxy", "frames", "derived_media_cache") if k in by_kind
                 ],
             },
             {
                 "key": "backup",
                 "icon": "📦",
                 "label": "自动热备快照",
-                "used_mb": round(backup_b / 1048576.0, 2),
-                "files": backup_n,
+                "used_mb": round((backup_b + stale_b) / 1048576.0, 2),
+                "files": backup_n + stale_n,
                 "risk_level": "low",
                 "action": "clean_backup",
                 "action_label": "清理旧热备快照",
                 "desc": "系统定时生成的数据库热备与导入前回滚压缩包。",
                 "consequence": "清空后不影响当前片库与任何观影记录，仅无法一键回滚到已删旧快照。",
-                "sub_items": [by_kind["backup"]] if "backup" in by_kind else [],
+                "sub_items": [by_kind["backup"], by_kind["db_stale_backups"]],
             },
             {
                 "key": "core_personal",
@@ -2378,7 +2424,7 @@ class SearchStatsTierService:
                 "desc": "影片索引库、收藏、评分、播放进度、AI 剧情章节、外挂字幕与自传写真集。",
                 "consequence": "最高级别永久锁定保护，严禁任何清理任务删除。",
                 "sub_items": [
-                    by_kind[k] for k in ("db", "subtitles", "photos") if k in by_kind
+                    by_kind[k] for k in ("db", "scrape_raw_cache", "ai_models", "subtitles", "photos") if k in by_kind
                 ],
             },
         ]
@@ -2388,6 +2434,8 @@ class SearchStatsTierService:
             "groups": groups,
             "est_slim_save_mb": est_slim_save_mb,
             "kinds": kinds,
+            "blocks": kinds,
+            "db_breakdown": {"catalog": catalog, "user": user},
             "total_mb": round(tot_b / 1048576.0, 2),
             "reclaimable_mb": round(reclaimable_b / 1048576.0, 2),
             "protected_mb": round(protected_b / 1048576.0, 2),
@@ -2401,7 +2449,7 @@ class SearchStatsTierService:
         return report
 
     def update_storage_budget(self, key: str, mb: int) -> dict[str, Any]:
-        if key in ("db", "photos", "posters", "subtitles", "legacy_resources_posters"):
+        if key in ("db", "photos", "posters", "subtitles", "legacy_resources_posters", "ai_models"):
             raise PermissionError(f"{key} 为受保护数据目录，不支持设置自动淘汰上限")
         if key not in ("play", "img", "img_proxy", "frames", "backup"):
             raise ValueError(f"未知存储类别：{key}")
@@ -2421,9 +2469,16 @@ class SearchStatsTierService:
         return {"ok": True, "key": key, "mb": int(mb), "settings": budgets, "report": self.storage_report(force_refresh=True)}
 
     def clean_storage(self, key: str, *, age_days: int | None = None) -> dict[str, Any]:
-        if key in ("db", "photos", "posters", "subtitles", "legacy_resources_posters"):
+        with self._storage_lock:
+            self.invalidate_storage_cache()
+            return self._clean_storage(key, age_days=age_days)
+
+    def _clean_storage(self, key: str, *, age_days: int | None) -> dict[str, Any]:
+        if key in ("db", "photos", "posters", "subtitles", "legacy_resources_posters", "ai_models"):
             raise PermissionError(f"{key} 为受保护数据目录，拒绝清理")
-        if key not in ("play", "img", "img_proxy", "frames", "backup", "stale-play", "legacy_resources_cache", "temp_cache"):
+        if key not in ("play", "img", "img_proxy", "frames", "backup", "stale-play", "legacy_resources_cache",
+                       "temp_cache", "clean_temp", "backup_keep3", "db_stale_backups", "derived_media_cache",
+                       "scrape_raw_cache"):
             raise ValueError(f"未知存储类别：{key}")
         if age_days is not None and key != "play":
             raise PermissionError(f"{key} 不支持自定义按天清理参数")
@@ -2485,8 +2540,20 @@ class SearchStatsTierService:
                 "report": self.storage_report(force_refresh=True),
             }
 
+        if key == "scrape_raw_cache":
+            result = storage.clear_scrape_cache(self.db)
+            return {**result, "key": key, "files": 0, "removed": result["removed_rows"],
+                    "mode": "vacuum", "report": self.storage_report(force_refresh=True)}
+
         roots: list[Path]
-        if key == "temp_cache":
+        extra = {}
+        if key == "db_stale_backups":
+            roots = list(storage.stale_backups(self.db.db_dir))
+        elif key == "derived_media_cache":
+            roots = [self.assets_dir / name for name in storage.DERIVED]
+        elif key == "backup_keep3":
+            roots, extra["kept"] = storage.trim_zips(self.backups_dir)
+        elif key in ("temp_cache", "clean_temp"):
             roots = [
                 self.assets_dir / "play-cache",
                 self.assets_dir / "play_cache",
@@ -2494,6 +2561,8 @@ class SearchStatsTierService:
                 self.assets_dir / "img_proxy_cache",
                 self.assets_dir / "frames",
             ]
+            if key == "clean_temp":
+                roots.extend(self.assets_dir / name for name in storage.DERIVED)
         elif key == "play":
             roots = [self.assets_dir / "play-cache", self.assets_dir / "play_cache"]
         elif key == "img":
@@ -2507,29 +2576,16 @@ class SearchStatsTierService:
         else:
             roots = [self.assets_dir / "play-cache" / "_stale", self.assets_dir / "play_cache" / "_stale"]
 
-        for root in roots:
-            if not root.is_dir():
-                continue
-            for p in list(root.rglob("*")):
-                if not p.is_file():
-                    continue
-                try:
-                    st = p.stat()
-                    if cutoff_ts is not None and st.st_mtime >= cutoff_ts:
-                        continue
-                    p.unlink(missing_ok=True)
-                    freed_b += st.st_size
-                    removed += 1
-                except OSError:
-                    pass
-        self.invalidate_storage_cache()
+        freed_b, removed, failed = storage.remove_files(
+            roots, cutoff=cutoff_ts, prune=key == "db_stale_backups",
+        )
         return {
-            "ok": True,
+            "ok": not failed, "failed": failed, **extra,
             "key": key,
             "freed_mb": round(freed_b / 1048576.0, 2),
             "files": removed,
             "removed": removed,
-            "mode": "age" if cutoff_ts else "all",
+            "mode": "keep_latest" if key == "backup_keep3" else "age" if cutoff_ts else "all",
             "report": self.storage_report(force_refresh=True),
         }
 

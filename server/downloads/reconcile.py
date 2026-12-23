@@ -9,13 +9,14 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, unquote
 
 from server.db.canonical import is_domain_companion, is_junk_ad_video
 from server.downloads import inboxes, observation, queue as q, retarget
 from server.downloads.editions import source_marks
-from server.downloads.links import file_marks
+from server.downloads.links import file_marks, filename
 from server.downloads.providers import BOUND, account, task_destination
 from server.downloads.upgrades import key_for
 from server.ingest.inventory import source_condition
@@ -54,6 +55,68 @@ def _time(text):
     if value.tzinfo is None:
         raise ValueError
     return value.timestamp()
+
+
+def missing_issue(c, task):
+    """Only age a verified, continuous run of completed cloud receipts."""
+    if task["state"] != "downloaded":
+        return "check_library"
+    first = c.execute(
+        "SELECT occurred_at FROM download_receipts WHERE task_id=? AND user_id=? AND state='downloaded' "
+        "AND revision>COALESCE((SELECT MAX(revision) FROM download_receipts WHERE user_id=? AND task_id=? "
+        "AND state!='downloaded'),0) ORDER BY revision LIMIT 1",
+        (task["task_id"], task["user_id"], task["user_id"], task["task_id"])).fetchone()
+    try:
+        since = min(_time(task["updated_at"]), _time(first[0])) if first else _time(task["updated_at"])
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return "check_library"
+    return "library_missing" if time.time() - since > 7200 else "check_library"
+
+
+def _normalized(value):
+    name = unicodedata.normalize("NFKC", value).casefold()
+    name = re.sub(r"\.(?:mkv|mp4|mov|avi|wmv|webm|m4v|strm)$", "", name.strip())
+    # Accept a release inside a quality-decorated folder, never a partial
+    # title, episode prefix or a creator handle shared by unrelated releases.
+    name = re.sub(r"[\W_]+(?:2160p|1080p|720p|4k|uhd|hd)[\W_]*$", "", name)
+    return "".join(ch for ch in name if ch.isalnum())
+
+
+def creator_sources(cat, task, roots, hidden, original):
+    """Look for a complete release name, never just a creator or a common word."""
+    try:
+        leaf = filename(task["uri"])
+    except (ValueError, IndexError):
+        return []
+    names = {_normalized(leaf), _normalized(task["title"])}
+    names = {name for name in names if len(name) >= 12 and not name.isdecimal()}
+    by_key = {root["key"]: root for root in roots.values()}
+    visible, args = source_condition(set(by_key))
+    rows = cat.execute(
+        "SELECT cs.id,cs.item_id,cs.library_key,cs.provider,cs.file_path,cs.file_size,cs.version_tags_json,"
+        "cs.has_external_sub,i.title AS catalog_title,i.canonical_key "
+        "FROM catalog_sources cs JOIN catalog_items i ON i.id=cs.item_id "
+        "WHERE cs.is_online=1 AND (cs.file_size>0 OR cs.is_strm=1) AND cs.created_at>=? AND " + visible,
+        (task["created_at"], *args))
+    found = []
+    for row in rows:
+        if row["item_id"] in hidden or (original and row["item_id"] != original):
+            continue
+        root = by_key[row["library_key"]]["root"]
+        path = row["file_path"]
+        folder, stem = ntpath.split(path)
+        if (not inboxes._inside(path, root) or _PART.search(stem)
+                or stem.lower().endswith((".part", ".partial", ".tmp", ".download", ".downloading",
+                                          ".crdownload", ".td", ".aria2"))):
+            continue
+        labels = [_normalized(stem), _normalized(row["catalog_title"])]
+        if inboxes._inside(folder, root):
+            labels.append(_normalized(ntpath.basename(folder)))
+        if row["canonical_key"] == task["canonical_key"] or any(label in names for label in labels):
+            found.append(row)
+            if len(found) > 1:
+                break
+    return found
 
 
 def _sent(c, task):
@@ -309,7 +372,8 @@ def _begin(c):
 
 def _eligible(t):
     return (t["state"] == "needs_review" and t["request_id"] and not t["paused"] and not t["migration_hold"]
-            and t["legacy_order"] is None and t["issue"] not in ("already_owned", "cancel_unknown", "cancel_pending"))
+            and t["legacy_order"] is None and t["issue"] not in (
+                "already_owned", "cancel_unknown", "cancel_pending", "library_missing"))
 
 
 def _store(c, t, result, now):
@@ -478,7 +542,8 @@ def explain(center, c, uid, tasks, roots):
     if not tasks:
         return
     records = {r["task_id"]: dict(r) for r in c.execute(
-        "SELECT * FROM download_inventory_reviews WHERE user_id=? AND task_id IN (SELECT value FROM json_each(?))",
+        "SELECT r.* FROM download_inventory_reviews r JOIN download_tasks t ON t.task_id=r.task_id "
+        "WHERE r.user_id=? AND t.issue!='library_missing' AND r.task_id IN (SELECT value FROM json_each(?))",
         (uid, json.dumps(list(tasks))))}
     archived = set()
     for tid, review in records.items():

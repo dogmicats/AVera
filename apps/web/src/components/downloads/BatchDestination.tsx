@@ -29,12 +29,16 @@ function getHttpStatus(err: unknown): number | null {
   return null;
 }
 
+function cleanProviderName(raw?: string): string {
+  return String(raw || '').replace(/\s*[（(]OpenList[)）]/gi, '').trim();
+}
+
 function formatSummaryTarget(item: BatchChoice): string {
   if (!item.selected) {
-    return item.default_text.trim() || '跟随默认路线';
+    return cleanProviderName(item.default_text) || '跟随默认路线';
   }
   const matched = item.options.find((opt) => opt.provider === item.selected);
-  const name = matched?.name?.trim() || item.selected;
+  const name = cleanProviderName(matched?.name) || item.selected;
   const folder = matched?.folder?.trim();
   const scope = item.duration === 'always' ? '以后每批' : '仅下一批';
   return `${name}${folder ? ` → ${folder}` : ''}（${scope}）`;

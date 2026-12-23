@@ -31,6 +31,7 @@ from PIL import Image
 from server.db.canonical_merge import migrate_user_canonical_key
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.creators import detect_watermark_penalty
+from server.domains.file_facts import backfill_duration
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.media.fingerprint import extract_skip_intro_previews, probe_video_meta
 
@@ -448,6 +449,40 @@ def score_selfie_quality(fp: dict[str, Any], file_size: int = 0) -> tuple[float,
     return round(score, 1), " · ".join(parts)
 
 
+def _save_fingerprint(conn, source, item_id, result, now):
+    # Probing happens outside SQL locks. Reject a remap or replacement before
+    # publishing either the fingerprint or the source duration.
+    sid = source["source_id"]
+    seconds = int(result["duration_sec"])
+    if seconds <= 0:
+        return False
+    conn.execute("BEGIN IMMEDIATE")
+    if not conn.execute(
+        "SELECT 1 FROM catalog_sources WHERE id=? AND item_id=? AND library_key=? AND file_path=? "
+        "AND file_size=? AND oshash=? AND provider='local' AND is_strm=0 AND is_online=1",
+        (sid, item_id, source["library_key"], source["file_path"], source["file_size"], source["oshash"]),
+    ).fetchone():
+        return False
+    conn.execute(
+        "INSERT INTO video_fingerprints("
+        "source_id, item_id, library_key, oshash, duration_sec, width, height, fps, bitrate_kbps, "
+        "codec, vhash_hex, keyframe_seq_json, preview_frames_json, watermark_penalty, computed_at"
+        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(source_id) DO UPDATE SET item_id=excluded.item_id, library_key=excluded.library_key, "
+        "oshash=excluded.oshash, duration_sec=excluded.duration_sec, width=excluded.width, "
+        "height=excluded.height, fps=excluded.fps, bitrate_kbps=excluded.bitrate_kbps, "
+        "codec=excluded.codec, vhash_hex=excluded.vhash_hex, keyframe_seq_json=excluded.keyframe_seq_json, "
+        "preview_frames_json=excluded.preview_frames_json, watermark_penalty=excluded.watermark_penalty, "
+        "computed_at=excluded.computed_at",
+        (sid, item_id, source["library_key"], source["oshash"], seconds, int(result["width"]),
+         int(result["height"]), float(result["fps"]), int(result["bitrate_kbps"]), str(result["codec"]),
+         str(result["vhash_hex"]), json.dumps(result["keyframe_seq"]),
+         json.dumps(result["preview_frames"], ensure_ascii=False), int(result["watermark_penalty"]), now),
+    )
+    backfill_duration(conn, sid, seconds)
+    return True
+
+
 class PerceptualDedupService:
     """Indexes local non-cloud videos with perceptual vHash and manages side-by-side duplicate review."""
 
@@ -507,26 +542,8 @@ class PerceptualDedupService:
                 continue
             now = utc_now_iso()
             with self.db.catalog_db() as cconn:
-                cconn.execute(
-                    "INSERT INTO video_fingerprints("
-                    "source_id, item_id, library_key, oshash, duration_sec, width, height, fps, bitrate_kbps, "
-                    "codec, vhash_hex, keyframe_seq_json, preview_frames_json, watermark_penalty, computed_at"
-                    ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(source_id) DO UPDATE SET "
-                    "oshash=excluded.oshash, duration_sec=excluded.duration_sec, width=excluded.width, "
-                    "height=excluded.height, fps=excluded.fps, bitrate_kbps=excluded.bitrate_kbps, "
-                    "codec=excluded.codec, vhash_hex=excluded.vhash_hex, keyframe_seq_json=excluded.keyframe_seq_json, "
-                    "preview_frames_json=excluded.preview_frames_json, watermark_penalty=excluded.watermark_penalty, "
-                    "computed_at=excluded.computed_at",
-                    (
-                        sid, iid, lk, str(r["oshash"] or ""),
-                        int(vres["duration_sec"]), int(vres["width"]), int(vres["height"]),
-                        float(vres["fps"]), int(vres["bitrate_kbps"]), str(vres["codec"]),
-                        str(vres["vhash_hex"]), json.dumps(vres["keyframes"], ensure_ascii=False),
-                        json.dumps(vres["preview_frames"], ensure_ascii=False),
-                        detect_watermark_penalty(fp_path.stem), now,
-                    ),
-                )
+                if not _save_fingerprint(cconn, r, iid, vres, now):
+                    continue
             indexed += 1
         return {"ok": True, "indexed": indexed}
 
@@ -607,35 +624,9 @@ class PerceptualDedupService:
 
             now = utc_now_iso()
             with self.db.catalog_db() as cconn:
-                cconn.execute(
-                    "INSERT INTO video_fingerprints("
-                    "source_id, item_id, library_key, oshash, duration_sec, width, height, fps, bitrate_kbps, "
-                    "codec, vhash_hex, keyframe_seq_json, preview_frames_json, watermark_penalty, computed_at"
-                    ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(source_id) DO UPDATE SET "
-                    "oshash=excluded.oshash, duration_sec=excluded.duration_sec, width=excluded.width, "
-                    "height=excluded.height, fps=excluded.fps, bitrate_kbps=excluded.bitrate_kbps, "
-                    "codec=excluded.codec, vhash_hex=excluded.vhash_hex, keyframe_seq_json=excluded.keyframe_seq_json, "
-                    "preview_frames_json=excluded.preview_frames_json, watermark_penalty=excluded.watermark_penalty, "
-                    "computed_at=excluded.computed_at",
-                    (
-                        sid,
-                        iid,
-                        lk,
-                        str(r["oshash"] or ""),
-                        int(vres["duration_sec"]),
-                        int(vres["width"]),
-                        int(vres["height"]),
-                        float(vres["fps"]),
-                        int(vres["bitrate_kbps"]),
-                        str(vres["codec"]),
-                        str(vres["vhash_hex"]),
-                        json.dumps(vres["keyframe_seq"]),
-                        json.dumps(vres["preview_frames"], ensure_ascii=False),
-                        int(vres["watermark_penalty"]),
-                        now,
-                    ),
-                )
+                if not _save_fingerprint(cconn, r, iid, vres, now):
+                    failed += 1
+                    continue
                 # Also backfill poster_path / runtime_sec on item if missing
                 if vres["preview_frames"]:
                     cconn.execute(

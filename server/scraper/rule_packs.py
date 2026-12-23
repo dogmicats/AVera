@@ -13,6 +13,31 @@ DEFAULT_RULES_PATH = Path(__file__).resolve().parent / "default_rules.json"
 REQUIRED_TOP_KEYS = {"schema_version", "pack_name", "version", "sources", "field_priority"}
 
 
+_NEW_SOURCES = ("airav", "fanza", "fc2hub", "bangumi", "dlsite", "tpdb")
+_OLD_LABELS = {
+    "avbase": "AVBase（DMM 结构化数据）",
+    "r18dev": "R18.dev（结构化JSON · 易触发CF盾，按需开启）",
+    "mgstage": "MGStage（素人/蚊香社 · 站点独立出口）",
+    "giga": "GIGA 官网（Tier 2 厂牌精准路由）",
+    "1pondo": "一本道 1Pondo（无码官方JSON）",
+    "10musume": "天然むすめ 10musume（无码官方JSON）",
+    "pacopacomama": "Pacopacomama（无码官方JSON）",
+    "muramura": "Muramura（无码官方JSON）"
+}
+
+
+def source_category(sid: str) -> str:
+    if sid.startswith("official_") or sid in ("giga", "mgstage"):
+        return "studio"
+    if sid in ("1pondo", "10musume", "caribbeancom", "pacopacomama", "muramura", "tokyo_hot", "heyzo"):
+        return "uncensored"
+    if sid in ("fc2_market", "fc2ppvdb", "fc2hub"):
+        return "fc2"
+    if sid in ("bangumi", "dlsite", "tpdb"):
+        return "anime_western"
+    return "plugin" if sid == "metatube" else "main"
+
+
 class RulePackValidationError(ValueError):
     """Raised when an incoming rule pack fails schema validation."""
 
@@ -48,6 +73,7 @@ class RulePackManager:
     def _load_or_seed(self) -> dict[str, Any]:
         builtin = self._load_builtin()
         with self.db.catalog_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT id, payload_json FROM rule_pack_versions WHERE active = 1 ORDER BY id DESC LIMIT 1"
             ).fetchone()
@@ -58,13 +84,28 @@ class RulePackManager:
                     pass  # Invalid saved payload. Seed the built-in pack below.
                 else:
                     sources = loaded["sources"]
-                    if loaded["pack_name"] != builtin["pack_name"] or (
-                        loaded["version"] == builtin["version"] and "avbase" in sources
-                    ):
+                    official = loaded["pack_name"] == builtin["pack_name"]
+                    missing = set(_NEW_SOURCES).difference(sources)
+                    changed = False
+                    for sid in _NEW_SOURCES:
+                        if sid not in sources:
+                            sources[sid] = builtin["sources"][sid]
+                            changed = True
+                    for sid, old_label in _OLD_LABELS.items():
+                        if sid in sources and sources[sid].get("label") == old_label:
+                            sources[sid]["label"] = builtin["sources"][sid]["label"]
+                            changed = True
+                    for field, chain in builtin["field_priority"].items():
+                        previous = [sid for sid in chain if sid not in _NEW_SOURCES]
+                        if missing.intersection(chain) and loaded["field_priority"].get(field) == previous:
+                            loaded["field_priority"][field] = chain
+                            changed = True
+                    legacy = official and (str(loaded["version"]) < "2026.12.21.2" or "avbase" not in sources)
+                    if not changed and not legacy and (not official or loaded["version"] == builtin["version"]):
                         return loaded
 
                     # Preserve user settings, including custom domains and priority order.
-                    for source_id, config in builtin["sources"].items():
+                    for source_id, config in (builtin["sources"].items() if legacy else ()):
                         if source_id.startswith("official_") or source_id == "javdatabase":
                             # Upgrade never opts an existing library into contacting new hosts.
                             if source_id not in sources:
@@ -89,18 +130,11 @@ class RulePackManager:
                                     existing_src["route_prefixes"].append(pfx)
                                     cur_upper.add(str(pfx).upper())
                     for field, chain in loaded["field_priority"].items():
-                        if field != "community_score" and "r18dev" in chain and "avbase" not in chain:
+                        if legacy and field != "community_score" and "r18dev" in chain and "avbase" not in chain:
                             chain.insert(chain.index("r18dev"), "avbase")
 
-                    r18 = sources["r18dev"]
-                    if loaded["version"] == "2026.12.09.1" and r18.get("tier") == 0:
-                        r18.update(tier=1, enabled=False, label=builtin["sources"]["r18dev"]["label"])
-                        conn.execute(
-                            "UPDATE scraper_source_health SET state='healthy', consecutive_failures=0, "
-                            "cooldown_until=0, last_error='' WHERE source_id='r18dev'"
-                        )
-
-                    loaded["version"] = builtin["version"]
+                    if official:
+                        loaded["version"] = builtin["version"]
                     raw = json.dumps(loaded, ensure_ascii=False)
                     sha = hashlib.sha256(raw.encode("utf-8")).hexdigest()
                     conn.execute(

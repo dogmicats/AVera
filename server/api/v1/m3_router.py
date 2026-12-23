@@ -1980,7 +1980,7 @@ def build_m3_router() -> APIRouter:
 
     @router.get("/creators/discover")
     def discover_creators(
-        mode: Literal["recommended", "recent", "following"] = "recommended",
+        mode: Literal["recommended", "hot", "recent", "following", "random"] = "recommended",
         category: str = "", style: str = "", q: str = "", only_unowned: bool = False,
         scope: Literal["all", "owned", "unowned"] = "all", source: str = "",
         limit: int = Query(default=48, ge=1), offset: int = Query(default=0, ge=0),
@@ -2001,6 +2001,15 @@ def build_m3_router() -> APIRouter:
         for item in result["items"]:
             item["avatar_url"] = public(item["avatar_url"])
             item["preview_images"] = [public(u) for u in item["preview_images"]]
+            samples = item.get("sample_releases") or []
+            if samples and principal.role == "admin":
+                offered = ctx.downloads.links.offer_discovery(principal.user_id, {"items": samples})
+                item["sample_releases"] = offered.get("items", samples)
+            elif samples:
+                item["sample_releases"] = [
+                    {"title": s.get("title", ""), "size_text": s.get("size_text", ""), "source": s.get("source", "")}
+                    for s in samples
+                ]
         return result
 
     @router.post("/creators/discover/picture")
@@ -2084,7 +2093,7 @@ def build_m3_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_admin_or_curate), ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.caretaker.refresh_creator_trends(
-            visual_limit=min(16, payload.visual_limit) if payload.warm_visuals else 0,
+            visual_limit=min(36, payload.visual_limit) if payload.warm_visuals else 0,
         )
 
     @router.post("/creators/discover/ingest")
@@ -2150,8 +2159,14 @@ def build_m3_router() -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-        return _set_creator_subscription(ctx, creator_id, payload.display_name or payload.canonical_name,
-                                         payload.subscribed, principal.user_id)
+        res = _set_creator_subscription(ctx, creator_id, payload.display_name or payload.canonical_name,
+                                        payload.subscribed, principal.user_id)
+        if res.get("subscribed") and hasattr(ctx, "cn_influencer"):
+            try:
+                ctx.cn_influencer._record_self_growing_pack()
+            except Exception:
+                pass
+        return res
 
     @router.post("/creators/{creator_id}/sniff")
     def sniff_creator(
@@ -2483,7 +2498,11 @@ def build_m3_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        result = ctx.ingest_pipeline.get_pipeline_status(recent_limit=limit, state_filter=state)
+        result = ctx.ingest_pipeline.get_pipeline_status(
+            recent_limit=limit, state_filter=state, user_id=_user.user_id,
+            allowed=resolve_allowed_library_keys(ctx, _user),
+            hidden=ctx.smart_groups.get_hidden_item_ids(scope="catalog", user_id=_user.user_id),
+        )
         for monitor in result["library_monitors"]:
             if monitor["monitor_mode"] == "cloud_adaptive_ring":
                 monitor["watch_mode"] = "cloud_adaptive_ring"

@@ -67,6 +67,7 @@ def family(sid):
     # Treat mirrors and data derived from the same publisher conservatively.
     if sid in ("r18dev", "avbase", "javtrailers", "javdatabase", "dmm", "fanza") or sid.startswith("official_"):
         return "distribution"
+    # AirAV and FC2Hub contribute independent evidence under their own source IDs.
     return sid
 
 

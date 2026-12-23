@@ -66,10 +66,10 @@ const MAX_RETARGET_SELECT = 50;
 const TABS: { key: DownloadTab; label: string }[] = [
   { key: 'active', label: '进行中' },
   { key: 'review', label: '待处理' },
-  { key: 'completed', label: '已完成' },
 ];
 
 const ACTION_ORDER: DownloadAction[] = [
+  'move_to_backup',
   'prioritize',
   'normalize',
   'pause',
@@ -121,8 +121,9 @@ function dedupeTitleAndKey(
 }
 
 function formatTaskProviderLabel(providerId: string, provider?: DownloadProvider): string {
+  const clean = (raw: string) => raw.replace(/\s*[（(]OpenList[)）]/gi, '').trim();
   const trimmedId = providerId.trim();
-  const trimmedName = provider?.name.trim() ?? '';
+  const trimmedName = clean(provider?.name ?? '');
   if (trimmedName && trimmedName.toLowerCase() !== trimmedId.toLowerCase()) {
     return trimmedName;
   }
@@ -251,12 +252,22 @@ function getActionMeta(action: DownloadAction): {
         title: '确认片库中的对应文件已完成入库',
         tone: 'gold',
       };
+    case 'move_to_backup':
+      return {
+        label: '转备用网盘',
+        busyLabel: '转入中',
+        toastSuccess: '已转入备用网盘队列',
+        title: '将此任务转入已绑定的备用网盘（如 115）排队下载',
+        tone: 'gold',
+      };
   }
 }
 
 function renderActionIcon(action: DownloadAction, spinning: boolean) {
   if (spinning) return <Loader2 className="h-3.5 w-3.5 animate-spin" />;
   switch (action) {
+    case 'move_to_backup':
+      return <ArrowRightLeft className="h-3.5 w-3.5" />;
     case 'prioritize':
       return <ArrowUp className="h-3.5 w-3.5" />;
     case 'normalize':
@@ -386,25 +397,26 @@ function summarizeProviders(data: DownloadList): {
 
 type Section = 'cloud' | 'links' | 'local' | 'finished';
 
-function TransferSections({ active, showLinks, showLocal, showFinished, savedCount }: {
-  active: Section; showLinks: boolean; showLocal: boolean; showFinished: boolean; savedCount?: number;
+function TransferSections({ active, showLinks, showLocal, showFinished, savedCount, cloudCount }: {
+  active: Section; showLinks: boolean; showLocal: boolean; showFinished: boolean; savedCount?: number; cloudCount?: number;
 }) {
   if (!showLinks && !showLocal && !showFinished) return null;
   const sections = [
-    { id: 'links', label: '链接收藏', icon: Link2, shown: showLinks },
     { id: 'cloud', label: '云端下载', icon: Download, shown: true },
     { id: 'local', label: '保存到本地', icon: HardDrive, shown: showLocal },
+    { id: 'links', label: '链接收藏', icon: Link2, shown: showLinks },
     { id: 'finished', label: '已完成', icon: CheckCircle2, shown: showFinished },
   ] as const;
   return (
-    <nav aria-label="下载位置" className="grid w-full grid-cols-2 gap-1 rounded-2xl border border-[var(--stroke)] p-1 sm:flex sm:w-auto sm:flex-wrap">
+    <nav aria-label="下载位置" className="grid w-full grid-cols-2 gap-1 rounded-2xl border border-[var(--stroke)] p-1 sm:flex sm:w-auto sm:flex-nowrap">
       {sections.map(({ id, label, icon: Icon, shown }) => shown && (
         <Link key={id} to={id === 'cloud' ? '/downloads' : `/downloads?tab=${id}`}
           aria-current={active === id ? 'page' : undefined}
-          className={'flex min-h-9 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-2 text-xs transition-colors lg:px-3 lg:text-sm ' +
+          className={'flex min-h-9 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 text-xs transition-colors lg:px-3 lg:text-sm ' +
             (active === id ? 'bg-[var(--soft)] font-medium text-[var(--ink)]' : 'text-[var(--text-dim)] hover:bg-[var(--hover)]')}>
           <Icon className="size-4 shrink-0" />
           {label}
+          {id === 'cloud' && !!cloudCount && <span className="text-[11px] tabular-nums text-[var(--gold)]">{cloudCount > 99 ? '99+' : cloudCount}</span>}
           {id === 'links' && !!savedCount && <span className="text-[11px] tabular-nums">{savedCount > 99 ? '99+' : savedCount}</span>}
         </Link>
       ))}
@@ -412,7 +424,7 @@ function TransferSections({ active, showLinks, showLocal, showFinished, savedCou
   );
 }
 
-type Shelf = { scope: string; enabled: boolean; finished: boolean; count?: number };
+type Shelf = { scope: string; enabled: boolean; finished: boolean; count?: number; cloudCount?: number };
 
 export function DownloadsPage({ onBack }: { onBack: () => void }) {
   const { authUser, transportCfg, bossMode, captureSession } = useApp();
@@ -428,8 +440,9 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
     const enabled = data.can_download && data.link_shelf === true;
     const finished = data.can_download && data.completed_view === true;
     const count = data.saved_count;
+    const cloudCount = (data.counts?.active ?? 0) + (data.counts?.review ?? 0);
     setShelfMeta(prev => prev?.scope === scope && prev.enabled === enabled && prev.finished === finished &&
-      prev.count === count ? prev : { scope, enabled, finished, count });
+      prev.count === count && prev.cloudCount === cloudCount ? prev : { scope, enabled, finished, count, cloudCount });
   }, [scope]);
   useEffect(() => {
     if (!secondary || bossMode || meta) return;
@@ -447,15 +460,10 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
   if (bossMode) return null;
   return (
     <div key={scope} className="mx-auto w-full max-w-screen-2xl space-y-4 px-3 py-4 sm:px-6 sm:py-6">
-      <header className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex items-center gap-3">
-          <button type="button" className="inline-flex min-h-9 items-center gap-1 rounded-xl bg-[var(--soft)] px-3 text-sm" onClick={onBack}>
-            <ArrowLeft className="size-4" /> 返回
-          </button>
-          <h1 className="text-lg font-semibold text-[var(--ink)] sm:text-xl">下载中心</h1>
-        </div>
+      <header className="flex flex-col gap-3 rounded-2xl border border-[var(--stroke)] bg-[var(--card)] px-4 py-3.5 md:flex-row md:items-center md:justify-between">
+        <h1 className="text-lg font-semibold text-[var(--ink)] sm:text-xl shrink-0">下载中心</h1>
         <TransferSections active={tab === 'local' ? 'local' : 'finished'} showLocal={admin}
-          showLinks={!!meta?.enabled} showFinished={!!meta?.finished} savedCount={meta?.count} />
+          showLinks={!!meta?.enabled} showFinished={!!meta?.finished} savedCount={meta?.count} cloudCount={meta?.cloudCount} />
       </header>
       {tab === 'local' ? <LocalCopyManager onGoSources={() => navigate('/admin?tab=sources')} /> :
         !meta ? <p role="status">正在读取记录…</p> :
@@ -611,15 +619,19 @@ function CloudDownloads({
   }, []);
 
   useEffect(() => {
-    if (!cancelTarget) return;
+    if (!cancelTarget && !settingsOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !anyBusy) {
-        setCancelTarget(null);
+        if (cancelTarget) {
+          setCancelTarget(null);
+        } else if (settingsOpen) {
+          setSettingsOpen(false);
+        }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [cancelTarget, anyBusy]);
+  }, [cancelTarget, settingsOpen, anyBusy]);
 
   const fetchList = useCallback(
     async (
@@ -1029,6 +1041,11 @@ function CloudDownloads({
             res.confirmed ? `已确认 ${res.confirmed} 部影片入库` : '暂无可一键确认的入库文件',
             'accent',
           );
+        } else if (action === 'move_to_backup') {
+          pushToast(
+            res.moved ? `已将 ${res.moved} 条失败任务转入备用网盘队列` : '暂无可转入备用网盘的任务',
+            'accent',
+          );
         } else {
           pushToast(
             res.dismissed ? `已清理 ${res.dismissed} 条失败记录（媒体文件未改动）` : '暂无可清理的失败记录',
@@ -1296,22 +1313,35 @@ function CloudDownloads({
     <div className="min-h-screen bg-[var(--bg-root)] text-[var(--text-primary)]">
       <div className="mx-auto w-full max-w-screen-2xl space-y-3.5 px-3 py-4 sm:space-y-4 sm:px-6 sm:py-6">
         {/* Top bar */}
-        <header className="flex flex-col gap-3 rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-4 md:flex-row md:items-center md:justify-between">
-          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-            <button
-              type="button"
-              onClick={onBack}
-              className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] sm:text-sm focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
-            >
-              <ArrowLeft className="h-4 w-4" />
-              <span>返回</span>
-            </button>
-
-            <h1 className="text-lg font-semibold text-[var(--ink)] sm:text-xl">下载中心</h1>
+        <header className="flex flex-col gap-3 rounded-2xl border border-[var(--stroke)] bg-[var(--card)] px-4 py-3 xl:flex-row xl:items-center xl:justify-between">
+          <div className="flex items-center justify-between gap-3">
+            <h1 className="text-lg font-semibold text-[var(--ink)] sm:text-xl shrink-0">下载中心</h1>
+            {canDownload && !isLinksView && !showOnboarding && (
+              <div className="flex items-center gap-1.5 xl:hidden">
+                <button
+                  type="button"
+                  aria-expanded={settingsOpen}
+                  onClick={() => setSettingsOpen((prev) => !prev)}
+                  className="inline-flex min-h-[34px] shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)]"
+                >
+                  <Settings className="h-3.5 w-3.5" />
+                  <span>设置</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={loading || anyBusy}
+                  aria-label="刷新下载队列"
+                  onClick={handleManualRefresh}
+                  className="inline-flex min-h-[34px] shrink-0 items-center justify-center rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-2.5 py-1 text-xs text-[var(--text-primary)] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
+            )}
           </div>
 
           {(isAdmin || canDownload) && (
-            <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+            <div className="flex min-w-0 flex-wrap xl:flex-nowrap items-center justify-end gap-2">
               {(isAdmin || linkShelfEnabled) && (
                 <TransferSections
                   active={isLinksView ? 'links' : 'cloud'}
@@ -1319,15 +1349,16 @@ function CloudDownloads({
                   showFinished={Boolean(data?.completed_view)}
                   showLocal={isAdmin}
                   savedCount={data?.saved_count}
+                  cloudCount={(data?.counts?.active ?? 0) + (data?.counts?.review ?? 0)}
                 />
               )}
               {canDownload && !isLinksView && !showOnboarding && (
-                <>
+                <div className="hidden xl:flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
                     aria-expanded={settingsOpen}
                     onClick={() => setSettingsOpen((prev) => !prev)}
-                    className="inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium transition-colors sm:text-sm"
+                    className="inline-flex min-h-[36px] shrink-0 whitespace-nowrap items-center justify-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
                     style={
                       settingsOpen || providerSummary?.needsSetup
                         ? {
@@ -1342,7 +1373,7 @@ function CloudDownloads({
                           }
                     }
                   >
-                    <Settings className="h-4 w-4" />
+                    <Settings className="h-3.5 w-3.5" />
                     <span>下载设置</span>
                     {providerSummary?.needsSetup && (
                       <span className="h-2 w-2 rounded-full bg-[var(--gold)]" aria-hidden="true" />
@@ -1351,13 +1382,14 @@ function CloudDownloads({
                   <button
                     type="button"
                     disabled={loading || anyBusy}
+                    aria-label="刷新下载队列"
+                    title="刷新"
                     onClick={handleManualRefresh}
-                    className="inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
+                    className="inline-flex min-h-[36px] shrink-0 whitespace-nowrap items-center justify-center rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                   >
-                    <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-                    <span>{loading ? '刷新中' : '刷新'}</span>
+                    <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
                   </button>
-                </>
+                </div>
               )}
             </div>
           )}
@@ -1513,227 +1545,180 @@ function CloudDownloads({
               </section>
             )}
 
-            {/* On-demand download settings drawer (hidden unless opened from top-right button) */}
-            {(settingsOpen || showOnboarding) && (
-            <section
-              ref={settingsSectionRef}
-              style={{ scrollMarginTop: '5rem' }}
-              aria-label="下载设置"
-              className="rounded-2xl border border-[var(--stroke)] bg-[var(--card)] overflow-hidden"
-            >
-              <button
-                type="button"
-                aria-expanded={settingsOpen}
-                onClick={() => setSettingsOpen((prev) => !prev)}
-                className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-[-2px]"
+            {/* Download settings right-side slide-over drawer (no longer pushes queue off screen!) */}
+            {settingsOpen && (
+              <div
+                className="fixed inset-0 z-50 flex justify-end bg-black/70 backdrop-blur-sm"
+                onClick={() => setSettingsOpen(false)}
               >
-                <div className="flex flex-wrap items-center gap-2 min-w-0">
-                  <Settings className="h-4 w-4 shrink-0 text-[var(--gold)]" />
-                  <span className="text-sm font-semibold text-[var(--ink)]">
-                    下载设置（网盘连接与目录）
-                  </span>
-                  {data.providers.length === 0 ? (
-                    <span
-                      className="inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium"
-                      style={{
-                        color: 'var(--gold)',
-                        borderColor: 'color-mix(in srgb, var(--gold) 40%, transparent)',
-                        backgroundColor: 'color-mix(in srgb, var(--gold) 12%, transparent)',
-                      }}
-                    >
-                      尚未连接
-                    </span>
-                  ) : (
-                    providerSummary && (
-                      <span
-                        className="inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium"
-                        style={
-                          providerSummary.tone === 'danger'
-                            ? {
-                                color: 'var(--danger)',
-                                borderColor: 'color-mix(in srgb, var(--danger) 40%, transparent)',
-                                backgroundColor:
-                                  'color-mix(in srgb, var(--danger) 12%, transparent)',
-                              }
-                            : providerSummary.tone === 'gold'
-                              ? {
-                                  color: 'var(--gold)',
-                                  borderColor: 'color-mix(in srgb, var(--gold) 40%, transparent)',
-                                  backgroundColor:
-                                    'color-mix(in srgb, var(--gold) 12%, transparent)',
-                                }
-                              : {
-                                  color: 'var(--text-dim)',
-                                  borderColor: 'var(--stroke)',
-                                  backgroundColor: 'var(--soft)',
-                                }
-                        }
-                      >
-                        {providerSummary.label}
-                      </span>
-                    )
-                  )}
-                </div>
-
-                <span className="inline-flex shrink-0 items-center gap-1 text-xs text-[var(--text-dim)]">
-                  <span>{settingsOpen ? '收起' : '展开'}</span>
-                  {settingsOpen ? (
-                    <ChevronUp className="h-4 w-4" />
-                  ) : (
-                    <ChevronDown className="h-4 w-4" />
-                  )}
-                </span>
-              </button>
-
-              {settingsOpen && (
-                <div className="border-t border-[var(--stroke)] p-4 space-y-3">
-                  {data.providers.length > 0 ? (
-                    <>
-                      {data.restricted || data.edition_dispatch?.length ? (
-                        <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-[var(--text-dim)]">
-                          {Object.entries(data.selection?.routes ?? {}).map(([kind, rule]) => rule && (
-                            <span key={kind}>手选{kind === 'magnet' ? '磁力' : ' ED2K'} → {rule.name} · {rule.available ? '默认保存到' + (rule.folder || '待选文件夹') : '服务暂不可用'}</span>
-                          ))}
-                          {data.edition_routes?.map((r, i) => (
-                            <span key={i}>
-                              {r.target_mark ? r.target_mark + ' 洗版' : r.label} · {r.protocol === 'magnet' ? '磁力' : 'ED2K'} → {r.name || data.providers.find(p => p.id === r.provider)?.name || '原服务暂不可用'}
-                              {r.exact && r.folder ? ' → ' + r.folder : r.name ? ' · 按所选版本核对位置' : ''}
-                            </span>
-                          ))}
-                        </div>
-                      ) : <RoutePreferences providers={data.providers} routes={data.routes} onRefresh={handleManualRefresh} />}
-                      <ProviderAccess
-                        providers={data.providers}
-                        onProviderUpdated={handleProviderUpdated}
-                        disabled={anyBusy || enablingId !== null}
-                        focusProviderId={focusProvider?.id ?? null}
-                        focusToken={focusProvider?.token ?? 0}
-                      />
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-[var(--text-dim)]">
-                        <span>
-                          连接账号或检查连接 → 选择云端文件夹
-                          {linkShelfEnabled ? ' → 从链接收藏确认下载' : ''}
-                        </span>
-                        <div className="flex flex-wrap items-center gap-2">
-                          {linkShelfEnabled && !isLinksView && (
-                            <Link
-                              to="/downloads?tab=links"
-                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs font-medium text-[var(--ink)]"
-                            >
-                              <Link2 className="h-3.5 w-3.5 text-[var(--gold)]" />
-                              <span>返回链接收藏</span>
-                            </Link>
-                          )}
-                          {isAdmin && (
-                            <Link
-                              to="/admin?tab=plugins&sub=downloads"
-                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:underline focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
-                            >
-                              <Settings className="h-3.5 w-3.5 text-[var(--gold)]" />
-                              <span>管理下载插件</span>
-                            </Link>
-                          )}
-                        </div>
-                      </div>
-                    </>
-                  ) : !(isAdmin && Array.isArray(data.installable) && data.installable.length > 0 && !isBossMode) ? (
-                    <div className="flex flex-col gap-3 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3.5 sm:flex-row sm:items-center sm:justify-between">
-                      <p className="text-xs text-[var(--text-dim)] leading-relaxed">
-                        当前没有可用的云下载插件。可请管理员安装兼容插件，也可以先收藏链接，复制到常用软件里下载。
-                      </p>
+                <aside
+                  ref={settingsSectionRef}
+                  role="dialog"
+                  aria-label="下载设置"
+                  onClick={(e) => e.stopPropagation()}
+                  className="flex h-full w-full max-w-2xl flex-col border-l border-[var(--stroke-hi)] bg-[var(--bg-raised)] shadow-2xl"
+                >
+                  <div className="flex items-center justify-between gap-3 border-b border-[var(--stroke)] px-5 py-4 shrink-0">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Settings className="h-4 w-4 text-[var(--gold)] shrink-0" />
+                      <h2 className="text-base font-semibold text-white truncate">下载设置 · 网盘与保存目录</h2>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
                       {isAdmin && (
                         <Link
                           to="/admin?tab=plugins&sub=downloads"
-                          className="inline-flex min-h-[36px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[var(--gold)] px-3.5 py-1.5 text-xs font-semibold text-[var(--bg-root)] focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
+                          onClick={() => setSettingsOpen(false)}
+                          className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-2.5 py-1 text-xs text-[var(--text-dim)] hover:text-white"
                         >
-                          <Settings className="h-3.5 w-3.5" />
-                          <span>查看可用插件</span>
+                          <span>管理插件 ›</span>
                         </Link>
                       )}
+                      <button
+                        type="button"
+                        aria-label="关闭下载设置"
+                        onClick={() => setSettingsOpen(false)}
+                        className="rounded-lg p-1.5 text-[var(--text-dim)] hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
                     </div>
-                  ) : null}
+                  </div>
 
-                  {isAdmin && Array.isArray(data.installable) && data.installable.length > 0 && !isBossMode && (
-                    <div className={`space-y-2.5 ${data.providers.length > 0 ? 'border-t border-[var(--stroke)] pt-2.5' : ''}`}>
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-[var(--ink)]">可启用的本机接收插件</span>
-                        {data.providers.length === 0 && (
+                  <div className="flex-1 overflow-y-auto p-5 space-y-4">
+                    {data.providers.length > 0 ? (
+                      <>
+                        {data.restricted || data.edition_dispatch?.length ? (
+                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                            {Object.keys(data.selection?.routes ?? {}).length > 0 && (
+                              <div className="rounded-xl border border-[var(--stroke)] bg-white/[0.03] p-3 space-y-1.5 text-xs">
+                                <div className="font-semibold text-white">手选下载路线</div>
+                                {Object.entries(data.selection?.routes ?? {}).map(([kind, rule]) => rule && (
+                                  <div key={kind} className="flex items-center justify-between gap-2 text-[11px]">
+                                    <span className="text-[var(--text-dim)]">{kind === 'magnet' ? '磁力链接' : 'ED2K'}</span>
+                                    <span className="text-white/90 truncate">
+                                      {rule.name.replace(/\s*[（(]OpenList[)）]/gi, '').trim()}
+                                      {rule.available ? ` → ${rule.folder || '待选目录'}` : '（暂不可用）'}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            {(data.edition_routes?.length ?? 0) > 0 && (
+                              <div className="rounded-xl border border-[var(--stroke)] bg-white/[0.03] p-3 space-y-1.5 text-xs">
+                                <div className="font-semibold text-white">洗版自动路线</div>
+                                {data.edition_routes?.map((r, i) => (
+                                  <div key={i} className="flex items-center justify-between gap-2 text-[11px]">
+                                    <span className="text-[var(--text-dim)]">
+                                      {r.target_mark || r.label} · {r.protocol === 'magnet' ? '磁力' : 'ED2K'}
+                                    </span>
+                                    <span className="text-white/90 truncate">
+                                      {(r.name || data.providers.find(p => p.id === r.provider)?.name || '暂不可用').replace(/\s*[（(]OpenList[)）]/gi, '').trim()}
+                                      {r.exact && r.folder ? ` → ${r.folder}` : ''}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ) : <RoutePreferences providers={data.providers} routes={data.routes} onRefresh={handleManualRefresh} />}
+                        <ProviderAccess
+                          providers={data.providers}
+                          onProviderUpdated={handleProviderUpdated}
+                          disabled={anyBusy || enablingId !== null}
+                          focusProviderId={focusProvider?.id ?? null}
+                          focusToken={focusProvider?.token ?? 0}
+                        />
+                      </>
+                    ) : !(isAdmin && Array.isArray(data.installable) && data.installable.length > 0 && !isBossMode) ? (
+                      <div className="flex flex-col gap-3 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3.5 sm:flex-row sm:items-center sm:justify-between">
+                        <p className="text-xs text-[var(--text-dim)] leading-relaxed">
+                          当前没有可用的云下载插件。可请管理员安装兼容插件，也可以先收藏链接，复制到常用软件里下载。
+                        </p>
+                        {isAdmin && (
                           <Link
                             to="/admin?tab=plugins&sub=downloads"
-                            className="inline-flex items-center gap-1 text-[11px] text-[var(--text-dim)] hover:underline"
+                            onClick={() => setSettingsOpen(false)}
+                            className="inline-flex min-h-[36px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[var(--gold)] px-3.5 py-1.5 text-xs font-semibold text-[var(--bg-root)]"
                           >
-                            <Settings className="h-3 w-3 text-[var(--gold)]" />
+                            <Settings className="h-3.5 w-3.5" />
                             <span>查看可用插件</span>
                           </Link>
                         )}
                       </div>
-                      <div className="space-y-2">
-                        {data.installable.map((item) => (
-                          <div key={item.id} className="flex flex-col gap-2 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3 sm:flex-row sm:items-center sm:justify-between">
-                            <div className="min-w-0 space-y-0.5">
-                              <div className="text-xs font-semibold text-[var(--ink)] break-words">{item.name}</div>
-                              {item.description && <p className="text-[11px] text-[var(--text-dim)] leading-relaxed break-words">{item.description}</p>}
-                            </div>
-                            <button
-                              type="button"
-                              disabled={anyBusy || enablingId !== null}
-                              onClick={() => setConfirmEnable(item)}
-                              className="inline-flex min-h-[34px] shrink-0 items-center justify-center rounded-lg border px-3.5 py-1.5 text-xs font-medium text-[var(--gold)] disabled:opacity-50"
-                              style={{ borderColor: 'color-mix(in srgb, var(--gold) 45%, transparent)', backgroundColor: 'color-mix(in srgb, var(--gold) 12%, transparent)' }}
-                            >
-                              启用
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                    ) : null}
 
-                  {isAdmin && confirmEnable && !isBossMode && (
-                    <div
-                      role="region"
-                      aria-label="确认启用接收插件"
-                      className="space-y-2 rounded-xl border p-3 text-xs"
-                      style={{
-                        borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
-                        backgroundColor: 'color-mix(in srgb, var(--gold) 9%, transparent)',
-                      }}
-                    >
-                      <div className="flex items-start gap-2">
-                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--gold)]" />
-                        <div className="min-w-0 space-y-1">
-                          <p className="font-semibold text-[var(--ink)] break-words">
-                            确认启用「{confirmEnable.name}」？
-                          </p>
-                          <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
-                            启用后将对本机所有账号开启该接收插件；各账号本人仍需连接账号并选定目录，不会自动发送任何下载任务。
-                          </p>
+                    {isAdmin && Array.isArray(data.installable) && data.installable.length > 0 && !isBossMode && (
+                      <div className={`space-y-2.5 ${data.providers.length > 0 ? 'border-t border-[var(--stroke)] pt-2.5' : ''}`}>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-[var(--ink)]">可启用的本机接收插件</span>
+                        </div>
+                        <div className="space-y-2">
+                          {data.installable.map((item) => (
+                            <div key={item.id} className="flex flex-col gap-2 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3 sm:flex-row sm:items-center sm:justify-between">
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="text-xs font-semibold text-[var(--ink)] break-words">{item.name}</div>
+                                {item.description && <p className="text-[11px] text-[var(--text-dim)] leading-relaxed break-words">{item.description}</p>}
+                              </div>
+                              <button
+                                type="button"
+                                disabled={anyBusy || enablingId !== null}
+                                onClick={() => setConfirmEnable(item)}
+                                className="inline-flex min-h-[34px] shrink-0 items-center justify-center rounded-lg border px-3.5 py-1.5 text-xs font-medium text-[var(--gold)] disabled:opacity-50"
+                                style={{ borderColor: 'color-mix(in srgb, var(--gold) 45%, transparent)', backgroundColor: 'color-mix(in srgb, var(--gold) 12%, transparent)' }}
+                              >
+                                启用
+                              </button>
+                            </div>
+                          ))}
                         </div>
                       </div>
-                      <div className="flex flex-wrap justify-end gap-2">
-                        <button
-                          type="button"
-                          disabled={enablingId !== null}
-                          onClick={() => setConfirmEnable(null)}
-                          className="min-h-[32px] rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-3 py-1 text-xs text-[var(--text-primary)] disabled:opacity-50"
-                        >
-                          取消
-                        </button>
-                        <button
-                          type="button"
-                          disabled={enablingId !== null}
-                          onClick={() => void handleConfirmEnableReceiver()}
-                          className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3.5 py-1 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50"
-                        >
-                          {enablingId !== null && <Loader2 className="h-3 w-3 animate-spin" />}
-                          <span>{enablingId !== null ? '启用中' : '确认启用'}</span>
-                        </button>
+                    )}
+
+                    {isAdmin && confirmEnable && !isBossMode && (
+                      <div
+                        role="region"
+                        aria-label="确认启用接收插件"
+                        className="space-y-2 rounded-xl border p-3 text-xs"
+                        style={{
+                          borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
+                          backgroundColor: 'color-mix(in srgb, var(--gold) 9%, transparent)',
+                        }}
+                      >
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--gold)]" />
+                          <div className="min-w-0 space-y-1">
+                            <p className="font-semibold text-[var(--ink)] break-words">
+                              确认启用「{confirmEnable.name}」？
+                            </p>
+                            <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+                              启用后将对本机所有账号开启该接收插件；各账号本人仍需连接账号并选定目录，不会自动发送任何下载任务。
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap justify-end gap-2">
+                          <button
+                            type="button"
+                            disabled={enablingId !== null}
+                            onClick={() => setConfirmEnable(null)}
+                            className="min-h-[32px] rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-3 py-1 text-xs text-[var(--text-primary)] disabled:opacity-50"
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            disabled={enablingId !== null}
+                            onClick={() => void handleConfirmEnableReceiver()}
+                            className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3.5 py-1 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50"
+                          >
+                            {enablingId !== null && <Loader2 className="h-3 w-3 animate-spin" />}
+                            <span>{enablingId !== null ? '启用中' : '确认启用'}</span>
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </section>
+                    )}
+                  </div>
+                </aside>
+              </div>
             )}
 
             {/* Batch destination selector for authorized edition-update sources */}
@@ -1917,6 +1902,25 @@ function CloudDownloads({
                             <span>{batchReviewBusy === 'recheck_all' ? '检查中...' : '一键重新检查'}</span>
                           </button>
                         )}
+                        {((data.backup_candidates ?? 0) > 0 || data.items.some((t) => t.can_move_to_backup === true)) && (
+                          <button
+                            type="button"
+                            disabled={loading || anyBusy}
+                            onClick={() => void executeReviewBatch('move_to_backup')}
+                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3 py-1.5 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50 cursor-pointer"
+                          >
+                            {batchReviewBusy === 'move_to_backup' ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <ArrowRightLeft className="h-3.5 w-3.5" />
+                            )}
+                            <span>
+                              {batchReviewBusy === 'move_to_backup'
+                                ? '转入中...'
+                                : `一键转备用网盘（${data.backup_candidates ?? data.items.filter((t) => t.can_move_to_backup === true).length}）`}
+                            </span>
+                          </button>
+                        )}
                         {(data.arrival_candidates ?? 0) > 0 && (
                           <button
                             type="button"
@@ -1936,7 +1940,7 @@ function CloudDownloads({
                             </span>
                           </button>
                         )}
-                        {(data.review_counts.failed ?? 0) > 0 && (
+                        {((data.clearable_review_count ?? 0) > 0 || (data.review_counts.failed ?? 0) > 0 || (data.review_counts.manual ?? 0) > 0) && (
                           confirmDismissFailed ? (
                             <div className="inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs"
                               style={{
@@ -1944,7 +1948,9 @@ function CloudDownloads({
                                 backgroundColor: 'color-mix(in srgb, var(--danger) 10%, transparent)',
                               }}
                             >
-                              <span className="text-[var(--danger)]">清理 {data.review_counts.failed} 条失败记录？</span>
+                              <span className="text-[var(--danger)]">
+                                清理 {data.clearable_review_count ?? data.review_counts.failed ?? 0} 条失败/缺失记录？
+                              </span>
                               <button
                                 type="button"
                                 disabled={loading || anyBusy}
@@ -1974,7 +1980,11 @@ function CloudDownloads({
                               }}
                             >
                               <Ban className="h-3.5 w-3.5" />
-                              <span>清理已失败记录（{data.review_counts.failed}）</span>
+                              <span>
+                                {(data.clearable_review_count ?? data.review_counts.failed ?? 0) > 0
+                                  ? `清理失败/缺失记录（${data.clearable_review_count ?? data.review_counts.failed}）`
+                                  : '清理已缺失记录'}
+                              </span>
                             </button>
                           )
                         )}
@@ -2114,7 +2124,7 @@ function CloudDownloads({
                                         ? { label: '中转执行中', tone: 'neutral' }
                                         : getStateMeta(task.state);
                     const rawProgressPct =
-                      isReceiptUncertain || isAwaitingVersionCheck
+                      isReceiptUncertain || isAwaitingVersionCheck || task.state === 'needs_review' || task.state === 'failed'
                         ? null
                         : normalizeProgress(task.progress);
                     const progressPct =
@@ -2145,7 +2155,14 @@ function CloudDownloads({
                           ? ['check']
                           : []
                         : ACTION_ORDER.filter(
-                            (act) => KNOWN_ACTIONS.has(act) && task.actions.includes(act),
+                            (act) =>
+                              KNOWN_ACTIONS.has(act) &&
+                              (task.actions.includes(act) ||
+                                (act === 'move_to_backup' &&
+                                  task.can_move_to_backup === true &&
+                                  !isBossMode &&
+                                  transportCfg.mode !== 'demo' &&
+                                  data.can_download)),
                           );
                     const updatedLabel = formatUpdatedAt(task.updated_at);
                     const checkedAtLabel = isBossMode ? '' : formatCheckedAt(task.inventory_checked_at);

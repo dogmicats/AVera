@@ -104,6 +104,11 @@ def is_ignored_subdir(dirname: str) -> bool:
     return not low or low.startswith(".") or low in IGNORED_SUBDIR_NAMES
 
 
+def safe_monitor_path(rel: str) -> bool:
+    return bool(rel and len(rel) <= 512 and rel.isprintable() and not any(c in rel for c in "\\:?#")
+                and all(part == part.strip() and not is_ignored_subdir(part) for part in rel.split("/")))
+
+
 def is_sidecar_video_file(file_path: Path, library_root: Path | str | None = None) -> bool:
     """Treat bonus folders as relative to the selected library, never a mount's display name."""
     # Only compare components. A cleanup or watch check must not touch the mount.
@@ -661,6 +666,7 @@ class LocalDirProvider:
         # silently drops such directories unless an error callback is supplied.
         evidence = LocalScanEvidence(root, not is_cloud_mount and not is_targeted)
         failed_dirs: set[str] = set()
+        unreadable_paths = []
         unchanged: set[str] = set()
         root_failure = False
 
@@ -670,6 +676,10 @@ class LocalDirProvider:
             if path == scan_root:
                 root_failure = True
             failed_dirs.add(canonical_source_path(path))
+            if len(unreadable_paths) < 10 and path.is_relative_to(root):
+                rel = path.relative_to(root).as_posix()
+                if safe_monitor_path(rel) and rel not in unreadable_paths:
+                    unreadable_paths.append(rel)
 
         def candidates():
             nonlocal skipped_unchanged_dirs, skipped_sidecar_files
@@ -1488,6 +1498,13 @@ class LocalDirProvider:
                     video_height=video_height,
                     original_facts=original_facts,
                 )
+                if cls.content_type == "anime" and "content_type" not in existing_locks:
+                    # Retire only open JAV failures for this exact, now classified source.
+                    conn.execute(
+                        "UPDATE scrape_triage_inbox SET status='resolved',resolved_canonical_key=?,updated_at=? "
+                        "WHERE library_key=? AND file_path=? AND status IN ('red','yellow')",
+                        (eff_ck, now, library_key, norm_path),
+                    )
                 evidence.remember(conn, source_id, file_path, file_stat)
                 if probed_duration and file_stat is not None:
                     from server.domains.file_facts import record
@@ -1630,6 +1647,7 @@ class LocalDirProvider:
             "mount_status": "partial" if failed_dirs else "healthy",
             **({
                 "partial": True, "unreadable_dirs": len(failed_dirs),
+                "unreadable_paths": unreadable_paths,
                 "note": "部分子目录无法读取，已保留原有影片。请检查挂载和目录读取权限后重试。",
             } if failed_dirs else {}),
             "is_cloud_mount": is_cloud_mount,

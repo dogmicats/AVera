@@ -183,6 +183,118 @@
       "追更查缺"
     ]
   },
+  "official_madonna": {
+    "name": "MADONNA 官网",
+    "origin": "https://madonna-av.com",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "official_moodyz": {
+    "name": "MOODYZ 官网",
+    "origin": "https://moodyz.com",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "official_s1": {
+    "name": "S1 官网",
+    "origin": "https://s1s1s1.com",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "official_attackers": {
+    "name": "ATTACKERS 官网",
+    "origin": "https://attackers.net",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "official_ideapocket": {
+    "name": "IDEAPOCKET 官网",
+    "origin": "https://ideapocket.com",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "official_premium": {
+    "name": "PREMIUM 官网",
+    "origin": "https://premium-beauty.com",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "official_honnaka": {
+    "name": "HONNAKA 官网",
+    "origin": "https://honnaka.jp",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "official_wanz": {
+    "name": "WANZ 官网",
+    "origin": "https://wanz-factory.com",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "official_kawaii": {
+    "name": "KAWAII 官网",
+    "origin": "https://kawaiikawaii.jp",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "official_mvg": {
+    "name": "MVG 官网",
+    "origin": "https://mvg.jp",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "official_das": {
+    "name": "DAS 官网",
+    "origin": "https://dasdas.jp",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "official_rookie": {
+    "name": "ROOKIE 官网",
+    "origin": "https://rookie-av.jp",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "javdatabase": {
+    "name": "JavDatabase",
+    "origin": "https://www.javdatabase.com",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "airav": {
+    "name": "AirAV",
+    "origin": "https://airav.wiki",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "fanza": {
+    "name": "FANZA / DMM",
+    "origin": "https://www.dmm.co.jp",
+    "uses": [
+      "刮削"
+    ]
+  },
+  "fc2hub": {
+    "name": "FC2Hub",
+    "origin": "https://javten.com",
+    "uses": [
+      "刮削"
+    ]
+  },
   "javtrailers": {
     "name": "JavTrailers",
     "origin": "https://javtrailers.com",

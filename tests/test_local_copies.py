@@ -394,7 +394,8 @@ def test_completed_groups_cloud_arrival_and_independent_saved_copy(api, tmp_path
     receiver.query = {"state": "downloaded"}
     assert now(ctx, job)["state"] == "downloaded"
     pending = client.get(url)
-    assert pending.json()["items"][0]["cloud"][0]["match_state"] == "mapping"
+    assert pending.json() == {"items": [], "total": 0}
+    assert client.get(CENTER).json()["items"][0]["match_state"] == "mapping"
     assert "no-store" in pending.headers["cache-control"]
     file, _, iid, sid = prepare(api, tmp_path, sample, name="ARC-284-C")
     mapping = CENTER + "/providers/" + LEFT + "/inboxes"

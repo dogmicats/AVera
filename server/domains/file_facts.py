@@ -36,16 +36,27 @@ def _form(leaf):
     return "标注转载" if _REPOST.search(text) else ""
 
 
+def backfill_duration(conn, sid, seconds):
+    """Called in the same transaction as the verified source measurement."""
+    if seconds > 0:
+        conn.execute(
+            "UPDATE catalog_sources SET duration_sec=? WHERE id=? AND duration_sec<=0 AND is_strm=0",
+            (seconds, sid),
+        )
+
+
 def record(conn, sid, meta, stamp):
-    if not meta.get("duration_sec"):
+    seconds = int(meta.get("duration_sec") or 0)
+    if seconds <= 0:
         return
+    backfill_duration(conn, sid, seconds)
     conn.execute(
         "INSERT INTO source_observations(source_id,duration_sec,width,height,codec,measured_at,mtime_ns) "
         "VALUES(?,?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET duration_sec=excluded.duration_sec,"
         "width=excluded.width,height=excluded.height,codec=excluded.codec,measured_at=excluded.measured_at,"
         "mtime_ns=excluded.mtime_ns WHERE source_observations.mtime_ns!=excluded.mtime_ns "
         "OR source_observations.duration_sec!=excluded.duration_sec",
-        (sid, int(meta["duration_sec"]), int(meta.get("width") or 0), int(meta.get("height") or 0),
+        (sid, seconds, int(meta.get("width") or 0), int(meta.get("height") or 0),
          _token(meta.get("codec")), utc_now_iso(), stamp),
     )
 
@@ -63,6 +74,14 @@ class Evidence:
         args = (json.dumps(focus) if multi else focus,) if where else ()
         self.metadata = dict(conn.execute("SELECT item_id,changed_at FROM catalog_metadata_changes" + where, args))
         self.observed = {row["source_id"]: row for row in conn.execute("SELECT * FROM source_observations" + src, args)}
+        self.fingerprints = dict(conn.execute(
+            "SELECT f.source_id,f.duration_sec FROM video_fingerprints f JOIN catalog_sources s "
+            "ON s.id=f.source_id AND s.item_id=f.item_id WHERE f.duration_sec>0 "
+            "AND (s.duration_sec<=0 OR s.duration_sec=f.duration_sec) "
+            "AND s.is_strm=0 AND (f.library_key='' OR f.library_key=s.library_key) "
+            "AND (f.oshash='' OR s.oshash='' OR f.oshash=s.oshash)" +
+            (" AND f.item_id" + match if where else ""), args,
+        ))
         # A completed, verified same-cut export is evidence of the target of a
         # reference. Never use the byte length, clock or duration of the stub.
         self.roots = {row["library_key"]: source_facts.scope(row) for row in conn.execute(
@@ -83,7 +102,7 @@ class Evidence:
         marks = compute_marks(tags, subtitles)
         info = json.loads(row["media_info_json"] or "{}")
         obs = self.observed.get(sid)
-        size, seconds = row["file_size"], row["duration_sec"]
+        size, seconds = row["file_size"], max(0, row["duration_sec"])
         width, height, codec = row["video_width"], row["video_height"], info.get("codec")
         reason = "file"
         if row["is_strm"]:
@@ -97,7 +116,7 @@ class Evidence:
                 if matches and len({tuple(v[2:6]) for v in matches}) == 1:
                     size, seconds, width, height = matches[0][2:6]
                     reason = "verified"
-        elif obs and obs["duration_sec"]:
+        elif obs and obs["duration_sec"] > 0:
             seconds, width, height, codec = (obs[f] for f in ("duration_sec", "width", "height", "codec"))
             reason = "measured"
         elif info.get("metadata_source") in ("nfo", "social") or row["provider"] in ("emby", "jellyfin"):
@@ -106,6 +125,8 @@ class Evidence:
         elif obs and obs["replaced_at"]:
             seconds = width = height = 0
             codec = ""
+        if not seconds and sid in self.fingerprints and not (obs and obs["replaced_at"]):
+            seconds, reason = self.fingerprints[sid], "measured"
         report = source_facts.current(row, info, self.roots.get(row["library_key"]))
         extra = {}
         if report and reason == "verified" and report.get("values"):
@@ -262,7 +283,41 @@ def choose(info, limits, sort, *, marks=(), sub="", stock="", online=False, libs
     return max(facts, key=rank)
 
 
-def details(conn, item_id, rows, allowed=None, *, preview=False):
+def _chapter_seconds(conn, db, item_id, sid):
+    # Subtitle chapters belong to a work. Count all editions, including hidden
+    # ones, before attributing a timeline to the only possible file.
+    item = conn.execute(
+        "SELECT canonical_key FROM catalog_items WHERE id=? AND NOT EXISTS "
+        "(SELECT 1 FROM catalog_sources WHERE item_id=? AND id<>?)", (item_id, item_id, sid),
+    ).fetchone()
+    if not item:
+        return 0
+    with db.user_db() as user:
+        row = user.execute(
+            "SELECT chapters_json FROM media_chapters WHERE canonical_key=? AND status='ok' "
+            "ORDER BY updated_at DESC,id DESC LIMIT 1", (item[0],),
+        ).fetchone()
+    if not row:
+        return 0
+    try:
+        chapters = json.loads(row[0])
+    except (ValueError, TypeError):
+        return 0
+    if not isinstance(chapters, list):
+        return 0
+    end = 0
+    for chapter in chapters:
+        if not isinstance(chapter, dict) or chapter.get("source_id", sid) != sid:
+            continue
+        try:
+            seconds = chapter.get("end_sec") or float(chapter.get("end_ms") or 0) / 1000
+            end = max(end, int(float(seconds)))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return end
+
+
+def details(conn, item_id, rows, allowed=None, *, preview=False, db=None):
     """Both reader APIs must report the same figures as the library."""
     if not rows:
         return {}
@@ -270,6 +325,14 @@ def details(conn, item_id, rows, allowed=None, *, preview=False):
     names = dict(conn.execute("SELECT library_key,name FROM libraries"))
     files = [evidence.measure(s, "strm" if s["is_strm"] else "file",
                               names.get(s["library_key"], ""), allowed=allowed, preview=preview) for s in rows]
+    if db is not None and len(files) == 1:
+        source, fact = rows[0], files[0]["fact"]
+        obs = evidence.observed.get(source["id"])
+        if (not fact["seconds"] and source["duration_sec"] <= 0 and not source["is_strm"]
+                and source["provider"] == "local" and not (obs and obs["replaced_at"])):
+            seconds = _chapter_seconds(conn, db, item_id, source["id"])
+            if seconds:
+                fact.update(seconds=seconds, measured=False, evidence="chapters")
     editions(files)
     return {s["id"]: s["fact"] for s in files}
 

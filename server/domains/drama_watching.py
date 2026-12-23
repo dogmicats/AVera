@@ -4,12 +4,18 @@ from __future__ import annotations
 from collections import defaultdict
 import hashlib
 import json
+import re
+import unicodedata
 
 from fastapi import HTTPException
 
 from server.domains import playback_history
 from server.domains.library_art import reader_art
+from server.domains.local_metadata import refresh_local_fts
+from server.downloads import queue as download_queue
+from server.ingest import discovery_search
 from server.ingest.drama_library import _files, _missing, _versions, _title
+from server.media.classifier import short_folder_title
 from server.rbac import resolve_allowed_library_keys
 
 
@@ -55,6 +61,14 @@ def _render(name, rows, uncertain, history, watches):
     for season, num, row in rows:
         grouped[season, num].append(row)
     slots = set(grouped)
+    # Keep a legacy folder's range label while the declared set is still incomplete.
+    # It never determines identity, playable counts or missing episodes.
+    first_row = rows[0][2]
+    legacy = first_row["series"]
+    if legacy.startswith(("【", "[")) and "@" not in legacy and '"series"' not in first_row["locked_fields_json"]:
+        clean, bounds = short_folder_title(legacy)
+        if bounds and _title(clean)[0] == name and not set(range(bounds[0], bounds[1] + 1)) <= {n for _, n in slots}:
+            title = legacy
     # Only declare gaps *within* an observed season. No invented end of season.
     last = defaultdict(int)
     for season, num in slots:
@@ -142,17 +156,22 @@ def _describe(ctx, groups, catalog, records, user_id=None):
     for record in records:
         if not record.get("reference"):
             by_name[_title(record["title"])[0]].append(record)
+    # Only read already-generated frames for visible episodes. Never open a
+    # video or queue extraction while serving the library or hub.
+    art = {}
+    if user_id:
+        keys = list({r["canonical_key"] for rows in groups.values() for _, _, r in rows if not r["poster_path"]})
+        for start in range(0, len(keys), 900):
+            art.update(reader_art(ctx.db, user_id, keys[start:start + 900]))
     for name, (_, item, _) in catalog.items():
         rows = [r for _, _, r in groups[name]]
         image = next((r["item_id"] for r in rows if r["poster_path"]), None)
         item.update(basis="片库分集", listed=0, poster_url=ctx.sign_media_urls(image)["thumb_md"] if image else "")
-        if not item["poster_url"] and user_id:
-            art = reader_art(ctx.db, user_id, [r["canonical_key"] for r in rows])
+        if not item["poster_url"] and art:
             for row in rows:
                 poster_url = (art.get(row["canonical_key"]) or (None,))[0]
                 if poster_url:
-                    item["poster_url"] = (ctx.qb._pub_url(poster_url)
-                                          if hasattr(ctx, "qb") and ctx.qb else poster_url)
+                    item["poster_url"] = ctx.public_image_url(poster_url)
                     break
         # Only present shared metadata as series facts. Episode-specific plots stay on the episode.
         for field, label in (("plot", "plot"), ("release_date", "year"), ("tags_json", "genre")):
@@ -226,7 +245,7 @@ def join_discovery(ctx, user, records):
             rec["poster_url"] = group["poster_url"]
 
 
-def library(ctx, user, *, target="", enabled=None, revision=None, directory=None):
+def library(ctx, user, *, target="", enabled=None, revision=None, directory=None, last_seen=None):
     matches, uncertain, _ = _files(ctx, user, None)
     # A compilation has no chapter offsets. Keep that file in the ordinary
     # library rather than offering multiple buttons leading to the same start.
@@ -263,4 +282,258 @@ def library(ctx, user, *, target="", enabled=None, revision=None, directory=None
     ), reverse=True)]
     from server.ingest.discovery_search import allowed_listing
     items = [item for item in items if allowed_listing(item)]
+    if last_seen is not None:
+        last_seen.update((item["key"], stamps[0]) for stamps, item, _ in catalog.values())
     return dict(items=items, unread=sum(i["unread"] for i in items))
+
+
+def rename_series(ctx, user, key, new_title):
+    if user.role != "admin":
+        raise HTTPException(403, "只有管理员可以修改片库剧名。")
+    title = new_title.strip()
+    name, _ = _title(title)
+    if not name or len(new_title) > 80 or any(unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in new_title):
+        raise HTTPException(422, "剧名须为 1 至 80 字，且不能包含控制字符。")
+    # Reserve the catalog writer before looking up visible versions so another
+    # rename, scan or private-group edit cannot change the set under our feet.
+    with ctx.db.catalog_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        items = library(ctx, user, directory=[])["items"]
+        item = next((i for i in items if i["key"] == key), None)
+        if not item:
+            raise HTTPException(404, "片库里暂时找不到这部剧。")
+        ids = {v["item_id"] for ep in item["episodes"] for v in ep["versions"]}
+        for iid in ids:
+            row = conn.execute("SELECT locked_fields_json FROM catalog_items WHERE id=?", (iid,)).fetchone()
+            locks = json.loads(row[0] or "[]")
+            if "series" not in locks:
+                locks.append("series")
+            conn.execute("UPDATE catalog_items SET series=?,locked_fields_json=? WHERE id=?",
+                         (title, json.dumps(locks, ensure_ascii=False), iid))
+            refresh_local_fts(conn, iid)
+    ctx.query_builder.invalidate_snapshot()
+    return dict(ok=True, old_key=key, new_key=_digest(name), title=title, updated_items=len(ids))
+
+
+def hub(ctx, user, *, filter="all", sort="hot", q=""):
+    from server.domains.drama_hub import aggregate
+    from server.ingest.discovery_search import allowed_listing
+
+    saved = ctx.drama_tracker.read(user)
+    records = [r for r in saved["items"] if allowed_listing(r)]
+    last_seen = {}
+    local = library(ctx, user, directory=records, last_seen=last_seen)
+    return aggregate(ctx, user, saved, records, local, last_seen, filter, sort, q)
+
+
+_SINGLE_ZH_RE = re.compile(r"(?:第\s*(?P<s>\d{1,2})\s*季\s*)?第\s*(?P<n>\d{1,3})\s*[集话期](?!\s*[-~～至到—])")
+_SINGLE_SE_RE = re.compile(r"(?<![a-z0-9])S(?P<s>\d{1,2})\s*[._ -]*E(?P<n>\d{1,3})(?!\d|\s*[-~～]\s*E?\d)", re.I)
+_SINGLE_EP_RE = re.compile(r"(?<![a-z0-9])EP?\.?\s*(?P<n>\d{1,3})(?!\d|\s*[-~～]\s*E?P?\.?\d)", re.I)
+_BRACKET_EP_RE = re.compile(r"(?:\(|\[|【)\s*(?P<n>\d{1,3})\s*(?:\)|\]|】)")
+_NON_EP_TOKENS_RE = re.compile(
+    r"(?i)\b(?:2160|1440|1080|720|480|360)p\b|\b[248]k\b|\b(?:x|h)\.?26[45]\b|\b10bit\b|\b(?:19|20)\d{2}\b"
+)
+_GENERIC_PACK_RE = re.compile(r"合集|全集|合辑|合并版|全套")
+_MATCH_ORDER = {
+    "fill_gap": 0,
+    "new_episode": 1,
+    "bundle_with_new": 2,
+    "unknown": 3,
+    "owned": 4,
+    "clip": 5,
+}
+
+
+def _format_ep_runs(nums: list[int]) -> str:
+    if not nums:
+        return ""
+    ordered = sorted(set(nums))
+    runs: list[list[int]] = []
+    for n in ordered:
+        if runs and n == runs[-1][-1] + 1:
+            runs[-1].append(n)
+        else:
+            runs.append([n])
+    if len(runs) > 4:
+        return f"共 {len(ordered)} 集"
+    return "、".join(f"{r[0]}–{r[-1]}" if len(r) > 2 else "、".join(str(x) for x in r) for r in runs)
+
+
+def parse_sniff_episodes(title: str, coverage_info: dict | None = None) -> tuple[str, int, set[int]]:
+    """Parse declared episode coverage from a torrent/resource title.
+
+    Title declarations are clues only — never proof of file contents prior to download.
+    """
+    info = coverage_info or {}
+    fmt = str(info.get("format") or "")
+    if fmt == "clip":
+        return "clip", 0, set()
+    ep_range = info.get("episode_range")
+    if fmt == "bundle" and isinstance(ep_range, (list, tuple)) and len(ep_range) == 2:
+        a, b = int(ep_range[0]), int(ep_range[1])
+        if 0 < a < b <= 500:
+            return "bundle", int(info.get("range_season") or 0), set(range(a, b + 1))
+
+    span = discovery_search.span(title)
+    if span:
+        if span["format"] == "clip":
+            return "clip", 0, set()
+        if span["format"] == "bundle" and 0 < span["first"] < span["last"] <= 500:
+            return "bundle", int(span["season"] or 0), set(range(span["first"], span["last"] + 1))
+
+    cleaned = _NON_EP_TOKENS_RE.sub(" ", title)
+    for pattern in (_SINGLE_ZH_RE, _SINGLE_SE_RE, _SINGLE_EP_RE):
+        m = pattern.search(cleaned)
+        if m:
+            n = int(m.group("n"))
+            s = int(m.groupdict().get("s") or 0)
+            if 0 < n <= 500:
+                return "single", s, {n}
+
+    if not _GENERIC_PACK_RE.search(cleaned):
+        m = _BRACKET_EP_RE.search(cleaned)
+        if m:
+            n = int(m.group("n"))
+            if 0 < n <= 500:
+                return "single", 0, {n}
+
+    return "unknown", 0, set()
+
+
+def _active_download_resource_ids(ctx, user_id: int) -> set[str]:
+    with ctx.db.user_db() as conn:
+        rows = conn.execute(
+            "SELECT resource_id FROM download_tasks WHERE user_id=? AND state!='cancelled' AND resource_id!=''",
+            (user_id,),
+        ).fetchall()
+    return {str(r[0]) for r in rows if r and r[0]}
+
+
+def _safe_resource_key(uri: str) -> str:
+    raw = str(uri or "").strip()
+    if not raw.lower().startswith(("magnet:", "ed2k:")):
+        return ""
+    try:
+        return download_queue.resource_key(raw)
+    except ValueError:
+        return ""
+
+
+def annotate_local_sniff(ctx, user, series_key: str, result: dict, *, local_item: dict | None = None) -> dict:
+    """Compare sniffed short-drama candidates against one local series' owned/gap episodes."""
+    if local_item is None:
+        items = library(ctx, user, directory=[])["items"]
+        local_item = next((it for it in items if it["key"] == series_key), None)
+        if local_item is None:
+            raise HTTPException(404, "片库里暂时找不到这部短剧。")
+
+    owned_slots = {(int(ep["season"]), int(ep["number"])) for ep in local_item["episodes"] if ep.get("versions")}
+    gap_slots = {(int(ep["season"]), int(ep["number"])) for ep in local_item["episodes"] if ep.get("missing")}
+    owned_seasons = {s for s, _ in owned_slots}
+    max_ep = max((n for _, n in owned_slots), default=0)
+    active_ids = _active_download_resource_ids(ctx, user.user_id)
+
+    annotated: list[tuple[tuple, int, dict]] = []
+    for idx, raw in enumerate(result.get("items") or []):
+        item = dict(raw)
+        rk = _safe_resource_key(item.get("uri", ""))
+        in_dl = bool(rk and rk in active_ids)
+        kind, season, nums = parse_sniff_episodes(str(item.get("title") or ""), item)
+
+        fills_gaps: list[int] = []
+        new_eps: list[int] = []
+        overlap: list[int] = []
+
+        if kind == "clip":
+            match_kind = "clip"
+            match_label = "剪辑 · 不计完整集数"
+        elif kind == "unknown" or not nums:
+            match_kind = "unknown"
+            match_label = "集数未标明 · 请确认"
+        elif season == 0 and len(owned_seasons) > 1:
+            match_kind = "unknown"
+            match_label = "未标明季号 · 请确认"
+        else:
+            if season == 0:
+                s_owned = {n for _, n in owned_slots}
+                s_gaps = {n for _, n in gap_slots}
+            else:
+                s_owned = {n for ss, n in owned_slots if ss == season}
+                s_gaps = {n for ss, n in gap_slots if ss == season}
+
+            fills_gaps = sorted(nums & s_gaps)
+            new_eps = sorted(nums - s_owned)
+            overlap = sorted(nums & s_owned)
+            beyond_max = sorted(n for n in new_eps if n not in s_gaps)
+
+            if not new_eps:
+                match_kind = "owned"
+                match_label = "片库已有"
+            elif fills_gaps:
+                match_kind = "fill_gap"
+                if overlap and len(overlap) >= 2:
+                    extra = f" · 含新集 {_format_ep_runs(beyond_max)}" if beyond_max else ""
+                    match_label = f"补缺 {_format_ep_runs(fills_gaps)}{extra}（整包，含已有 {len(overlap)} 集）"
+                else:
+                    extra = f" · 新集 {_format_ep_runs(beyond_max)}" if beyond_max else ""
+                    match_label = f"补缺：第 {_format_ep_runs(fills_gaps)} 集{extra}"
+            elif overlap and len(overlap) >= 2:
+                match_kind = "bundle_with_new"
+                match_label = f"含新集 {_format_ep_runs(new_eps)}（整包，含已有 {_format_ep_runs(overlap)}）"
+            else:
+                match_kind = "new_episode"
+                match_label = f"新集：第 {_format_ep_runs(new_eps)} 集"
+
+        item.update(
+            match_kind=match_kind,
+            match_label=match_label,
+            fills_gaps=fills_gaps,
+            new_episodes=new_eps,
+            overlap_count=len(overlap),
+            already_in_downloads=in_dl,
+        )
+        priority = (
+            1 if in_dl else 0,
+            _MATCH_ORDER.get(match_kind, 3),
+            -len(fills_gaps),
+            -len(new_eps),
+            len(overlap),
+        )
+        annotated.append((priority, idx, item))
+
+    annotated.sort(key=lambda entry: (entry[0], entry[1]))
+    local_summary = dict(
+        key=local_item["key"],
+        title=local_item["title"],
+        total=local_item["total"],
+        available=local_item["available"],
+        missing=local_item["missing"],
+        max_episode=max_ep,
+        suggested_folder=f"短剧 / {local_item['title']}",
+    )
+    return {**result, "items": [entry[2] for entry in annotated], "local_summary": local_summary}
+
+
+def sniff_local(ctx, user, key: str, *, title: str = "", public_sources: list[str] | None = None, limit: int = 20) -> dict:
+    """Explicit on-demand episode sniff for one owned local short drama."""
+    items = library(ctx, user, directory=[])["items"]
+    local_item = next((it for it in items if it["key"] == key), None)
+    if local_item is None:
+        raise HTTPException(404, "片库里暂时找不到这部短剧。")
+    query = title.strip() or local_item["title"]
+    result = ctx.sniffer.sniff_creator_resources(
+        query,
+        kind="short_drama",
+        limit=limit,
+        plugin_manager=ctx.plugins,
+        allow_public_fallback=True,
+        user_id=user.user_id,
+        public_sources=public_sources,
+    )
+    if "items" in result:
+        result = {**result, "items": [dict(item) for item in result["items"]]}
+        for item in result["items"]:
+            item.pop("download_ticket", None)
+    if user.role == "admin" or user.can_download is not False:
+        result = ctx.downloads.links.offer_discovery(user.user_id, result)
+    return annotate_local_sniff(ctx, user, key, result, local_item=local_item)
