@@ -42,6 +42,7 @@ build/
 # Node / Web / Desktop
 node_modules/
 apps/web/dist/
+*.tsbuildinfo
 apps/desktop/src-tauri/target/
 
 # Mobile / HarmonyOS
@@ -57,4 +58,5 @@ apps/mobile/.dart_tool/
 Thumbs.db
 .vscode/
 .idea/
+.obsidian/
 *.log
