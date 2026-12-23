@@ -28,7 +28,7 @@ import { SiteRepairLink } from '@/components/SiteRepairLink';
 import type { SniffSource } from '@/api/averaV1';
 import React, { useEffect, useState } from 'react';
 import { useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   BookOpen,
@@ -1104,7 +1104,7 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
   return (
     <div className="contents">
       {syncingBar}
-      <div className={`flex min-w-0 flex-1 items-center justify-between gap-1 rounded-xl text-xs tabular-nums ${hasIssues ? barTone : ''}`}>
+      <div className={`flex min-w-0 flex-1 items-center justify-between gap-2 rounded-xl text-xs tabular-nums ${hasIssues ? `${barTone} border px-3 py-1.5` : 'px-1 py-0.5'}`}>
         <p className="min-w-0 flex-1 truncate leading-5 text-[var(--text-dim)]" title={summaryTooltip}>
           {selected ? (
             <>
@@ -1114,9 +1114,16 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
                 : selectedOkTime ? ` · 更新于 ${selectedOkTime}` : ''}
             </>
           ) : (
-            hasFallbackGlobalError ? '暂未能连接追更源' :
-            latestAttemptIso ? `最近更新 ${formatSyncTime(latestAttemptIso)}` :
-            '点击右上角更新追更清单'
+            hasFallbackGlobalError ? '暂未能连接追更源' : (
+              <>
+                {hasPersonalFailure ? (
+                  <span className="text-[var(--danger)] font-medium mr-1.5">{failedEntries.length} 位演员检查失败 ·</span>
+                ) : hasPartialResults ? (
+                  <span className="text-[var(--gold)] font-medium mr-1.5">{partialEntries.length} 位演员部分来源未返回 ·</span>
+                ) : null}
+                {latestAttemptIso ? `最近更新 ${formatSyncTime(latestAttemptIso)}` : '点击右上角更新追更清单'}
+              </>
+            )
           )}
         </p>
         {hasDetails && (
@@ -2139,6 +2146,7 @@ export const RadarPage: React.FC = () => {
     queryFn: () => fetchRadar(radarTab, actorId, true, actorName),
     enabled: mode === 'radar',
     staleTime: 0,
+    placeholderData: keepPreviousData,
     refetchInterval: ({ state: { data } }) => startingSync || data?.syncing || data?.sync_state?.running ? 1800 : false,
   });
   const running = Boolean(radarData?.syncing || radarData?.sync_state?.running);
@@ -4108,12 +4116,12 @@ export const RadarPage: React.FC = () => {
                 <Plus className="size-3.5" /> 追更
               </GlassCapsule>
               <PrimaryCta size="sm" disabled={syncing || transport.isDemoMode()}
-                title={effectiveActorId > 0 || actorName ? `自动检查「${selected?.actor_name || '当前演员'}」的新作与缺漏` : '自动检查全部追更新作'}
+                title={selected || actorName ? `自动检查「${selected?.actor_name || actorName || '当前演员'}」的新作与缺漏` : '自动检查全部追更新作'}
                 onClick={() => {
                   const autoMode = effectiveActorId > 0 && selected && !selected.last_sync && selectedActorEntry?.subscription?.mode === 'full_backfill' ? 'full' : 'incremental';
                   void handleSync(autoMode, effectiveActorId, byName);
                 }}>
-                <RefreshCw className={`size-3.5 ${syncing ? 'animate-spin' : ''}`} /> {effectiveActorId > 0 || actorName ? '更新此演员' : '立即更新'}
+                <RefreshCw className={`size-3.5 ${syncing ? 'animate-spin' : ''}`} /> {selected || actorName ? '更新此演员' : '立即更新'}
               </PrimaryCta>
               {canOpenShelf && isAdmin && <SubscriptionReviewEntries sessionKey={authKey} />}
               <div ref={radarMenuRef} className="relative">
@@ -5301,10 +5309,11 @@ export const RadarPage: React.FC = () => {
               </div>
             );
           })()}
-          <RadarRoster key={authKey} actors={actorEntries} busy={syncing || saving} demo={transport.isDemoMode() || bossMode}
-            openActor={(id, name) => {setActorId(id, name); setRadarTab('all');}}
-            check={names => void handleSync('incremental', 0, names)} />
-          <div ref={actorRail} className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <RadarRoster key={authKey} actors={actorEntries} busy={syncing || saving} demo={transport.isDemoMode() || bossMode}
+              openActor={(id, name) => {setActorId(id, name); setRadarTab('all');}}
+              check={names => void handleSync('incremental', 0, names)} />
+            <div ref={actorRail} className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
             <GlassCapsule
               active={!actorId && !actorName}
               className="shrink-0"
@@ -5348,15 +5357,17 @@ export const RadarPage: React.FC = () => {
                 meta.lastSources.length > 0 ? `有结果来源：${meta.lastSources.join('、')}` : '',
                 (!savedPage && meta.status === 'error' || !savedPage && meta.status === 'partial') ? meta.lastError : '',
               ].filter(Boolean).join(' · ');
-              const metricsText = hasKnown
-                ? `已有 ${f.owned_count} · 缺 ${f.missing_count}`
-                : hasOwned
-                  ? `已有 ${f.owned_count}`
-                  : cardSyncing
-                    ? '更新中'
-                    : meta.status === 'never'
-                      ? '未更新'
-                      : '已有 0';
+              const metricsText = loadingRadar && follows.length === 0
+                ? '加载中…'
+                : hasKnown
+                  ? `已有 ${f.owned_count} · 缺 ${f.missing_count}`
+                  : hasOwned
+                    ? `已有 ${f.owned_count}`
+                    : cardSyncing
+                      ? '更新中'
+                      : meta.status === 'never'
+                        ? '未更新'
+                        : '已有 0';
               const statusTag = (hasKnown || hasOwned)
                 ? (cardSyncing ? { label: '更新中', tone: 'text-[var(--ink)]' } : null)
                 : null;
@@ -5398,6 +5409,7 @@ export const RadarPage: React.FC = () => {
                 </div>
               );
             })}
+            </div>
           </div>
 
           {!!workSubscriptions.length && (

@@ -1,5 +1,6 @@
 """Cards stay useful when the user has not chosen anything or installed a downloader."""
 
+import json
 import threading
 from types import SimpleNamespace
 
@@ -42,6 +43,111 @@ def idle(ctx):
     q = ctx.pool.reviews
     with q._condition:
         assert q._condition.wait_for(lambda: not q._pending and not q._active, timeout=8)
+
+
+def test_auto_keeps_only_confirmed_sources_across_adapter_changes(api, gateway):
+    c, ctx = api
+    viewer = second(c, admin=False)
+    feed(c, [{"number": "PIER-121"}, {"number": "PIER-122"}])
+    assert review(c, "enable", headers=viewer).status_code == 403
+    assert c.post(POOL + "/review", json={"action": "enable", "confirm": True}).json()["enabled"]
+    adapters = ctx.scraper._adapters
+    adapters["avbase"] = SimpleNamespace(is_enabled=lambda: True)
+    page = check(c)
+    assert page["review_settings"]["enabled"]
+    first, second_row = page["items"]
+    assert first["review"]["auto"]
+    assert review(c, "visible", first["id"], confirm=False).json()["queued"] == 1
+    idle(ctx)
+    assert gateway.calls[0][1]["only_sources"] == ["javbus"]
+    original = adapters.pop("javbus")
+    assert not check(c)["review_settings"]["enabled"]
+    assert review(c, "visible", second_row["id"], confirm=False).status_code == 409
+    adapters["javbus"] = original
+    assert check(c)["review_settings"]["enabled"]
+    assert review(c, "enable").json()["enabled"]
+    del adapters["javbus"]
+    assert check(c)["review_settings"]["enabled"]
+    assert review(c, "visible", second_row["id"], confirm=False).json()["queued"] == 1
+    idle(ctx)
+    assert gateway.calls[-1][1]["only_sources"] == ["avbase"]
+    adapters.clear()
+    assert review(c, "enable").status_code == 409
+    assert review(c, "disable").is_success
+    adapters["javbus"] = original
+    assert not check(c)["review_settings"]["enabled"]
+
+
+def test_legacy_source_consent_requires_a_known_match(api, gateway):
+    from server.domains.work_review import _revision
+
+    c, ctx = api
+    with ctx.db.user_db() as db:
+        db.execute("INSERT INTO work_review_options VALUES(1,1,?)", (_revision(("javbus",)),))
+    assert check(c)["review_settings"]["enabled"]
+    ctx.scraper._adapters["avbase"] = SimpleNamespace(is_enabled=lambda: True)
+    assert not check(c)["review_settings"]["enabled"]
+    assert review(c, "enable").is_success
+    assert check(c)["review_settings"]["enabled"]
+    assert not gateway.calls
+
+
+def test_offline_full_jacket_beats_cached_thumbnails_and_respects_edits(api, gateway, monkeypatch, tmp_path):
+    c, ctx = api
+    key = "SNIS-151"
+    base = "https://pics.dmm.co.jp/digital/video/snis00151/snis00151"
+    thumb, hd = base + "ps.jpg", base + "pl.jpg"
+    feed(c, [dict(full(key), poster_url=thumb)])
+    with ctx.db.user_db() as db:
+        db.execute("INSERT INTO work_review_cache VALUES(1,?,'ok',?,1,9999999999)",
+                   (key, json.dumps({"cover": thumb, "art_v": 2})))
+    before, = check(c)["items"]
+    offline = {"title": "归程", "dvd_id": key, "jacket_thumb_url": thumb, "jacket_full_url": hd}
+    monkeypatch.setattr(ctx.scraper, "r18", SimpleNamespace(ready=True, lookup=lambda k: offline))
+    after, = check(c)["items"]
+    assert after["cover"] != before["cover"]
+    assert after["review"]["field_sources"]["cover"] == "离线资料"
+    assert not gateway.calls
+    fetched = []
+    image = tmp_path / "jacket.jpg"
+    image.write_bytes(b"fixture")
+
+    def fetch(url, context, *, public_art_only):
+        fetched.append(url)
+        return image, "image/jpeg"
+
+    monkeypatch.setattr("server.media.image_proxy.fetch_remote_image_cached", fetch)
+    assert c.get(after["cover"]).is_success
+    assert fetched == [hd]
+    with ctx.db.user_db() as db:
+        db.execute("INSERT INTO meta_override(user_id,canonical_key,fields_json,updated_at) VALUES(1,?,?,?)",
+                   (key, json.dumps({"poster_path": thumb}), "2026-01-01"))
+    edited, = check(c)["items"]
+    assert edited["review"]["field_sources"]["cover"] == "本人修订"
+    assert c.get(edited["cover"]).is_success and fetched[-1] == thumb
+
+
+def test_refresh_upgrades_personal_thumbnail_and_review_cache(api, gateway, monkeypatch, tmp_path):
+    c, ctx = api
+    key = "JUQ-978"
+    base = "https://pics.dmm.co.jp/digital/video/juq00978/juq00978"
+    thumb, hd = base + "ps.jpg", base + "pl.jpg"
+    feed(c, [dict(full(key), poster_url=thumb)])
+    before, = check(c)["items"]
+    gateway.respond = lambda k: ({"javbus": ScrapedRawRecord(
+        "javbus", k, k, title="归程", poster_url=thumb, fanart_url=hd)}, {})
+    warmed = []
+    monkeypatch.setattr("server.media.image_proxy.fetch_remote_image_cached",
+                        lambda url, *a, **kw: warmed.append(url) or (tmp_path / "fixture", "image/jpeg"))
+    assert review(c, "refresh", before["id"]).json()["queued"] == 1
+    idle(ctx)
+    assert warmed == [hd]
+    with ctx.db.user_db() as db:
+        fields = json.loads(db.execute("SELECT fields_json FROM personal_works WHERE canonical_key=?", (key,)).fetchone()[0])
+        cache = json.loads(db.execute("SELECT data_json FROM work_review_cache WHERE canonical_key=?", (key,)).fetchone()[0])
+    assert fields["pictures"][fields["cover"].rsplit("/", 1)[-1]] == cache["cover"] == hd
+    after, = check(c)["items"]
+    assert after["cover"] != before["cover"]
 
 
 def test_only_authorized_visible_incomplete_cards_get_lookup(api, gateway):

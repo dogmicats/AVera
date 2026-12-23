@@ -35,6 +35,21 @@ def _raw(n=CK):
                             publisher="海报", poster_url="https://example.invalid/cover.jpg")
 
 
+def test_r18_credits_keep_full_jacket_and_fall_back_to_thumbnail():
+    from server.ingest.work_records import normalized_fields
+
+    base = "https://pics.dmm.co.jp/digital/video/snis00151/snis00151"
+    thumb, full = base + "ps.jpg", base + "pl.jpg"
+    record = {"title": "归程", "dvd_id": "SNIS-151", "jacket_thumb_url": thumb}
+    assert credits("r18dev", "SNIS-151", record)["cover"] == thumb
+    record["jacket_full_url"] = full
+    assert credits("r18dev", "SNIS-151", record)["cover"] == full
+    raw = {"cover_url": thumb, "poster_url": thumb, "fanart_url": full}
+    assert normalized_fields(raw, "SNIS-151")["cover"] == full
+    raw["fanart_url"] = "https://pics.dmm.co.jp/digital/video/snis00170/snis00170pl.jpg"
+    assert normalized_fields(raw, "SNIS-151")["cover"] == thumb
+
+
 def test_companion_reads_are_local_deduplicated_and_do_not_create_items(api, monkeypatch):
     client, ctx = api
     _seed(ctx)

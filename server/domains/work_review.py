@@ -27,7 +27,7 @@ _ART_LIMIT = 3600
 
 def _enabled(ctx):
     result = []
-    for name, adapter in ctx.scraper._adapters.items():
+    for name, adapter in list(ctx.scraper._adapters.items()):
         try:
             if adapter.is_enabled():
                 result.append(name)
@@ -43,14 +43,22 @@ def _revision(sources):
 def _settings(c, uid, sources):
     row = c.execute("SELECT enabled,source_revision FROM work_review_options WHERE user_id=?", (uid,)).fetchone()
     admin = c.execute("SELECT 1 FROM users WHERE id=? AND role='admin' AND NOT is_disabled", (uid,)).fetchone()
-    return dict(can_manage=bool(admin and sources), enabled=bool(admin and row and row[0] and sources
-                                                                 and row[1] == _revision(sources)))
+    approved = ()
+    if admin and row and row[0] and sources:
+        # Older rows only attest to an exact set. New confirmations retain the
+        # names so adapter changes cannot grant new destinations or revoke the rest.
+        if row[1] == _revision(sources):
+            approved = sources
+        else:
+            confirmed = loads(row[1], [])
+            approved = tuple(name for name in sources if name in confirmed)
+    return dict(can_manage=bool(admin and sources), enabled=bool(approved)), approved
 
 
 def _local_data(ctx, uid, keys):
     """Only indexed, caller-visible fields. No implicit metadata-only inserts or remote fetches."""
     if not keys:
-        return {}, {}, {}, {}, {}, {}, set()
+        return {}, {}, {}, {}, {}, {}, {}
     args = uid, json.dumps(keys)
     with ctx.db.user_db() as c:
         c.execute("BEGIN")
@@ -70,7 +78,7 @@ def _local_data(ctx, uid, keys):
         hidden = {k for k, in c.execute("SELECT canonical_key FROM personal_hidden_metadata WHERE user_id=? "
                                         "AND canonical_key IN (SELECT value FROM json_each(?))", args)}
         provenance = {}
-        still_cover_keys = set()
+        personal_covers = {}
         for k, enc, f_enc in c.execute(
             "SELECT canonical_key,credits_json,fields_json FROM personal_works WHERE user_id=? "
             "AND canonical_key IN (SELECT value FROM json_each(?))", args):
@@ -80,8 +88,8 @@ def _local_data(ctx, uid, keys):
             if isinstance(pcov, str) and pcov.startswith("/api/v1/pool/art/"):
                 tok = pcov.rsplit("/", 1)[-1]
                 raw_pic = (pfields.get("pictures") or {}).get(tok, "")
-                if raw_pic and works.is_still_artwork_url(raw_pic):
-                    still_cover_keys.add(k)
+                if raw_pic:
+                    personal_covers[pcov] = raw_pic
     hidden.update(denied_keys(ctx.db, uid))
     catalog = {}
     cached = defaultdict(list)
@@ -100,7 +108,7 @@ def _local_data(ctx, uid, keys):
                     cached[key].append((source, works.normalized_fields(loads(encoded), key)))
             for key, entries in cached.items():
                 entries.sort(key=lambda pair: works.cover_rank(pair[1].get("cover", "")))
-    return catalog, radar, cached, manual, lookup, provenance, still_cover_keys
+    return catalog, radar, cached, manual, lookup, provenance, personal_covers
 
 
 def _rating(scores, sources):
@@ -216,11 +224,11 @@ class WorkReview:
         """Merge per field, prioritizing owner edits, locked values and exact catalog records."""
         sources = _enabled(self.ctx)
         with self.ctx.db.user_db() as c:
-            prefs = _settings(c, uid, sources)
+            prefs, _ = _settings(c, uid, sources)
         with self._condition:
             generation = self._generation[uid]
         keys = list(metas)
-        catalog, radar, cached, manual, lookups, provenance, still_cover_keys = _local_data(self.ctx, uid, keys)
+        catalog, radar, cached, manual, lookups, provenance, personal_covers = _local_data(self.ctx, uid, keys)
         extras = self.ctx.plugins.review_metadata(uid, keys)
         with self._condition:
             pending, active = set(self._pending), self._active
@@ -237,9 +245,6 @@ class WorkReview:
             rating, rating_site = _rating(loads(row["scores_json"]) if row else {}, sources)
             if existing.get("title") == k:
                 existing.pop("title", None)
-            deferred_still_cover = ""
-            if k in still_cover_keys and "cover" not in locked and existing.get("cover"):
-                deferred_still_cover = existing.pop("cover")
             overrides = {_MANUAL.get(field, field): value for field, value in manual.get(k, {}).items()}
             local = works.normalized_fields(overrides, k)
             merged = [("本人修订", local), ("片库", existing)]
@@ -259,9 +264,9 @@ class WorkReview:
             if self.ctx.scraper.r18.ready and radar_shelf.number_key(k):
                 offline = self.ctx.scraper.r18.lookup(k)
                 if offline:
-                    merged.append(("离线资料", works.normalized_fields(radar_shelf.credits("r18dev", k, offline), k)))
-            if deferred_still_cover:
-                merged.append(("片库", {"cover": deferred_still_cover}))
+                    details = radar_shelf.credits("r18dev", k, offline, clean_cover=lambda url: works.artwork(url, k))
+                    merged.append(("离线资料", works.normalized_fields(details, k)))
+            fallback_cover = ""
             from server.scraper.source_checks import safe_facts
             for via, values in merged:
                 if via != "本人修订":
@@ -270,11 +275,19 @@ class WorkReview:
                         cleaned.update({f: values[f] for f in locked if f in values})
                     values = cleaned
                 for name, v in values.items():
-                    if (not v or name not in _LABELS or fields.get(name)
+                    if (not v or name not in _LABELS
                             or (name in locked and via not in ("本人修订", "片库"))):
                         continue
+                    if fields.get(name) and (name != "cover" or not fallback_cover):
+                        continue
                     if name == "cover":
+                        # Resolve only the exact personal proxy, never a shared library poster for the same key.
+                        raw_cover = personal_covers.get(v, v)
+                        if fallback_cover and works.cover_rank(raw_cover) >= works.cover_rank(fallback_cover):
+                            continue
                         v = self._image(uid, item, v, local=via == "片库")
+                        if v and via != "本人修订" and name not in locked:
+                            fallback_cover = raw_cover if works.is_fallback_cover(raw_cover) else ""
                     if name == "stills":
                         v = [s for u in v if (s := self._image(uid, item, u, local=via == "片库"))]
                     if v:
@@ -312,7 +325,8 @@ class WorkReview:
             old_cover_url = lookup_prev.get("cover") if isinstance(lookup_prev.get("cover"), str) else ""
             needs_cover_backfill = bool(
                 lookup and lookup["status"] == "ok" and not lookup_prev.get("art_v")
-                and (not fields.get("cover") or k in still_cover_keys or works.is_still_artwork_url(old_cover_url))
+                and (not fields.get("cover") or works.is_still_artwork_url(fallback_cover)
+                     or works.is_still_artwork_url(old_cover_url))
             )
             can_check = bool(prefs["can_manage"] and radar_shelf.number_key(k) == k
                              and item["state"] not in ("tombstoned", "cancelled", "fulfilled", "needs_review"))
@@ -350,7 +364,7 @@ class WorkReview:
         allow = set()
         with self.ctx.db.user_db() as c:
             c.execute("BEGIN IMMEDIATE")
-            prefs = _settings(c, uid, sources)
+            prefs, approved = _settings(c, uid, sources)
             if action == "disable":
                 if not confirm or ids:
                     raise ValueError("请确认停止自动补资料。")
@@ -368,12 +382,16 @@ class WorkReview:
             if action == "enable":
                 if ids or not confirm:
                     raise ValueError("请先确认只按作品编号向当前已开启的资料源查询。")
-                c.execute("INSERT OR REPLACE INTO work_review_options VALUES(?,1,?)", (uid, _revision(sources)))
+                c.execute("INSERT INTO work_review_options(user_id,enabled,source_revision) VALUES(?,1,?) "
+                          "ON CONFLICT(user_id) DO UPDATE SET enabled=1,source_revision=excluded.source_revision",
+                          (uid, works.dumps(sources)))
                 return {"enabled": True}
             automatic = action == "visible"
             if (not automatic and (action != "refresh" or not confirm or len(ids) != 1)
                     or automatic and (not prefs["enabled"] or confirm or not 0 < len(ids) <= 20)):
                 raise ValueError("请检查资料查询授权和所选作品。")
+            if automatic:
+                sources = approved
             forbidden = denied_keys(self.ctx.db, uid)
             with self._condition:
                 generation = self._generation[uid]
@@ -434,8 +452,9 @@ class WorkReview:
         with self._condition:
             if auto and generation != self._generation[uid]:
                 return False
-        prefs = _settings(c, uid, sources)
-        if (not prefs["can_manage"] or (auto and not prefs["enabled"]) or _enabled(self.ctx) != sources
+        current = _enabled(self.ctx)
+        prefs, approved = _settings(c, uid, current)
+        if (not prefs["can_manage"] or not sources or not set(sources).issubset(approved if auto else current)
                 or key in denied_keys(self.ctx.db, uid) or current_revision(c, uid, key) != revision):
             return False
         return not c.execute("SELECT 1 FROM tombstone_ledger WHERE user_id=? AND canonical_key=?", (uid, key)).fetchone()
@@ -480,10 +499,8 @@ class WorkReview:
                     # never settle for a broken still when a live HD cover exists.
                     cover_cands = []
                     for obj in valid.values():
-                        od = vars(obj)
-                        for raw_u in (od.get("cover_url"), od.get("fanart_url"), od.get("poster_url"), od.get("cover")):
-                            clean_u = works.artwork(raw_u, key)
-                            if clean_u and clean_u not in cover_cands:
+                        for clean_u in works.ranked_covers(vars(obj), lambda url: works.artwork(url, key)):
+                            if clean_u not in cover_cands:
                                 cover_cands.append(clean_u)
                     if data.get("cover") and data["cover"] not in cover_cands:
                         cover_cands.append(data["cover"])

@@ -71,14 +71,16 @@ def _seconds(value):
         return 0
 
 
-def _record(meta):
+def _record(meta, *, clean_cover=_remote):
+    from server.ingest.work_records import ranked_covers
+    covers = ranked_covers(meta, clean_cover)
     return {
         **{k: _text(meta.get(k), 8000 if k == "plot" else 480) for k in _SCALARS},
         "release_date": normalize_iso_date(_text(meta.get("release_date"))),
         "runtime_sec": _seconds(meta.get("runtime_sec")) or _seconds(60 * _seconds(meta.get("runtime"))),
         "actors": _strings(meta.get("actors")),
         "tags": _strings(meta.get("tags")),
-        "cover": _remote(meta.get("cover_url") or meta.get("poster_url") or meta.get("cover")),
+        "cover": covers[0] if covers else "",
         "stills": _photos(meta.get("stills") or meta.get("extrafanart")),
     }
 
@@ -186,7 +188,7 @@ def _library_data(row):
     return local
 
 
-def credits(provider, key, payload):
+def credits(provider, key, payload, *, clean_cover=_remote):
     """Retain details from an already authorized radar response without another request."""
     from server.scraper.adapters import AVBaseAdapter, R18DevAdapter
 
@@ -203,7 +205,7 @@ def credits(provider, key, payload):
         return {}
     if not rec or number_key(rec.number) != number_key(key):
         return {}
-    values = _record(vars(rec))
+    values = _record(vars(rec), clean_cover=clean_cover)
     return {k: v for k, v in values.items() if v}
 
 
