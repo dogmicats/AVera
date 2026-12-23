@@ -143,11 +143,8 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                             await asyncio.to_thread(ctx.run_periodic_maintenance)
                 except Exception:
                     logging.getLogger("avera.watchdog").exception("Watchdog/scheduler tick failed")
-                if interval >= 1.0 and not stop_evt.is_set():
-                    try:
-                        await asyncio.to_thread(ctx.drama_tracker.tick)
-                    except Exception as exc:
-                        logging.getLogger("avera.watchdog").warning("Drama follow check failed (%s)", type(exc).__name__)
+                # External short-drama board auto-polling is retired by default (Route C:
+                # keep local short-drama library + on-demand episode sniff/download only).
                 if interval >= 1.0 and not stop_evt.is_set():
                     try:
                         await asyncio.to_thread(ctx.site_rules.tick)

@@ -68,7 +68,15 @@ class ToggleInput(BaseModel):
 class DramaSniffInput(BaseModel):
     public_sources: list[str] | None = Field(default=None, max_length=5)
     title: str = Field(min_length=1, max_length=120)
+    series_key: str = Field(default="", pattern=r"^(?:[a-f0-9]{24})?$")
     limit: int = Field(default=16, ge=1, le=50)
+
+
+class LocalDramaSniffInput(BaseModel):
+    key: str = Field(pattern=r"^[a-f0-9]{24}$")
+    title: str = Field(default="", max_length=120)
+    public_sources: list[str] | None = Field(default=None, max_length=5)
+    limit: int = Field(default=20, ge=1, le=50)
 
 
 def build_short_drama_router():
@@ -105,6 +113,21 @@ def build_short_drama_router():
     def acknowledge_local(body: LibrarySeenInput, ctx: AppContext = Depends(get_ctx),
                           user: AuthPrincipal = Depends(_private_view)):
         return drama_watching.library(ctx, user, target=body.key, revision=body.revision)
+
+    @router.post("/library/sniff")
+    def sniff_local_drama(
+        body: LocalDramaSniffInput,
+        ctx: AppContext = Depends(get_ctx),
+        user: AuthPrincipal = Depends(_private_view),
+    ):
+        return drama_watching.sniff_local(
+            ctx,
+            user,
+            body.key,
+            title=body.title,
+            public_sources=body.public_sources,
+            limit=body.limit,
+        )
 
     @router.get("")
     def browse(ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
@@ -200,7 +223,9 @@ def build_short_drama_router():
             for item in result["items"]:
                 item.pop("download_ticket", None)
         if user.role == "admin" or user.can_download is not False:
-            return ctx.downloads.links.offer_discovery(user.user_id, result)
+            result = ctx.downloads.links.offer_discovery(user.user_id, result)
+        if body.series_key:
+            return drama_watching.annotate_local_sniff(ctx, user, body.series_key, result)
         return result
 
     @router.post("/catalog/episodes")

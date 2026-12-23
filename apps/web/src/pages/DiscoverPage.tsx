@@ -63,7 +63,7 @@ import {
 import {
   fetchAnalyzedFilmsV1,
   fetchCreatorDiscoverV1,
-  fetchDramaHubV1,
+  fetchLocalDramasV1,
   fetchVirtualFacets,
   type CreatorDiscoverProfile,
 } from '@/api/averaV1';
@@ -80,7 +80,6 @@ import {
 import { PosterCard } from '@/components/media/PosterCard';
 import { SceneArt, collectPlotTagArt } from '@/components/media/SceneArt';
 import { CreatorDiscoverView } from '@/components/media/CreatorDiscoverView';
-import { ShortDramaView } from '@/components/media/ShortDramaView';
 import { VisualExplorer } from '@/components/gallery/VisualExplorer';
 import type { Photo as GalleryPhoto } from '@/components/gallery/gallery';
 import type { MediaItem, PlotTagItem, StillItem } from '@/types/amane';
@@ -108,7 +107,7 @@ const VIEW_TITLES: Record<Exclude<DiscoverView, 'hub'>, string> = {
   swipe: '划卡盲盒',
   self_facet: '自建虚拟分类',
   creators: '热门国产/网黄',
-  dramas: '热门短剧',
+  dramas: '我的短剧',
 };
 
 const VALID_VIEWS = new Set<string>([
@@ -470,8 +469,8 @@ export const DiscoverPage: React.FC = () => {
   });
 
   const { data: hubDramaData } = useQuery({
-    queryKey: ['discover-hub-dramas-v2', authUser?.id ?? authUser?.user_id],
-    queryFn: () => fetchDramaHubV1({ sort: 'hot' }),
+    queryKey: ['discover-hub-dramas-local', authUser?.id ?? authUser?.user_id],
+    queryFn: fetchLocalDramasV1,
     enabled: view === 'hub' && !transport.isDemoMode(),
     staleTime: 120_000,
     retry: false,
@@ -504,7 +503,7 @@ export const DiscoverPage: React.FC = () => {
       seen.add(k);
       out.push(d);
     };
-    for (const it of Array.isArray(hubDramaData?.library_items) ? hubDramaData.library_items : []) {
+    for (const it of Array.isArray(hubDramaData?.items) ? hubDramaData.items : []) {
       pushDrama({
         key: String(it.key || ''),
         title: String(it.title || '').trim() || '未命名短剧',
@@ -516,21 +515,9 @@ export const DiscoverPage: React.FC = () => {
         isLocal: true,
       });
     }
-    for (const it of Array.isArray(hubDramaData?.hot_items) ? hubDramaData.hot_items : []) {
-      pushDrama({
-        key: String(it.local_key || it.key || ''),
-        title: String(it.title || '').trim() || '未命名短剧',
-        following: it.following === true,
-        poster_url: String(it.poster_url || '').trim(),
-        owned_count: Number(it.local_available || 0),
-        episode_count: Number(it.reported || it.episodes?.length || 0),
-        source_count: Array.isArray(it.sources) ? it.sources.length : 1,
-        isLocal: Boolean(it.local_key),
-      });
-    }
     out.sort((a, b) => {
-      const sa = (a.poster_url ? 10 : 0) + (a.following ? 5 : 0) + (a.isLocal ? 3 : 0) + (a.source_count > 1 ? 2 : 0);
-      const sb = (b.poster_url ? 10 : 0) + (b.following ? 5 : 0) + (b.isLocal ? 3 : 0) + (b.source_count > 1 ? 2 : 0);
+      const sa = (a.poster_url ? 10 : 0) + (a.following ? 5 : 0) + (a.owned_count > 0 ? 3 : 0);
+      const sb = (b.poster_url ? 10 : 0) + (b.following ? 5 : 0) + (b.owned_count > 0 ? 3 : 0);
       return sb - sa;
     });
     return out.slice(0, 4);
@@ -1427,24 +1414,24 @@ export const DiscoverPage: React.FC = () => {
            * =============================================================== */}
           <section ref={chapter3Ref} className="space-y-6 scroll-mt-24" data-testid="discover-tools-dock">
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              {/* 左栏：热门短剧真实橱窗 */}
+              {/* 左栏：本地短剧橱窗 */}
               <div
                 data-testid="discover-portal-dramas"
                 className="rounded-2xl border border-white/[0.08] bg-white/[0.02] p-5 flex flex-col justify-between gap-4"
               >
                 <div className="flex items-center justify-between gap-3">
-                  <h2 className="text-base font-bold text-white tracking-tight">热门短剧</h2>
+                  <h2 className="text-base font-bold text-white tracking-tight">我的短剧</h2>
                   <div className="flex items-center gap-4 text-xs">
                     <button
                       type="button"
-                      onClick={() => navigate('/dramas?tab=library')}
+                      onClick={() => navigate('/dramas?tab=updates')}
                       className="text-[var(--text-dim)] hover:text-white cursor-pointer transition-colors"
                     >
-                      在看片库
+                      在看追更
                     </button>
                     <button
                       type="button"
-                      onClick={() => navigate('/dramas?tab=hot')}
+                      onClick={() => navigate('/dramas')}
                       className="inline-flex items-center gap-0.5 text-[var(--ink)] hover:underline cursor-pointer"
                     >
                       进入短剧 <ChevronRight className="w-3.5 h-3.5" />
@@ -1458,11 +1445,11 @@ export const DiscoverPage: React.FC = () => {
                       const dramaArt = firstArt(d.poster_url);
                       return (
                         <div
-                          key={`${d.isLocal ? 'loc' : 'hot'}-${d.key}`}
+                          key={`loc-${d.key}`}
                           onClick={() =>
-                            d.isLocal && d.key
+                            d.key
                               ? navigate(`/dramas/${encodeURIComponent(d.key)}`)
-                              : navigate('/dramas?tab=hot')
+                              : navigate('/dramas')
                           }
                           className="group relative aspect-[16/10] rounded-xl overflow-hidden border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer bg-[#171320] transition-all"
                         >
@@ -1481,7 +1468,7 @@ export const DiscoverPage: React.FC = () => {
                           <div className="absolute bottom-2.5 inset-x-3 space-y-0.5">
                             <div className="text-xs font-bold text-white line-clamp-1 pill-shadow-text">{d.title}</div>
                             <div className="text-[10px] text-white/65 tabular-nums flex items-center gap-2">
-                              {d.following ? <span className="text-[var(--ink)]">在追</span> : null}
+                              {d.following ? <span className="text-[var(--ink)]">在看</span> : null}
                               {d.owned_count > 0 ? (
                                 <span>已收 {d.owned_count} 集</span>
                               ) : d.episode_count > 0 ? (
@@ -1495,12 +1482,12 @@ export const DiscoverPage: React.FC = () => {
                   </div>
                 ) : (
                   <div
-                    onClick={() => navigate('/dramas?tab=hot')}
+                    onClick={() => navigate('/dramas')}
                     className="flex-1 min-h-[140px] rounded-xl border border-white/[0.06] bg-white/[0.015] p-5 flex items-center justify-between gap-4 cursor-pointer hover:border-[rgba(var(--ink-rgb),0.45)] transition-colors"
                   >
                     <div className="space-y-1">
-                      <div className="text-sm font-semibold text-white">逛实时热门短剧、核对本地缺集</div>
-                      <p className="text-xs text-[var(--text-dim)]">支持一键搜片源下载与续播管理</p>
+                      <div className="text-sm font-semibold text-white">管理本地短剧、续播与搜补集</div>
+                      <p className="text-xs text-[var(--text-dim)]">入库扫描后自动分季分集，支持缺集检索与推送下载</p>
                     </div>
                     <ChevronRight className="w-4 h-4 text-[var(--ink)] shrink-0" />
                   </div>
@@ -2277,13 +2264,13 @@ export const DiscoverPage: React.FC = () => {
           {view === 'swipe' ? <SwipeDiscoveryPanel /> : null}
           {view === 'self_facet' ? <VirtualFacetsPanel /> : null}
           {view === 'creators' ? <CreatorDiscoverView isAdmin={isAdmin} /> : null}
-          {view === 'dramas' ? <>
-            <div className="mb-3 flex items-center flex-wrap gap-2">
-              <GlassCapsule size="sm" onClick={() => navigate('/dramas')}>进入全新短剧频道</GlassCapsule>
-              <span className="text-xs text-[var(--text-dim)]">在看续播、全网热榜合流与一键下载都在短剧频道</span>
-            </div>
-            <ShortDramaView isAdmin={isAdmin} browse={browseDrama} />
-          </> : null}
+          {view === 'dramas' ? (
+            <EmptyGlassState
+              title="短剧频道已独立收纳本地短剧"
+              desc="已入库短剧的分季选集、在看追更与缺集搜索下载统一收口在短剧频道。"
+              action={<PrimaryCta size="sm" onClick={() => navigate('/dramas')}>进入我的短剧</PrimaryCta>}
+            />
+          ) : null}
         </div>
       )}
 

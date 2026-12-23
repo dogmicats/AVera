@@ -5,7 +5,7 @@ import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/glass_kit.dart';
 import 'detail_page.dart';
-import 'short_drama_page.dart';
+import 'my_dramas.dart';
 
 class _ArrivalRow {
   const _ArrivalRow(
@@ -992,7 +992,9 @@ class _ArrivalsPageState extends State<ArrivalsPage> {
               trailing: Icon(Icons.chevron_right_rounded, color: pal.ink),
               onTap: _actionBusy || _loading ? null : () async {
                 await Navigator.of(context).push(
-                  MaterialPageRoute<void>(builder: (_) => const ShortDramaPage(following: true)),
+                  MaterialPageRoute<void>(
+                    builder: (_) => const MyDramasPage(initialFollowingOnly: true),
+                  ),
                 );
                 if (mounted) _handleRefresh();
               },

@@ -242,3 +242,87 @@ def test_rename_rolls_back_and_serializes_competing_writers(api, monkeypatch):
             "SELECT series,locked_fields_json FROM catalog_items"))
     with ThreadPoolExecutor(2) as pool:
         assert sorted(pool.map(rename, ["甲剧", "乙剧"])) == [200, 404]
+
+
+def test_parse_sniff_episodes_distinguishes_single_bundle_clip_and_noise():
+    assert drama_watching.parse_sniff_episodes("《通勤》第31集 1080p x265") == ("single", 0, {31})
+    assert drama_watching.parse_sniff_episodes("通勤 S02E05 2026 4K") == ("single", 2, {5})
+    assert drama_watching.parse_sniff_episodes("通勤 EP12 720p") == ("single", 0, {12})
+    assert drama_watching.parse_sniff_episodes("通勤 (9) [1080p]") == ("single", 0, {9})
+    assert drama_watching.parse_sniff_episodes("通勤 第1-10集 合集") == ("bundle", 0, set(range(1, 11)))
+    assert drama_watching.parse_sniff_episodes("通勤 1-10集 高光精剪 3分钟速看") == ("clip", 0, set())
+    assert drama_watching.parse_sniff_episodes("通勤 全集无水印 2026 1080p") == ("unknown", 0, set())
+
+
+def test_local_sniff_diff_ranking_and_download_dedup(api, monkeypatch):
+    client, ctx = api
+    # Local series owns episodes 1, 2, 4, 5 -> gap is episode 3, max is 5.
+    for ep in (1, 2, 4, 5):
+        add(ctx, ep)
+    local_item, = client.get(BASE + "/library").json()["items"]
+    key = local_item["key"]
+    assert "3" in local_item["missing"]
+
+    mag = lambda ch: f"magnet:?xt=urn:btih:{ch * 40}&dn=sample.mp4"
+    from server.downloads.queue import resource_key
+    queued_uri = mag("a")
+    with ctx.db.user_db() as conn:
+        conn.execute(
+            "INSERT INTO download_tasks(user_id,task_id,work_key,canonical_key,resource_id,uri,"
+            "provider,origin,title,state,created_at,updated_at) "
+            "VALUES(1,'t-exist','','',?,?,'mock','discovery','通勤 第03集','queued','2026-12-23','2026-12-23')",
+            (resource_key(queued_uri), queued_uri),
+        )
+
+    candidates = [
+        {"uri": mag("1"), "title": "通勤 1-5集 精剪高光预告", "source": "sukebei", "size_text": "120 MB"},
+        {"uri": mag("2"), "title": "通勤 全集无水印 1080p", "source": "sukebei", "size_text": "3.2 GB"},
+        {"uri": mag("3"), "title": "通勤 第1-5集 合集", "source": "sukebei", "size_text": "2.1 GB"},
+        {"uri": mag("4"), "title": "通勤 第1-8集 合集", "source": "sukebei", "size_text": "4.0 GB"},
+        {"uri": mag("5"), "title": "通勤 第6集 1080p", "source": "sukebei", "size_text": "420 MB"},
+        {"uri": mag("6"), "title": "通勤 第3集 1080p", "source": "sukebei", "size_text": "400 MB"},
+        {"uri": queued_uri, "title": "通勤 第3集 重压版", "source": "sukebei", "size_text": "390 MB"},
+    ]
+
+    def fake_sniff(title, **kwargs):
+        assert title == "通勤" and kwargs["kind"] == "short_drama"
+        return {"ok": True, "creator_name": title, "queries": [title], "items": list(candidates),
+                "source_report": [], "sources_tried": ["sukebei"], "failed_sources": []}
+
+    monkeypatch.setattr(ctx.sniffer, "sniff_creator_resources", fake_sniff)
+    resp = client.post(BASE + "/library/sniff", json={"key": key})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["local_summary"]["key"] == key
+    assert data["local_summary"]["max_episode"] == 5
+    assert data["local_summary"]["suggested_folder"] == "短剧 / 通勤"
+
+    items = data["items"]
+    by_uri = {it["uri"]: it for it in items}
+    assert by_uri[mag("6")]["match_kind"] == "fill_gap" and by_uri[mag("6")]["fills_gaps"] == [3]
+    assert by_uri[mag("5")]["match_kind"] == "new_episode" and by_uri[mag("5")]["new_episodes"] == [6]
+    assert by_uri[mag("4")]["match_kind"] == "fill_gap" and by_uri[mag("4")]["fills_gaps"] == [3]
+    assert set(by_uri[mag("4")]["new_episodes"]) == {3, 6, 7, 8} and by_uri[mag("4")]["overlap_count"] == 4
+    assert by_uri[mag("3")]["match_kind"] == "fill_gap" and by_uri[mag("3")]["fills_gaps"] == [3]
+    assert by_uri[mag("2")]["match_kind"] == "unknown"
+    assert by_uri[mag("1")]["match_kind"] == "clip"
+    assert by_uri[queued_uri]["already_in_downloads"] is True
+    # Already-queued item sinks behind fresh candidates even though it also fills gap 3.
+    assert items[0]["uri"] in {mag("6"), mag("4"), mag("3")}
+    assert items[-1]["uri"] == queued_uri
+    assert items[0].get("download_ticket")
+
+    # Viewer without access to the library gets 404.
+    other = viewer(client)
+    with ctx.db.user_db() as conn:
+        conn.execute("UPDATE users SET allowed_library_ids_json='[]' WHERE username='viewer'")
+    assert client.post(BASE + "/library/sniff", headers=other, json={"key": key}).status_code == 404
+
+    # Fill gap episode 3 so local owns 1..5 continuously: 1-5 becomes 'owned', 1-8 becomes 'bundle_with_new'.
+    add(ctx, 3)
+    resp2 = client.post(BASE + "/library/sniff", json={"key": key})
+    assert resp2.status_code == 200
+    by_uri2 = {it["uri"]: it for it in resp2.json()["items"]}
+    assert by_uri2[mag("3")]["match_kind"] == "owned" and by_uri2[mag("3")]["match_label"] == "片库已有"
+    assert by_uri2[mag("4")]["match_kind"] == "bundle_with_new" and by_uri2[mag("4")]["new_episodes"] == [6, 7, 8]
+    assert by_uri2[mag("6")]["match_kind"] == "owned"

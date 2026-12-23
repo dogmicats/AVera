@@ -1209,6 +1209,14 @@ export async function deleteAffixRule(id: number): Promise<void> {
   await transport.request(`/api/v1/scraper/affixes/${id}`, { method: 'DELETE' });
 }
 
+export type DramaSniffMatchKind =
+  | 'fill_gap'
+  | 'new_episode'
+  | 'bundle_with_new'
+  | 'unknown'
+  | 'owned'
+  | 'clip';
+
 export interface CreatorSniffItem {
   download_ticket?: string;
   uri: string;
@@ -1221,6 +1229,14 @@ export interface CreatorSniffItem {
   badges?: string[];
   score?: number;
   source?: string;
+  format?: string;
+  coverage_label?: string;
+  match_kind?: DramaSniffMatchKind;
+  match_label?: string;
+  fills_gaps?: number[];
+  new_episodes?: number[];
+  overlap_count?: number;
+  already_in_downloads?: boolean;
 }
 
 export function keepCreatorClue(item: CreatorSniffItem) {
@@ -2244,15 +2260,46 @@ export async function retryDramaBoardV1(payload: {
   });
 }
 
+export interface LocalDramaSniffSummary {
+  key: string;
+  title: string;
+  total: number;
+  available: number;
+  missing: string;
+  max_episode: number;
+  suggested_folder: string;
+}
+
+export interface LocalDramaSniffResponse extends CreatorSniffResponse {
+  local_summary?: LocalDramaSniffSummary;
+}
+
 export async function sniffDramaResourcesV1(payload: {
   title: string;
+  series_key?: string;
   public_sources?: string[];
   limit?: number;
-}): Promise<CreatorSniffResponse> {
+}): Promise<LocalDramaSniffResponse> {
   return transport.request('/api/v1/short-dramas/catalog/sniff', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export async function sniffLocalDramaResourcesV1(payload: {
+  key: string;
+  title?: string;
+  public_sources?: string[];
+  limit?: number;
+}): Promise<LocalDramaSniffResponse> {
+  return transport.request('/api/v1/short-dramas/library/sniff', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchLocalDramasV1(): Promise<{ items: DramaLibraryItem[]; unread: number }> {
+  return transport.request('/api/v1/short-dramas/library', { cache: 'no-store' });
 }
 
 export interface SniffLinkItem {

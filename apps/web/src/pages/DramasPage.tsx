@@ -7,11 +7,11 @@ import {
   Bell,
   BellOff,
   Check,
-  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clapperboard,
   Copy,
-  ExternalLink,
-  Flame,
+  FolderOpen,
   HelpCircle,
   Loader2,
   Lock,
@@ -20,31 +20,22 @@ import {
   Play,
   RefreshCw,
   Search,
-  Shuffle,
-  SlidersHorizontal,
   Sparkles,
   X,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { copyToClipboard } from '@/utils/clipboard';
 import {
-  fetchDramaHubV1,
-  inspectCatalogDramaEpisodesV1,
-  markCatalogDramaSeenV1,
+  fetchLocalDramasV1,
   markLocalDramaSeenV1,
-  refreshDramaBoardsV1,
   renameDramaSeriesV1,
-  retryDramaBoardV1,
-  sniffDramaResourcesV1,
-  toggleCatalogDramaFollowV1,
-  toggleDramaBoardsEnabledV1,
+  sniffLocalDramaResourcesV1,
   toggleLocalDramaFollowV1,
   type CreatorSniffItem,
-  type CreatorSniffResponse,
-  type DramaHubCard,
   type DramaLibraryEpisode,
   type DramaLibraryItem,
   type DramaLibraryVersion,
+  type LocalDramaSniffResponse,
 } from '@/api/averaV1';
 import { EmptyGlassState, GlassCapsule, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
 import { CreatorDownload } from '@/components/downloads/RadarDownload';
@@ -52,13 +43,10 @@ import { resourceLabel } from '@/components/downloads/SaveResource';
 import { PublicSources, SourceReportList } from '@/components/media/DiscoverySources';
 import { CreatorSourceNotice } from '@/components/SiteRepairLink';
 import { SourceCorrectionSheet, type SourceOptionItem } from '@/components/media/SourceCorrectionSheet';
-import { ShortDramaView } from '@/components/media/ShortDramaView';
 import { useMemoryAccess } from '@/components/PersonalMemory';
 import { useApp } from '@/state/appStore';
 
-type DramaTab = 'library' | 'hot' | 'updates';
-type HotFilter = 'all' | 'serial' | 'complete' | 'following' | 'owned';
-type HotSort = 'hot' | 'recent' | 'random';
+type DramaTab = 'library' | 'updates';
 
 const POSTER_GRADIENTS = [
   'from-rose-950/90 via-[#251329] to-[#110D19]',
@@ -115,6 +103,31 @@ function progLabel(v: DramaLibraryVersion): string {
   return '';
 }
 
+function isCollapsedCandidate(it: CreatorSniffItem): boolean {
+  return Boolean(
+    it.already_in_downloads || it.match_kind === 'owned' || it.match_kind === 'clip',
+  );
+}
+
+function matchBadgeClass(it: CreatorSniffItem): string {
+  if (it.already_in_downloads) {
+    return 'bg-white/[0.08] text-white/65 border-white/[0.12]';
+  }
+  switch (it.match_kind) {
+    case 'fill_gap':
+      return 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40';
+    case 'new_episode':
+      return 'bg-[var(--soft)] text-[var(--ink)] border-[rgba(var(--ink-rgb),0.45)]';
+    case 'bundle_with_new':
+      return 'bg-amber-500/18 text-amber-200 border-amber-400/40';
+    case 'owned':
+    case 'clip':
+      return 'bg-white/[0.06] text-white/55 border-white/[0.1]';
+    default:
+      return 'bg-white/[0.07] text-white/75 border-white/[0.14]';
+  }
+}
+
 const DramaPosterCard: React.FC<{
   url?: string;
   title: string;
@@ -158,6 +171,14 @@ const DramaPosterCard: React.FC<{
   );
 };
 
+interface SniffState {
+  key: string;
+  query: string;
+  loading: boolean;
+  data: LocalDramaSniffResponse | null;
+  error: string;
+}
+
 export const DramasPage: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
@@ -166,17 +187,13 @@ export const DramasPage: React.FC = () => {
   const { authUser, pushToast } = useApp();
   const { enabled: memoryEnabled, scope: memoryScope } = useMemoryAccess();
   const isAdmin = authUser?.role === 'admin';
+  const canSniff = Boolean(authUser && (isAdmin || authUser.can_download !== false));
 
   const rawTab = (searchParams.get('tab') || '').toLowerCase();
   const selectedSeriesKey = paramSeries || searchParams.get('series') || '';
 
-  const [hotFilter, setHotFilter] = useState<HotFilter>('all');
-  const [hotSort, setHotSort] = useState<HotSort>('hot');
-  const [shuffleNonce, setShuffleNonce] = useState(0);
   const [q, setQ] = useState(() => searchParams.get('q') || '');
   const [busyKey, setBusyKey] = useState('');
-  const [manageDrawerOpen, setManageDrawerOpen] = useState(false);
-  const [customFeedsExpanded, setCustomFeedsExpanded] = useState(false);
   const [publicSources, setPublicSources] = useState<string[]>(['sukebei']);
 
   // Rename state for local series detail
@@ -189,49 +206,24 @@ export const DramasPage: React.FC = () => {
     options: SourceOptionItem[];
   } | null>(null);
 
-  // Hot drama profile & inline sniff modal
-  const [activeHotCard, setActiveHotCard] = useState<DramaHubCard | null>(null);
-  const [profileSniff, setProfileSniff] = useState<{
-    title: string;
-    loading: boolean;
-    data: CreatorSniffResponse | null;
-    error: string;
-  } | null>(null);
+  // Local episode-diff sniff & download modal
+  const [sniffTarget, setSniffTarget] = useState<DramaLibraryItem | null>(null);
+  const [sniffQueryDraft, setSniffQueryDraft] = useState('');
+  const [sniffState, setSniffState] = useState<SniffState | null>(null);
   const sniffGenRef = useRef(0);
 
-  const hubQuery = useQuery({
-    queryKey: [
-      'v1-drama-hub',
-      memoryScope,
-      hotFilter,
-      hotSort,
-      hotSort === 'random' ? shuffleNonce : 0,
-      q.trim(),
-    ],
+  const libraryQuery = useQuery({
+    queryKey: ['v1-local-dramas', memoryScope],
     enabled: memoryEnabled,
-    queryFn: () =>
-      fetchDramaHubV1({
-        filter: hotFilter,
-        sort: hotSort,
-        q: q.trim(),
-      }),
-    staleTime: hotSort === 'random' ? 0 : 20_000,
-    placeholderData: (prev, prior) =>
-      hotSort !== 'random' && prior?.queryKey[1] === memoryScope ? prev : undefined,
+    queryFn: fetchLocalDramasV1,
+    staleTime: 20_000,
+    placeholderData: (prev, prior) => (prior?.queryKey[1] === memoryScope ? prev : undefined),
   });
 
-  const hub = hubQuery.data;
-  const libraryItems = hub?.library_items ?? [];
-  const hotItems = hub?.hot_items ?? [];
-  const updates = hub?.updates ?? [];
-  const boardsMeta = hub?.boards_meta;
+  const libraryItems = libraryQuery.data?.items ?? [];
+  const libraryUnread = libraryQuery.data?.unread ?? 0;
 
-  // Auto-pick sensible default tab: if user has local dramas, show library; otherwise jump straight to hot!
-  const activeTab: DramaTab = useMemo(() => {
-    if (rawTab === 'library' || rawTab === 'hot' || rawTab === 'updates') return rawTab;
-    if (hub && libraryItems.length === 0 && hotItems.length > 0) return 'hot';
-    return 'library';
-  }, [rawTab, hub, libraryItems.length, hotItems.length]);
+  const activeTab: DramaTab = rawTab === 'updates' ? 'updates' : 'library';
 
   const setTab = (tab: DramaTab) => {
     const next = new URLSearchParams(searchParams);
@@ -251,12 +243,11 @@ export const DramasPage: React.FC = () => {
   };
 
   const invalidateDramaQueries = () => {
-    for (const k of ['v1-drama-hub', 'discover-hub-dramas', 'discover-hub-dramas-library', 'browse', 'home']) {
+    for (const k of ['v1-local-dramas', 'v1-drama-hub', 'discover-hub-dramas-v2', 'discover-hub-dramas-local', 'browse', 'home']) {
       void qc.invalidateQueries({ queryKey: [k] });
     }
   };
 
-  // Match `/dramas/:series` or legacy `/library/dramas/item-123` or `catalog-xxx`
   const selectedLocalDrama = useMemo(() => {
     if (!selectedSeriesKey) return null;
     return (
@@ -272,62 +263,59 @@ export const DramasPage: React.FC = () => {
   useEffect(() => {
     if (selectedSeriesKey.startsWith('item-') && selectedLocalDrama) {
       navigate(`/dramas/${selectedLocalDrama.key}`, { replace: true });
-    } else if (hub && !selectedLocalDrama && /^item-[1-9]\d*$/.test(selectedSeriesKey)) {
+    } else if (libraryQuery.data && !selectedLocalDrama && /^item-[1-9]\d*$/.test(selectedSeriesKey)) {
       navigate(`/item/${selectedSeriesKey.slice(5)}`, { replace: true });
     }
-  }, [hub, selectedSeriesKey, selectedLocalDrama, navigate]);
+  }, [libraryQuery.data, selectedSeriesKey, selectedLocalDrama, navigate]);
 
-  // Keep modal card fresh after refetch
-  const currentHotCard = useMemo(() => {
-    if (!activeHotCard) return null;
-    return (
-      hotItems.find((h) => h.key === activeHotCard.key) ||
-      updates.find((h) => h.key === activeHotCard.key) ||
-      activeHotCard
-    );
-  }, [activeHotCard, hotItems, updates]);
+  const currentSniffTarget = useMemo(() => {
+    if (!sniffTarget) return null;
+    return libraryItems.find((d) => d.key === sniffTarget.key) || sniffTarget;
+  }, [sniffTarget, libraryItems]);
 
   useEffect(() => {
-    if (!activeHotCard) return;
+    if (!sniffTarget) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setActiveHotCard(null);
+      if (e.key === 'Escape') setSniffTarget(null);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [activeHotCard]);
+  }, [sniffTarget]);
 
-  const handleSniffTitle = async (title: string) => {
-    const clean = title.trim();
-    if (!clean) return;
+  const runLocalSniff = async (drama: DramaLibraryItem, customQuery?: string, sourcesOverride?: string[]) => {
+    const query = (customQuery ?? drama.title).trim() || drama.title;
     const gen = ++sniffGenRef.current;
-    setProfileSniff({ title: clean, loading: true, data: null, error: '' });
+    setSniffState({ key: drama.key, query, loading: true, data: null, error: '' });
     try {
-      const res = await sniffDramaResourcesV1({
-        title: clean,
-        public_sources: publicSources,
-        limit: 20,
+      const res = await sniffLocalDramaResourcesV1({
+        key: drama.key,
+        title: query,
+        public_sources: sourcesOverride ?? publicSources,
+        limit: 24,
       });
       if (gen !== sniffGenRef.current) return;
-      setProfileSniff({ title: clean, loading: false, data: res, error: '' });
+      setSniffState({ key: drama.key, query, loading: false, data: res, error: '' });
     } catch (e) {
       if (gen !== sniffGenRef.current) return;
-      setProfileSniff({
-        title: clean,
+      setSniffState({
+        key: drama.key,
+        query,
         loading: false,
         data: null,
-        error: e instanceof Error ? e.message : '暂时未找到可用片源，可稍后重试',
+        error: e instanceof Error ? e.message : '暂时未找到可用片源，可更换关键词或索引源后重试',
       });
     }
   };
 
-  const openHotModal = (card: DramaHubCard, autoSniff = false) => {
-    setActiveHotCard(card);
-    if (profileSniff?.title !== card.title) {
+  const openSniffModal = (drama: DramaLibraryItem, autoSearch = true) => {
+    setSniffTarget(drama);
+    setSniffQueryDraft(drama.title);
+    if (sniffState?.key !== drama.key) {
       sniffGenRef.current += 1;
-      setProfileSniff(null);
+      setSniffState(null);
     }
-    if (autoSniff) {
-      void handleSniffTitle(card.title);
+    if (autoSearch) {
+      void runLocalSniff(drama, drama.title);
     }
   };
 
@@ -336,7 +324,7 @@ export const DramasPage: React.FC = () => {
     setBusyKey(`lfollow-${drama.key}`);
     try {
       await toggleLocalDramaFollowV1(drama.key, !drama.following);
-      pushToast(drama.following ? `已取消在看「${drama.title}」` : `已加入在看「${drama.title}」`, 'accent');
+      pushToast(drama.following ? `已取消追更「${drama.title}」` : `已加入在看追更「${drama.title}」`, 'accent');
       invalidateDramaQueries();
     } catch {
       pushToast('更新在看状态失败', 'danger');
@@ -354,61 +342,6 @@ export const DramasPage: React.FC = () => {
       invalidateDramaQueries();
     } catch {
       pushToast('清除提醒失败', 'danger');
-    } finally {
-      setBusyKey('');
-    }
-  };
-
-  const handleToggleHotFollow = async (card: DramaHubCard) => {
-    if (busyKey) return;
-    setBusyKey(`hfollow-${card.key}`);
-    try {
-      const nextFollow = !card.following;
-      if (card.following_key) {
-        await toggleCatalogDramaFollowV1(card.following_key, nextFollow);
-      } else if (card.local_key) {
-        await toggleLocalDramaFollowV1(card.local_key, nextFollow);
-      }
-      pushToast(nextFollow ? `已追更「${card.title}」` : `已取消追更「${card.title}」`, nextFollow ? 'accent' : 'info');
-      invalidateDramaQueries();
-    } catch (e) {
-      pushToast(e instanceof Error ? e.message : '更新追更状态失败', 'danger');
-    } finally {
-      setBusyKey('');
-    }
-  };
-
-  const handleMarkHotSeen = async (card: DramaHubCard) => {
-    if (busyKey) return;
-    setBusyKey(`hseen-${card.key}`);
-    try {
-      if (card.following_key && card.revision > 0) {
-        await markCatalogDramaSeenV1(card.following_key, card.revision);
-      }
-      if (card.local_key) {
-        const local = libraryItems.find((x) => x.key === card.local_key);
-        if (local && local.unread > 0) {
-          await markLocalDramaSeenV1(local.key, local.revision);
-        }
-      }
-      pushToast('已标记已读', 'info');
-      invalidateDramaQueries();
-    } catch {
-      pushToast('标记已读失败', 'danger');
-    } finally {
-      setBusyKey('');
-    }
-  };
-
-  const handleInspectEpisodes = async (card: DramaHubCard) => {
-    if (!card.following_key || busyKey) return;
-    setBusyKey(`inspect-${card.key}`);
-    try {
-      await inspectCatalogDramaEpisodesV1(card.following_key, true);
-      pushToast('已核对最新集数目录', 'accent');
-      invalidateDramaQueries();
-    } catch (e) {
-      pushToast(e instanceof Error ? e.message : '暂时无法核对该剧目录', 'danger');
     } finally {
       setBusyKey('');
     }
@@ -433,23 +366,6 @@ export const DramasPage: React.FC = () => {
     }
   };
 
-  const handleRefreshBoards = async () => {
-    if (!isAdmin || busyKey) return;
-    setBusyKey('refresh-boards');
-    try {
-      if (boardsMeta && !boardsMeta.enabled) {
-        await toggleDramaBoardsEnabledV1(true);
-      }
-      await refreshDramaBoardsV1();
-      pushToast('已触发热门短剧更新，榜单与海报正在同步', 'accent');
-      invalidateDramaQueries();
-    } catch (e) {
-      pushToast(e instanceof Error ? e.message : '刷新热榜失败', 'danger');
-    } finally {
-      setBusyKey('');
-    }
-  };
-
   const filteredLibraryItems = useMemo(() => {
     const needle = q.trim().toLowerCase();
     if (!needle) return libraryItems;
@@ -461,11 +377,10 @@ export const DramasPage: React.FC = () => {
     );
   }, [libraryItems, q]);
 
-  const filteredUpdates = useMemo(() => {
-    const needle = q.trim().toLowerCase();
-    if (!needle) return updates;
-    return updates.filter((u) => u.title.toLowerCase().includes(needle));
-  }, [updates, q]);
+  const followingItems = useMemo(
+    () => filteredLibraryItems.filter((d) => d.following),
+    [filteredLibraryItems],
+  );
 
   const heroContinueDrama = useMemo(() => {
     if (q.trim() || libraryItems.length === 0) return null;
@@ -484,7 +399,7 @@ export const DramasPage: React.FC = () => {
           <Lock className="w-5 h-5" />
         </div>
         <h2 className="text-base font-bold text-white">短剧频道已暂停显示</h2>
-        <p className="text-xs text-[var(--text-dim)]">当前处于锁屏或未登录状态，登录后即可继续追剧。</p>
+        <p className="text-xs text-[var(--text-dim)]">当前处于锁屏或未登录状态，登录后即可查看本地短剧与追更。</p>
       </section>
     );
   }
@@ -514,63 +429,39 @@ export const DramasPage: React.FC = () => {
             <ArrowLeft className="w-4 h-4" /> 返回短剧
           </button>
 
-          {drama && isAdmin ? (
+          {drama ? (
             <div className="flex flex-wrap items-center gap-1.5">
-              <GlassCapsule
-                size="sm"
-                onClick={() => {
-                  setRenameDraft(drama.title);
-                  setRenaming((v) => !v);
-                }}
-              >
-                <Pencil className="w-3.5 h-3.5" /> 修正剧名
-              </GlassCapsule>
-              <GlassCapsule
-                size="sm"
-                onClick={() => {
-                  const matchedHot = hotItems.find((h) => h.local_key === drama.key) || {
-                    key: drama.directory_key || drama.key,
-                    merged_keys: [],
-                    title: drama.title,
-                    poster_url: drama.poster_url || '',
-                    cover_state: drama.poster_url ? 'ready' : 'missing',
-                    status: drama.status || `片库已有 ${drama.total} 集`,
-                    reported: drama.listed || drama.total,
-                    complete: false,
-                    rank: 0,
-                    sources: [],
-                    episodes: [],
-                    following: drama.following,
-                    following_key: drama.directory_key || '',
-                    revision: 0,
-                    new_numbers: [],
-                    unread: drama.unread,
-                    local_key: drama.key,
-                    local_available: drama.available,
-                    local_total: drama.total,
-                    local_missing: drama.missing,
-                    local_resume: drama.resume,
-                  };
-                  openHotModal(matchedHot, true);
-                }}
-              >
-                <Magnet className="w-3.5 h-3.5 text-[var(--ink)]" /> 找缺集 / 搜片源
-              </GlassCapsule>
+              {isAdmin ? (
+                <GlassCapsule
+                  size="sm"
+                  onClick={() => {
+                    setRenameDraft(drama.title);
+                    setRenaming((v) => !v);
+                  }}
+                >
+                  <Pencil className="w-3.5 h-3.5" /> 修正剧名
+                </GlassCapsule>
+              ) : null}
+              {canSniff ? (
+                <GlassCapsule size="sm" onClick={() => openSniffModal(drama, true)}>
+                  <Magnet className="w-3.5 h-3.5 text-[var(--ink)]" /> 找缺集 / 搜补集
+                </GlassCapsule>
+              ) : null}
             </div>
           ) : null}
         </div>
 
-        {hubQuery.isLoading && !drama ? (
+        {libraryQuery.isLoading && !drama ? (
           <SkeletonBlock className="h-64 rounded-3xl" />
         ) : !drama ? (
           <EmptyGlassState
             title="暂时找不到这部短剧"
-            desc="可能已被改名或移出短剧库，返回短剧频道刷新查看。"
+            desc="可能已被改名或移出短剧库，返回短剧页刷新查看。"
             action={<PrimaryCta size="sm" onClick={closeLocalSeries}>返回短剧</PrimaryCta>}
           />
         ) : (
           <>
-            {/* 电影级剧集头图 */}
+            {/* 剧集头图 */}
             <section className="relative rounded-3xl overflow-hidden border border-white/[0.1] bg-[#14101D] p-5 sm:p-6">
               {drama.poster_url ? (
                 <div className="pointer-events-none absolute inset-0 opacity-20 blur-2xl scale-110">
@@ -602,7 +493,6 @@ export const DramasPage: React.FC = () => {
                     </div>
                     <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-dim)] tabular-nums">
                       <span>已收 {drama.total} 集 · {drama.available} 集可播</span>
-                      {drama.listed ? <span>· 全剧列出 {drama.listed} 集</span> : null}
                       {drama.year ? <span>· {drama.year}</span> : null}
                       {drama.genre ? <span>· {drama.genre}</span> : null}
                     </div>
@@ -634,7 +524,7 @@ export const DramasPage: React.FC = () => {
                       onClick={() => void handleToggleLocalFollow(drama)}
                     >
                       {drama.following ? <Bell className="w-3.5 h-3.5" /> : <BellOff className="w-3.5 h-3.5" />}
-                      {drama.following ? '在看中' : '加入在看'}
+                      {drama.following ? '在看追更中' : '加入在看追更'}
                     </GlassCapsule>
                     {drama.unread > 0 ? (
                       <GlassCapsule
@@ -650,7 +540,7 @@ export const DramasPage: React.FC = () => {
               </div>
             </section>
 
-            {/* 管理员修正剧名小条（零磁盘改动，自动上锁） */}
+            {/* 管理员修正剧名小条 */}
             {isAdmin && renaming ? (
               <form
                 onSubmit={(e) => {
@@ -696,13 +586,17 @@ export const DramasPage: React.FC = () => {
                       const epKey = `${group.season}-${ep.number}-${idx}`;
                       if (ep.missing || ep.versions.length === 0) {
                         return (
-                          <div
+                          <button
                             key={epKey}
-                            className="rounded-xl border border-dashed border-white/[0.12] bg-white/[0.02] px-3 py-2.5 flex items-center justify-between gap-2 text-xs text-[var(--text-faint)]"
+                            type="button"
+                            disabled={!canSniff}
+                            onClick={() => canSniff && openSniffModal(drama, true)}
+                            title={canSniff ? '点击搜索缺集片源' : undefined}
+                            className="rounded-xl border border-dashed border-amber-400/25 bg-amber-500/[0.04] hover:border-amber-400/50 px-3 py-2.5 flex items-center justify-between gap-2 text-xs text-[var(--text-faint)] cursor-pointer disabled:cursor-default transition-colors"
                           >
                             <span className="truncate">{ep.label}</span>
-                            <span className="text-[10px] text-amber-300/90 shrink-0">缺集</span>
-                          </div>
+                            <span className="text-[10px] text-amber-300/90 shrink-0">缺集 · 搜</span>
+                          </button>
                         );
                       }
 
@@ -804,23 +698,19 @@ export const DramasPage: React.FC = () => {
           />
         ) : null}
 
-        {currentHotCard ? (
-          <DramaProfileModal
-            card={currentHotCard}
-            isAdmin={isAdmin}
-            busyKey={busyKey}
-            sniffState={profileSniff?.title === currentHotCard.title ? profileSniff : null}
-            onClose={() => setActiveHotCard(null)}
-            onOpenLocal={(k) => {
-              setActiveHotCard(null);
-              openLocalSeries(k);
-            }}
-            onToggleFollow={() => void handleToggleHotFollow(currentHotCard)}
-            onInspect={() => void handleInspectEpisodes(currentHotCard)}
-            onSniff={() => void handleSniffTitle(currentHotCard.title)}
+        {currentSniffTarget ? (
+          <LocalDramaSniffModal
+            drama={currentSniffTarget}
+            queryDraft={sniffQueryDraft}
+            onQueryDraftChange={setSniffQueryDraft}
+            publicSources={publicSources}
+            onPublicSourcesChange={setPublicSources}
+            sniffState={sniffState?.key === currentSniffTarget.key ? sniffState : null}
+            onClose={() => setSniffTarget(null)}
+            onSearch={(query, sources) => void runLocalSniff(currentSniffTarget, query, sources)}
             onCopy={async (txt) => {
               const ok = await copyToClipboard(txt);
-              pushToast(ok ? '已复制链接' : '复制失败', ok ? 'accent' : 'danger');
+              pushToast(ok ? '已复制链接（可在下载器中单选分集）' : '复制失败', ok ? 'accent' : 'danger');
             }}
           />
         ) : null}
@@ -828,19 +718,17 @@ export const DramasPage: React.FC = () => {
     );
   }
 
-  // ==================== 主 3-Tab「短剧」频道视图 ====================
+  // ==================== 主 2-Tab 本地短剧频道视图 ====================
   return (
     <div className="space-y-5 pb-8">
-      {/* 极简顶部导航头 */}
       <header className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3">
           <h1 className="text-xl md:text-2xl font-bold text-white tracking-tight">短剧</h1>
           <div className="inline-flex items-center p-1 rounded-full bg-white/[0.05] border border-white/[0.08]">
             {(
               [
-                ['library', '在看 / 片库', Clapperboard, libraryItems.length],
-                ['hot', '热门短剧', Flame, hub?.hot_total ?? 0],
-                ['updates', '追更动态', Bell, hub?.updates_unread ?? 0],
+                ['library', '我的短剧', Clapperboard, libraryItems.length],
+                ['updates', '在看追更', Bell, libraryUnread],
               ] as const
             ).map(([key, label, Icon, badge]) => {
               const active = activeTab === key;
@@ -879,7 +767,7 @@ export const DramasPage: React.FC = () => {
               type="text"
               value={q}
               onChange={(e) => setQ(e.target.value)}
-              placeholder="搜剧名或类型…"
+              placeholder="搜本地短剧剧名或类型…"
               className="w-full pl-8 pr-8 py-1.5 rounded-full text-xs bg-white/[0.05] border border-white/[0.09] text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[rgba(var(--ink-rgb),0.55)]"
             />
             {q ? (
@@ -893,21 +781,21 @@ export const DramasPage: React.FC = () => {
             ) : null}
           </div>
 
-          {isAdmin ? (
-            <GlassCapsule size="sm" active={manageDrawerOpen} onClick={() => setManageDrawerOpen(true)}>
-              <SlidersHorizontal className="w-3.5 h-3.5" /> 来源
-              {boardsMeta && boardsMeta.warning_boards > 0 ? (
-                <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
-              ) : null}
-            </GlassCapsule>
-          ) : null}
+          <GlassCapsule
+            size="sm"
+            disabled={libraryQuery.isFetching}
+            onClick={() => void libraryQuery.refetch()}
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${libraryQuery.isFetching ? 'animate-spin' : ''}`} />
+            刷新
+          </GlassCapsule>
         </div>
       </header>
 
-      {/* ==================== TAB 1: 在看 / 片库 ==================== */}
+      {/* ==================== TAB 1: 我的短剧 ==================== */}
       {activeTab === 'library' ? (
         <div className="space-y-5">
-          {hubQuery.isLoading && !hub ? (
+          {libraryQuery.isLoading && !libraryQuery.data ? (
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
               {Array.from({ length: 5 }).map((_, i) => (
                 <SkeletonBlock key={i} className="aspect-[2/3] rounded-2xl" />
@@ -915,16 +803,22 @@ export const DramasPage: React.FC = () => {
             </div>
           ) : filteredLibraryItems.length === 0 ? (
             <EmptyGlassState
-              title={q.trim() ? '片库里没有匹配的短剧' : '本地短剧片库还是空的'}
+              title={q.trim() ? '本地短剧里没有匹配的剧目' : '本地短剧库还是空的'}
               desc={
                 q.trim()
-                  ? '试试更换关键词，或者切到「热门短剧」全网搜一下。'
-                  : '可以先逛逛「热门短剧」一键找片源下载，或把短剧文件夹添加到短剧片库。'
+                  ? '试试更换关键词，或清空搜索词查看全部已收录短剧。'
+                  : '把短剧目录添加到片库并扫描后，分季分集、续播进度、缺集提醒与搜补集下载都会自动归集在这里。'
               }
               action={
-                <PrimaryCta size="sm" onClick={() => setTab('hot')}>
-                  <Flame className="w-3.5 h-3.5" /> 去逛热门短剧
-                </PrimaryCta>
+                q.trim() ? (
+                  <GlassCapsule size="sm" onClick={() => setQ('')}>
+                    清空搜索
+                  </GlassCapsule>
+                ) : isAdmin ? (
+                  <PrimaryCta size="sm" onClick={() => navigate('/admin')}>
+                    <FolderOpen className="w-3.5 h-3.5" /> 去添加短剧片库
+                  </PrimaryCta>
+                ) : undefined
               }
             />
           ) : (
@@ -970,6 +864,11 @@ export const DramasPage: React.FC = () => {
                             ? `继续看 ${playable.episode_label}`
                             : `播放 ${playable.episode_label}`}
                         </PrimaryCta>
+                      ) : null}
+                      {canSniff ? (
+                        <GlassCapsule size="sm" onClick={() => openSniffModal(heroContinueDrama, true)}>
+                          <Magnet className="w-3.5 h-3.5 text-[var(--ink)]" /> 搜补集
+                        </GlassCapsule>
                       ) : null}
                       <GlassCapsule size="sm" onClick={() => openLocalSeries(heroContinueDrama.key)}>
                         全部选集
@@ -1040,6 +939,19 @@ export const DramasPage: React.FC = () => {
                           ) : (
                             <span className="text-[11px] text-[var(--text-faint)]">查看选集</span>
                           )}
+                          {canSniff ? (
+                            <button
+                              type="button"
+                              title="按本地分集搜补集 / 找新集"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openSniffModal(drama, true);
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.14] border border-white/[0.09] text-white/80 text-[10.5px] cursor-pointer shrink-0"
+                            >
+                              <Magnet className="w-3 h-3 text-[var(--ink)]" /> 补集
+                            </button>
+                          ) : null}
                         </div>
                       </div>
                     </article>
@@ -1051,258 +963,82 @@ export const DramasPage: React.FC = () => {
         </div>
       ) : null}
 
-      {/* ==================== TAB 2: 热门短剧（跨源合并竖版海报墙） ==================== */}
-      {activeTab === 'hot' ? (
-        <div className="space-y-4">
-          {/* 极简筛选与排序条 */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-              {(
-                [
-                  ['all', '全部'],
-                  ['serial', '热播连载'],
-                  ['complete', '已完结'],
-                  ['following', '我在追'],
-                  ['owned', '本地已有'],
-                ] as const
-              ).map(([k, lbl]) => (
-                <button
-                  key={k}
-                  type="button"
-                  onClick={() => setHotFilter(k)}
-                  className={`px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-all cursor-pointer ${
-                    hotFilter === k
-                      ? 'bg-[var(--accent)] text-[var(--on-accent)] shadow-sm'
-                      : 'bg-white/[0.05] text-white/75 hover:text-white hover:bg-white/[0.1] border border-white/[0.07]'
-                  }`}
-                >
-                  {lbl}
-                </button>
-              ))}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              <div className="inline-flex items-center p-0.5 rounded-full bg-white/[0.04] border border-white/[0.08]">
-                {(
-                  [
-                    ['hot', '按热度'],
-                    ['recent', '最近更新'],
-                  ] as const
-                ).map(([k, lbl]) => (
-                  <button
-                    key={k}
-                    type="button"
-                    onClick={() => setHotSort(k)}
-                    className={`px-2.5 py-1 rounded-full text-[11.5px] font-medium transition-colors cursor-pointer ${
-                      hotSort === k ? 'bg-white/15 text-white' : 'text-[var(--text-dim)] hover:text-white'
-                    }`}
-                  >
-                    {lbl}
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHotSort('random');
-                    setShuffleNonce((n) => n + 1);
-                  }}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-medium transition-colors cursor-pointer ${
-                    hotSort === 'random' ? 'bg-[var(--soft)] text-[var(--ink)]' : 'text-[var(--text-dim)] hover:text-white'
-                  }`}
-                >
-                  <Shuffle className="w-3 h-3" /> 换一批
-                </button>
-              </div>
-
-              {isAdmin ? (
-                <GlassCapsule
-                  size="sm"
-                  disabled={busyKey === 'refresh-boards' || Boolean(boardsMeta?.checking)}
-                  onClick={() => void handleRefreshBoards()}
-                >
-                  <RefreshCw
-                    className={`w-3.5 h-3.5 text-[var(--ink)] ${
-                      busyKey === 'refresh-boards' || boardsMeta?.checking ? 'animate-spin' : ''
-                    }`}
-                  />
-                  {busyKey === 'refresh-boards' || boardsMeta?.checking ? '更新中…' : '更新热榜'}
-                </GlassCapsule>
-              ) : null}
-            </div>
-          </div>
-
-          {q.trim() ? (
-            <div className="flex items-center justify-between gap-2 px-3.5 py-2 rounded-2xl bg-white/[0.04] border border-white/[0.08] text-xs">
-              <span className="text-[var(--text-dim)] truncate">
-                正在筛选「<strong className="text-white">{q.trim()}</strong>」
-              </span>
-              <GlassCapsule
-                size="sm"
-                onClick={() => {
-                  openHotModal(
-                    {
-                      key: 'search-adhoc',
-                      merged_keys: [],
-                      title: q.trim(),
-                      poster_url: '',
-                      cover_state: 'missing',
-                      status: '全网直接搜片源',
-                      reported: 0,
-                      complete: false,
-                      rank: 0,
-                      sources: [],
-                      episodes: [],
-                      following: false,
-                      following_key: '',
-                      revision: 0,
-                      new_numbers: [],
-                      unread: 0,
-                      local_key: '',
-                      local_available: 0,
-                      local_total: 0,
-                      local_missing: '',
-                      local_resume: null,
-                    },
-                    true,
-                  );
-                }}
-              >
-                <Magnet className="w-3.5 h-3.5" /> 全网直搜「{q.trim().slice(0, 12)}」
-              </GlassCapsule>
-            </div>
-          ) : null}
-
-          {hubQuery.isLoading && hotItems.length === 0 ? (
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
-              {Array.from({ length: 10 }).map((_, i) => (
-                <SkeletonBlock key={i} className="aspect-[2/3] rounded-2xl" />
-              ))}
-            </div>
-          ) : hotItems.length === 0 ? (
+      {/* ==================== TAB 2: 在看追更（仅本地已入库剧目） ==================== */}
+      {activeTab === 'updates' ? (
+        <div className="space-y-3">
+          {followingItems.length === 0 ? (
             <EmptyGlassState
-              title="当前条件下没有匹配的短剧"
-              desc={
-                boardsMeta && !boardsMeta.enabled && isAdmin
-                  ? '尚未开启热门短剧公开剧单，点下方一键拉取最新热榜。'
-                  : '试试切换筛选条件或清空搜索词。'
-              }
+              title="还没有开启追更的本地短剧"
+              desc="进入「我的短剧」点一下「加入在看追更」；新集入库后这里会自动提醒，也可以随时一键搜补集推送下载。"
               action={
-                boardsMeta && !boardsMeta.enabled && isAdmin ? (
-                  <PrimaryCta size="sm" onClick={() => void handleRefreshBoards()}>
-                    拉取最新热榜
-                  </PrimaryCta>
-                ) : (
-                  <GlassCapsule
-                    size="sm"
-                    onClick={() => {
-                      setHotFilter('all');
-                      setQ('');
-                    }}
-                  >
-                    查看全部热门短剧
-                  </GlassCapsule>
-                )
+                <PrimaryCta size="sm" onClick={() => setTab('library')}>
+                  返回我的短剧
+                </PrimaryCta>
               }
             />
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
-              {hotItems.map((card) => {
-                const isOwned = card.local_available > 0 || Boolean(card.local_key);
-                const subBusy = busyKey === `hfollow-${card.key}`;
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {followingItems.map((drama) => {
+                const target = drama.resume ?? drama.next ?? drama.first;
+                const playable = canPlayVersion(target) ? target : null;
                 return (
                   <article
-                    key={card.key}
-                    className={`group rounded-2xl overflow-hidden bg-[var(--card)] border transition-all duration-300 flex flex-col min-w-0 shadow-[0_8px_24px_rgba(0,0,0,0.22)] ${
-                      isOwned
-                        ? 'border-emerald-400/35 hover:border-emerald-400/70'
-                        : 'border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.5)]'
+                    key={drama.key}
+                    className={`rounded-2xl border p-3.5 flex items-center gap-3.5 transition-colors ${
+                      drama.unread > 0
+                        ? 'bg-[var(--soft)]/45 border-[rgba(var(--ink-rgb),0.45)]'
+                        : 'bg-[var(--card)] border-white/[0.08]'
                     }`}
                   >
-                    {/* 2:3 竖版大海报 */}
                     <div
-                      onClick={() => openHotModal(card)}
-                      className="relative aspect-[2/3] w-full overflow-hidden bg-[#15111E] cursor-pointer"
+                      onClick={() => openLocalSeries(drama.key)}
+                      className="w-16 aspect-[2/3] rounded-xl overflow-hidden border border-white/10 shrink-0 cursor-pointer"
                     >
-                      <DramaPosterCard
-                        url={card.poster_url}
-                        title={card.title}
-                        subtitle={card.status}
-                        className="group-hover:scale-105 transition-transform duration-500"
-                      />
-                      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/20" />
-
-                      {/* 左上状态角标 */}
-                      <div className="absolute top-2 left-2 flex flex-wrap gap-1">
-                        {isOwned ? (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/90 text-slate-950 shadow tabular-nums inline-flex items-center gap-1">
-                            <CheckCircle2 className="w-2.5 h-2.5" /> 已收 {card.local_available} 集
-                          </span>
-                        ) : card.rank > 0 ? (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-gradient-to-r from-rose-500/95 to-amber-500/95 text-white shadow tabular-nums">
-                            热榜 #{card.rank}
-                          </span>
-                        ) : card.unread > 0 ? (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500 text-white shadow tabular-nums">
-                            更新 {card.unread} 集
-                          </span>
-                        ) : null}
-                      </div>
-
-                      {/* 左下集数/完结状态 */}
-                      <div className="absolute bottom-2 inset-x-2.5 flex items-center justify-between gap-1 text-[10.5px]">
-                        <span className="px-2 py-0.5 rounded-full bg-black/70 text-white/90 backdrop-blur-sm truncate">
-                          {card.status}
-                        </span>
-                        {card.sources.length > 1 ? (
-                          <span className="px-1.5 py-0.5 rounded-full bg-black/65 text-white/70 text-[10px] shrink-0">
-                            {card.sources.length} 源
-                          </span>
-                        ) : null}
-                      </div>
+                      <DramaPosterCard url={drama.poster_url} title={drama.title} />
                     </div>
-
-                    {/* 剧名与底部快捷动作 */}
-                    <div className="p-3 flex-1 flex flex-col justify-between gap-2.5 min-w-0">
-                      <button
-                        type="button"
-                        onClick={() => openHotModal(card)}
-                        className="text-left text-xs sm:text-sm font-bold text-white line-clamp-2 leading-snug group-hover:text-[var(--ink)] transition-colors cursor-pointer"
-                      >
-                        {card.title}
-                      </button>
-
-                      <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-white/[0.06]">
-                        {isOwned && card.local_key ? (
-                          <button
-                            type="button"
-                            onClick={() => openLocalSeries(card.local_key)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-emerald-200 text-[11px] font-semibold cursor-pointer"
-                          >
-                            <Play className="w-2.5 h-2.5 fill-current" /> 看本地
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => openHotModal(card, true)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-white/85 text-[11px] font-medium cursor-pointer"
-                          >
-                            <Magnet className="w-3 h-3 text-[var(--ink)]" /> 找片源
-                          </button>
-                        )}
-
+                    <div className="flex-1 min-w-0 space-y-1.5">
+                      <div className="flex items-center gap-2 min-w-0">
                         <button
                           type="button"
-                          disabled={subBusy || (!card.following_key && !card.local_key)}
-                          onClick={() => void handleToggleHotFollow(card)}
-                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer disabled:opacity-50 ${
-                            card.following
-                              ? 'bg-[var(--soft)] border-[rgba(var(--ink-rgb),0.45)] text-[var(--ink)]'
-                              : 'bg-white/[0.04] hover:bg-white/[0.1] border-white/[0.1] text-white/75'
-                          }`}
+                          onClick={() => openLocalSeries(drama.key)}
+                          className="text-left text-sm font-bold text-white hover:text-[var(--ink)] truncate cursor-pointer"
                         >
-                          {card.following ? <Check className="w-3 h-3" /> : <Bell className="w-3 h-3" />}
-                          {card.following ? '在追' : '追更'}
+                          {drama.title}
                         </button>
+                        {drama.unread > 0 ? (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500 text-white shrink-0 tabular-nums">
+                            +{drama.unread} 新到库
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="text-xs text-[var(--text-dim)] truncate tabular-nums">
+                        已收 {drama.total} 集 · {drama.available} 集可播
+                        {drama.missing ? ` · ${drama.missing}` : ''}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        {playable ? (
+                          <PrimaryCta size="sm" onClick={() => navigate(buildPlayUrl(drama.key, playable))}>
+                            <Play className="w-3 h-3 fill-current" /> 去播放
+                          </PrimaryCta>
+                        ) : (
+                          <PrimaryCta size="sm" onClick={() => openLocalSeries(drama.key)}>
+                            查看选集
+                          </PrimaryCta>
+                        )}
+                        {canSniff ? (
+                          <GlassCapsule size="sm" onClick={() => openSniffModal(drama, true)}>
+                            <Magnet className="w-3 h-3 text-[var(--ink)]" /> 找新集 / 补集
+                          </GlassCapsule>
+                        ) : null}
+                        {drama.unread > 0 ? (
+                          <GlassCapsule
+                            size="sm"
+                            disabled={busyKey === `lseen-${drama.key}`}
+                            onClick={() => void handleMarkLocalSeen(drama)}
+                          >
+                            <Check className="w-3 h-3" /> 已知晓
+                          </GlassCapsule>
+                        ) : null}
                       </div>
                     </div>
                   </article>
@@ -1313,307 +1049,121 @@ export const DramasPage: React.FC = () => {
         </div>
       ) : null}
 
-      {/* ==================== TAB 3: 追更动态 ==================== */}
-      {activeTab === 'updates' ? (
-        <div className="space-y-3">
-          {filteredUpdates.length === 0 ? (
-            <EmptyGlassState
-              title="还没有正在追更的短剧"
-              desc="在「热门短剧」或「在看 / 片库」里点一下「追更 / 在看」，有新集更新时这里会第一时间提醒。"
-              action={
-                <PrimaryCta size="sm" onClick={() => setTab('hot')}>
-                  去挑几部短剧追
-                </PrimaryCta>
-              }
-            />
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {filteredUpdates.map((u) => (
-                <article
-                  key={u.key}
-                  className={`rounded-2xl border p-3.5 flex items-center gap-3.5 transition-colors ${
-                    u.unread > 0
-                      ? 'bg-[var(--soft)]/45 border-[rgba(var(--ink-rgb),0.45)]'
-                      : 'bg-[var(--card)] border-white/[0.08]'
-                  }`}
-                >
-                  <div
-                    onClick={() => (u.local_key ? openLocalSeries(u.local_key) : openHotModal(u))}
-                    className="w-16 aspect-[2/3] rounded-xl overflow-hidden border border-white/10 shrink-0 cursor-pointer"
-                  >
-                    <DramaPosterCard url={u.poster_url} title={u.title} />
-                  </div>
-                  <div className="flex-1 min-w-0 space-y-1.5">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <button
-                        type="button"
-                        onClick={() => (u.local_key ? openLocalSeries(u.local_key) : openHotModal(u))}
-                        className="text-left text-sm font-bold text-white hover:text-[var(--ink)] truncate cursor-pointer"
-                      >
-                        {u.title}
-                      </button>
-                      {u.unread > 0 ? (
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500 text-white shrink-0 tabular-nums">
-                          +{u.unread} 新集
-                        </span>
-                      ) : null}
-                    </div>
-                    <div className="text-xs text-[var(--text-dim)] truncate">
-                      {u.status}
-                      {u.local_available > 0 ? ` · 本地可播 ${u.local_available} 集` : ''}
-                      {u.new_numbers.length > 0 ? ` · 新到第 ${u.new_numbers.slice(0, 4).join('、')} 集` : ''}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                      {u.local_key ? (
-                        <PrimaryCta size="sm" onClick={() => openLocalSeries(u.local_key)}>
-                          <Play className="w-3 h-3 fill-current" /> 去播放
-                        </PrimaryCta>
-                      ) : null}
-                      <GlassCapsule size="sm" onClick={() => openHotModal(u, true)}>
-                        <Magnet className="w-3 h-3 text-[var(--ink)]" /> 找新集片源
-                      </GlassCapsule>
-                      {u.unread > 0 ? (
-                        <GlassCapsule
-                          size="sm"
-                          disabled={busyKey === `hseen-${u.key}`}
-                          onClick={() => void handleMarkHotSeen(u)}
-                        >
-                          <Check className="w-3 h-3" /> 已知晓
-                        </GlassCapsule>
-                      ) : null}
-                    </div>
-                  </div>
-                </article>
-              ))}
-            </div>
-          )}
-        </div>
-      ) : null}
-
-      {/* ==================== 沉浸式剧集档案 + 一键下载弹窗 ==================== */}
-      {currentHotCard ? (
-        <DramaProfileModal
-          card={currentHotCard}
-          isAdmin={isAdmin}
-          busyKey={busyKey}
-          sniffState={profileSniff?.title === currentHotCard.title ? profileSniff : null}
-          onClose={() => setActiveHotCard(null)}
-          onOpenLocal={(k) => {
-            setActiveHotCard(null);
-            openLocalSeries(k);
-          }}
-          onToggleFollow={() => void handleToggleHotFollow(currentHotCard)}
-          onInspect={() => void handleInspectEpisodes(currentHotCard)}
-          onSniff={() => void handleSniffTitle(currentHotCard.title)}
+      {/* ==================== 本地短剧搜索补集 & 下载中心推送弹窗 ==================== */}
+      {currentSniffTarget ? (
+        <LocalDramaSniffModal
+          drama={currentSniffTarget}
+          queryDraft={sniffQueryDraft}
+          onQueryDraftChange={setSniffQueryDraft}
+          publicSources={publicSources}
+          onPublicSourcesChange={setPublicSources}
+          sniffState={sniffState?.key === currentSniffTarget.key ? sniffState : null}
+          onClose={() => setSniffTarget(null)}
+          onSearch={(query, sources) => void runLocalSniff(currentSniffTarget, query, sources)}
           onCopy={async (txt) => {
             const ok = await copyToClipboard(txt);
-            pushToast(ok ? '已复制链接' : '复制失败', ok ? 'accent' : 'danger');
+            pushToast(ok ? '已复制链接（可在下载器中单选分集）' : '复制失败', ok ? 'accent' : 'danger');
           }}
         />
-      ) : null}
-
-      {/* ==================== 管理员来源与自建源抽屉（平时完全隐藏，主屏零杂乱） ==================== */}
-      {isAdmin && manageDrawerOpen ? (
-        <div
-          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex justify-end"
-          onClick={() => setManageDrawerOpen(false)}
-        >
-          <div
-            className="w-full max-w-lg h-full bg-[#13101B] border-l border-white/[0.1] p-5 overflow-y-auto space-y-5"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <div>
-                <h2 className="text-base font-bold text-white">短剧来源与维护</h2>
-                <p className="text-xs text-[var(--text-dim)] mt-0.5">
-                  管理公开短剧榜单、补图、搜片源站点与自建粘贴源
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setManageDrawerOpen(false)}
-                className="p-1.5 rounded-full hover:bg-white/10 text-[var(--text-dim)] hover:text-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {/* 公开剧单开关与一键刷新 */}
-            <div className="rounded-2xl border border-white/[0.08] bg-white/[0.03] p-4 space-y-3 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <div className="font-semibold text-white">公开热门短剧榜单</div>
-                <span className="text-[11px] text-[var(--text-dim)]">
-                  {boardsMeta ? `${boardsMeta.healthy_boards}/${boardsMeta.total_boards} 正常` : ''}
-                </span>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <PrimaryCta
-                  size="sm"
-                  disabled={busyKey === 'refresh-boards'}
-                  onClick={() => void handleRefreshBoards()}
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${busyKey === 'refresh-boards' ? 'animate-spin' : ''}`} />
-                  刷新全网热榜
-                </PrimaryCta>
-                {boardsMeta ? (
-                  <GlassCapsule
-                    size="sm"
-                    disabled={Boolean(busyKey)}
-                    onClick={async () => {
-                      setBusyKey('toggle-boards');
-                      try {
-                        await toggleDramaBoardsEnabledV1(!boardsMeta.enabled);
-                        pushToast(boardsMeta.enabled ? '已暂停站外短剧自动查新' : '已开启站外短剧查新', 'info');
-                        invalidateDramaQueries();
-                      } finally {
-                        setBusyKey('');
-                      }
-                    }}
-                  >
-                    {boardsMeta.enabled ? '暂停自动查新' : '开启自动查新'}
-                  </GlassCapsule>
-                ) : null}
-              </div>
-
-              {boardsMeta?.boards?.length ? (
-                <div className="space-y-1.5 pt-2 border-t border-white/[0.06]">
-                  {boardsMeta.boards.map((b) => (
-                    <div
-                      key={b.source}
-                      className="flex items-center justify-between gap-2 py-1.5 px-2.5 rounded-xl bg-white/[0.025]"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-white/90 font-medium truncate">
-                          {b.name} <span className="text-[var(--text-faint)] font-normal">· {b.count} 部</span>
-                        </div>
-                        {b.warning ? (
-                          <div className="text-[10.5px] text-amber-300 truncate">{b.warning}</div>
-                        ) : b.cover_missing && b.cover_missing > 0 ? (
-                          <div className="text-[10.5px] text-[var(--text-dim)]">暂缺 {b.cover_missing} 张海报</div>
-                        ) : null}
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {b.cover_retryable && b.cover_retryable > 0 ? (
-                          <button
-                            type="button"
-                            disabled={Boolean(busyKey)}
-                            onClick={async () => {
-                              setBusyKey(`cover-${b.source}`);
-                              try {
-                                await retryDramaBoardV1({ source: b.source, covers_only: true });
-                                pushToast(`已开始为「${b.name}」补图`, 'accent');
-                                invalidateDramaQueries();
-                              } finally {
-                                setBusyKey('');
-                              }
-                            }}
-                            className="px-2 py-1 rounded-full bg-white/[0.07] hover:bg-white/[0.15] text-[10.5px] text-white cursor-pointer"
-                          >
-                            补图
-                          </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          disabled={Boolean(busyKey)}
-                          onClick={async () => {
-                            setBusyKey(`retry-${b.source}`);
-                            try {
-                              await retryDramaBoardV1({ source: b.source });
-                              pushToast(`已重试「${b.name}」`, 'accent');
-                              invalidateDramaQueries();
-                            } finally {
-                              setBusyKey('');
-                            }
-                          }}
-                          className="px-2 py-1 rounded-full bg-white/[0.07] hover:bg-white/[0.15] text-[10.5px] text-white cursor-pointer"
-                        >
-                          重试
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-
-            {/* 搜片源搜索引擎选择 */}
-            <div className="rounded-2xl border border-white/[0.08] bg-white/[0.03] p-4 space-y-2 text-xs">
-              <div className="font-semibold text-white">搜片源默认索引</div>
-              <PublicSources value={publicSources} onChange={setPublicSources} />
-            </div>
-
-            {/* 折叠式自建/粘贴源（保留既有全部能力，彻底不污染主屏） */}
-            <div className="rounded-2xl border border-white/[0.08] bg-white/[0.03] p-4 space-y-3 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <div className="font-semibold text-white">
-                    自建榜单与粘贴导入
-                    {boardsMeta?.custom_feeds_count ? ` (${boardsMeta.custom_feeds_count})` : ''}
-                  </div>
-                  <p className="text-[11px] text-[var(--text-dim)] mt-0.5">
-                    粘贴自定义剧单、磁力列表或外部 RSS 地址
-                  </p>
-                </div>
-                <GlassCapsule size="sm" onClick={() => setCustomFeedsExpanded((v) => !v)}>
-                  {customFeedsExpanded ? '收起' : '展开'}
-                </GlassCapsule>
-              </div>
-              {customFeedsExpanded ? <ShortDramaView isAdmin={isAdmin} /> : null}
-            </div>
-          </div>
-        </div>
       ) : null}
     </div>
   );
 };
 
-const DramaProfileModal: React.FC<{
-  card: DramaHubCard;
-  isAdmin: boolean;
-  busyKey: string;
-  sniffState: { title: string; loading: boolean; data: CreatorSniffResponse | null; error: string } | null;
+const LocalDramaSniffModal: React.FC<{
+  drama: DramaLibraryItem;
+  queryDraft: string;
+  onQueryDraftChange: (v: string) => void;
+  publicSources: string[];
+  onPublicSourcesChange: (sources: string[]) => void;
+  sniffState: SniffState | null;
   onClose: () => void;
-  onOpenLocal: (localKey: string) => void;
-  onToggleFollow: () => void;
-  onInspect: () => void;
-  onSniff: () => void;
+  onSearch: (query: string, sources: string[]) => void;
   onCopy: (uri: string) => void;
 }> = ({
-  card,
-  isAdmin,
-  busyKey,
+  drama,
+  queryDraft,
+  onQueryDraftChange,
+  publicSources,
+  onPublicSourcesChange,
   sniffState,
   onClose,
-  onOpenLocal,
-  onToggleFollow,
-  onInspect,
-  onSniff,
+  onSearch,
   onCopy,
 }) => {
-  const isOwned = card.local_available > 0 || Boolean(card.local_key);
-  const items: CreatorSniffItem[] = sniffState?.data?.items ?? [];
+  const [showCollapsed, setShowCollapsed] = useState(false);
+  const allItems: CreatorSniffItem[] = sniffState?.data?.items ?? [];
+  const primaryItems = useMemo(() => allItems.filter((it) => !isCollapsedCandidate(it)), [allItems]);
+  const collapsedItems = useMemo(() => allItems.filter((it) => isCollapsedCandidate(it)), [allItems]);
+  const summary = sniffState?.data?.local_summary;
   const isDownloadable = (it: CreatorSniffItem) => /^(magnet:|ed2k:)/i.test(String(it.uri || '').trim());
+
+  const renderRow = (it: CreatorSniffItem, idx: number) => (
+    <div
+      key={`${it.uri || it.title}-${idx}`}
+      className={`p-3 rounded-2xl border flex flex-wrap items-center justify-between gap-2.5 text-xs ${
+        it.already_in_downloads || it.match_kind === 'owned' || it.match_kind === 'clip'
+          ? 'bg-white/[0.02] border-white/[0.06] opacity-75'
+          : 'bg-white/[0.04] border-white/[0.09]'
+      }`}
+    >
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {it.match_label ? (
+            <span className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold border ${matchBadgeClass(it)}`}>
+              {it.match_label}
+            </span>
+          ) : null}
+          {it.already_in_downloads ? (
+            <span className="px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-sky-500/15 text-sky-200 border border-sky-400/30">
+              已在下载中心
+            </span>
+          ) : null}
+        </div>
+        <div className="font-medium text-white line-clamp-2">
+          {resourceLabel(it.title, `资源 ${idx + 1}`)}
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--text-dim)]">
+          {it.size_text ? <span>{it.size_text}</span> : null}
+          {it.source ? <span>· {it.source}</span> : null}
+          {it.match_kind === 'bundle_with_new' ? (
+            <span className="text-amber-200/80">· 如只需补新集，可点「复制」在下载器中勾选分集</span>
+          ) : null}
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+        {isDownloadable(it) && !it.already_in_downloads ? <CreatorDownload item={it} /> : null}
+        {it.uri ? (
+          <GlassCapsule size="sm" onClick={() => onCopy(it.uri)}>
+            <Copy className="w-3 h-3" /> 复制
+          </GlassCapsule>
+        ) : null}
+      </div>
+    </div>
+  );
 
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={card.title}
+      aria-label={`搜索补集 · ${drama.title}`}
       className="fixed inset-0 z-50 bg-black/78 backdrop-blur-md flex items-end sm:items-center justify-center sm:p-4"
       onClick={onClose}
     >
       <div
-        className="w-full sm:max-w-2xl max-h-[88vh] overflow-y-auto rounded-t-3xl sm:rounded-3xl bg-[#15111F]/98 border border-white/[0.12] p-5 sm:p-6 space-y-5 shadow-2xl"
+        className="w-full sm:max-w-2xl max-h-[88vh] overflow-y-auto rounded-t-3xl sm:rounded-3xl bg-[#15111F]/98 border border-white/[0.12] p-5 sm:p-6 space-y-4 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* 头部海报 + 剧集档案 */}
-        <div className="flex items-start gap-4">
-          <div className="w-24 sm:w-28 aspect-[2/3] rounded-2xl overflow-hidden border border-white/15 shrink-0 bg-[#1C1629]">
-            <DramaPosterCard url={card.poster_url} title={card.title} subtitle={card.status} />
+        {/* 头部本地剧集现状 */}
+        <div className="flex items-start gap-3.5">
+          <div className="w-16 sm:w-20 aspect-[2/3] rounded-xl overflow-hidden border border-white/15 shrink-0 bg-[#1C1629]">
+            <DramaPosterCard url={drama.poster_url} title={drama.title} />
           </div>
-          <div className="flex-1 min-w-0 space-y-2">
+          <div className="flex-1 min-w-0 space-y-1.5">
             <div className="flex items-start justify-between gap-2">
-              <h3 className="text-lg font-bold text-white leading-snug break-words">{card.title}</h3>
+              <h3 className="text-base sm:text-lg font-bold text-white leading-snug break-words">
+                找缺集 / 搜新集 · {drama.title}
+              </h3>
               <button
                 type="button"
                 aria-label="关闭"
@@ -1623,143 +1173,105 @@ const DramaProfileModal: React.FC<{
                 <X className="w-4 h-4" />
               </button>
             </div>
-
-            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-              <span className="px-2.5 py-0.5 rounded-full bg-white/[0.08] text-white/90">{card.status}</span>
-              {card.rank > 0 ? (
-                <span className="px-2.5 py-0.5 rounded-full bg-rose-500/20 text-rose-200 border border-rose-400/35">
-                  热榜 #{card.rank}
-                </span>
-              ) : null}
-              {isOwned ? (
-                <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 border border-emerald-400/35 tabular-nums">
-                  本地已收 {card.local_available} 集
+            <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
+              <span className="px-2.5 py-0.5 rounded-full bg-white/[0.08] text-white/90">
+                本地已收 {drama.total} 集 · {drama.available} 集可播
+              </span>
+              {drama.missing ? (
+                <span className="px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-200 border border-amber-400/35">
+                  {drama.missing}
                 </span>
               ) : null}
             </div>
-
-            {card.sources.length > 0 ? (
-              <div className="text-[11px] text-[var(--text-dim)]">
-                来源：{card.sources.map((s) => s.source_name).join(' · ')}
-              </div>
-            ) : null}
-
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              {isOwned && card.local_key ? (
-                <PrimaryCta size="sm" onClick={() => onOpenLocal(card.local_key)}>
-                  <Play className="w-3.5 h-3.5 fill-current" /> 打开本地剧集 <ExternalLink className="w-3 h-3" />
-                </PrimaryCta>
-              ) : null}
-              {card.following_key || card.local_key ? (
-                <GlassCapsule
-                  size="sm"
-                  active={card.following}
-                  disabled={busyKey === `hfollow-${card.key}`}
-                  onClick={onToggleFollow}
-                >
-                  {card.following ? <Check className="w-3.5 h-3.5" /> : <Bell className="w-3.5 h-3.5" />}
-                  {card.following ? '已追更' : '追更这部剧'}
-                </GlassCapsule>
-              ) : null}
-              {isAdmin && card.following_key && card.episodes.length === 0 ? (
-                <GlassCapsule
-                  size="sm"
-                  disabled={busyKey === `inspect-${card.key}`}
-                  onClick={onInspect}
-                >
-                  <RefreshCw className={`w-3 h-3 ${busyKey === `inspect-${card.key}` ? 'animate-spin' : ''}`} />
-                  核对分集目录
-                </GlassCapsule>
-              ) : null}
+            <div className="text-[11px] text-[var(--text-dim)] flex items-center gap-1.5">
+              <FolderOpen className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+              <span>建议保存目录：{summary?.suggested_folder || `短剧 / ${drama.title}`}（落盘扫库后自动并入本剧）</span>
             </div>
           </div>
         </div>
 
-        {/* 逐集进度预览（如有） */}
-        {card.episodes.length > 0 ? (
-          <div className="space-y-2 pt-3 border-t border-white/[0.08]">
-            <div className="text-xs font-semibold text-white/85">已列出分集 ({card.episodes.length} 集)</div>
-            <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
-              {card.episodes.slice(0, 60).map((ep) => {
-                const isNew = card.new_numbers.includes(ep.number);
-                return (
-                  <span
-                    key={`${ep.season ?? 0}-${ep.number}`}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] tabular-nums border ${
-                      isNew
-                        ? 'bg-[var(--soft)] border-[rgba(var(--ink-rgb),0.45)] text-[var(--ink)] font-semibold'
-                        : 'bg-white/[0.04] border-white/[0.08] text-white/75'
-                    }`}
-                  >
-                    第 {ep.number} 集
-                  </span>
-                );
-              })}
+        {/* 可编辑搜索词 + 索引源选择 */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            onSearch(queryDraft, publicSources);
+          }}
+          className="rounded-2xl border border-white/[0.08] bg-white/[0.03] p-3.5 space-y-3 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[180px]">
+              <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={queryDraft}
+                onChange={(e) => onQueryDraftChange(e.target.value)}
+                placeholder="输入剧名或别名进行检索…"
+                className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-black/35 border border-white/[0.12] text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)]"
+              />
             </div>
+            <PrimaryCta size="sm" type="submit" disabled={Boolean(sniffState?.loading) || !queryDraft.trim()}>
+              {sniffState?.loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Magnet className="w-3.5 h-3.5" />}
+              {sniffState?.loading ? '检索中…' : '搜补集'}
+            </PrimaryCta>
           </div>
-        ) : null}
+          <PublicSources value={publicSources} onChange={onPublicSourcesChange} />
+          <p className="text-[11px] text-[var(--text-faint)]">
+            按标题标注与本地分集自动比对（磁力下载前无法读取种子内部文件树，仅供参考）；推送下载需手动确认，不自动派发。
+          </p>
+        </form>
 
-        {/* 内嵌可用片源区（打通下载中心一键直推！） */}
-        <section className="space-y-3 pt-3 border-t border-white/[0.08]">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-              <Magnet className="w-3.5 h-3.5 text-[var(--ink)]" />
-              <span>可用片源</span>
-              {items.length > 0 ? (
-                <span className="text-[11px] font-normal text-emerald-300 tabular-nums">({items.length} 条)</span>
-              ) : null}
-            </div>
-            <GlassCapsule size="sm" disabled={Boolean(sniffState?.loading)} onClick={onSniff}>
-              {sniffState?.loading ? (
-                <Loader2 className="w-3 h-3 animate-spin" />
-              ) : (
-                <RefreshCw className="w-3 h-3" />
-              )}
-              {sniffState?.loading ? '正在检索…' : items.length > 0 ? '重新搜片源' : '一键搜片源'}
-            </GlassCapsule>
-          </div>
-
+        {/* 结果区 */}
+        <section className="space-y-3">
           {sniffState?.data?.source_report ? <SourceReportList rows={sniffState.data.source_report} /> : null}
           {sniffState?.data?.failed_sources ? (
-            <CreatorSourceNotice failed={sniffState.data.failed_sources} hasItems={items.length > 0} />
+            <CreatorSourceNotice failed={sniffState.data.failed_sources} hasItems={allItems.length > 0} />
           ) : null}
 
           {sniffState?.loading ? (
-            <div className="py-6 text-center text-xs text-[var(--text-dim)]">
-              正在按剧名检索全网可用磁力与合集资源…
+            <div className="py-8 text-center text-xs text-[var(--text-dim)]">
+              正在按已配置的索引源检索并对照本地分集…
             </div>
           ) : sniffState?.error ? (
             <div className="py-4 text-center text-xs text-rose-300">{sniffState.error}</div>
-          ) : items.length > 0 ? (
-            <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-              {items.map((it, idx) => (
-                <div
-                  key={`${it.uri || it.title}-${idx}`}
-                  className="p-3 rounded-2xl bg-white/[0.04] border border-white/[0.08] flex flex-wrap items-center justify-between gap-2.5 text-xs"
-                >
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="font-medium text-white line-clamp-2">
-                      {resourceLabel(it.title, `资源 ${idx + 1}`)}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--text-dim)]">
-                      {it.size_text ? <span>{it.size_text}</span> : null}
-                      {it.source ? <span>· {it.source}</span> : null}
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    {isDownloadable(it) ? <CreatorDownload item={it} /> : null}
-                    {it.uri ? (
-                      <GlassCapsule size="sm" onClick={() => onCopy(it.uri)}>
-                        <Copy className="w-3 h-3" /> 复制
-                      </GlassCapsule>
-                    ) : null}
-                  </div>
+          ) : allItems.length > 0 ? (
+            <div className="space-y-3">
+              {primaryItems.length > 0 ? (
+                <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                  {primaryItems.map((it, idx) => renderRow(it, idx))}
                 </div>
-              ))}
+              ) : (
+                <div className="py-3 text-xs text-[var(--text-dim)]">
+                  搜到的资源均已被本地片库涵盖、已在下载队列中，或属于剪辑片段。
+                </div>
+              )}
+
+              {collapsedItems.length > 0 ? (
+                <div className="pt-2 border-t border-white/[0.08] space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowCollapsed((v) => !v)}
+                    className="inline-flex items-center gap-1.5 text-xs text-[var(--text-dim)] hover:text-white cursor-pointer"
+                  >
+                    {showCollapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                    <span>
+                      {showCollapsed ? '收起' : '展开'}已折叠的 {collapsedItems.length} 条（片库已有 / 已在下载 / 剪辑）
+                    </span>
+                  </button>
+                  {showCollapsed ? (
+                    <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                      {collapsedItems.map((it, idx) => renderRow(it, idx))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : sniffState?.data ? (
+            <div className="py-4 text-xs text-[var(--text-dim)]">
+              {sniffState.data.note || '未找到匹配片源，可尝试去掉副标题或更换别名后再搜。'}
             </div>
           ) : (
             <div className="py-3 text-xs text-[var(--text-dim)]">
-              点击右上角「一键搜片源」，搜到磁力后可直接推送到下载中心。
+              点击上方「搜补集」，将自动对照本地已有集数标出缺集、新集与整包。
             </div>
           )}
         </section>

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../core/api_client.dart';
 import '../core/app_state.dart';
@@ -239,7 +240,9 @@ List<_MyDramaItem> _parseMyDramas(Map<String, dynamic> raw) {
 }
 
 class MyDramasPage extends StatefulWidget {
-  const MyDramasPage({super.key});
+  const MyDramasPage({super.key, this.initialFollowingOnly = false});
+
+  final bool initialFollowingOnly;
 
   @override
   State<MyDramasPage> createState() => _MyDramasPageState();
@@ -272,7 +275,7 @@ class _MyDramasPageState extends State<MyDramasPage> {
     _items = const [];
     _expandedKeys.clear();
     _busyKeys.clear();
-    _onlyFollowing = false;
+    _onlyFollowing = widget.initialFollowingOnly;
     _query = '';
     _searchCtrl.clear();
     _unsupported = false;
@@ -824,7 +827,7 @@ class _MyDramasPageState extends State<MyDramasPage> {
               _searchCtrl.clear();
               setState(() {
                 _query = '';
-                _onlyFollowing = false;
+                _onlyFollowing = widget.initialFollowingOnly;
               });
             },
           ),
@@ -1019,6 +1022,20 @@ class _MyDramasPageState extends State<MyDramasPage> {
                 onPressed: busy ? null : () => _toggleFollow(drama),
                 child: Text(drama.following ? '在看 · 到库提醒' : '设为在看'),
               ),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  backgroundColor: pal.cardHi,
+                  foregroundColor: pal.ink,
+                  side: BorderSide(
+                    color: pal.ink.withValues(alpha: 0.35),
+                    width: 0.75,
+                  ),
+                ),
+                onPressed: () => unawaited(_openSniffSheet(drama)),
+                icon: const Icon(Icons.travel_explore_rounded, size: 15),
+                label: const Text('搜补集'),
+              ),
               if (drama.unread > 0 && drama.revision.isNotEmpty)
                 TextButton(
                   style: TextButton.styleFrom(
@@ -1102,7 +1119,7 @@ class _MyDramasPageState extends State<MyDramasPage> {
           ),
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         ),
-        onPressed: null,
+        onPressed: () => unawaited(_openSniffSheet(drama)),
         child: Text(
           '${ep.shortLabel} · 缺',
           style: const TextStyle(fontSize: 11.5),
@@ -1156,5 +1173,350 @@ class _MyDramasPageState extends State<MyDramasPage> {
         ),
       ),
     );
+  }
+
+  Future<void> _openSniffSheet(_MyDramaItem drama) async {
+    final pal = AveraThemeScope.paletteOf(context);
+    final app = AveraAppScope.of(context);
+    final queryCtrl = TextEditingController(text: drama.title);
+    var loading = true;
+    var showCollapsed = false;
+    String? error;
+    List<Map<String, dynamic>> items = const [];
+    String suggestedFolder = '短剧 / ${drama.title}';
+    String note = '';
+
+    Future<void> runSearch(StateSetter setModalState) async {
+      setModalState(() {
+        loading = true;
+        error = null;
+      });
+      try {
+        final raw = await app.api.postJson(
+          '/api/v1/short-dramas/library/sniff',
+          body: <String, dynamic>{
+            'key': drama.key,
+            'title': queryCtrl.text.trim().isEmpty
+                ? drama.title
+                : queryCtrl.text.trim(),
+            'limit': 20,
+          },
+        );
+        final list =
+            (raw['items'] is List ? raw['items'] as List : const [])
+                .whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList(growable: false);
+        final summary =
+            raw['local_summary'] is Map
+                ? Map<String, dynamic>.from(raw['local_summary'] as Map)
+                : const <String, dynamic>{};
+        setModalState(() {
+          items = list;
+          suggestedFolder =
+              _cleanDramaText(summary['suggested_folder']) .isNotEmpty
+                  ? _cleanDramaText(summary['suggested_folder'])
+                  : suggestedFolder;
+          note = _cleanDramaText(raw['note'], maxLen: 200);
+          loading = false;
+        });
+      } catch (err) {
+        setModalState(() {
+          loading = false;
+          error = _mapErr(err);
+        });
+      }
+    }
+
+    var started = false;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: pal.card,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) {
+          if (!started) {
+            started = true;
+            unawaited(runSearch(setModalState));
+          }
+          bool collapsedOf(Map<String, dynamic> it) {
+            final kind = '${it['match_kind'] ?? ''}';
+            return it['already_in_downloads'] == true ||
+                kind == 'owned' ||
+                kind == 'clip';
+          }
+
+          final primary = items.where((e) => !collapsedOf(e)).toList();
+          final collapsed = items.where(collapsedOf).toList();
+
+          Widget rowCard(Map<String, dynamic> it) {
+            final uri = '${it['uri'] ?? ''}'.trim();
+            final title = _cleanDramaText(it['title'], maxLen: 140);
+            final label = _cleanDramaText(it['match_label'], maxLen: 80);
+            final size = _cleanDramaText(it['size_text'], maxLen: 40);
+            final source = _cleanDramaText(it['source'], maxLen: 40);
+            final ticket = '${it['download_ticket'] ?? ''}'.trim();
+            final inDl = it['already_in_downloads'] == true;
+            final downloadable =
+                uri.toLowerCase().startsWith('magnet:') ||
+                uri.toLowerCase().startsWith('ed2k:');
+
+            return Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: pal.cardHi,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: AveraTokens.stroke, width: 0.75),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      if (label.isNotEmpty)
+                        _pill(
+                          label,
+                          pal.soft,
+                          pal.ink,
+                          border: pal.ink.withValues(alpha: 0.35),
+                        ),
+                      if (inDl)
+                        _pill(
+                          '已在下载中心',
+                          pal.card,
+                          AveraTokens.textDim,
+                          border: AveraTokens.stroke,
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    title.isNotEmpty ? title : '未命名资源',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: AveraTokens.textPrimary,
+                    ),
+                  ),
+                  if (size.isNotEmpty || source.isNotEmpty) ...[
+                    const SizedBox(height: 3),
+                    Text(
+                      [size, source].where((e) => e.isNotEmpty).join(' · '),
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: AveraTokens.textDim,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      if (downloadable && ticket.isNotEmpty && !inDl)
+                        FilledButton.tonalIcon(
+                          style: FilledButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            backgroundColor: pal.soft,
+                            foregroundColor: pal.ink,
+                          ),
+                          onPressed: () async {
+                            try {
+                              await app.api.postJson(
+                                '/api/v1/downloads/links/save',
+                                body: <String, dynamic>{
+                                  'origin': 'discovery',
+                                  'title': title.isNotEmpty ? title : drama.title,
+                                  'selected_uri': uri,
+                                  'download_ticket': ticket,
+                                },
+                              );
+                              if (mounted) _toast('已保存到下载中心待确认链接');
+                            } catch (e) {
+                              if (mounted) _toast(_mapErr(e));
+                            }
+                          },
+                          icon: const Icon(Icons.download_rounded, size: 15),
+                          label: const Text('暂存到下载中心'),
+                        ),
+                      if (uri.isNotEmpty)
+                        OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            foregroundColor: AveraTokens.textPrimary,
+                            side: const BorderSide(
+                              color: AveraTokens.strokeHi,
+                              width: 0.75,
+                            ),
+                          ),
+                          onPressed: () async {
+                            await Clipboard.setData(ClipboardData(text: uri));
+                            if (mounted) _toast('已复制链接');
+                          },
+                          icon: const Icon(Icons.copy_rounded, size: 14),
+                          label: const Text('复制'),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            );
+          }
+
+          return SafeArea(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                16,
+                14,
+                16,
+                MediaQuery.of(ctx).viewInsets.bottom + 14,
+              ),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.of(ctx).size.height * 0.8,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '搜补集 · ${drama.title}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                              color: AveraTokens.textPrimary,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          onPressed: () => Navigator.of(ctx).pop(),
+                          icon: const Icon(Icons.close, size: 20),
+                          color: AveraTokens.textDim,
+                        ),
+                      ],
+                    ),
+                    Text(
+                      '建议保存目录：$suggestedFolder（磁力标题仅供参考，推送需人工确认）',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: AveraTokens.textDim,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: queryCtrl,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              color: AveraTokens.textPrimary,
+                            ),
+                            decoration: InputDecoration(
+                              isDense: true,
+                              hintText: '剧名或别名',
+                              filled: true,
+                              fillColor: pal.cardHi,
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(10),
+                                borderSide: const BorderSide(
+                                  color: AveraTokens.stroke,
+                                ),
+                              ),
+                            ),
+                            onSubmitted: (_) => unawaited(runSearch(setModalState)),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: pal.accent,
+                            foregroundColor: pal.onAccent,
+                          ),
+                          onPressed:
+                              loading ? null : () => unawaited(runSearch(setModalState)),
+                          child: const Text('检索'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Flexible(
+                      child:
+                          loading
+                              ? const Center(
+                                child: Padding(
+                                  padding: EdgeInsets.all(24),
+                                  child: CircularProgressIndicator(),
+                                ),
+                              )
+                              : error != null
+                              ? Padding(
+                                padding: const EdgeInsets.all(12),
+                                child: Text(
+                                  error!,
+                                  style: const TextStyle(
+                                    color: AveraTokens.danger,
+                                    fontSize: 12.5,
+                                  ),
+                                ),
+                              )
+                              : items.isEmpty
+                              ? Padding(
+                                padding: const EdgeInsets.all(12),
+                                child: Text(
+                                  note.isNotEmpty
+                                      ? note
+                                      : '暂未搜到匹配片源，可尝试修改剧名关键词后再试。',
+                                  style: const TextStyle(
+                                    color: AveraTokens.textDim,
+                                    fontSize: 12.5,
+                                  ),
+                                ),
+                              )
+                              : SingleChildScrollView(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    for (final it in primary) rowCard(it),
+                                    if (collapsed.isNotEmpty) ...[
+                                      TextButton(
+                                        onPressed:
+                                            () => setModalState(
+                                              () =>
+                                                  showCollapsed = !showCollapsed,
+                                            ),
+                                        child: Text(
+                                          '${showCollapsed ? '收起' : '展开'}已折叠的 ${collapsed.length} 条（已有 / 已在下载 / 剪辑）',
+                                        ),
+                                      ),
+                                      if (showCollapsed)
+                                        for (final it in collapsed) rowCard(it),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    queryCtrl.dispose();
   }
 }

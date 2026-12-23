@@ -159,7 +159,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       smartGroups.filter((g) => g.visibility_mode !== 'private' && g.pinned !== false),
     [smartGroups],
   );
-  // 严控侧栏注意力预算：短剧频道常驻（承接在看、全网热榜与追更），国产/网黄在有内容时展示
+  // 严控侧栏注意力预算：短剧频道承接本地短剧库、在看追更与搜补集，国产/网黄在有内容时展示
   const sidebarFormatHubs = React.useMemo(() => {
     const cats = librarySummary?.content_types ?? [];
     const hubs: Array<{ key: string; label: string; to: string; icon: React.ComponentType<{ className?: string }>; count?: number }> = [];
