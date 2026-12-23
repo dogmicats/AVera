@@ -2446,7 +2446,11 @@ def build_m3_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        result = ctx.ingest_pipeline.get_pipeline_status(recent_limit=limit, state_filter=state)
+        result = ctx.ingest_pipeline.get_pipeline_status(
+            recent_limit=limit, state_filter=state, user_id=_user.user_id,
+            allowed=resolve_allowed_library_keys(ctx, _user),
+            hidden=ctx.smart_groups.get_hidden_item_ids(scope="catalog", user_id=_user.user_id),
+        )
         for monitor in result["library_monitors"]:
             if monitor["monitor_mode"] == "cloud_adaptive_ring":
                 monitor["watch_mode"] = "cloud_adaptive_ring"

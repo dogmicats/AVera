@@ -376,7 +376,7 @@ class TriageInboxService:
         res, relink = {}, None
         try:
             res = (engine or self.engine).scrape_number(number, **options)
-            correction = category == "triage" or source_item_id > 0
+            correction = (category == "triage" or source_item_id > 0) and res.get("content_type") != "anime"
             if correction and res.get("ok") and res.get("item_id") and options.get("persist", True):
                 relink = self._relink_file_to_item(
                     fp, int(res["item_id"]), res.get("canonical_key") or normalize_number(number),
@@ -433,7 +433,8 @@ class TriageInboxService:
         self, item_id: int, manual_number: str = "", *, learn_affix: bool = True, use_cache: bool = False,
     ) -> dict[str, Any]:
         with self.db.catalog_db() as conn:
-            row = conn.execute("SELECT canonical_key, number FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
+            row = conn.execute("SELECT canonical_key, number, content_type FROM catalog_items WHERE id = ?",
+                               (item_id,)).fetchone()
             if not row:
                 raise FileNotFoundError("影片不存在")
             srcs = conn.execute(
@@ -444,6 +445,13 @@ class TriageInboxService:
         first_fp = str(srcs[0]["file_path"] or "") if srcs else ""
         first_lib = str(srcs[0]["library_key"] or "") if srcs else ""
         manual = manual_number.strip()
+        if row["content_type"] == "anime":
+            service = self.engine.creator_enrichment
+            if not service:
+                return {"ok": False, "item_id": item_id, "reason_human": "动画资料服务尚未就绪"}
+            result = service.enrich_item_non_jav(item_id)
+            return {**result, "canonical_key": old_ck, "merged": False,
+                    "sources_hit": [result["provider"]] if result.get("provider") else []}
         fallback = "" if old_ck.startswith("NONSTD-") else str(row["number"] or old_ck)
         target_raw = manual or _suggested_number(first_fp, fallback)
         target_num = normalize_number(target_raw)

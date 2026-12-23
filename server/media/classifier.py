@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from server.media.cn_parser import parse_cn_metadata, studio_prefixes
-from server.media.metadata_common import without_numbered_hosts
+from server.media.metadata_common import anime_location, without_numbered_hosts
 
 CONTENT_TYPE_META: dict[str, dict[str, Any]] = {
     "jav": {
@@ -439,6 +439,8 @@ def infer_dir_default_content_type(name: str = "", path: str = "") -> str:
     hay = f"{name} {path}".strip()
     if not hay:
         return ""
+    if anime_location(hay):
+        return "anime"
     if short_drama_folder(hay):
         return "comic_3d"
     if _ANIME_KW_RE.search(hay):
@@ -774,7 +776,7 @@ def classify_media_item(
     has_nfo: bool = False,
 ) -> MediaClassification:
     """Classify any video file into 1 of 7 canonical content_types with smart triage routing."""
-    p = Path(file_path or filename or "unknown.mp4")
+    p = Path(str(file_path or filename or "unknown.mp4").replace("\\", "/"))
     fname = filename or p.name
     stem = p.stem
     parent_str = str(p.parent).replace("\\", "/")
@@ -829,6 +831,8 @@ def classify_media_item(
 
     # Level 2: Explicit Storage Source / Directory default content_type (strongest user insurance!)
     dir_ct = normalize_content_type(dir_default_type)
+    if dir_ct in ("", "jav", "fc2") and anime_location(parent_str, fname):
+        return _with_ep("anime", "high", "anime_location", scrape_jav=False, triage=False, meta_exp=True)
     if dir_ct in ("cn", "cn_selfie", "cn_studio") and (
         parse_cn_metadata(fname).get("cn_code") or studio in studio_prefixes().values()
     ):

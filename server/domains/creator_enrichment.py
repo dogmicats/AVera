@@ -722,6 +722,7 @@ class AutoCreatorBootstrapService:
         self.db = db
         self.creators = creators
         self.providers_cfg = providers_cfg
+        self.rule_packs = None
         self.assets_dir = Path(assets_dir)
         self.proxy_router = proxy_router
         self.llm_core = llm_core
@@ -734,6 +735,11 @@ class AutoCreatorBootstrapService:
 
     def _build_clients(self) -> dict[str, Any]:
         cfg = self.providers_cfg.get_raw_config()
+        if self.rule_packs is not None:
+            sources = self.rule_packs.active["sources"]
+            for sid in ("bangumi", "dlsite", "tpdb"):
+                if not sources.get(sid, {}).get("enabled", sid != "tpdb"):
+                    cfg[sid + "_enabled"] = False
         stash_clients: list[StashBoxClient] = []
         if cfg.get("stashdb_enabled") and cfg.get("stashdb_api_key"):
             stash_clients.append(
@@ -1279,8 +1285,9 @@ class AutoCreatorBootstrapService:
                 return {"ok": True, "item_id": item_id, "provider": "tpdb" if scene else "cn_studio_seed"}
             return miss()
 
-        # 2. Anime -> Bangumi (zero API key!)
-        if ct == "anime" and clients["bgm"] is not None:
+        # Prefer an exact DLsite work ID over a fuzzy search for a series.
+        dl_code = extract_dlsite_code(f"{number} {title} {fpath}")
+        if ct == "anime" and not dl_code and clients["bgm"] is not None:
             query_term = series_title or title
             bgm = clients["bgm"]
             hits = record(bgm, bgm.search_anime(query_term, limit=3)) if query_term.strip() else []
@@ -1309,7 +1316,6 @@ class AutoCreatorBootstrapService:
                 return {"ok": True, "item_id": item_id, "provider": "bangumi", "matched": True}
 
         # 3. 3D / Comic / Custom ASMR -> DLsite (if RJ/VJ/BJ code present!)
-        dl_code = extract_dlsite_code(f"{number} {title} {fpath}")
         if dl_code and clients["dlsite"] is not None:
             dlsite = clients["dlsite"]
             work = record(dlsite, dlsite.fetch_work(dl_code))

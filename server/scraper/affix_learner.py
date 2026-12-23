@@ -31,6 +31,44 @@ _DISCOVER_SUFFIX = re.compile(
 _VERSION = re.compile(r"[-_ .]*(?:c|uc|u|4k|1080p|720p|cd\d+|part\d+|中字|无码|破解)", re.I)
 
 
+_SITE = re.compile(rf"(?:at\s+)?(?:https?://)?{_DOMAIN}", re.I | re.ASCII)
+_PROSE = re.compile(r"[。！？!?]|第\s*[0-9０-９一二三四五六七八九十]+\s*[話话集回]")
+_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]")
+_WATERMARK = re.compile(r"【[^【】]+】|\[[^\[\]]+\]")
+
+
+def _site_token(pattern: str) -> bool:
+    return bool(_SITE.fullmatch(pattern.strip(" -_@.[]【】()（）")))
+
+
+def _learnable(pattern: str) -> bool:
+    if len(pattern) > 28 or _PROSE.search(pattern) or _VERSION.fullmatch(pattern):
+        return False
+    token = pattern.strip(" -_@.")
+    if _site_token(pattern) or _WATERMARK.fullmatch(token):
+        return True
+    if len(_CJK.findall(token)) > 8 or not re.fullmatch(r"[\w.-]+", token):
+        return False
+    if re.search(r"[a-z]{2,}(?:[-_.][a-z]{2,}){2,}", token, re.I):
+        return False
+    return bool(pattern.startswith("@") or pattern.endswith("@") or _DISCOVER_SUFFIX.fullmatch(pattern)
+                or token.upper() == "LTX" or re.search(r"广告|水印|网址|论坛|社区|下载|(?:site|_ad)\d*$", token, re.I)
+                or (any(c.isdigit() for c in token) and any(c.isascii() and c.isalpha() for c in token)))
+
+
+def cleanup_polluted_rules(conn: sqlite3.Connection) -> int:
+    """Delete clear title fragments in the caller's transaction, without tombstones."""
+    ids = []
+    for rid, pattern in conn.execute("SELECT id, pattern FROM learned_affix_rules WHERE source != 'builtin'"):
+        if _site_token(pattern):
+            continue
+        if len(pattern) > 28 or _PROSE.search(pattern) or (
+            len(_CJK.findall(pattern)) > 10 and not _WATERMARK.fullmatch(pattern.strip(" -_@."))
+        ):
+            ids.append((rid,))
+    return conn.executemany("DELETE FROM learned_affix_rules WHERE id=? AND source!='builtin'", ids).rowcount
+
+
 class AffixLearner:
     """Learns site-specific ad prefixes & suffixes from user corrections and reapplies them automatically."""
 
@@ -41,6 +79,7 @@ class AffixLearner:
             if "source" not in {r[1] for r in conn.execute("PRAGMA table_info(learned_affix_rules)")}:
                 conn.execute("ALTER TABLE learned_affix_rules ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
             conn.execute("CREATE TABLE IF NOT EXISTS affix_rule_tombstones(pattern TEXT PRIMARY KEY COLLATE NOCASE)")
+            cleanup_polluted_rules(conn)
             now = utc_now_iso()
             conn.executemany(
                 "INSERT OR IGNORE INTO learned_affix_rules(pattern, kind, source, created_at) "
@@ -102,6 +141,8 @@ class AffixLearner:
                 if not match:
                     continue
                 pat = match[1]
+                if not _learnable(pat):
+                    continue
                 token = pat.strip("【】[]")
                 if _VERSION.fullmatch(token) or re.fullmatch(r"(?:\d{3})?[a-z]{2,6}(?:[-_ ]?\d+)?|FC2.*", token, re.I):
                     continue
@@ -183,7 +224,7 @@ class AffixLearner:
 
     def learn_from_correction(self, filename: str, true_number: str) -> list[dict[str, Any]]:
         """Automatically extract ad prefix/suffix around `true_number` in `filename` and persist them."""
-        stem = Path(filename).stem
+        stem = Path(filename.replace("\\", "/")).stem
         norm_num = normalize_number(true_number)
         if not norm_num:
             return []
@@ -199,9 +240,9 @@ class AffixLearner:
         suffix_part = stem[m.end():].strip()
 
         # Ignore trivial 1-char separators; learn real ad/site tokens like "zz99site_" or "_[ad.vip]"
-        if len(prefix_part) >= 3:
+        if len(prefix_part) >= 3 and _learnable(prefix_part):
             learned.append(self.add_rule(prefix_part, kind="prefix", sample_filename=filename))
         # Avoid learning standard version tags like -C / -UC / -CD1 as ad suffixes
-        if len(suffix_part) >= 4 and not re.fullmatch(r"[-_\s]*(?:c|uc|u|cd\d|4k|1080p|720p|中字|破解)+", suffix_part, re.I):
+        if len(suffix_part) >= 4 and _learnable(suffix_part):
             learned.append(self.add_rule(suffix_part, kind="suffix", sample_filename=filename))
         return learned

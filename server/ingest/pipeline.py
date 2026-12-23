@@ -26,13 +26,14 @@ from server.ai.palette import PaletteService
 from server.ai.subtitles import MIN_PLOT_LINES, NATIVE_CN_TYPES, SubtitlePlotService, is_auto_plot_split_eligible
 from server.media.classifier import catalog_content_type
 from server.ai.vision import VisionIntelligenceService
+from server.db.canonical import is_domain_companion, is_junk_ad_video
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.ingest.pool import SubscriptionPoolService
 from server.media.cloud_guard import is_library_cloud_mount
 from server.providers.fs_probe import PathState, probe_path
 from server.plugins.manager import PluginManager
-from server.providers.local_dir import LocalDirProvider, is_ignored_subdir
-from server.scraper.engine import ScraperEngine, find_triage_tombstone
+from server.providers.local_dir import LocalDirProvider, is_ignored_subdir, is_sidecar_video_file, safe_monitor_path
+from server.scraper.engine import ScraperEngine, find_triage_tombstone, is_anime_source
 from server.scraper.organizer import FileOrganizerService
 from server.scraper.quality import QualityVersionManager
 from server.scraper.translator import MetadataTranslator, needs_translation
@@ -443,10 +444,76 @@ class AutoIngestPipeline:
             self.start_worker()
         return {"ok": True, "retried": len(targets), "canonical_keys": targets[:50]}
 
-    def get_pipeline_status(self, *, recent_limit: int = 20, state_filter: str = ""):
-        return self.get_status(recent_limit=recent_limit, state_filter=state_filter)
+    @staticmethod
+    def _activity_file(path, size=0, root=""):
+        p = Path(path.replace("\\", "/"))
+        relative = p.relative_to(root) if root and p.is_relative_to(root) else p
+        return (not any(part.startswith(".") for part in relative.parts)
+                and not is_junk_ad_video(p.name) and not is_domain_companion(path, size)
+                and not is_sidecar_video_file(p, root))
 
-    def get_status(self, *, recent_limit: int = 20, state_filter: str = "") -> dict[str, Any]:
+    def _recent_jobs(self, uconn, state, limit, allowed, hidden, user_id):
+        """Project visible sources without touching mounts or modifying queued work."""
+        filtered = state in ("failed", "pending", "running", "deferred_night", "done")
+        jobs = uconn.execute(
+            "SELECT canonical_key, library_key, file_path, has_nfo, is_non_standard, "
+            "stage, state, stage_results_json, attempts, last_error, created_at, updated_at, finished_at "
+            "FROM ingest_pipeline_jobs " + ("WHERE state=? " if filtered else "") + "ORDER BY updated_at DESC",
+            (state,) if filtered else (),
+        )
+        ignored = {r[0] for r in uconn.execute(
+            "SELECT source_id FROM personal_source_checks WHERE user_id=? AND choice='ignored'", (user_id,)
+        )} if user_id else set()
+        recent = []
+        with self.db.catalog_db() as catalog:
+            while len(recent) < limit and (batch := jobs.fetchmany(max(32, limit))):
+                keys = [row["canonical_key"] for row in batch]
+                ignored_paths = {r[0] for r in catalog.execute(
+                    "SELECT file_path FROM scrape_triage_inbox WHERE status='ignored' "
+                    f"AND file_path IN ({','.join('?' * len(batch))})", [r["file_path"] for r in batch],
+                )}
+                sources = {}
+                for src in catalog.execute(
+                    "SELECT i.canonical_key,i.id AS item_id,s.id,s.library_key,s.file_path,s.file_size,"
+                    "s.is_online,l.root_path,t.id AS ignored_id FROM catalog_items i "
+                    "LEFT JOIN catalog_sources s ON s.item_id=i.id "
+                    "LEFT JOIN libraries l ON l.library_key=s.library_key "
+                    "LEFT JOIN scrape_triage_inbox t ON t.file_path=s.file_path AND t.status='ignored' "
+                    f"WHERE i.canonical_key IN ({','.join('?' * len(keys))}) ORDER BY s.file_size DESC,s.id",
+                    keys,
+                ):
+                    key = src["canonical_key"]
+                    sources.setdefault(key, None)
+                    if (sources[key] is None and src["item_id"] not in hidden and src["id"] not in ignored
+                            and src["is_online"] and src["file_path"] and not src["ignored_id"]
+                            and (allowed is None or src["library_key"] in allowed)
+                            and self._activity_file(src["file_path"], src["file_size"], src["root_path"])):
+                        sources[key] = src
+                for row in batch:
+                    key = row["canonical_key"]
+                    if allowed is not None and row["library_key"] not in allowed:
+                        continue
+                    job = dict(row)
+                    src = sources.get(key)
+                    if src:
+                        job.update(item_id=src["item_id"], file_path=src["file_path"], library_key=src["library_key"])
+                    elif key in sources or row["file_path"] in ignored_paths or not self._activity_file(row["file_path"]):
+                        continue
+                    else:
+                        job["item_id"] = 0  # Triage can predate the catalog entry.
+                    job["has_nfo"] = bool(job["has_nfo"])
+                    job["is_non_standard"] = bool(job["is_non_standard"])
+                    job["stage_results"] = json.loads(job.pop("stage_results_json") or "{}")
+                    recent.append(job)
+                    if len(recent) == limit:
+                        break
+        return recent
+
+    def get_pipeline_status(self, *, recent_limit: int = 20, state_filter: str = "", **visibility):
+        return self.get_status(recent_limit=recent_limit, state_filter=state_filter, **visibility)
+
+    def get_status(self, *, recent_limit: int = 20, state_filter: str = "", allowed=None,
+                   hidden=frozenset(), user_id=None) -> dict[str, Any]:
         st_f = str(state_filter or "").strip().lower()
         with self.db.user_db() as uconn:
             counts = {
@@ -456,29 +523,7 @@ class AutoIngestPipeline:
                 ).fetchall()
             }
             lim = max(1, min(100, int(recent_limit or 20)))
-            if st_f in ("failed", "pending", "running", "deferred_night", "done"):
-                q_rows = uconn.execute(
-                    "SELECT canonical_key, library_key, file_path, has_nfo, is_non_standard, "
-                    "stage, state, stage_results_json, attempts, last_error, created_at, updated_at, finished_at "
-                    "FROM ingest_pipeline_jobs WHERE state = ? ORDER BY updated_at DESC LIMIT ?",
-                    (st_f, lim),
-                ).fetchall()
-            else:
-                q_rows = uconn.execute(
-                    "SELECT canonical_key, library_key, file_path, has_nfo, is_non_standard, "
-                    "stage, state, stage_results_json, attempts, last_error, created_at, updated_at, finished_at "
-                    "FROM ingest_pipeline_jobs ORDER BY updated_at DESC LIMIT ?",
-                    (lim,),
-                ).fetchall()
-            recent = [
-                {
-                    **dict(r),
-                    "has_nfo": bool(r["has_nfo"]),
-                    "is_non_standard": bool(r["is_non_standard"]),
-                    "stage_results": json.loads(r["stage_results_json"] or "{}"),
-                }
-                for r in q_rows
-            ]
+            recent = self._recent_jobs(uconn, st_f, lim, allowed, hidden, user_id)
             # Count identical error groups across ALL failed jobs so UI can offer "重试同类 (N)"
             err_group_counts: dict[str, int] = {}
             for fr in uconn.execute(
@@ -494,7 +539,6 @@ class AutoIngestPipeline:
                 if gk:
                     err_group_counts[gk] = err_group_counts.get(gk, 0) + 1
         for r in recent:
-            r.pop("stage_results_json", None)
             sr = r.get("stage_results") or {}
             st1 = sr.get("stage1") if isinstance(sr, dict) else {}
             if not isinstance(st1, dict):
@@ -502,6 +546,8 @@ class AutoIngestPipeline:
             st_state = str(r.get("state") or "")
             if st_state in ("pending", "running", "deferred_night", "failed"):
                 outcome = st_state
+            elif st1.get("needs_rescan"):
+                outcome = "non_standard"
             elif st1.get("triage_routed"):
                 outcome = "triage"
             elif r.get("is_non_standard"):
@@ -520,7 +566,6 @@ class AutoIngestPipeline:
         # Attach item_id + library_name + per-library monitor state
         lib_monitors: list[dict[str, Any]] = []
         lib_name_map: dict[str, str] = {}
-        ck_id_map: dict[str, int] = {}
         cfg = self.get_config()
         try:
             with self.db.catalog_db() as cconn:
@@ -528,6 +573,8 @@ class AutoIngestPipeline:
                     "SELECT library_key, name, provider, root_path, config_json, last_scan_at FROM libraries ORDER BY id ASC"
                 ).fetchall():
                     lkey = str(lr["library_key"])
+                    if allowed is not None and lkey not in allowed:
+                        continue
                     lname = str(lr["name"] or lkey)
                     lib_name_map[lkey] = lname
                     lcfg = json.loads(lr["config_json"] or "{}")
@@ -540,6 +587,8 @@ class AutoIngestPipeline:
                     health = self._monitor_health.get(lkey, {})
                     state = health.get("status")
                     status = state if state in ("offline", "error", "degraded", "watching") else "healthy"
+                    if state == "partial":
+                        status = "degraded"
                     if mode == "remote_api" or not enabled:
                         status = "paused"
                     lib_monitors.append({
@@ -556,22 +605,15 @@ class AutoIngestPipeline:
                         "last_check_at": health.get("last_check_at", ""),
                         "last_change_at": health.get("last_change_at", ""),
                         "last_error": health.get("last_error", ""),
+                        "unreadable_dirs": health.get("unreadable_dirs", 0),
+                        "unreadable_paths": health.get("unreadable_paths", [])[:10],
                         "fix_hint": health.get("fix_hint", ""),
                         "last_scan_at": str(lr["last_scan_at"] or ""),
                     })
-                cks = [str(r["canonical_key"]) for r in recent if r.get("canonical_key")]
-                if cks:
-                    ph = ",".join("?" * len(cks))
-                    for cr in cconn.execute(
-                        f"SELECT id, canonical_key FROM catalog_items WHERE canonical_key IN ({ph})",
-                        tuple(cks),
-                    ).fetchall():
-                        ck_id_map[str(cr["canonical_key"])] = int(cr["id"])
         except Exception:
             pass
         for r in recent:
             r["library_name"] = lib_name_map.get(str(r.get("library_key") or ""), str(r.get("library_key") or ""))
-            r["item_id"] = ck_id_map.get(str(r.get("canonical_key") or ""), 0)
 
         return {
             "ok": True,
@@ -918,10 +960,17 @@ class AutoIngestPipeline:
             )
             number = str(item["number"]) if item else ck
             tombstone = find_triage_tombstone(cconn, fp, number, ck)
+            if (not item or item["content_type"] in ("jav", "fc2", "")) and is_anime_source(cconn, fp, lkey):
+                # Old jobs may point to a shared JAV item. Only a scan can rebind this exact file.
+                out.update(non_jav_direct=True, content_type="anime", needs_rescan=True,
+                           scrape_error="请重新扫描动画目录，以便按文件重新识别作品。")
+                return out
         t0_status = str(comp["tier0_status"]) if comp else ""
         content_type = str(item["content_type"] or "").strip().lower() if item else ""
         existing_meta = self._has_existing_metadata(item)
-        is_non_jav_direct = bool(content_type) and content_type not in ("jav", "fc2") and t0_status != "triage"
+        is_non_jav_direct = content_type == "anime" or (
+            bool(content_type) and content_type not in ("jav", "fc2") and t0_status != "triage"
+        )
 
         if existing_meta:
             # First-principles: film ALREADY has complete metadata (e.g. second local/cracked copy added) ->
@@ -1469,7 +1518,8 @@ class AutoIngestPipeline:
                                 "ORDER BY last_checked_ts, rel_path LIMIT ?",
                                 (key, depth_limit, budget - len(hot))).fetchall()
         queue = list(hot) + list(cold)
-        checked = errors = added = 0
+        checked = errors = added = unreadable = 0
+        unreadable_paths = []
         throttled = changed = False
         problem = ""
         while checked < min(budget, len(queue)):
@@ -1546,6 +1596,9 @@ class AutoIngestPipeline:
                 errors = 0
             except OSError as exc:
                 errors += 1
+                unreadable += 1
+                if len(unreadable_paths) < 10 and safe_monitor_path(rel):
+                    unreadable_paths.append(rel)
                 problem = f"网盘目录暂不可读（{exc.errno or '挂载异常'}），原库存已保留"
                 # Advance the cursor on failures too. Keep the old mtime for retry.
                 with self.db.user_db() as conn:
@@ -1555,7 +1608,8 @@ class AutoIngestPipeline:
                     break
         self._monitor_update(key, "cloud_adaptive_ring", "degraded" if problem else "watching",
                              changed=changed, error=problem, hint="请检查挂载和目录权限后重试连接" if problem else "")
-        self._monitor_health[key].update(throttled=throttled, checked_dirs=checked)
+        self._monitor_health[key].update(throttled=throttled, checked_dirs=checked,
+                                         unreadable_dirs=unreadable, unreadable_paths=unreadable_paths)
         return added
 
     def run_incremental_cloud_watch(self, *, force: bool = False, start_async: bool = True,
@@ -1674,6 +1728,11 @@ class AutoIngestPipeline:
         self._monitor_update(key, "local_realtime", status, changed=bool(result.get("scanned")),
                              error=result.get("note", "") if status != "watching" else "",
                              hint="请检查挂载和目录读取权限后重试扫描" if status != "watching" else "")
+        if status == "partial":
+            self._monitor_health[key].update(
+                unreadable_dirs=result.get("unreadable_dirs", 0),
+                unreadable_paths=[p for p in result.get("unreadable_paths", ()) if safe_monitor_path(p)][:10],
+            )
 
     def _auto_bind_creator_folders_after_scan(self, library_key: str, result: dict[str, Any]) -> None:
         """Offline folder->creator binding after a cn_selfie scan (pure DB/string, never raises)."""

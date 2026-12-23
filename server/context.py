@@ -294,6 +294,8 @@ class AppContext:
             proxy_router=self.proxy_router,
             llm_core=self.llm,
         )
+        self.creator_enrichment.rule_packs = self.rule_packs
+        self.scraper.creator_enrichment = self.creator_enrichment
         from server.domains.jav_actor_enrichment import JavActorEnrichmentService
 
         self.jav_actor_enrichment = JavActorEnrichmentService(

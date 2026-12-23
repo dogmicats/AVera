@@ -1024,21 +1024,21 @@ def test_javdb_resilience_avbase_and_rule_migration(client):
     ctx.scraper.breaker.record_failure("r18dev", "stale", immediate_trip=True)
     upgraded = RulePackManager(ctx.db)
     pack = upgraded.active
-    assert pack["version"] == upgraded.list_history()[0]["version"] == "2026.12.13.1"
+    assert pack["version"] == upgraded.list_history()[0]["version"] == "2026.12.23.1"
     assert pack["sources"]["avbase"]["tier"] == 0 and pack["sources"]["avbase"]["enabled"]
     assert pack["sources"]["javdb"] == old["sources"]["javdb"]
     assert pack["field_priority"] == {
         "title": ["jav321", "avbase", "r18dev", "javdb"], "plot": ["javbus"], "community_score": ["r18dev"],
     }
     r18 = pack["sources"]["r18dev"]
-    assert r18["tier"] == 1 and not r18["enabled"] and "按需开启" in r18["label"]
-    assert r18["domains"] == ["https://custom.test"]
+    # The upgrade must preserve an existing explicit opt-in, tier and custom host.
+    assert r18 == {"tier": 0, "enabled": True, "domains": ["https://custom.test"]}
     assert RulePackManager(ctx.db).active == pack
     health = {s["source_id"]: s for s in ctx.scraper.breaker.snapshot_all()}
     assert health["javdb"]["state"] == "tripped"
     r18_health = health["r18dev"]
-    assert r18_health["state"] == "healthy" and r18_health["last_error"] == ""
-    assert r18_health["consecutive_failures"] == r18_health["cooldown_until"] == 0
+    assert r18_health["state"] == "tripped" and r18_health["last_error"] == "stale"
+    assert r18_health["consecutive_failures"] > 0 and r18_health["cooldown_until"] > 0
 
 
 def test_scraper_center_controls_pipeline_outcome_and_recent_sort_by_created_at(client):

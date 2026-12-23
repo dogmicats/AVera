@@ -21,7 +21,7 @@ from urllib.parse import quote, urljoin
 
 import httpx
 
-from server.scraper.source_checks import structured_plot
+from server.scraper.source_checks import cover_variant, risky_plot, structured_plot
 from server.plugins.site_adapters import sites
 
 from server.config import ProxyRouter
@@ -1716,6 +1716,171 @@ class BrandOfficialAdapter(BaseScraperAdapter):
                                 source_url=self._source_url(str(response.url)))
 
 
+def _names(values: Any) -> list[str]:
+    if not isinstance(values, list):
+        values = [values]
+    names = [v.get("name") if isinstance(v, dict) else v for v in values]
+    return list(dict.fromkeys(n.strip() for n in names if isinstance(n, str) and n.strip()))[:32]
+
+
+def _detail_record(sid: str, key: str, url: str, page: str) -> ScrapedRawRecord | None:
+    """Use a product's own identifiers, never a code found in a recommendation."""
+    def first(pattern: str, text: str = page) -> str:
+        m = re.search(pattern, text, re.I | re.S)
+        return _strip_tags(m[1]) if m else ""
+
+    def labelled(labels: str) -> str:
+        return first(rf"<(?:td|th|dt)\b[^>]*>\s*(?:{labels})\s*[:：]?\s*</\w+>\s*"
+                     r"<(?:td|dd)\b[^>]*>(.*?)</(?:td|dd)>")
+
+    def links(path: str) -> list[str]:
+        return _names([_strip_tags(a) for a in re.findall(
+            rf"""<a\b[^>]*href=["'][^"']*/(?:{path})(?:/|=|\?)[^"']*["'][^>]*>(.*?)</a>""", page, re.I | re.S)])
+
+    meta = {}
+    for tag in re.findall(r"<meta\b[^>]*>", page, re.I):
+        attrs = {k.lower(): html_lib.unescape(v) for k, _, v in
+                 re.findall(r"""(\w+)\s*=\s*(["'])(.*?)\2""", tag, re.S)}
+        meta[attrs.get("property") or attrs.get("name")] = attrs.get("content", "")
+
+    prefix, number = key.rsplit("-", 1)
+    code = rf"{re.escape(prefix)}[-_ ]?{number}"
+    if sid == "fc2hub":
+        code = rf"FC2[-_ ]?(?:PPV[-_ ]?)?{number}"
+    elif sid == "fanza":
+        code = rf"(?:{code}|{re.escape(prefix)}{number.zfill(5)})"
+    product = {}
+    for script in re.findall(r"""<script\b[^>]*type=["']application/ld\+json["'][^>]*>(.*?)</script>""",
+                             page, re.I | re.S):
+        try:
+            node = json.loads(script)
+        except (ValueError, RecursionError):
+            continue
+        nodes = node.get("@graph", [node]) if isinstance(node, dict) else node
+        for obj in nodes if isinstance(nodes, list) else ():
+            if not isinstance(obj, dict) or obj.get("@type") not in ("Product", "Movie", "VideoObject"):
+                continue
+            ids = [str(obj[k]).strip() for k in ("sku", "productID", "identifier") if obj.get(k)]
+            if ids and not all(re.fullmatch(code, value, re.I) for value in ids):
+                continue
+            if ids or not product:
+                product = obj
+            if ids:
+                break
+        if product:
+            break
+
+    title = str(product.get("name") or first(r"<h1\b[^>]*>(.*?)</h1>") or meta.get("og:title")
+                or first(r"<title\b[^>]*>(.*?)</title>") or "")
+    identifier = labelled("品番|商品番号|番號|番号|作品编号|作品編號")
+    if identifier and not re.fullmatch(code, identifier, re.I):
+        return None
+    if not (identifier or any(product.get(k) for k in ("sku", "productID", "identifier"))
+            or re.search(rf"(?<![a-z0-9]){code}(?![a-z0-9])", title, re.I)):
+        return None
+    title = re.sub(rf"^\s*[\[【]?{code}(?![a-z0-9])[\]】\s:：|-]*", "", title, flags=re.I).strip()
+    if not title:
+        return None
+    images = (product.get("image") or product.get("thumbnailUrl") or meta.get("og:image")
+              or first(r"""<img\b[^>]*(?:id|class)=["'][^"']*(?:cover|poster|package)[^"']*["'][^>]*src=["']([^"']+)"""))
+    image = next(iter(images), "") if isinstance(images, list) else images
+    if isinstance(image, dict):
+        image = image.get("url")
+    cover = urljoin(url, str(image)) if image else ""
+    if not cover.startswith(("https://", "http://")):
+        cover = ""
+    plot = str(product.get("description") or first(
+        r"""<(?:div|p)\b[^>]*(?:class|id|itemprop)=["'][^"']*\b(?:description|synopsis|plot|mg-b20)\b[^"']*["'][^>]*>(.*?)</(?:div|p)>"""
+    ) or meta.get("og:description") or meta.get("description") or "")
+    if len(plot) > 12000 or risky_plot(plot, title, key):
+        plot = ""
+    tags = _names(product.get("genre")) or links("tags?|genre|category")
+    if not tags:
+        tags = _names(re.split(r"[,、，]", str(product.get("keywords") or meta.get("keywords") or "")))
+    actors = _names(product.get("actor")) or links("actress(?:es)?|actors?|star|idols?|girl")
+    if not actors:
+        actors = _names(re.split(r"\s+|[,、]", labelled("出演者|女優|演员|演員")))
+    studio = _names(product.get("productionCompany") or product.get("brand") or product.get("seller"))
+    released = str(product.get("datePublished") or product.get("uploadDate") or meta.get("video:release_date")
+                   or labelled("発売日|配信開始日|商品発売日|販売日|發行日期|发行日期|上市日期|配信日"))
+    record = ScrapedRawRecord(
+        sid, key, number=key, title=title, source_url=url, actors=actors, tags=tags, plot=plot,
+        studio=next(iter(studio or links("seller|maker|author")), "") or labelled("メーカー|販売者|卖家|賣家|片商"),
+        release_date=released[:10].replace("/", "-"), poster_url=cover, fanart_url=cover,
+        verified_synopsis=bool(plot and structured_plot(page, title, key) == plot),
+    )
+    if sid == "fanza":
+        record.original_title = title
+        record.poster_url = record.fanart_url = cover_variant(cover)
+        minutes = first(r"(\d+)\s*分", labelled("収録時間|再生時間"))
+        duration = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", str(product.get("duration")))
+        record.runtime_sec = (sum(int(n or 0) * factor for n, factor in zip(duration.groups(), (3600, 60, 1)))
+                              if duration else int(minutes or 0) * 60)
+        stills = re.findall(r"""(?:href|data-src|src)=["']([^"']*?(?:jp|js)-\d+\.jpg)["']""", page, re.I)
+        samples = (urljoin(url, s.replace("js-", "jp-")) for s in stills)
+        record.extrafanart = list(dict.fromkeys(
+            s for s in samples if s.startswith(("https://", "http://"))
+            and re.search(rf"/{code}jp-\d+\.jpg$", s, re.I)
+        ))[:24]
+    return record
+
+
+class AirAVAdapter(BaseScraperAdapter):
+    source_id = "airav"
+
+    def fetch(self, canonical_key: str) -> ScrapedRawRecord | None:
+        if not re.fullmatch(r"[A-Z]{2,8}-\d{2,6}", canonical_key, re.I) or not self.applies_to(canonical_key):
+            return None
+
+        def fetch_domain(base, key):
+            resp = self._get(f"{base}/video/{quote(key)}", timeout=3.5)
+            if resp.status_code == 200:
+                return _detail_record(self.source_id, key, str(resp.url), self._page_text(resp))
+            return None
+
+        return self._fetch_from_domains(canonical_key, "https://airav.wiki", fetch_domain)
+
+
+class FanzaAdapter(BaseScraperAdapter):
+    source_id = "fanza"
+
+    def fetch(self, canonical_key: str) -> ScrapedRawRecord | None:
+        if not re.fullmatch(r"[A-Z]{2,8}-\d{2,6}", canonical_key, re.I) or not self.applies_to(canonical_key):
+            return None
+        prefix, number = canonical_key.lower().split("-")
+        base = self.source_config()["domains"][0].rstrip("/")
+        url = f"{base}/digital/videoa/-/detail/=/cid={prefix}{number.zfill(5)}/"
+        with self._build_client(url, timeout=4.0, headers={"Accept-Language": "ja"}) as client:
+            resp = self._check_response(client.get(url, follow_redirects=False))
+        page = self._page_text(resp)
+        if resp.is_redirect or resp.status_code == 451 or re.search(
+                r"not available in your (?:area|country|region)|ご利用いただけない地域|地域からはご利用|geoblock",
+                page[:4096], re.I):
+            raise SourceBlockedError(self.source_id, resp.status_code, "FANZA 地区限制或访问重定向，已跳过")
+        if resp.status_code != 200:
+            return None
+        return _detail_record(self.source_id, canonical_key, str(resp.url), page)
+
+
+class FC2HubAdapter(BaseScraperAdapter):
+    source_id = "fc2hub"
+    tier = 1
+
+    def fetch(self, canonical_key: str) -> ScrapedRawRecord | None:
+        if not re.fullmatch(r"FC2-(?:PPV-)?\d{5,8}", canonical_key, re.I) or not self.applies_to(canonical_key):
+            return None
+
+        def fetch_domain(base, key):
+            number = key.rsplit("-", 1)[1]
+            path = f"/article/{number}/" if httpx.URL(base).host == "fc2hub.com" else f"/fc2-ppv-{number}/"
+            resp = self._get(base + path, timeout=3.5)
+            if resp.status_code == 200:
+                return _detail_record(self.source_id, key, str(resp.url), self._page_text(resp))
+            return None
+
+        return self._fetch_from_domains(canonical_key, "https://javten.com", fetch_domain)
+
+
 def build_default_adapters(
     rules: RulePackManager,
     proxy_router: ProxyRouter,
@@ -1728,6 +1893,8 @@ def build_default_adapters(
         JavDatabaseAdapter(rules, proxy_router, transport=transport),
         JavBusAdapter(rules, proxy_router, transport=transport),
         Jav321Adapter(rules, proxy_router, transport=transport),
+        AirAVAdapter(rules, proxy_router, transport=transport),
+        FanzaAdapter(rules, proxy_router, transport=transport),
         AVBaseAdapter(rules, proxy_router, transport=transport),
         R18DevAdapter(rules, proxy_router, transport=transport),
         JavTrailersAdapter(rules, proxy_router, transport=transport),
@@ -1735,6 +1902,7 @@ def build_default_adapters(
         GigaOfficialAdapter(rules, proxy_router, transport=transport),
         FC2MarketAdapter(rules, proxy_router, transport=transport),
         FC2PPVDBAdapter(rules, proxy_router, transport=transport),
+        FC2HubAdapter(rules, proxy_router, transport=transport),
         OnePondoAdapter(rules, proxy_router, transport=transport),
         TenMusumeAdapter(rules, proxy_router, transport=transport),
         PacopacomamaAdapter(rules, proxy_router, transport=transport),
