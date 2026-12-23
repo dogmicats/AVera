@@ -74,8 +74,12 @@ class RotationPolicy(_Payload):
 
 
 class TaskAction(_Payload):
-    action: Literal["pause", "resume", "cancel", "dismiss", "prioritize", "normalize", "check"]
+    action: Literal["pause", "resume", "cancel", "dismiss", "prioritize", "normalize", "check", "confirm_arrival"]
     revision: int = Field(ge=1, le=2**53 - 1)
+
+
+class ReviewBatch(_Payload):
+    action: Literal["recheck_all", "confirm_arrivals", "dismiss_failed"]
 
 
 class CancelRemote(_Payload):
@@ -357,6 +361,10 @@ def build_downloads_router():
         if not data.confirm:
             raise ValueError
         return ctx.downloads.planning.assign(me.user_id, task_id, data.revision, data.folder_id, me.session_id)
+
+    @router.post("/review-batch")
+    def review_batch(data: ReviewBatch, me=Depends(_writer), ctx=Depends(get_ctx)):
+        return ctx.downloads.review_batch(me.user_id, data.action)
 
     @router.post("/tasks/{task_id}")
     def change_download(task_id: str, data: TaskAction, me=Depends(_writer), ctx=Depends(get_ctx)):

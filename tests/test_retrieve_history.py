@@ -124,9 +124,12 @@ def test_migration_history_restart_and_paging(api,tmp_path,sample,monkeypatch):
     invalid=[dict(item,source_id=200000+i) for i in range(51)]
     receipt=client.post(BASE+"/batch",json={"items":[item,*invalid]}).json()
     from server.ingest.local_copies import LocalCopyService
-    LocalCopyService(ctx).start()
+    restarted=LocalCopyService(ctx)
+    wakes=[]
+    monkeypatch.setattr(restarted,"_wake",lambda:wakes.append(True))
+    restarted.start()
     page=client.get(BASE+"/batch-history").json()["batch"]
-    assert page["id"]==receipt["batch_id"] and page["outcomes"]=={"paused":1,"rejected":51}
+    assert wakes and page["id"]==receipt["batch_id"] and page["outcomes"]=={"queued":1,"rejected":51}
     assert len(page["items"])==50
     assert len(client.get(BASE+"/batch-history?offset=50").json()["batch"]["items"])==2
     assert not calls and not list(dest.iterdir())

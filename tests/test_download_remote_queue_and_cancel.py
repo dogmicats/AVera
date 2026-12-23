@@ -156,6 +156,20 @@ def test_unconfirmed_is_not_cancelled_and_no_target_inference(api):
     assert len(calls)==2
 
 
+def test_pending_cancel_accepts_verified_cancelled_receipt_on_later_query(api):
+    client, ctx = api
+    entry, calls, reply, path, body, old = cancellable(api)
+    reply.update(state="cancelling", confirmed=False)
+    result = client.post(path + "/remote-cancel", json=body).json()
+    assert result["cancel_status"] == "pending"
+    def late(op, p):
+        return dict(state="failed", issue="remote_cancelled", confirmed=True, scope="intermediate",
+                    **{k: p[k] for k in ("request_id", "remote_id", "account_ref")})
+    entry["handler"] = late
+    result = client.post(path, json=dict(action="check", revision=result["revision"])).json()
+    assert result["cancel_status"] == "confirmed" and result["state"] == "cancelled"
+
+
 def test_preflight_refuses_completed_or_different_remote(api):
     client, ctx = api
     entry, calls, _, path, body, _ = cancellable(api)

@@ -159,14 +159,14 @@ class LocalCopyService:
         self._thread: threading.Thread | None = None
 
     def start(self):
-        """A restart never replays pending writes, especially legacy imports."""
+        """Pause interrupted writers and resume work that never started."""
         if self._probe_worker:
             self._probe_worker.warm()
         self._stop.clear()
         with self.db.user_db() as conn:
             conn.execute(
                 "UPDATE local_copy_jobs SET state='paused',failure='interrupted',generation=generation+1,"
-                "updated_at=? WHERE state IN ('queued','copying','checking','indexing','planned')", (utc_now_iso(),),
+                "updated_at=? WHERE state IN ('copying','checking','indexing')", (utc_now_iso(),),
             )
 
         # A restart invalidates an old writer. Only its owned scratch space
@@ -177,6 +177,10 @@ class LocalCopyService:
             )]
         for job_id in pending:
             self._finish_cancel(job_id)
+        with self.db.user_db() as conn:
+            pending_queue = conn.execute("SELECT 1 FROM local_copy_jobs WHERE state IN ('queued','planned') LIMIT 1").fetchone()
+        if pending_queue:
+            self._wake()
 
     def close(self):
         self._stop.set()
@@ -715,6 +719,9 @@ class LocalCopyService:
         return {**out, "status_text": label, "message": issue, "updated_at": job["updated_at"],
                 "can_cancel": bool((writing or state in ("queued", "planned", "copying", "paused", "failed"))
                                    and not verified and not job["local_source_id"] and job["identity"] != job["job_id"]),
+                "can_unlock": bool(linked and state in ("cancelled", "failed", "paused")
+                                   and job["failure"] != "cancel_cleanup" and not verified
+                                   and not job["local_source_id"] and job["identity"] != job["job_id"]),
                 "cancel_pending": job["failure"] == "cancel_cleanup",
                 "generation": job.get("generation", 1), "remote_active": paired or linked,
                 "method": job.get("method") or ("专用取回" if paired else ""),
@@ -788,7 +795,7 @@ class LocalCopyService:
         for sid, identity, choice, closing in conn.execute(
             "SELECT source_id,identity,choice,(state='cancelled' AND failure='cancel_cleanup') "
             "FROM local_copy_jobs WHERE state!='ready' "
-            "AND (state!='cancelled' OR identity!=job_id) "
+            "AND (identity!=job_id OR (state='cancelled' AND failure='cancel_cleanup')) "
             "AND source_id IN (SELECT value FROM json_each(?))",
             (json.dumps(list(source_ids)),),
         ):
@@ -970,6 +977,40 @@ class LocalCopyService:
                 "WHERE state='cancelled' AND failure='cancelled' AND identity=job_id AND user_id=? "
                 "ORDER BY updated_at DESC,rowid DESC LIMIT -1 OFFSET ?)", (job["user_id"], MAX_FAILED),
             )
+
+    def unlock(self, owner: int, job_id: str, *, generation: int) -> dict:
+        self._authorise(owner)
+        with self._lock, self.db.user_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM local_copy_jobs WHERE job_id=? AND user_id=?", (job_id, owner)).fetchone()
+            if not row:
+                raise CopyIssue("permission")
+            job = dict(row)
+            if job["generation"] != generation:
+                raise CopyIssue("changed")
+            if (not self._public(job)["can_unlock"] or job_id in self._cancelling
+                    or job_id in self._closing_reads or job["failure"] == "cancel_cleanup"):
+                raise CopyIssue("busy")
+            target = self._targets(self._libraries()).get(job["target_key"])
+            if not target:
+                raise CopyIssue("target")
+            if job["identity"] != stamp(job["item_id"], job["source_id"], _target_stamp(target)):
+                raise CopyIssue("changed")
+            try:
+                stage, final = _paths(self._root(target), job)
+                if final.exists() or final.is_symlink() or stage.is_symlink():
+                    raise CopyIssue("conflict")
+                if stage.exists():
+                    self._clear_partial(stage, job)
+            except (OSError, ValueError):
+                raise CopyIssue("target") from None
+            manifest = _json(job["manifest_json"])
+            manifest["unlocked"] = True
+            row = conn.execute(
+                "UPDATE local_copy_jobs SET identity=job_id,manifest_json=?,generation=generation+1,updated_at=? "
+                "WHERE job_id=? RETURNING *", (json.dumps(manifest), utc_now_iso(), job_id),
+            ).fetchone()
+        return self._public(dict(row))
 
     def discard(self, owner: int, job_id: str) -> dict:
         """Discard only a job's unfinished scratch copy. Published files are never eligible."""
@@ -1250,7 +1291,6 @@ class LocalCopyService:
                 source, origin_root = Path(src["file_path"]), Path(lib["root_path"])
                 if src["file_size"] > MAX_TRANSFER_BYTES:
                     raise CopyIssue("capacity")
-                files.verify_space(root, src["file_size"])
             else:
                 # Refuse an impossible copy before accessing the mounted file. The
                 # actual stream is checked again after its length is known.
@@ -1334,6 +1374,7 @@ class LocalCopyService:
                         resume=resume, checkpoint=checkpoint if not paired and not src["is_strm"] else None,
                         mount_reader=reader,
                     )
+                received_identity = record.pop("_identity")
                 if paired:
                     job["_timing"].step("checking")
                 check(True)
@@ -1341,7 +1382,12 @@ class LocalCopyService:
                     files.copy_companions(source, stage, record, check, mount_reader=reader)
                 self._update(job, state="checking", bytes_done=record["bytes"], bytes_total=record["bytes"],
                              manifest_json=json.dumps(dict(_json(job["manifest_json"]), stage="checking")))
-                movie, prior = checked_folder(stage)
+                movie = files.confined(stage, stage / record["name"])
+                prior = files.stable_identity(movie)
+                if prior != received_identity:
+                    raise CopyIssue("changed")
+                if prior[2] != record["bytes"]:
+                    raise CopyIssue("incomplete")
                 state = _json(job["manifest_json"])
                 self._update(job, manifest_json=json.dumps(dict(state, stage="probe")))
                 start = time.monotonic()
@@ -1351,8 +1397,7 @@ class LocalCopyService:
                     if str(exc) == "probe_wait" and paired and files.stable_identity(movie) == prior:
                         check(True)
                         job["_timing"].measured("probe_ms", start)
-                        # The bytes have passed a full independent readback. They
-                        # remain hidden until a fresh readback AND decode succeed.
+                        # Keep the file hidden until a full readback and decode succeed.
                         record.update(origin_revision=_revision(src), verified=True, mounted_request=True,
                                       probe_pending=True, stage="probe")
                         self._update(job, manifest_json=json.dumps(record))
@@ -1376,6 +1421,9 @@ class LocalCopyService:
                 self._update(job, state="indexing", manifest_json=json.dumps(record))
                 start = time.monotonic()
                 stage.rename(final)
+                movie = files.confined(files.confined(root, final, directory=True), final / record["name"])
+                if files.stable_identity(movie) != prior:
+                    raise CopyIssue("changed")
                 if paired:
                     job["_timing"].measured("rename_ms", start)
             except (OSError, CopyIssue) as exc:

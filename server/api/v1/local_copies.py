@@ -146,6 +146,16 @@ def build_local_copies_router():
         except CopyIssue as exc:
             _failure(exc)
 
+    @router.post("/{job_id}/unlock")
+    def unlock(job_id: str, payload: CancelSave, generation: int = Query(ge=1, le=2**53 - 1),
+               user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        if not payload.confirm or not user.session_id or user.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请从本人的保存任务确认解锁。")
+        try:
+            return ctx.local_copies.unlock(user.user_id, job_id, generation=generation)
+        except CopyIssue as exc:
+            _failure(exc)
+
     @router.post("/{job_id}/forget")
     def forget(job_id: str, payload: CancelSave, generation: int = Query(ge=1, le=2**53 - 1),
                user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):

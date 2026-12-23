@@ -149,12 +149,40 @@ def test_runtime_queue_scope_full_waiting_and_no_turnover_required(api,monkeypat
     assert view(client)["queue_alerts"]==[]
     ctx.plugins._download_providers[LEFT]=entry
     now[0]+=65
-    recv.query=dict(state="submitted",progress=0,queue_snapshot=runtime(now,flow_revision="round-2"))
+    recv.query=dict(state="submitted",progress=0,queue_snapshot=runtime(now,flow_revision="round-2", occupied=[]))
     ctx.downloads.dispatch.step(1,waiting)
     assert not view(client)["queue_alerts"]
     now[0]+=65
     ctx.downloads.dispatch.step(1,new["task_id"])
     assert [op for op,_ in recv.calls].count("submit")==1
+
+
+def test_fresh_saturation_blocks_immediately_and_recovers(api, monkeypatch):
+    client, ctx, now, recv, entry, tid = setup(api, monkeypatch)
+    recv.query = dict(state="running", progress=0, queue_snapshot=runtime(
+        now, capacity=5, occupied=[unit(1)] + [dict(unit_id=f"ext-{i}", owned=False) for i in range(4)],
+        waiting=[]))
+    ctx.downloads.dispatch.step(1, tid)
+    new = put(ctx)
+    with txn(ctx) as c:
+        c.execute("UPDATE download_tasks SET not_before=0 WHERE task_id=?", (new["task_id"],))
+        assert obs.saturated(c, 1, LEFT, entry)
+        assert not obs.saturated(c, 1, LEFT, {**entry, "queue_scope": ""})
+    result = ctx.downloads.dispatch.step(1, new["task_id"])
+    assert result["state"] == "queued" and result["issue"] == "queue_full"
+    assert {"pause", "cancel"} <= set(q.actions(result))
+    item = next(x for x in client.get(BASE + "/activity?details=true").json()["items"]
+                if x.get("id") == new["task_id"])
+    assert item["bucket"] == "active" and not item["problem"]
+    assert not any(op == "submit" for op, _ in recv.calls)
+    now[0] += 61
+    recv.query["queue_snapshot"] = runtime(now, capacity=5, occupied=[unit(1)], waiting=[])
+    ctx.downloads.dispatch.step(1, tid)
+    assert ctx.downloads.dispatch.step(1, new["task_id"])["issue"] == ""
+    assert any(op == "submit" for op, _ in recv.calls)
+    now[0] += obs.FRESH + 1
+    with txn(ctx) as c:
+        assert not obs.saturated(c, 1, LEFT, entry)
 
 
 def test_capacity_not_inferred_from_partial_scope_or_stale_snapshots(api,monkeypatch):

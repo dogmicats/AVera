@@ -148,11 +148,22 @@ class DownloadCenter:
                         item["remote_cancel"] = option
             from server.downloads import batches
             editions, next_check = self.upgrades.status(c, uid) if can else ([], None)
+            arrival_candidates = 0
             if can:
                 data["schedule"] = rotation.overview(c, uid, entries, admin and self.dispatch.upgrades_only)
                 rotation.annotate(c,uid,data["items"],entries)
+                for row in c.execute(
+                    "SELECT * FROM download_tasks WHERE user_id=? AND state='downloaded' "
+                    "AND issue IN ('','check_library') ORDER BY id LIMIT 100",
+                    (uid,),
+                ).fetchall():
+                    task_row = dict(row)
+                    entry = entries.get(task_row["provider"])
+                    if entry and inboxes.arrival_candidate(self, c, task_row, entry):
+                        arrival_candidates += 1
             return dict(data, dispatch_enabled=self.dispatch.enabled, can_download=can, providers=providers,
                         queue_alerts=alerts, server_time=int(time.time()),
+                        arrival_candidates=arrival_candidates,
                         retarget=can and (not self.dispatch.upgrades_only or admin),
                         link_shelf=can, intent_preview=can, completed_view=can, installable=installable,
                         saved_count=self.links.count(c, uid) if can else 0,
@@ -162,8 +173,11 @@ class DownloadCenter:
                         edition_routes=self.upgrades.routes(c, uid) if can else [], routes=routes)
 
     def change(self, uid, task_id, action, revision):
-        if action == "check":
-            self.dispatch.step(uid, task_id, check_revision=revision)
+        if action in ("check", "confirm_arrival"):
+            if action == "check":
+                self.dispatch.step(uid, task_id, check_revision=revision)
+            else:
+                inboxes.confirm_arrival(self, uid, task_id, revision)
             entries = self.plugins.download_providers()
             with self.db.user_db() as c:
                 c.execute("BEGIN")
@@ -181,6 +195,74 @@ class DownloadCenter:
             c.execute("BEGIN IMMEDIATE")
             q.mutate(c, user_id=uid, task_id=task_id, action=action, revision=revision)
             return q.present(q.get_task(c, uid, task_id))
+
+    def review_batch(self, uid, action):
+        if action not in ("recheck_all", "confirm_arrivals", "dismiss_failed"):
+            raise ValueError("操作无效。")
+        with self.db.user_db() as c:
+            q.check_user(c, uid)
+            if action == "dismiss_failed":
+                c.execute("BEGIN IMMEDIATE")
+                rows = c.execute("SELECT * FROM download_tasks WHERE user_id=? AND state='failed' "
+                                 "AND provider!='bridge' AND migration_hold=0 ORDER BY id LIMIT 200", (uid,)).fetchall()
+                dismissed = skipped = 0
+                for row in rows:
+                    try:
+                        q.mutate(c, user_id=uid, task_id=row["task_id"], revision=row["revision"],
+                                 action="dismiss" if row["remote_id"] else "cancel")
+                        dismissed += 1
+                    except (ValueError, PermissionError):
+                        skipped += 1
+                return dict(action=action, dismissed=dismissed, skipped=skipped)
+            limit = " LIMIT 100" if action == "confirm_arrivals" else ""
+            downloaded = c.execute("SELECT task_id,revision FROM download_tasks WHERE user_id=? AND state='downloaded' "
+                                   "ORDER BY id" + limit, (uid,)).fetchall()
+        completed = skipped = 0
+        for tid, revision in downloaded:
+            try:
+                if action == "confirm_arrivals":
+                    inboxes.confirm_arrival(self, uid, tid, revision)
+                    completed += 1
+                else:
+                    with self.plugins._installation_lock, self.db.catalog_db() as cat, self.db.user_db() as c:
+                        c.execute("BEGIN IMMEDIATE")
+                        cat.execute("BEGIN IMMEDIATE")
+                        q.check_user(c, uid)
+                        task = q.get_task(c, uid, tid)
+                        entry = self.plugins.download_providers().get(task["provider"])
+                        if task["revision"] == revision and entry and inboxes.confirm_indexed(self, c, task, entry):
+                            completed += 1
+            except (ValueError, Unavailable, PermissionError):
+                skipped += 1
+        if action == "confirm_arrivals":
+            return dict(action=action, confirmed=completed, skipped=skipped)
+        with self.db.user_db() as c:
+            q.check_user(c, uid)
+            rows = [dict(r) for r in c.execute("SELECT * FROM download_tasks WHERE user_id=? AND state='needs_review' "
+                                               "AND migration_hold=0 AND paused=0 AND issue!='stopped_verified' "
+                                               "ORDER BY id LIMIT 50", (uid,)) if "check" in q.actions(r)]
+        checked = failed = still_review = 0
+        for row in rows:
+            try:
+                result = self.dispatch.step(uid, row["task_id"], check_revision=row["revision"])
+                checked += 1
+                completed += result["state"] == "completed"
+                failed += result["state"] == "failed"
+                still_review += result["state"] == "needs_review"
+            except (ValueError, Unavailable, PermissionError):
+                skipped += 1
+        candidates = 0
+        with self.db.user_db() as c:
+            q.check_user(c, uid)
+            entries = self.plugins.download_providers()
+            for row in c.execute("SELECT * FROM download_tasks WHERE user_id=? AND state='downloaded' "
+                                 "AND issue IN ('','check_library') ORDER BY id", (uid,)).fetchall():
+                task = dict(row)
+                entry = entries.get(task["provider"])
+                if entry and inboxes.arrival_candidate(self, c, task, entry):
+                    candidates += 1
+        return dict(action=action, checked=checked, completed=completed, failed=failed,
+                    still_review=still_review, skipped=skipped, arrival_candidates=candidates)
 
     def route(self, uid, protocol, provider, previous):
         if self.dispatch.upgrades_only:

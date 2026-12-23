@@ -108,7 +108,39 @@ def test_cancel_waiting_remote_keeps_identity_and_does_not_discard_receipt(api, 
     assert client.post(BASE, json=payload).status_code == 409
     assert client.post(f"{BASE}/{job['job_id']}/discard").status_code == 409
     assert client.post(f"{BASE}/{job['job_id']}/retry").status_code == 409
+    cancelled = reply.json()
+    assert cancelled["can_unlock"]
+    url = f"{BASE}/{job['job_id']}/unlock"
+    assert client.post(url, params={"generation": cancelled["generation"] - 1}, json={"confirm": True}).status_code == 409
+    assert client.post(url, params={"generation": cancelled["generation"]}, json={"confirm": False}).status_code == 403
+    unlocked = client.post(url, params={"generation": cancelled["generation"]}, json={"confirm": True})
+    assert unlocked.is_success and not unlocked.json()["can_unlock"]
+    assert accept(client, payload)["job_id"] != job["job_id"]
     assert original.read_bytes() == sample and not list(target.iterdir())
+
+
+def test_unlock_failed_mounted_review_allows_resubmit(api, tmp_path, sample, monkeypatch):
+    client, ctx = api
+    original, target, iid, sid = prepare(api, tmp_path, sample)
+    monkeypatch.setattr(ctx.local_copies, "_wake", lambda: None)
+    payload = select(client, iid, sid)
+    job = accept(client, payload)
+    with ctx.db.user_db() as db:
+        db.execute(
+            "UPDATE local_copy_jobs SET state='failed',failure='export_review',"
+            "choice='mounted-v1:' || choice,manifest_json=? WHERE job_id=?",
+            (json.dumps({"mounted_request": True}), job["job_id"]),
+        )
+    row = next(j for j in client.get(f"{BASE}?item_id={iid}").json()["jobs"] if j["job_id"] == job["job_id"])
+    assert row["can_unlock"] is True
+    unlocked = client.post(
+        f"{BASE}/{job['job_id']}/unlock",
+        params={"generation": row["generation"]},
+        json={"confirm": True},
+    )
+    assert unlocked.is_success and not unlocked.json()["can_unlock"]
+    resubmitted = accept(client, payload)
+    assert resubmitted["job_id"] != job["job_id"] and resubmitted["state"] == "queued"
 
 
 def test_cancelled_mount_releases_queue_before_late_read(api, tmp_path, sample, monkeypatch):

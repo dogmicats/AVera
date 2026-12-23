@@ -29,7 +29,7 @@ import {
   X,
 } from 'lucide-react';
 import { LocalCopyManager } from '@/components/admin/LocalCopyManager';
-import { changeDownload, chooseTaskFolder, enableDownloadReceiver, listDownloads, remoteCancelDownload, TRANSFERS_CHANGED, transfersChanged } from '@/api/downloads';
+import { changeDownload, chooseTaskFolder, enableDownloadReceiver, listDownloads, remoteCancelDownload, reviewBatchDownloads, TRANSFERS_CHANGED, transfersChanged } from '@/api/downloads';
 import type {
   BatchChoice,
   Destination,
@@ -41,6 +41,7 @@ import type {
   DownloadTask,
   InstallableReceiver,
   QueueAlert,
+  ReviewBatchAction,
 } from '@/api/downloads';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 import { ArrivalLibrary } from './ArrivalLibrary';
@@ -63,10 +64,9 @@ const PAGE_SIZE = 30;
 const MAX_RETARGET_SELECT = 50;
 
 const TABS: { key: DownloadTab; label: string }[] = [
-  { key: 'active', label: '队列' },
-  { key: 'review', label: '核对与失败' },
-  { key: 'completed', label: '已入库' },
-  { key: 'all', label: '全部' },
+  { key: 'active', label: '进行中' },
+  { key: 'review', label: '待处理' },
+  { key: 'completed', label: '已完成' },
 ];
 
 const ACTION_ORDER: DownloadAction[] = [
@@ -143,31 +143,31 @@ function getStateMeta(state: DownloadState): {
 } {
   switch (state) {
     case 'queued':
-      return { label: '排队等待', tone: 'neutral' };
+      return { label: '排队中', tone: 'neutral' };
     case 'waiting_login':
-      return { label: '待登录', actionHint: '展开服务设置，按提示完成授权', tone: 'gold' };
+      return { label: '待登录', actionHint: '点右上角「下载设置」完成账号授权', tone: 'gold' };
     case 'waiting_destination':
-      return { label: '待选目录', actionHint: '可为这一笔选文件夹，也可以在服务设置里指定默认位置', tone: 'gold' };
+      return { label: '待选目录', actionHint: '请选择保存文件夹', tone: 'gold' };
     case 'waiting_quota':
-      return { label: '等待配额', tone: 'gold' };
+      return { label: '等配额', tone: 'gold' };
     case 'waiting_space':
-      return { label: '等待空间', tone: 'gold' };
+      return { label: '空间不足', tone: 'gold' };
     case 'waiting_resource':
       return { label: '等待资源', tone: 'gold' };
     case 'sending':
       return { label: '提交中', tone: 'gold' };
     case 'submitted':
-      return { label: '已提交 · 等待确认', tone: 'gold' };
+      return { label: '排队中', tone: 'gold' };
     case 'running':
-      return { label: '正在下载', tone: 'gold' };
+      return { label: '下载中', tone: 'gold' };
     case 'downloaded':
-      return { label: '云端下载完成', tone: 'gold' };
+      return { label: '待入库', tone: 'gold' };
     case 'completed':
-      return { label: '片库已确认', tone: 'ink' };
+      return { label: '已入库', tone: 'ink' };
     case 'needs_review':
       return {
-        label: '回执未知',
-        actionHint: '暂未收到网盘确认，缺少回执不等于失败，不会自动重发',
+        label: '待确认',
+        actionHint: '点「重新检查」刷新网盘状态',
         tone: 'gold',
       };
     case 'failed':
@@ -175,7 +175,7 @@ function getStateMeta(state: DownloadState): {
     case 'cancelled':
       return { label: '已取消', tone: 'neutral' };
     default:
-      return { label: '状态待确认', tone: 'neutral' };
+      return { label: '处理中', tone: 'neutral' };
   }
 }
 
@@ -221,27 +221,35 @@ function getActionMeta(action: DownloadAction): {
       };
     case 'check':
       return {
-        label: '核对状态',
-        busyLabel: '核对中',
-        toastSuccess: '已检查任务和入库记录，未重发',
-        title: '仅核对状态，不会重新提交',
+        label: '重新检查',
+        busyLabel: '检查中',
+        toastSuccess: '已更新状态',
+        title: '重新查询网盘和片库状态',
         tone: 'default',
       };
     case 'cancel':
       return {
-        label: '取消待发',
+        label: '取消',
         busyLabel: '取消中',
-        toastSuccess: '已取消待发任务',
-        title: '取消待发任务（需二次确认，不删除媒体）',
+        toastSuccess: '已取消任务',
+        title: '取消这项待下载任务',
         tone: 'danger',
       };
     case 'dismiss':
       return {
-        label: '停止跟踪',
-        busyLabel: '移出中',
-        toastSuccess: '已停止本应用跟踪（网盘可能继续，不保证释放空位，文件未改动）',
-        title: '仅停止本应用跟踪，网盘任务可能继续，不保证释放空位，不会删除文件（需二次确认）',
+        label: '清除',
+        busyLabel: '清除中',
+        toastSuccess: '已移出列表（媒体文件未改动）',
+        title: '从下载列表中移除这条记录，不删除已有文件',
         tone: 'danger',
+      };
+    case 'confirm_arrival':
+      return {
+        label: '确认入库',
+        busyLabel: '确认中',
+        toastSuccess: '已确认影片入库',
+        title: '确认片库中的对应文件已完成入库',
+        tone: 'gold',
       };
   }
 }
@@ -259,6 +267,8 @@ function renderActionIcon(action: DownloadAction, spinning: boolean) {
       return <Play className="h-3.5 w-3.5" />;
     case 'check':
       return <RefreshCw className="h-3.5 w-3.5" />;
+    case 'confirm_arrival':
+      return <CheckCircle2 className="h-3.5 w-3.5" />;
     case 'cancel':
     case 'dismiss':
       return <Ban className="h-3.5 w-3.5" />;
@@ -502,6 +512,8 @@ function CloudDownloads({
     action: DownloadAction;
   } | null>(null);
   const [remoteCancelBusyId, setRemoteCancelBusyId] = useState<string | null>(null);
+  const [batchReviewBusy, setBatchReviewBusy] = useState<ReviewBatchAction | null>(null);
+  const [confirmDismissFailed, setConfirmDismissFailed] = useState<boolean>(false);
   const [cancelTarget, setCancelTarget] = useState<{ task: DownloadTask; action: 'cancel' | 'dismiss' } | null>(null);
   const [remoteCancelTarget, setRemoteCancelTarget] = useState<DownloadTask | null>(null);
   const [folderTask, setFolderTask] = useState<DownloadTask | null>(null);
@@ -512,7 +524,7 @@ function CloudDownloads({
   const [arrivalOpenId, setArrivalOpenId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const shownSettings = useRef<string>('');
-  const anyBusy = busyAction !== null || remoteCancelBusyId !== null;
+  const anyBusy = busyAction !== null || remoteCancelBusyId !== null || batchReviewBusy !== null;
 
   const mountedRef = useRef(true);
   const listSeqRef = useRef(0);
@@ -566,6 +578,7 @@ function CloudDownloads({
   useEffect(() => {
     setSelectedRetargetIds([]);
     setArrivalOpenId(null);
+    setConfirmDismissFailed(false);
   }, [tab, offset, activeQueue]);
 
   useEffect(() => {
@@ -989,6 +1002,56 @@ function CloudDownloads({
     [executeTaskAction],
   );
 
+  const executeReviewBatch = useCallback(
+    async (action: ReviewBatchAction) => {
+      if (!authUser || actionLockRef.current || isBossMode || transportCfg.mode === 'demo') return;
+      const isSameSession = captureSession();
+      listSeqRef.current += 1;
+      actionLockRef.current = true;
+      setBatchReviewBusy(action);
+      setConfirmDismissFailed(false);
+      try {
+        const res = await reviewBatchDownloads(action);
+        if (!mountedRef.current || !isSameSession()) return;
+        transfersChanged();
+        if (action === 'recheck_all') {
+          const parts: string[] = [];
+          if (res.completed) parts.push(`${res.completed} 条已入库`);
+          if (res.failed) parts.push(`${res.failed} 条明确失败`);
+          if (res.still_review) parts.push(`${res.still_review} 条仍待核对`);
+          if (res.arrival_candidates) parts.push(`${res.arrival_candidates} 条可一键确认入库`);
+          pushToast(
+            parts.length > 0 ? `核对完成：${parts.join('，')}` : '已完成核对，暂无状态变化',
+            'accent',
+          );
+        } else if (action === 'confirm_arrivals') {
+          pushToast(
+            res.confirmed ? `已确认 ${res.confirmed} 部影片入库` : '暂无可一键确认的入库文件',
+            'accent',
+          );
+        } else {
+          pushToast(
+            res.dismissed ? `已清理 ${res.dismissed} 条失败记录（媒体文件未改动）` : '暂无可清理的失败记录',
+            'info',
+          );
+        }
+      } catch {
+        if (!mountedRef.current || !isSameSession()) return;
+        pushToast('批量处理未完成，请刷新后重试', 'danger');
+      } finally {
+        actionLockRef.current = false;
+        if (mountedRef.current) setBatchReviewBusy(null);
+      }
+      if (mountedRef.current && isSameSession()) {
+        await fetchList(tabRef.current, offsetRef.current, {
+          allowRewind: true,
+          showToastOnError: false,
+        });
+      }
+    },
+    [authUser, isBossMode, transportCfg.mode, captureSession, pushToast, fetchList],
+  );
+
   const executeRemoteCancel = useCallback(
     async (task: DownloadTask) => {
       if (
@@ -1259,15 +1322,42 @@ function CloudDownloads({
                 />
               )}
               {canDownload && !isLinksView && !showOnboarding && (
-                <button
-                  type="button"
-                  disabled={loading || anyBusy}
-                  onClick={handleManualRefresh}
-                  className="inline-flex min-h-[38px] flex-1 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-4 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 sm:flex-initial sm:text-sm focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
-                >
-                  <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-                  <span>{loading ? '刷新中' : '刷新'}</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    aria-expanded={settingsOpen}
+                    onClick={() => setSettingsOpen((prev) => !prev)}
+                    className="inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium transition-colors sm:text-sm"
+                    style={
+                      settingsOpen || providerSummary?.needsSetup
+                        ? {
+                            borderColor: 'color-mix(in srgb, var(--gold) 50%, transparent)',
+                            backgroundColor: 'color-mix(in srgb, var(--gold) 12%, transparent)',
+                            color: 'var(--gold)',
+                          }
+                        : {
+                            borderColor: 'var(--stroke)',
+                            backgroundColor: 'var(--soft)',
+                            color: 'var(--text-primary)',
+                          }
+                    }
+                  >
+                    <Settings className="h-4 w-4" />
+                    <span>下载设置</span>
+                    {providerSummary?.needsSetup && (
+                      <span className="h-2 w-2 rounded-full bg-[var(--gold)]" aria-hidden="true" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loading || anyBusy}
+                    onClick={handleManualRefresh}
+                    className="inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
+                  >
+                    <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+                    <span>{loading ? '刷新中' : '刷新'}</span>
+                  </button>
+                </>
               )}
             </div>
           )}
@@ -1361,56 +1451,27 @@ function CloudDownloads({
               <RotationPanel schedule={data.schedule} active={activeQueue} busy={loading || anyBusy}
                 onPick={handleSelectQueue} clear={handleClearQueue} refresh={handleManualRefresh} />
             )}
-            {/* Concise status notices */}
-            {!isLinksView && !showOnboarding && (!data.dispatch_enabled || hasMigrationHold || isBossMode) && (
+            {/* Only show notice when privacy mask is active or a provider needs setup */}
+            {!isLinksView && !showOnboarding && (providerSummary?.needsSetup || isBossMode) && (
               <div className="space-y-1.5">
-                {!data.dispatch_enabled && (() => {
-                  const delayedMarks = (data.edition_dispatch ?? [])
-                    .filter((e) => e.delayed)
-                    .map((e) => e.target_mark)
-                    .filter(Boolean);
-                  const hasDelayedEdition = Boolean(data.edition_dispatch?.some((e) => e.delayed));
-                  const delayedLabel = delayedMarks.length > 0 ? `「${delayedMarks.join(' / ')}」自动洗版来源` : '版本来源';
-                  const noticeText = hasDelayedEdition
-                    ? data.selection
-                      ? `本人确认的订阅/手动下载仍正常送出（1 分钟内可撤回）；仅${delayedLabel}暂无法核实，已暂停该洗版送出，恢复后自动核对。`
-                      : `${delayedLabel}暂无法核实，已暂停洗版送出，恢复后自动核对；其余未授权任务不自动发送。`
-                    : data.selection && data.edition_dispatch?.length
-                      ? '仅发送本人确认任务与已授权版本更新，手动确认 1 分钟内可撤回，原片保留。'
-                      : data.selection
-                        ? '仅发送本人逐条确认的任务（1 分钟内可撤回），其余不自动发送。'
-                        : data.edition_dispatch?.length
-                          ? '仅核验已授权版本更新（保留原片），其余任务不自动发送。'
-                          : '自动发送未开启，新选择仅在队列中保留。';
-                  return (
-                    <div
-                      role="note"
-                      className="flex items-start gap-2 rounded-xl border border-[var(--stroke)] bg-[var(--card)] px-3.5 py-2 text-xs text-[var(--text-dim)]"
-                    >
-                      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--gold)]" />
-                      <span className="min-w-0 leading-relaxed">
-                        {noticeText}
-                        {providerSummary?.needsSetup && (
-                          <button
-                            type="button"
-                            className="ml-1.5 font-medium text-[var(--gold)] underline underline-offset-2"
-                            onClick={handleOpenSettingsPanel}
-                          >
-                            连接账号并选定目录
-                          </button>
-                        )}
-                      </span>
-                    </div>
-                  );
-                })()}
-
-                {hasMigrationHold && (
+                {providerSummary?.needsSetup && !isBossMode && (
                   <div
                     role="note"
-                    className="flex items-start gap-2 rounded-xl border border-[var(--stroke)] bg-[var(--card)] px-3.5 py-2 text-xs text-[var(--text-dim)]"
+                    className="flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs"
+                    style={{
+                      borderColor: 'color-mix(in srgb, var(--gold) 35%, transparent)',
+                      backgroundColor: 'color-mix(in srgb, var(--gold) 8%, transparent)',
+                      color: 'var(--text-primary)',
+                    }}
                   >
-                    <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--gold)]" />
-                    <span>交接冻结：旧版迁入任务不会自动提交，且不可在此解冻。</span>
+                    <span>网盘尚未就绪（{providerSummary.label}），完成连接后即可自动下载。</span>
+                    <button
+                      type="button"
+                      className="shrink-0 font-medium text-[var(--gold)] underline underline-offset-2"
+                      onClick={handleOpenSettingsPanel}
+                    >
+                      去设置
+                    </button>
                   </div>
                 )}
 
@@ -1423,7 +1484,7 @@ function CloudDownloads({
                     }}
                   >
                     <Shield className="h-3.5 w-3.5 shrink-0" />
-                    <span>隐私遮罩已开启，标题、编号、来源及服务账号已隐藏。</span>
+                    <span>隐私遮罩已开启，标题、编号与账号信息已隐藏。</span>
                   </div>
                 )}
               </div>
@@ -1452,23 +1513,24 @@ function CloudDownloads({
               </section>
             )}
 
-            {/* Collapsible management & provider settings (collapsed by default) */}
+            {/* On-demand download settings drawer (hidden unless opened from top-right button) */}
+            {(settingsOpen || showOnboarding) && (
             <section
               ref={settingsSectionRef}
               style={{ scrollMarginTop: '5rem' }}
-              aria-label="服务连接与管理设置"
+              aria-label="下载设置"
               className="rounded-2xl border border-[var(--stroke)] bg-[var(--card)] overflow-hidden"
             >
               <button
                 type="button"
                 aria-expanded={settingsOpen}
                 onClick={() => setSettingsOpen((prev) => !prev)}
-                className="flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-[-2px]"
+                className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-[-2px]"
               >
                 <div className="flex flex-wrap items-center gap-2 min-w-0">
                   <Settings className="h-4 w-4 shrink-0 text-[var(--gold)]" />
                   <span className="text-sm font-semibold text-[var(--ink)]">
-                    服务连接与目录设置
+                    下载设置（网盘连接与目录）
                   </span>
                   {data.providers.length === 0 ? (
                     <span
@@ -1672,6 +1734,7 @@ function CloudDownloads({
                 </div>
               )}
             </section>
+            )}
 
             {/* Batch destination selector for authorized edition-update sources */}
             {!isLinksView &&
@@ -1815,26 +1878,145 @@ function CloudDownloads({
               )}
 
               {!isBossMode && tab === 'review' && data.review_counts && (
-                <section aria-label="核对进度" className="space-y-2">
-                  <div className="flex flex-wrap gap-2">
-                    {([['manual', '需你确认'], ['waiting', '等待自动核对'], ['failed', '已失败']] as const).map(([kind, label]) => {
-                      const key = 'review-' + kind;
-                      const selected = activeQueue === key;
-                      return (
-                        <button key={key} type="button" aria-pressed={selected} disabled={loading || anyBusy}
-                          onClick={() => selected ? handleClearQueue() : handleSelectQueue(key)}
-                          className="rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-3 py-2 text-sm text-[var(--ink)] aria-pressed:border-[var(--accent)] aria-pressed:text-[var(--accent)]">
-                          {label} {data.review_counts?.[kind]}
-                        </button>
-                      );
-                    })}
+                <section aria-label="核对进度" className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap gap-2">
+                      {([['failed', '失败'], ['manual', '待确认'], ['waiting', '等待入库']] as const)
+                        .filter(([kind]) => (data.review_counts?.[kind] ?? 0) > 0 || activeQueue === 'review-' + kind)
+                        .map(([kind, label]) => {
+                          const key = 'review-' + kind;
+                          const selected = activeQueue === key;
+                          return (
+                            <button key={key} type="button" aria-pressed={selected} disabled={loading || anyBusy}
+                              onClick={() => selected ? handleClearQueue() : handleSelectQueue(key)}
+                              className="rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] aria-pressed:border-[var(--accent)] aria-pressed:text-[var(--accent)]">
+                              {label} {data.review_counts?.[kind]}
+                            </button>
+                          );
+                        })}
+                    </div>
+
+                    {data.can_download && transportCfg.mode !== 'demo' && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {((data.review_counts.manual ?? 0) + (data.review_counts.waiting ?? 0) > 0 || (data.arrival_candidates ?? 0) > 0) && (
+                          <button
+                            type="button"
+                            disabled={loading || anyBusy}
+                            onClick={() => void executeReviewBatch('recheck_all')}
+                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium text-[var(--gold)] disabled:opacity-50"
+                            style={{
+                              borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
+                              backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
+                            }}
+                          >
+                            {batchReviewBusy === 'recheck_all' ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="h-3.5 w-3.5" />
+                            )}
+                            <span>{batchReviewBusy === 'recheck_all' ? '检查中...' : '一键重新检查'}</span>
+                          </button>
+                        )}
+                        {(data.arrival_candidates ?? 0) > 0 && (
+                          <button
+                            type="button"
+                            disabled={loading || anyBusy}
+                            onClick={() => void executeReviewBatch('confirm_arrivals')}
+                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3 py-1.5 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50"
+                          >
+                            {batchReviewBusy === 'confirm_arrivals' ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                            )}
+                            <span>
+                              {batchReviewBusy === 'confirm_arrivals'
+                                ? '确认中...'
+                                : `一键确认入库（${data.arrival_candidates}）`}
+                            </span>
+                          </button>
+                        )}
+                        {(data.review_counts.failed ?? 0) > 0 && (
+                          confirmDismissFailed ? (
+                            <div className="inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs"
+                              style={{
+                                borderColor: 'color-mix(in srgb, var(--danger) 45%, transparent)',
+                                backgroundColor: 'color-mix(in srgb, var(--danger) 10%, transparent)',
+                              }}
+                            >
+                              <span className="text-[var(--danger)]">清理 {data.review_counts.failed} 条失败记录？</span>
+                              <button
+                                type="button"
+                                disabled={loading || anyBusy}
+                                onClick={() => void executeReviewBatch('dismiss_failed')}
+                                className="rounded bg-[var(--danger)] px-2 py-0.5 font-medium text-white disabled:opacity-50"
+                              >
+                                {batchReviewBusy === 'dismiss_failed' ? '清理中' : '确认'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={loading || anyBusy}
+                                onClick={() => setConfirmDismissFailed(false)}
+                                className="rounded border border-[var(--stroke)] bg-[var(--card)] px-2 py-0.5 text-[var(--text-dim)]"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={loading || anyBusy}
+                              onClick={() => setConfirmDismissFailed(true)}
+                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium text-[var(--danger)] disabled:opacity-50"
+                              style={{
+                                borderColor: 'color-mix(in srgb, var(--danger) 40%, transparent)',
+                                backgroundColor: 'color-mix(in srgb, var(--danger) 8%, transparent)',
+                              }}
+                            >
+                              <Ban className="h-3.5 w-3.5" />
+                              <span>清理已失败记录（{data.review_counts.failed}）</span>
+                            </button>
+                          )
+                        )}
+                      </div>
+                    )}
                   </div>
-                  <p className="text-xs leading-relaxed text-[var(--text-dim)]">
-                    {activeQueue === 'review-failed' ? '查看失败原因。原单结果不明时，请勿重复提交。'
-                      : activeQueue === 'review-manual' ? '先核对原账号、任务和保存目录。只有确认原单未成功且已结束，才考虑重新提交。'
-                      : '等待自动核对的任务无需重发。片库有变化时会重新检查原目录，找到目标版本后单独标明回执是否齐全。'}
-                  </p>
+                  {activeQueue === 'review-manual' && (
+                    <p className="text-xs leading-relaxed text-[var(--text-dim)]">
+                      点「一键重新检查」可重新查询网盘状态，已失败的任务会自动归入「失败」方便清理。
+                    </p>
+                  )}
                 </section>
+              )}
+              {!isBossMode && tab === 'active' && data.can_download && transportCfg.mode !== 'demo' && (data.arrival_candidates ?? 0) > 0 && (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs"
+                  style={{
+                    borderColor: 'color-mix(in srgb, var(--gold) 40%, transparent)',
+                    backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
+                  }}
+                >
+                  <span className="text-[var(--ink)] leading-relaxed">
+                    有 <strong className="text-[var(--gold)]">{data.arrival_candidates}</strong> 部云端已完成的影片已在片库中找到对应新文件（文件名缺少原版本标记），可直接一键收口。
+                  </span>
+                  <button
+                    type="button"
+                    disabled={loading || anyBusy}
+                    onClick={() => void executeReviewBatch('confirm_arrivals')}
+                    className="inline-flex min-h-[32px] shrink-0 items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3 py-1 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50"
+                  >
+                    {batchReviewBusy === 'confirm_arrivals' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                    )}
+                    <span>
+                      {batchReviewBusy === 'confirm_arrivals'
+                        ? '确认中...'
+                        : `一键确认入库（${data.arrival_candidates}）`}
+                    </span>
+                  </button>
+                </div>
               )}
               {activeQueue?.startsWith('group-') && (
                 <button type="button" onClick={handleClearQueue} className="text-sm text-[var(--accent)]">已筛选 {data.total} 笔 · 清除筛选</button>
@@ -2006,17 +2188,16 @@ function CloudDownloads({
                     const showUnavailableTargetNote =
                       !isBossMode && isReceiptUncertain && !hasMatchedTarget && !reasonText;
                     const matchLibraryText = isBossMode ? '' : (task.match_library?.trim() ?? '');
-                    const checkHintText = isBossMode
-                      ? ''
-                      : task.check_hint?.trim() ||
-                        (!isReceiptUncertain &&
-                        isDownloaded &&
-                        !isIndexedWaiting &&
-                        allowedActions.includes('check')
-                          ? '核对只复查已有索引，不重下，不触发扫描'
-                          : '');
+                    const checkHintText = '';
                     const canOpenMatchedFile =
                       !isBossMode && task.state === 'completed' && hasMatchedTarget;
+                    const canConfirmArrival =
+                      !isBossMode &&
+                      !isDemoMode &&
+                      canDownload &&
+                      isDownloaded &&
+                      task.can_confirm_arrival === true &&
+                      Boolean(task.arrival_candidate);
 
                     const showRetargetCheckbox = retargetEnabled && pageRetargetableTasks.length > 0;
                     const isRetargetChecked = selectedRetargetIds.includes(task.task_id);
@@ -2142,13 +2323,13 @@ function CloudDownloads({
                                 {!isAwaitingVersionCheck && task.state === 'needs_review' && (
                                   <AlertTriangle className="h-3 w-3 shrink-0" />
                                 )}
-                                <span>{!isBossMode && task.review_kind === 'waiting' ? '等待自动核对'
-                                  : !isBossMode && task.review_kind === 'manual' ? '需你确认' : stateMeta.label}</span>
+                                <span>{!isBossMode && task.review_kind === 'waiting' ? '等待入库'
+                                  : !isBossMode && task.review_kind === 'manual' ? '待确认' : stateMeta.label}</span>
                               </span>
 
-                              {!isBossMode && task.state === 'needs_review' && task.has_remote_receipt !== undefined && (
+                              {!isBossMode && task.state === 'needs_review' && task.has_remote_receipt === false && (
                                 <span className="text-xs text-[var(--text-dim)]">
-                                  {task.has_remote_receipt ? (task.provider === 'thunder' ? '仅有 OpenList 编号，迅雷结果未确认' : '已有任务编号，结果未确认') : '未取得任务编号，请勿重发'}
+                                  未拿到网盘任务号
                                 </span>
                               )}
                               {isReceiptUncertain && (
@@ -2399,6 +2580,11 @@ function CloudDownloads({
                                   <Link to="/admin?tab=sources" className="underline underline-offset-4">查看片库来源</Link>
                                 </p>
                               )}
+                              {canConfirmArrival && task.arrival_candidate && (
+                                <p className="text-[11px] font-medium text-[var(--gold)] break-all">
+                                  已找到新文件：{task.arrival_candidate.file_name}（{task.arrival_candidate.library_name}）
+                                </p>
+                              )}
                               {checkHintText && (
                                 <p className="text-[11px] text-[var(--text-dim)]">
                                   {checkHintText}
@@ -2460,10 +2646,30 @@ function CloudDownloads({
                         {/* Backend-allowed actions only */}
                         {(allowedActions.length > 0 ||
                           canOpenMatchedFile ||
+                          canConfirmArrival ||
                           canRetargetTask ||
                           canChooseFolder ||
                           canRemoteCancel) && (
                           <div className="flex flex-wrap items-center gap-2 border-t border-[var(--stroke)] pt-2.5">
+                            {canConfirmArrival && (
+                              <button
+                                type="button"
+                                disabled={anyActionBusy}
+                                onClick={() => void executeTaskAction(task, 'confirm_arrival')}
+                                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3 py-1.5 text-xs font-semibold text-[var(--bg-root)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
+                              >
+                                {isTaskBusy && busyAction?.action === 'confirm_arrival' ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <CheckCircle2 className="h-3.5 w-3.5" />
+                                )}
+                                <span>
+                                  {isTaskBusy && busyAction?.action === 'confirm_arrival'
+                                    ? '确认中'
+                                    : '确认已入库'}
+                                </span>
+                              </button>
+                            )}
                             {canRetargetTask && (
                               <button
                                 type="button"
@@ -2477,7 +2683,7 @@ function CloudDownloads({
                                 }}
                               >
                                 <ArrowRightLeft className="h-3.5 w-3.5" />
-                                <span>更换网盘或目录</span>
+                                <span>换网盘/目录</span>
                               </button>
                             )}
                             {canChooseFolder && (
@@ -2509,7 +2715,7 @@ function CloudDownloads({
                                 }}
                               >
                                 <HardDrive className="h-3.5 w-3.5" />
-                                <span>{isReceiptUncertain ? '查看此版本' : '查看文件 / 存到本地'}</span>
+                                <span>{isReceiptUncertain ? '查看影片' : '查看 / 存本地'}</span>
                               </ArrivalLink>
                             )}
                             {allowedActions.map((action) => {
@@ -2519,9 +2725,11 @@ function CloudDownloads({
                               const displayLabel =
                                 action === 'check'
                                   ? isDownloaded
-                                    ? '核对入库'
-                                    : '核对状态'
-                                  : meta.label;
+                                    ? '检查入库'
+                                    : '重新检查'
+                                  : action === 'dismiss' && task.state !== 'failed'
+                                    ? '移出列表'
+                                    : meta.label;
                               const actionTitle =
                                 action === 'check'
                                   ? checkHintText || meta.title
@@ -2739,8 +2947,8 @@ function CloudDownloads({
                     className="text-base font-semibold text-[var(--ink)]"
                   >
                     {cancelTarget.action === 'dismiss'
-                      ? '确认停止跟踪该任务？'
-                      : '确认取消该待发任务？'}
+                      ? '从列表移除这条记录？'
+                      : '取消这项下载？'}
                   </h3>
                   <p className="text-xs text-[var(--text-dim)] leading-relaxed break-words">
                     {(() => {
@@ -2752,8 +2960,8 @@ function CloudDownloads({
                         ? `${info.displayCode} · ${info.displayTitle}`
                         : info.displayTitle;
                       return cancelTarget.action === 'dismiss'
-                        ? `只从 AVera 队列移出「${label}」，不删除文件。网盘可能继续下载，不一定腾出空位。`
-                        : `取消「${label}」后将不再提交，且不会删除任何已有本地或云端媒体文件。`;
+                        ? `将「${label}」移出下载列表，不会删除网盘或本地已有的视频文件。`
+                        : `取消「${label}」，不会删除任何已有视频文件。`;
                     })()}
                   </p>
                 </div>

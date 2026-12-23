@@ -77,7 +77,8 @@ def result(c, task, entry, reply, *, query=False):
         return None
     status = "unknown"
     if exact(task, reply) and reply.get("scope") == saved[0]:
-        if reply["state"] == "cancelled" and reply.get("confirmed") is True:
+        if (reply["state"] == "cancelled" or query and reply["state"] == "failed"
+                and reply.get("issue") == "remote_cancelled") and reply.get("confirmed") is True:
             status = "confirmed"
         elif reply["state"] in ("cancelling", "cancel_requested"):
             status = "pending"

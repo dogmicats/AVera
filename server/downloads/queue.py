@@ -19,6 +19,10 @@ SUBMITTED = {"sending", "submitted", "running", "downloaded"}
 REVIEW = {"needs_review", "failed"}
 FINISHED = {"completed", "cancelled"}
 REASONS = {
+    "queue_full": "云端并发通道已满，正在 AVera 队列等待空位",
+    "remote_failed": "云盘端下载失败，可清理或更换资源重试",
+    "remote_timeout": "云盘连接超时，无法添加到云盘，可清理或更换资源重试",
+    "remote_deleted": "云盘端任务已被删除，可清理或重新提交",
     "stopped_verified": "原任务已确认终止，请核对本单备用去向。",
     "waiting_login": "请先连接原来的账号",
     "waiting_destination": "请选择保存目录",

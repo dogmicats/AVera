@@ -308,6 +308,27 @@ def receive(stage: Path, base: str, stream: dict[str, Any], check: Callable,
         raise CopyIssue("capacity")
     name = sanitize_segment(base, max_bytes=128, fallback="AVera") + suffix
     dst = stage / name
+    if "staged_path" in stream:
+        try:
+            src = Path(stream["staged_path"])
+            before = stable_identity(src)
+            if not size or before[2] != size or before[0] != stage.stat().st_dev or dst.exists() or dst.is_symlink():
+                raise CopyIssue("changed")
+            check()
+            _record_ownership(dst)
+            os.replace(src, dst)
+            after = stable_identity(dst)
+            # Rename may change ctime; the underlying file and content metadata must match.
+            if after[:4] != before[:4]:
+                raise CopyIssue("changed")
+            sha = expected or digest_file(dst, check)
+            if stable_identity(dst) != after:
+                raise CopyIssue("changed")
+            progress(size, size)
+            return {"name": name, "bytes": size, "sha256": sha, "same_cut": False,
+                    "revision": stamp(stream.get("revision") or ""), "sidecars": [], "_identity": after}
+        except (OSError, TypeError, ValueError):
+            raise CopyIssue("changed") from None
     count = 0
     digest = hashlib.sha256()
     chunks = stream["chunks"]
@@ -373,7 +394,8 @@ def receive(stage: Path, base: str, stream: dict[str, Any], check: Callable,
     if not count or (size and count != size) or (expected and sha != expected) or dst.stat().st_size != count:
         raise CopyIssue("incomplete")
     return {"name": name, "bytes": count, "sha256": sha, "same_cut": stream.get("same_cut") is True,
-            "revision": stamp(stream.get("revision") or ""), "sidecars": []}
+            "revision": stamp(stream.get("revision") or ""), "sidecars": [],
+            "_identity": stable_identity(dst)}
 
 
 def copy_companions(source: Path, folder: Path, record: dict, check: Callable, *, mount_reader=None) -> None:

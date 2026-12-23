@@ -17,6 +17,7 @@ import re
 import secrets
 import ssl
 import threading
+import time
 from urllib.parse import urlencode, urlsplit
 
 from cryptography.fernet import Fernet
@@ -96,6 +97,8 @@ class Client:
             reply = conn.getresponse()
             if reply.status in (401, 403):
                 raise Stop("auth")
+            if reply.status == 404:
+                raise Stop("not_found")
             if reply.status != 200:
                 raise Stop("offline")
             data = reply.read(MAX_RESPONSE + 1)
@@ -106,6 +109,8 @@ class Client:
                 raise Stop("unsupported")
             if parsed.get("code") in (401, 403):
                 raise Stop("auth")
+            if parsed.get("code") == 404:
+                raise Stop("not_found")
             if parsed.get("code") != 200:
                 raise Stop("unsupported")
             return parsed.get("data")
@@ -175,6 +180,21 @@ class Client:
         row = self.request("task/offline_download/info?" + urlencode({"tid": tid}), {})
         return _receipt(row, owner, expected=tid)
 
+    def undone(self):
+        rows = self.request("task/offline_download/undone")
+        if not isinstance(rows, list) or len(rows) > 500:
+            raise Stop("unsupported")
+        return rows
+
+    def cancel(self, tid):
+        if not isinstance(tid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", tid):
+            raise Stop("unsupported")
+        return self.request("task/offline_download/cancel?" + urlencode({"tid": tid}), {})
+
+    def info(self, tid):
+        return self.request("task/offline_download/info?" + urlencode({"tid": tid}), {})
+
+
     def submit(self, remote, uri, owner):
         if not _base_path(remote) or not uri.lower().startswith(("magnet:?", "ed2k://|file|")):
             return {"state": "failed"}
@@ -193,6 +213,35 @@ class Client:
             pass
         return {"state": "needs_review"}
 
+def _queue_sample(rows, owner, ref, now):
+    from server.downloads import queue as q
+    occupied, waiting = [], []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("state")) is not int or row["state"] not in (0, 1, 3, 5, 6, 8):
+            raise ValueError
+        tid = q.remote_identifier(row.get("id"))
+        if tid in seen or not isinstance(row.get("creator"), str) or type(row.get("creator_role")) is not int:
+            raise ValueError
+        seen.add(tid)
+        owned = row["creator"] == owner and row["creator_role"] == 0
+        unit = dict(unit_id=tid, owned=owned)
+        if owned:
+            unit.update(account_ref=ref, remote_id=tid)
+        if row["state"] in (0, 5, 8):
+            unit["ready"] = True
+            waiting.append(unit)
+        else:
+            occupied.append(unit)
+    revision = _digest(sorted(x["unit_id"] for x in occupied), sorted(x["unit_id"] for x in waiting))
+    snapshot = dict(scope="openlist-offline", stage="intermediate", account_ref=ref, complete=True,
+                    paginated=False, includes_external=True, shared=True, runtime=True, observed_at=now,
+                    capacity=max(5, len(occupied)), occupied=occupied, waiting=waiting, flow_revision=revision)
+    lane = dict(account_ref=ref, observed_at=now, complete_for_owner=True,
+                running=[x["unit_id"] for x in occupied if x["owned"]],
+                pending=[x["unit_id"] for x in waiting if x["owned"]])
+    return snapshot, lane
+
 
 def _receipt(row, owner, expected=None):
     if not isinstance(row, dict) or row.get("creator") != owner or row.get("creator_role") != 0:
@@ -204,6 +253,16 @@ def _receipt(row, owner, expected=None):
     # An OpenList task may have its own retries. Only pending, running and
     # unambiguous success are safe to interpret automatically.
     state = row.get("state")
+    if type(state) is int and state == 3:
+        return {"state": "cancelling", "remote_id": tid, "scope": "intermediate"}
+    if type(state) is int and state == 4:
+        return {"state": "failed", "remote_id": tid, "issue": "remote_cancelled"}
+    if type(state) is int and state == 7 and (row.get("error") or row.get("status")):
+        detail = " ".join(str(row.get(k) or "") for k in ("error", "status")).lower()
+        issue = ("remote_deleted" if "deleted" in detail or "已删除" in detail else
+                 "remote_timeout" if any(s in detail for s in ("超时", "timeout", "timed out")) else
+                 "remote_failed")
+        return {"state": "failed", "remote_id": tid, "issue": issue}
     if type(state) is not int or state not in (0, 1, 2):
         return {"state": "needs_review", "remote_id": tid}
     result = dict(remote_id=tid, state=("submitted", "running", "downloaded")[state])
@@ -343,7 +402,47 @@ class Adapter:
             self.sessions.write(uid, profile)
             return answer
         if op == "query":
-            return client.query(payload.get("remote_id"), owner)
+            result = client.query(payload.get("remote_id"), owner)
+            now = int(time.time())
+            result.update(observed_at=now, request_id=payload.get("request_id"), account_ref=ref)
+            if result.get("state") == "failed" and result.get("issue") == "remote_cancelled":
+                result.update(confirmed=True, scope="intermediate")
+            if result.get("state") in ("submitted", "running"):
+                result.update(phase=result["state"], can_cancel=True, cancel_scope="intermediate")
+            try:
+                result["queue_snapshot"], result["lane"] = _queue_sample(client.undone(), owner, ref, now)
+            except Exception:
+                # Queue evidence is optional; preserve the verified task receipt.
+                pass
+            return result
+        if op == "cancel":
+            from server.downloads import queue as q
+            tid = q.remote_identifier(payload.get("remote_id"))
+            request_id = q.identifier(payload.get("request_id"))
+            if payload.get("scope") != "intermediate" or payload.get("delete_files") is not False:
+                raise Stop("permission")
+            before = client.query(tid, owner)
+            if before.get("remote_id") != tid or before.get("state") not in ("submitted", "running"):
+                return dict(state="unavailable")
+            client.cancel(tid)
+            result = dict(request_id=request_id, account_ref=ref, remote_id=tid)
+            try:
+                row = client.info(tid)
+            except Stop as error:
+                if str(error) != "not_found":
+                    raise
+                return dict(result, state="cancelled", confirmed=True, scope="intermediate")
+            if (not isinstance(row, dict) or row.get("id") != tid or row.get("creator") != owner
+                    or type(row.get("creator_role")) is not int or row["creator_role"] != 0
+                    or type(row.get("state")) is not int):
+                return dict(result, state="unavailable")
+            if row["state"] == 4:
+                return dict(result, state="cancelled", confirmed=True, scope="intermediate")
+            if row["state"] == 3:
+                return dict(result, state="cancelling", scope="intermediate")
+            if row["state"] == 2:
+                return dict(result, state="downloaded", progress=100)
+            return dict(result, state="unavailable")
         if op == "submit":
             remote = folders.get(payload.get("destination"))
             if not remote:
@@ -354,4 +453,6 @@ class Adapter:
 
 def setup(api):
     api.register_download_provider(api.plugin_id, Adapter(api.db.db_dir), authorization="account",
-                                   drivers=DRIVERS, instructions=INSTRUCTIONS)
+                                   drivers=DRIVERS, instructions=INSTRUCTIONS, supports_cancel=True,
+                                   cancel_scope="intermediate", queue_scope="openlist-offline",
+                                   queue_stage="intermediate", rotation=True)

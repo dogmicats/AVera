@@ -1,93 +1,188 @@
 import { useState } from 'react';
+import { RefreshCw, Zap } from 'lucide-react';
 import { compareLinks, type Alternatives, type DownloadTask, changeRotation, type Schedule, type RotationLane } from '../../api/downloads';
 
-const sections = [
-  ['action', '需要处理'], ['running', '执行中'], ['stalled', '长时间无进展'],
-  ['waiting', '服务排队'], ['local', '等待提交'], ['quota', '等额度'],
-  ['checking', '自动核对中'], ['import', '等待入库'], ['held', '已暂停或保留'],
-] as const;
-
-function Lane({ lane, busy, refresh }: { lane: RotationLane; busy: boolean; refresh: () => void }) {
+function LaneStrip({
+  lane,
+  stalledCount,
+  busy,
+  active,
+  onPickStalled,
+  refresh,
+}: {
+  lane: RotationLane;
+  stalledCount: number;
+  busy: boolean;
+  active: string | null;
+  onPickStalled: () => void;
+  refresh: () => void;
+}) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-  if (lane.unsupported) return (
-    <p className="text-sm text-[var(--text-dim)]">
-      {lane.name} · 接收器未接通自动让位。请在服务设置核对接收器和回执来源，系统会保留原单，不会自动改投。
-    </p>
-  );
-  async function save(enable: boolean, backup: boolean) {
+
+  async function toggleAutoSkip(enable: boolean, backup: boolean) {
     if (busy || saving) return;
-    if (!window.confirm(enable
-      ? '仅适用于此后新确认的任务。执行满 60 分钟仍为零进度、有任务等待且复查无变化时，允许逐笔请求释放中转位置，不删除文件。' +
-        (backup ? '仅原任务明确停止后，才按该单原授权使用备用网盘。' : '不自动转交备用网盘。')
-      : '停止此后的自动让位与改投。已发出的请求仍会核对结果。')) return;
     setSaving(true);
     setError('');
     try {
       await changeRotation(lane, enable, backup);
       refresh();
     } catch {
-      setError('设置未能确认，请刷新核对服务连接和权限。');
+      setError('设置失败，请刷新后重试');
     } finally {
       setSaving(false);
     }
   }
-  return <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm leading-relaxed">
-    <strong className="break-all">{lane.name}</strong>
-    <span>{lane.busy == null ? '正在等待中转队列回执' :
-      '中转服务里此账号共执行 ' + lane.busy + ' · 排队 ' + lane.waiting + '，含本页任务以外的记录'}</span>
-    <details className="min-w-0 text-[var(--text-dim)]">
-      <summary className="cursor-pointer text-[var(--ink)]">
-        {lane.halted ? '连续让位后未见进展，已暂停自动让位' : lane.checking ? '正在核对空位' :
-          !lane.enabled ? '自动让位未开启' : lane.backup ? '自动让位 · 按原单兜底' : '只让位'}
-      </summary>
-      <p className="mt-2 max-w-prose">只处理开启后新确认的任务。看到后续任务在原服务开始执行，才会继续让位。只有原网盘确认停止、该单已授权备用去向时，才允许转交这一笔。额度不足会单独等待。</p>
-      <div className="mt-2 flex flex-wrap gap-2">
-        {(lane.enabled ? ['关闭自动让位'] : ['只让位', '让位并按原单兜底']).map((name,i) =>
-          <button type="button" key={name} disabled={saving || busy || (!lane.enabled && !lane.available)}
-            className="rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-3 py-2 text-[var(--ink)] disabled:opacity-50"
-            onClick={() => void save(!lane.enabled,i===1)}>{name}</button>)}
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs sm:text-sm">
+      <div className="flex flex-wrap items-center gap-2 min-w-0">
+        <span className="font-semibold text-[var(--ink)]">{lane.name}</span>
+        {lane.busy != null ? (
+          <span className="text-[var(--text-dim)] tabular-nums">
+            正在下 <strong className="text-[var(--text-primary)]">{lane.busy}</strong> · 排队{' '}
+            <strong className="text-[var(--text-primary)]">{lane.waiting ?? 0}</strong>
+          </span>
+        ) : (
+          <span className="text-[var(--text-dim)]">同步状态中…</span>
+        )}
+        {stalledCount > 0 && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onPickStalled}
+            className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors disabled:opacity-50"
+            style={
+              active === 'group-stalled'
+                ? {
+                    borderColor: 'var(--gold)',
+                    backgroundColor: 'var(--gold)',
+                    color: 'var(--bg-root)',
+                  }
+                : {
+                    borderColor: 'color-mix(in srgb, var(--gold) 45%, transparent)',
+                    backgroundColor: 'color-mix(in srgb, var(--gold) 12%, transparent)',
+                    color: 'var(--gold)',
+                  }
+            }
+          >
+            <span>{stalledCount} 个卡在 0%</span>
+          </button>
+        )}
       </div>
-      {error && <p role="alert">{error}</p>}
-    </details>
-  </div>;
+
+      {!lane.unsupported && (
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={saving || busy || (!lane.enabled && !lane.available)}
+            title="超过 1 小时仍卡在 0% 且后面有排队时，自动取消让后面的先下"
+            onClick={() => void toggleAutoSkip(!lane.enabled, lane.backup)}
+            className="inline-flex min-h-[30px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50"
+            style={
+              lane.enabled
+                ? {
+                    borderColor: 'color-mix(in srgb, var(--gold) 50%, transparent)',
+                    backgroundColor: 'color-mix(in srgb, var(--gold) 14%, transparent)',
+                    color: 'var(--gold)',
+                  }
+                : {
+                    borderColor: 'var(--stroke)',
+                    backgroundColor: 'var(--soft)',
+                    color: 'var(--text-dim)',
+                  }
+            }
+          >
+            <Zap className="h-3.5 w-3.5" />
+            <span>
+              {saving
+                ? '保存中…'
+                : lane.halted
+                  ? '自动跳过已暂停'
+                  : lane.enabled
+                    ? '卡死自动跳过：已开启'
+                    : '开启卡死自动跳过'}
+            </span>
+          </button>
+          {lane.enabled && (
+            <button
+              type="button"
+              disabled={saving || busy}
+              title="卡死跳过后，如果配置了备用网盘则自动改投备用盘"
+              onClick={() => void toggleAutoSkip(true, !lane.backup)}
+              className="inline-flex min-h-[30px] items-center rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-2.5 py-1 text-xs text-[var(--text-dim)] hover:text-[var(--ink)] disabled:opacity-50"
+            >
+              {lane.backup ? '跳过后转备用盘：开' : '跳过后转备用盘：关'}
+            </button>
+          )}
+          {error && <span className="text-xs text-[var(--danger)]">{error}</span>}
+        </div>
+      )}
+    </div>
+  );
 }
 
-export function RotationPanel({ schedule, active, onPick, clear, refresh, busy }: {
-  schedule: Schedule; active: string | null; onPick: (key: string) => void;
-  clear: () => void; refresh: () => void; busy: boolean;
+export function RotationPanel({
+  schedule,
+  active,
+  onPick,
+  clear,
+  refresh,
+  busy,
+}: {
+  schedule: Schedule;
+  active: string | null;
+  onPick: (key: string) => void;
+  clear: () => void;
+  refresh: () => void;
+  busy: boolean;
 }) {
   const counts = schedule.groups;
-  const filtered = active?.startsWith('group-');
-  const current = sections.find(([key]) => active === 'group-' + key);
-  return <section aria-label="下载概览" className="space-y-3 rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-4">
-    <div className="flex items-center justify-between gap-3">
-      <h2 className="text-base font-semibold">{current ? current[1] + ' · ' + (counts[current[0]] || 0) + ' 笔' : counts.action ? counts.action + ' 笔需要处理' : counts.stalled ? '有任务进展缓慢' : '暂时无需操作'}</h2>
-      {filtered && <button type="button" className="text-sm text-[var(--accent)]" disabled={busy} onClick={clear}>返回完整队列</button>}
-    </div>
-    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-3 2xl:grid-cols-6">
-      {sections.map(([key,label]) => {
-        const value = counts[key] || 0;
-        const selected = active === 'group-' + key;
-        if (!selected && !value && key !== 'running' && key !== 'waiting' && key !== 'action') return null;
-        return <button key={key} type="button" aria-pressed={selected}
-          disabled={busy || (!value && !selected)}
-          className={'flex min-h-12 items-center justify-between gap-2 rounded-xl border px-3 text-left text-sm disabled:opacity-60 ' +
-            (selected ? 'border-[var(--accent)] bg-[var(--soft)]' : 'border-[var(--stroke)]') +
-            (value && key==='action' ? ' text-[var(--gold)]' : '')}
-          onClick={() => selected ? clear() : onPick('group-'+key)}>
-          {label}<b className="text-lg tabular-nums">{value}</b>
-        </button>;
-      })}
-    </div>
-    {schedule.lanes.map(lane => <Lane key={lane.provider} lane={lane} busy={busy} refresh={refresh} />)}
-    {(counts.stalled || counts.quota) ? <p className="text-sm text-[var(--text-dim)]">
-      {counts.stalled ? '无进展的任务将继续核对，请勿重复提交。' : ''}
-      {counts.quota ? ' 等额度的任务会按原去向等待，不占用其他服务的位置。' : ''}
-    </p> : null}
-  </section>;
-}
+  const stalled = counts.stalled || 0;
+  const quota = counts.quota || 0;
+  const hasLanes = schedule.lanes.some((l) => !l.unsupported || l.busy != null);
 
+  if (!hasLanes && !stalled && !quota && !active?.startsWith('group-')) {
+    return null;
+  }
+
+  return (
+    <section
+      aria-label="下载通道状态"
+      className="space-y-2 rounded-2xl border border-[var(--stroke)] bg-[var(--card)] px-4 py-3"
+    >
+      {schedule.lanes.map((lane) => (
+        <LaneStrip
+          key={lane.provider}
+          lane={lane}
+          stalledCount={stalled}
+          busy={busy}
+          active={active}
+          onPickStalled={() => (active === 'group-stalled' ? clear() : onPick('group-stalled'))}
+          refresh={refresh}
+        />
+      ))}
+      {!schedule.lanes.length && stalled > 0 && (
+        <div className="flex items-center justify-between gap-2 text-xs">
+          <span className="text-[var(--gold)]">{stalled} 个任务长时间卡在 0%</span>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => (active === 'group-stalled' ? clear() : onPick('group-stalled'))}
+            className="text-[var(--gold)] underline underline-offset-2"
+          >
+            {active === 'group-stalled' ? '显示全部' : '只看卡住的'}
+          </button>
+        </div>
+      )}
+      {quota > 0 && (
+        <p className="text-xs text-[var(--text-dim)]">
+          另有 {quota} 个任务正在等待网盘配额恢复。
+        </p>
+      )}
+    </section>
+  );
+}
 
 export function AlternateLinks({ task, refresh }: { task: DownloadTask; refresh: () => void }) {
   const [result, setResult] = useState<Alternatives>();
@@ -103,20 +198,47 @@ export function AlternateLinks({ task, refresh }: { task: DownloadTask; refresh:
       if (data.confirmed) refresh();
     } catch {
       setResult(undefined);
-      setError('无法确认当前选择，请刷新后核对原任务。');
-    } finally { setPending(false); }
+      setError('暂时查不到其他资源，请稍后重试');
+    } finally {
+      setPending(false);
+    }
   };
-  if (result?.confirmed) return <p role="status">已更换资源，本单将重新核对片库后再提交。</p>;
-  return <div className="space-y-2 text-sm">
-    <button type="button" className="py-2 font-semibold text-[var(--accent)]" disabled={pending}
-      onClick={() => void check()}>核对同版备选资源</button>
-    {error && <p role="alert">{error}</p>}
-    {result && (result.items.length ? <>
-      <p>沿用本单备用去向 · {result.service} → {result.folder}。仅可替换一次。</p>
-      {result.items.map(item => <button type="button" key={item.choice} disabled={pending}
-        className="block break-all rounded-lg border border-[var(--stroke)] p-2 text-left"
-        onClick={() => { if (window.confirm('确认用 ' + item.name + ' 替换这笔失败的资源，提交到 ' +
-          result.service + ' → ' + result.folder + '？')) void check(item.choice); }}>改用 {item.name}</button>)}
-    </> : <p>暂未找到其他符合原版本要求的资源，未重新发送。</p>)}
-  </div>;
+  if (result?.confirmed) {
+    return <p role="status" className="text-xs text-[var(--gold)]">已切换新资源，将重新开始下载。</p>;
+  }
+  return (
+    <div className="space-y-2 text-xs">
+      <button
+        type="button"
+        className="inline-flex items-center gap-1.5 font-medium text-[var(--gold)] hover:underline disabled:opacity-50"
+        disabled={pending}
+        onClick={() => void check()}
+      >
+        <RefreshCw className={`h-3.5 w-3.5 ${pending ? 'animate-spin' : ''}`} />
+        <span>{pending ? '查找其他资源…' : '换源重下'}</span>
+      </button>
+      {error && <p role="alert" className="text-[var(--danger)]">{error}</p>}
+      {result &&
+        (result.items.length ? (
+          <div className="space-y-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] p-2.5">
+            <p className="text-[var(--text-dim)]">
+              选一个其他资源重新下载（{result.service} → {result.folder}）：
+            </p>
+            {result.items.map((item) => (
+              <button
+                type="button"
+                key={item.choice}
+                disabled={pending}
+                className="block w-full break-all rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-1.5 text-left text-[var(--ink)] hover:border-[var(--gold)]"
+                onClick={() => void check(item.choice)}
+              >
+                使用：{item.name}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <p className="text-[var(--text-dim)]">暂未找到其他同版本资源。</p>
+        ))}
+    </div>
+  );
 }

@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from server.downloads.service import DownloadCenter
+from server.plugins.available.openlist_cloud import plugin as openlist
 from test_download_center import BASE, HINT, now, viewer
 from test_download_intents import resource, planned, confirm, store
 from test_subscription_inventory import api
@@ -27,6 +28,8 @@ class ExampleCloud:
         self.ack = dict(id="current", creator="example", creator_role=0, state=0, progress=0)
         self.accepted = dict(tasks=[self.ack])
         self.auth = True
+        self.undone = []
+        self.cancel_state = 4
 
     def connection(self, host, port, **options):
         assert host == "storage.invalid" and port == 443 and options["context"].check_hostname
@@ -75,6 +78,11 @@ class ExampleCloud:
         elif route == "/api/task/offline_download/info":
             assert self.path.endswith("?tid=current")
             result = self.ack
+        elif route == "/api/task/offline_download/undone":
+            result = self.undone
+        elif route == "/api/task/offline_download/cancel":
+            self.ack["state"] = self.cancel_state
+            result = None
         else:
             raise AssertionError(route)
         return json.dumps(dict(code=200, data=result)).encode()
@@ -109,6 +117,53 @@ def pair(c, args):
     directory = c.post(PREFIX + "/folders", json={"parent_id": "0"}).json()["items"]
     assert [r["name"] for r in directory] == ["Movies"]
     assert c.post(PREFIX + "/destination", json={"key": "default", "folder_id": directory[0]["id"]}).is_success
+
+
+@pytest.mark.parametrize("state,expected", [(4, "cancelled"), (3, "cancelling"), (2, "downloaded"), (1, "unavailable")])
+def test_openlist_cancel_requires_verified_terminal_state(receiver, state, expected):
+    c, ctx, stub, args = receiver
+    pair(c, args)
+    adapter = openlist.Adapter(ctx.db.db_dir)
+    profile = adapter.sessions.read(1)
+    stub.ack.update(state=1, progress=0)
+    stub.cancel_state = state
+    payload = dict(user_id=1, account_ref=profile["ref"], request_id="request-1", remote_id="current",
+                   scope="intermediate", delete_files=False)
+    result = adapter("cancel", payload)
+    assert result["state"] == expected
+    assert (result.get("confirmed") is True) == (state == 4)
+    assert result["remote_id"] == "current" and result["request_id"] == "request-1"
+
+
+def test_openlist_cancel_missing_after_request_is_confirmed(receiver, monkeypatch):
+    c, ctx, stub, args = receiver
+    pair(c, args)
+    adapter = openlist.Adapter(ctx.db.db_dir)
+    profile = adapter.sessions.read(1)
+    stub.ack.update(state=1, progress=0)
+    def missing(self, tid):
+        raise openlist.Stop("not_found")
+    monkeypatch.setattr(openlist.Client, "info", missing)
+    result = adapter("cancel", dict(user_id=1, account_ref=profile["ref"], request_id="request-1",
+                                    remote_id="current", scope="intermediate", delete_files=False))
+    assert result["state"] == "cancelled" and result["confirmed"] is True
+
+
+def test_openlist_queue_snapshot_is_accepted(receiver):
+    c, ctx, stub, args = receiver
+    pair(c, args)
+    stub.ack.update(state=1, progress=0)
+    stub.undone = [dict(stub.ack)] + [dict(id=f"external-{i}", creator="other", creator_role=0, state=1)
+                                      for i in range(4)]
+    draft = dict(link_id=store(c, resource()), provider=PID)
+    task = confirm(c, draft, planned(c, draft)).json()["task"]
+    now(ctx, task)
+    now(ctx, task)
+    with ctx.db.user_db() as db:
+        row = db.execute("SELECT capacity, occupied FROM download_queue_evidence WHERE user_id=1 AND provider=?", (PID,)).fetchone()
+        assert tuple(row) == (5, 5)
+        lane = db.execute("SELECT busy, waiting FROM download_lane_samples WHERE user_id=1 AND provider=?", (PID,)).fetchone()
+        assert tuple(lane) == (1, 0)
 
 
 def test_opt_in_no_auto_delivery_and_no_login_data_in_registry(receiver):
@@ -180,6 +235,9 @@ def test_single_acknowledgement_is_required_even_after_reloading(receiver, answe
         assert first["state"] == "submitted"
         stub.ack.update(state=1, progress=24.5)
         assert now(ctx, task)["progress"] == 24
+        # Simulate a later poll: provider timestamps have one-second precision.
+        with ctx.db.user_db() as db:
+            db.execute("UPDATE download_observations SET sampled=sampled-1 WHERE task_id=?", (task["task_id"],))
         stub.ack.update(state=2, progress=100)
         assert now(ctx, task)["state"] == "downloaded"
         assert now(ctx, task)["state"] == "downloaded"
