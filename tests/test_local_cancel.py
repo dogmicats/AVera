@@ -104,7 +104,7 @@ def test_cancel_waiting_remote_keeps_identity_and_does_not_discard_receipt(api, 
                    (json.dumps({"mounted_request":True}), job["job_id"]))
     reply = cancel(client, job)
     assert reply.is_success and reply.json()["remote_active"]
-    assert "外部" in reply.json()["message"]
+    assert "云端原件保留，可随时重新保存到本地。" in reply.json()["message"]
     assert client.post(BASE, json=payload).status_code == 409
     assert client.post(f"{BASE}/{job['job_id']}/discard").status_code == 409
     assert client.post(f"{BASE}/{job['job_id']}/retry").status_code == 409

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ChevronDown, ExternalLink, RefreshCw } from 'lucide-react';
+import { CheckCircle2, ChevronDown, ExternalLink, RefreshCw } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { formatPoolReleaseDate } from '@/components/PoolReview';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
@@ -68,15 +68,16 @@ const READ_ONLY_STAGES = new Set(['queued', 'verify', 'uncertain', 'ignored']);
 
 const ORIGIN_LABELS: Record<string, string> = {
   actor_radar: '雷达发现',
-  userscript: '油猴导入',
+  userscript: '浏览器导入',
   userscript_import: '浏览器导入',
-  rss: 'RSS 订阅',
-  rss_forum: 'RSS 订阅',
+  rss: '订阅追更',
+  rss_forum: '订阅追更',
   '@history': '历史批量',
   javdb_watchlist: 'JavDB 想看',
   manual_mcp: '手动添加',
-  creator_clue: '创作者线索',
-  creator_sniff: '创作者线索',
+  creator_clue: '网黄动态',
+  creator_sniff: '网黄动态',
+  private_sidecar: '订阅追更',
 };
 
 const READ_ONLY_STAGE_TEXT: Record<string, string> = {
@@ -117,6 +118,7 @@ function formatOriginLabel(raw: string): string {
   const clean = sanitizeText(raw);
   if (!clean) return '';
   if (Object.hasOwn(ORIGIN_LABELS, clean)) return ORIGIN_LABELS[clean];
+  if (/旁挂|订阅源聚合|sidecar/i.test(clean)) return '订阅追更';
   return clean.startsWith('custom:') ? clean.slice(7) : clean;
 }
 
@@ -511,6 +513,70 @@ export const WorkIntent: React.FC<WorkIntentProps> = ({ itemId, onOpenVersion, p
     if (!hint) return null;
     return <button type="button" className="text-xs text-[var(--ink)]" onClick={onManage}>{hint} ›</button>;
   }
+  // 文件页里「已满足且无进行中/异常任务」的订阅记录，收成一行安静状态条，不抢版本列表的主角位。
+  const hasActiveOrAttentionJob = jobs.some((j) => {
+    const st = formatJobState(j.state);
+    return st.needsReview || ['进行中', '排队中', '已暂停', '失败'].includes(st.label);
+  });
+  const isCompactSatisfiedInFiles =
+    placement === 'files' &&
+    data.owned &&
+    !isWanted &&
+    !isTombstoned &&
+    !isDeferred &&
+    !isReadOnlyStage &&
+    !targetArrivedOffline &&
+    !hasActiveOrAttentionJob &&
+    (data.target_met || isFulfilled);
+
+  if (isCompactSatisfiedInFiles) {
+    const completedProviders = dedupeTexts(
+      jobs
+        .filter((j) => formatJobState(j.state).label === '已完成')
+        .map((j) => (sanitizeText(j.provider) === 'thunder' ? '迅雷' : sanitizeText(j.provider))),
+    );
+    const summaryBits = [
+      completedProviders.length > 0 ? `经由${completedProviders.join(' / ')}下载收录` : origins.length > 0 ? `来自${origins[0]}` : '已在库中',
+      savedTargetText ? `已满足 ${savedTargetText}` : '',
+    ].filter(Boolean);
+    return (
+      <section aria-label="收录状态" className="min-w-0 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-white/[0.025] px-3 py-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 min-w-0 text-[11px] text-[var(--text-dim)]">
+            <span className="inline-flex items-center gap-1 text-[var(--ink)] font-medium shrink-0">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              {data.target_met ? '目标已满足' : '已收录'}
+            </span>
+            {summaryBits.length > 0 ? <span className="truncate">{summaryBits.join(' · ')}</span> : null}
+          </div>
+          <div className="flex flex-wrap items-center gap-3 shrink-0 text-[11px]">
+            {hasJobs ? (
+              <button
+                type="button"
+                onClick={() => navigate(hasReviewJob ? '/downloads?tab=review' : '/downloads')}
+                className="cursor-pointer text-[var(--text-dim)] hover:text-white transition-colors"
+              >
+                下载记录 ›
+              </button>
+            ) : null}
+            <button
+              type="button"
+              aria-expanded={targetOpen}
+              disabled={Boolean(submitting)}
+              onClick={toggleTargetPanel}
+              className="inline-flex cursor-pointer items-center gap-1 text-[var(--text-dim)] hover:text-[var(--ink)] transition-colors"
+            >
+              <span>{hasSavedTarget ? '修改等待条件' : '等其他版本'}</span>
+              <ChevronDown className={`size-3 transition-transform ${targetOpen ? 'rotate-180' : ''}`} />
+            </button>
+          </div>
+        </div>
+        {localError ? <p className="text-xs text-[var(--danger)]">{localError}</p> : null}
+        {targetEditor}
+      </section>
+    );
+  }
+
   if (isMinimalOwned) {
     return (
       <section aria-label="版本等待" className="min-w-0">

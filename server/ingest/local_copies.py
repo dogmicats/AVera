@@ -690,13 +690,17 @@ class LocalCopyService:
             if linked and job["failure"] in ("export_unavailable", "export_wait"):
                 issue = "暂时无法读取取回进度。外部任务可能仍在继续，保留上次进度。"
             if linked:
-                issue += " 继续时只核对原任务。" if job["failure"] in ("export_unavailable", "export_wait") else " 暂停只停止本次接收，外部任务可能仍在进行。继续时沿用原任务号。"
+                if job["failure"] == "paused":
+                    issue = "原件未动。"
+                issue += " 继续时将自动核对进度。" if job["failure"] in ("export_unavailable", "export_wait") else " 已暂停本次接收，可随时继续保存。"
             elif offset:
                 issue += " 继续前会核对来源和断点。超过 24 小时或暂存已满时可能需从头复制。"
             elif state == "paused" and job["failure"] == "interrupted":
                 issue += " 没有可用断点，本次需从头复制。"
         if state == "cancelled" and linked:
-            issue += " 外部任务可能仍在进行，已保留原回执。"
+            if job["failure"] == "cancelled":
+                issue = "已取消本地保存。"
+            issue += " 云端原件保留，可随时重新保存到本地。"
         paired = job.get("choice", "").startswith(mounted.CHOICE_PREFIX)
         # Older clients use checking for both the local write and verification.
         # The manifest and generation change atomically at the real boundary.

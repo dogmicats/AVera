@@ -251,16 +251,40 @@ export function LinkFinder({ code, scope, catalogId }: { code: string; scope: st
   );
 }
 
-export function SourceFinder({ item }: { item: MediaItem }) {
+export function SourceFinder({ item, compact = false }: { item: MediaItem; compact?: boolean }) {
   const { authUser, transportCfg } = useApp();
+  const [sniffOpen, setSniffOpen] = useState(false);
   if (!authUser || transport.isDemoMode()) return null;
   const scope = getAccountSessionKey(authUser, transportCfg);
   const code = item.canonical_key || item.number;
   const canSniff = code && !['cn_selfie', 'clip', 'comic_3d'].includes(item.content_type || '')
     && !code.startsWith('NONSTD-') && !/[/?#]/.test(code);
+  const needsImmediateSniff = Boolean(canSniff && (item.is_online === false || item.source_count === 0));
+
+  if (compact && !needsImmediateSniff) {
+    return (
+      <div className="pt-2 border-t border-white/[0.06] space-y-2.5 text-xs text-[var(--text-dim)]" key={scope + item.id}>
+        <div className="flex flex-wrap items-center gap-2">
+          {canSniff ? (
+            <GlassCapsule size="sm" active={sniffOpen} onClick={() => setSniffOpen((v) => !v)}>
+              <Magnet className="size-3.5 text-[var(--ink)]" />
+              {sniffOpen ? '收起搜源' : '搜寻其他版本'}
+            </GlassCapsule>
+          ) : null}
+          {authUser.role === 'admin' ? <LibraryMatch item={item} scope={scope} /> : null}
+        </div>
+        {canSniff && sniffOpen ? (
+          <div className="pt-1">
+            <LinkFinder code={code} scope={scope} catalogId={item.id} />
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-3 text-xs text-[var(--text-dim)]" key={scope + item.id}>
-      {canSniff && (item.is_online === false || item.source_count === 0
+      {canSniff && (needsImmediateSniff
         ? <LinkFinder code={code} scope={scope} catalogId={item.id} />
         : <details><summary className="cursor-pointer py-2">查找其他版本</summary>
             <LinkFinder code={code} scope={scope} catalogId={item.id} />
