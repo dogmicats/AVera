@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "pack_name": "avera-official-default",
-  "version": "2026.12.23.1",
+  "version": "2026.12.25.1",
   "sources": {
     "official_madonna": {
       "enabled": true,
@@ -278,7 +278,7 @@
       "tier": 1,
       "domains": ["https://www.mgstage.com"],
       "route_prefixes": ["SIRO", "259LUXU", "200GANA", "300MIUM", "300MAAN", "261ARA", "300NTK", "230OREC", "ABP", "ABW", "ABF", "CHN", "SGA"],
-      "channel": "site_proxy",
+      "channel": "scraper_proxy",
       "label": "MGStage（素人 / 蚊香社）"
     },
     "giga": {
@@ -388,11 +388,11 @@
     "runtime_sec": ["avbase", "fanza", "r18dev", "javbus", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "giga", "tokyo_hot", "heyzo", "jav321", "fc2_market", "mgstage", "metatube"],
     "poster_url": ["javdb", "javbus", "avbase", "fanza", "r18dev", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "fc2hub", "giga", "tokyo_hot", "heyzo", "jav321", "mgstage", "airav", "metatube"],
     "fanart_url": ["fanza", "javbus", "avbase", "r18dev", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "fc2hub", "giga", "tokyo_hot", "heyzo", "jav321", "mgstage", "airav", "metatube"],
-    "extrafanart": ["fanza", "giga", "avbase", "r18dev", "javbus", "javdb", "jav321", "mgstage", "1pondo", "caribbeancom", "fc2_market", "metatube"],
+    "extrafanart": ["fanza", "giga", "avbase", "r18dev", "javdb", "jav321", "mgstage", "javbus", "1pondo", "caribbeancom", "fc2_market", "metatube"],
     "tags": ["javdb", "javbus", "avbase", "r18dev", "giga", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "fc2hub", "fc2ppvdb", "tokyo_hot", "heyzo", "jav321", "mgstage", "airav", "metatube"],
     "community_score": ["javdb", "r18dev", "jav321"],
     "giga_tags": ["giga"],
-    "trailer_urls": ["javdb", "avbase", "r18dev", "giga", "1pondo", "caribbeancom", "javbus", "javtrailers"]
+    "trailer_urls": ["javdb", "jav321", "mgstage", "avbase", "fanza", "r18dev", "giga", "1pondo", "caribbeancom", "javbus", "javtrailers"]
   },
   "compilation_prefixes": [
     "OFJE", "MIZD", "IDBD", "BBAN", "KAVR", "MDBK", "PBD", "CADV", "REBD", "BEST"

@@ -156,6 +156,51 @@ function CloudWatch({ lib }: { lib: LibraryMonitorEntry }) {
   );
 }
 
+function TrailerPlaybackSwitch() {
+  const { pushToast } = useApp();
+  const qc = useQueryClient();
+  const q = useQuery({
+    queryKey: ['v1-settings-trailers'],
+    queryFn: () => transport.request<{ enabled?: boolean }>('/api/v1/settings/trailers'),
+  });
+  const save = useMutation({
+    mutationFn: (enabled: boolean) =>
+      transport.request<{ enabled?: boolean }>('/api/v1/settings/trailers', {
+        method: 'PUT',
+        body: JSON.stringify({ enabled }),
+      }),
+    onSuccess: async (res) => {
+      const on = Boolean(res?.enabled);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['v1-settings-trailers'] }),
+        qc.invalidateQueries({ queryKey: ['capabilities'] }),
+        qc.invalidateQueries({ queryKey: ['item'] }),
+      ]);
+      pushToast(on ? '已开启详情页预告片试播（已刮削到预告片的影片会直接显示）' : '已隐藏详情页预告片试播', 'accent');
+    },
+    onError: () => pushToast('切换预告片试播状态失败，请重试', 'danger'),
+  });
+  const enabled = Boolean(q.data?.enabled);
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--stroke)] bg-white/[0.025] px-3.5 py-2.5">
+      <div className="min-w-0">
+        <div className="text-xs font-medium text-white/95">详情页预告片在线试播</div>
+        <div className="text-[11px] text-[var(--text-dim)] mt-0.5">
+          刮削时会自动收集预告片地址；开启后影片详情页将显示可直接播放的预告片（默认隐藏）
+        </div>
+      </div>
+      <GlassCapsule
+        size="sm"
+        active={enabled}
+        disabled={q.isLoading || save.isPending}
+        onClick={() => save.mutate(!enabled)}
+      >
+        {save.isPending ? '保存中…' : enabled ? '已开启' : '未开启 · 点击启用'}
+      </GlassCapsule>
+    </div>
+  );
+}
+
 function sourceHumanState(src: SourceMetaEntry): {
   kind: 'healthy' | 'fallback' | 'changed';
   text: string;
@@ -1773,8 +1818,9 @@ export const ScraperCenterPanel: React.FC<{
                 })}
               </div>
 
-              {/* 辅助工具区：追更目录与 R18 离线索引收在底部折叠，不干扰主列表 */}
+              {/* 辅助工具区：预告片开关、追更目录与 R18 离线索引 */}
               <div className="pt-2 space-y-2 border-t border-[var(--stroke)]">
+                <TrailerPlaybackSwitch />
                 {covered.length > 0 ? (
                   <details className="rounded-xl border border-[var(--stroke)] bg-white/[0.02] px-3.5 py-2.5">
                     <summary className="cursor-pointer text-xs font-medium text-white/90">

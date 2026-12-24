@@ -7,7 +7,7 @@ import { transport } from '@/adapters/transport';
 const labels: Record<string, string> = {
   plot: '剧情简介', poster: '竖版海报', fanart: '横版封面', title: '片名', original_title: '原片名',
   actors: '演员', tags: '标签', studio: '片商', series: '系列', publisher: '发行方', director: '导演',
-  release_date: '发行日期', runtime_sec: '时长', extrafanart: '剧照',
+  release_date: '发行日期', runtime_sec: '时长', extrafanart: '剧照', trailer_urls: '预告片',
 };
 type Line = {field: string; current: string; candidate: string; source: string; reason: string; samples?: string[]};
 type Preview = {preview_id: string; lines: Line[]; incomplete: boolean};
