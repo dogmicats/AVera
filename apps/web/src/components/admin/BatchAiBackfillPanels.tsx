@@ -29,6 +29,8 @@ const CHAP_BATCH_OPTIONS = [10, 20, 50, 100];
 const TRANS_BATCH_OPTIONS = [10, 30, 100, 200];
 const VISION_BATCH_OPTIONS = [50, 100, 150, 500];
 
+type IdleTrack = 'vision' | 'chapters' | 'translate';
+
 interface IdleBackfillStats {
   last_tick_at?: string;
   today_date?: string;
@@ -39,6 +41,8 @@ interface IdleBackfillStats {
   last_chapters_at?: string;
   last_translate_at?: string;
   last_status?: string;
+  track_status?: Partial<Record<IdleTrack, string>>;
+  track_note?: Partial<Record<IdleTrack, string>>;
 }
 
 function formatIdleTime(iso?: string): string {
@@ -51,6 +55,7 @@ function formatIdleTime(iso?: string): string {
 
 function renderIdleStatusLine(
   enabled: boolean,
+  track: IdleTrack,
   stats: IdleBackfillStats | undefined,
   todayCount: number,
   lastAt: string | undefined,
@@ -63,22 +68,42 @@ function renderIdleStatusLine(
       </div>
     );
   }
-  const t = formatIdleTime(lastAt || stats?.last_tick_at);
+  const ownTime = formatIdleTime(lastAt);
+  const tickTime = formatIdleTime(stats?.last_tick_at);
+  const timeSuffix = ownTime ? ` · 上次 ${ownTime}` : tickTime ? ` · 巡检 ${tickTime}` : '';
+  const trackState = stats?.track_status?.[track] || stats?.last_status || 'idle';
+  const note = (stats?.track_note?.[track] || '').trim();
+  const isWarn = trackState === 'fuse_tripped' || trackState === 'disabled';
+  const isErr = trackState === 'error';
   const statusTag =
-    stats?.last_status === 'yielded_playback'
-      ? '观影避让中'
-      : stats?.last_status === 'offpeak_wait'
-        ? '等待夜间低价时段'
-        : '后台空闲值守中（每 15 分钟）';
+    trackState === 'fuse_tripped'
+      ? note || '触发额度或熔断保护，已暂停'
+      : trackState === 'error'
+        ? note || '本轮自动执行异常，等待重试'
+        : trackState === 'disabled'
+          ? note || '模型未就绪或已暂停'
+          : trackState === 'yielded_playback'
+            ? '观影避让中'
+            : trackState === 'offpeak_wait'
+              ? '等待夜间低价时段'
+              : '后台空闲值守中（每 15 分钟）';
+  const boxCls = isErr
+    ? 'bg-rose-500/[0.08] border-rose-400/25'
+    : isWarn
+      ? 'bg-amber-500/[0.08] border-amber-400/25'
+      : 'bg-emerald-500/[0.07] border-emerald-400/20';
+  const textCls = isErr ? 'text-rose-200' : isWarn ? 'text-amber-200' : 'text-emerald-200';
+  const countCls = isErr ? 'text-rose-100/90' : isWarn ? 'text-amber-100/90' : 'text-emerald-100/90';
+  const dotCls = isErr ? 'bg-rose-400' : isWarn ? 'bg-amber-400' : 'bg-emerald-400';
   return (
-    <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl bg-emerald-500/[0.07] border border-emerald-400/20 px-2.5 py-1.5 text-[11px] tabular-nums">
-      <span className="inline-flex items-center gap-1.5 text-emerald-200">
-        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0" />
+    <div className={`flex flex-wrap items-center justify-between gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] tabular-nums ${boxCls}`}>
+      <span className={`inline-flex items-center gap-1.5 ${textCls}`}>
+        <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${dotCls}`} />
         <span>{statusTag}</span>
       </span>
-      <span className="text-emerald-100/90">
+      <span className={countCls}>
         今日自动 +{todayCount} {unitLabel}
-        {t ? ` · 上次 ${t}` : ''}
+        {timeSuffix}
       </span>
     </div>
   );
@@ -299,6 +324,7 @@ export const BatchAiBackfillPanels: React.FC = () => {
 
             {renderIdleStatusLine(
               policy.warm_mode === 'backfill',
+              'chapters',
               chapIdleStats,
               Number(chapIdleStats?.today_chapters ?? 0),
               chapIdleStats?.last_chapters_at,
@@ -473,6 +499,7 @@ export const BatchAiBackfillPanels: React.FC = () => {
 
             {renderIdleStatusLine(
               transPolicy.warm_mode === 'backfill',
+              'translate',
               transIdleStats,
               Number(transIdleStats?.today_translate ?? 0),
               transIdleStats?.last_translate_at,
@@ -618,6 +645,7 @@ export const BatchAiBackfillPanels: React.FC = () => {
 
             {renderIdleStatusLine(
               vision?.idle_warmup !== false,
+              'vision',
               visionIdleStats,
               Number(visionIdleStats?.today_vision ?? 0),
               visionIdleStats?.last_vision_at,

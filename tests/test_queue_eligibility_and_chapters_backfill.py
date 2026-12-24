@@ -378,3 +378,93 @@ def test_translation_fuse_prevents_free_fallback_and_resets_daily_counts(tmp_pat
     assert result["idle_stats"]["today_translate"] == 0
     assert result["idle_stats"]["last_translate_at"] == "old"
     llm.chat_complete.assert_called_once()
+
+
+def test_long_transcript_spans_full_movie_and_fits_prompt(tmp_path):
+    from server.ai.llm_core import MAX_INPUT_TOKENS_HARD, estimate_tokens
+    from server.ai.subtitles import SubtitleCue, compress_cues_for_llm
+
+    cues = [SubtitleCue(i, i * 3000, i * 3000 + 1000, "对白" * 35) for i in range(1, 3001)]
+    # Include an actual transition and verify it is retained.
+    cues[1000] = SubtitleCue(1001, cues[999].end_ms + 90000, cues[999].end_ms + 91000, "转场")
+    text = compress_cues_for_llm(cues)
+    assert len(text) <= 32000
+    assert "#1 " in text and "#3000 " in text and "转场/静默" in text
+    selected = [int(line.split()[0][1:]) for line in text.splitlines() if line.startswith("#")]
+    assert any(1200 < i < 1800 for i in selected)
+    db, llm, subs, _, _, _ = _make_services(tmp_path)
+    llm.is_configured = lambda _: True
+    subs.load_cues = MagicMock(return_value=(cues, "sha", False))
+    seen = {}
+    def capture(**kwargs):
+        seen.update(kwargs)
+        raise RuntimeError("test capture")
+    llm.chat_complete = capture
+    subs.analyze_chapters("sample", force=True)
+    assert estimate_tokens(seen["system_prompt"]) + estimate_tokens(seen["user_prompt"]) <= MAX_INPUT_TOKENS_HARD - 1400
+    assert "#3000 " in seen["user_prompt"]
+
+
+def test_input_too_large_skips_item_and_continues(tmp_path):
+    from server.ai.llm_core import LLMInputTooLargeError
+    from server.ai.subtitles import SubtitleCue
+
+    db, llm, subs, _, _, _ = _make_services(tmp_path)
+    _enable_idle(db, llm)
+    cues = [SubtitleCue(i, i * 1000, i * 1000 + 900, "dialogue") for i in range(1, 50)]
+    subs.load_cues = MagicMock(return_value=(cues, "sha", False))
+    llm.chat_complete = MagicMock(side_effect=LLMInputTooLargeError("oversize"))
+    result = subs.analyze_chapters("one", force=True)
+    assert result["status"] == "input_too_large" and result["fuse_tripped"] is False
+    subs._chapter_targets = MagicMock(return_value=([("one", "one"), ("two", "two")], set()))
+    subs.analyze_chapters = MagicMock(side_effect=[result, {"ok": True, "status": "ok"}])
+    result = subs.start_chapters_backfill(automatic=True, auto_find_subtitles=False, should_stop=lambda: False)
+    assert result["skipped"] == 1 and result["ok_count"] == 1 and result["done"] == 2
+    assert not result.get("fuse_tripped") and subs.analyze_chapters.call_count == 2
+
+
+@pytest.mark.parametrize("chapter_result", [
+    {"ok_count": 0, "errors": 0, "skipped": 1},
+    {"ok_count": 0, "errors": 1, "skipped": 0},
+])
+def test_idle_tracks_continue_and_persist_status(tmp_path, chapter_result):
+    from server.ai.idle import idle_stats
+
+    db, llm, subs, vision, tr, caretaker = _make_services(tmp_path)
+    _enable_idle(db, llm)
+    vision.idle_vision_batch = MagicMock(return_value=(0, 0))
+    subs.start_chapters_backfill = MagicMock(return_value=chapter_result)
+    tr.backfill_batch = MagicMock(return_value={"translated": 1, "cache_hits": 0})
+    result = caretaker.run_idle_ai_backfill_tick()
+    tr.backfill_batch.assert_called_once()
+    stats = idle_stats(db)
+    assert stats == result["idle_stats"]
+    assert stats["track_status"]["chapters"] == ("error" if chapter_result["errors"] else "idle")
+    assert stats["track_status"]["translate"] == "ran"
+    if chapter_result["errors"]:
+        assert stats["track_note"]["chapters"] == "本轮执行异常"
+
+
+def test_idle_global_fuse_marks_both_llm_tracks(tmp_path):
+    db, llm, subs, vision, tr, caretaker = _make_services(tmp_path)
+    _enable_idle(db, llm)
+    vision.idle_vision_batch = MagicMock(return_value=(0, 0))
+    subs.start_chapters_backfill = MagicMock(return_value={"ok_count": 0, "errors": 0, "fuse_tripped": True})
+    tr.backfill_batch = MagicMock()
+    stats = caretaker.run_idle_ai_backfill_tick()["idle_stats"]
+    assert stats["track_status"]["chapters"] == stats["track_status"]["translate"] == "fuse_tripped"
+    assert stats["track_note"]["translate"] == "额度/熔断保护已暂停"
+    tr.backfill_batch.assert_not_called()
+
+
+def test_idle_chapter_exception_does_not_stop_translation(tmp_path):
+    db, llm, subs, vision, tr, caretaker = _make_services(tmp_path)
+    _enable_idle(db, llm)
+    vision.idle_vision_batch = MagicMock(return_value=(0, 0))
+    subs.start_chapters_backfill = MagicMock(side_effect=RuntimeError("private detail"))
+    tr.backfill_batch = MagicMock(return_value={"translated": 1, "cache_hits": 0})
+    stats = caretaker.run_idle_ai_backfill_tick()["idle_stats"]
+    assert stats["track_status"]["chapters"] == "error"
+    assert stats["track_status"]["translate"] == "ran"
+    assert "private detail" not in json.dumps(stats)
+    tr.backfill_batch.assert_called_once()
