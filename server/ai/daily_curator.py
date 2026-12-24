@@ -23,7 +23,10 @@ def load_visual_signals(db, user_id: int, candidate_cks) -> dict:
         if cache is None:
             cache = _visual_caches[db] = TTLCache(300, 32)
     version = db.version("still_attrs", "still_likes", "favorites", "user_ratings", "history", "app_settings")
-    return cache.get_or_create((user_id, keys), lambda: _load_visual_signals(db, user_id, keys), version=version)
+    signals = cache.get_or_create((user_id,), lambda: _load_visual_signals(db, user_id, None), version=version, shared=True)
+    relevant = keys | signals["_positive_cks"] | signals["liked_cks"]
+    return {**{k: v.copy() for k, v in signals.items() if k not in ("ck_terms", "_positive_cks")},
+            "ck_terms": {k: set(v) for k, v in signals["ck_terms"].items() if k in relevant}}
 
 
 def _load_visual_signals(db, user_id: int, candidate_cks) -> dict:
@@ -39,8 +42,7 @@ def _load_visual_signals(db, user_id: int, candidate_cks) -> dict:
         liked_refs = {(r[0], r[1]) for r in likes}
         positives = {r[0] for r in conn.execute("SELECT canonical_key FROM favorites WHERE user_id=? UNION SELECT canonical_key FROM user_ratings WHERE user_id=? AND score>=4 UNION SELECT canonical_key FROM history WHERE user_id=? AND (finished=1 OR (duration>0 AND position>=duration*0.4))", (user_id, user_id, user_id))}
         positives -= {r[0] for r in conn.execute("SELECT canonical_key FROM user_ratings WHERE user_id=? AND score<=2", (user_id,))}
-        keys = set(candidate_cks) | positives | liked_cks
-        for ck, ref, raw in conn.execute("SELECT canonical_key,still_ref,attrs_json FROM still_attrs WHERE canonical_key IN (SELECT value FROM json_each(?))", (json.dumps(list(keys)),)):
+        for ck, ref, raw in conn.execute("SELECT canonical_key,still_ref,attrs_json FROM still_attrs"):
             try:
                 proof = json.loads(raw).get("gallery_v1", {})
                 labels = proof.get("labels", [])
@@ -79,7 +81,7 @@ def _load_visual_signals(db, user_id: int, candidate_cks) -> dict:
                     for group in groups if isinstance(groups, list) else []:
                         if isinstance(group, list):
                             weights.update({v for v in group if isinstance(v, str) and v in valid})
-    return {"ck_terms": dict(ck_terms), "liked_cks": liked_cks,
+    return {"ck_terms": {k: frozenset(v) for k, v in ck_terms.items()}, "_positive_cks": positives, "liked_cks": liked_cks,
             "user_term_weights": weights, "reduced_terms": reduced}
 
 
@@ -99,9 +101,9 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
     ck_terms = vis.get("ck_terms") or {}
     reduced = set(vis.get("reduced_terms") or ())
     weights = vis.get("user_term_weights") or Counter()
-    terms = [t for t, w in sorted(weights.items(), key=lambda x: (-x[1], x[0])) if w > 0 and t in TERMS and t not in reduced]
+    terms = [t for t, w in sorted(weights.items(), key=lambda x: (-x[1], x[0])) if w > 0 and t in TERMS and t not in reduced][:24]
     plot_w = user_ctx.get("plot_w") or Counter()
-    plots = [t for t, w in sorted(plot_w.items(), key=lambda x: (-x[1], x[0])) if w > 0]
+    plots = [t for t, w in sorted(plot_w.items(), key=lambda x: (-x[1], x[0])) if w > 0][:32]
     chapter_counts = user_ctx.get("chapter_counts") or {}
     stories = set(user_ctx.get("story_cks") or ())
     subs = set(user_ctx.get("sub_cks") or ())
@@ -110,6 +112,32 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
     results = []
     def ck(row): return row["canonical_key"]
     def has_term(row, term): return term in ck_terms.get(ck(row), set()) and term not in reduced
+    term_set, plot_set = set(terms), set(plots)
+    directors = [d for d, w in sorted((user_ctx.get("director_w") or {}).items(), key=lambda x: -x[1]) if w > 0][:20]
+    studios = [s for s, w in sorted((user_ctx.get("studio_w") or {}).items(), key=lambda x: -x[1]) if w > 0][:20]
+    director_set, studio_set = set(directors), set(studios)
+    birthdays = set(user_ctx.get("birthday_actors") or ())
+    by_term, by_plot, by_director, by_studio_year = (defaultdict(set) for _ in range(4))
+    by_actor_all = defaultdict(list)
+    # Integer positions preserve input order even when set intersections are used.
+    for i, row in enumerate(candidates):
+        for t in set(ck_terms.get(ck(row), ())) & term_set:
+            by_term[t].add(i)
+        for p in set(row.get("ptags", ())) & plot_set:
+            by_plot[p].add(i)
+        director, studio = row.get("director"), row.get("studio")
+        if director in director_set:
+            by_director[director].add(i)
+        year = str(row.get("release_date") or "")[:4]
+        if studio in studio_set and year.isdigit():
+            by_studio_year[(studio, int(year))].add(i)
+    for row in all_rows:
+        for actor in set(row.get("actors", ())) & birthdays:
+            by_actor_all[actor].append(row)
+    def indexed(indices):
+        if len(indices) < 4:
+            return []
+        return [candidates[i] for i in sorted(indices)]
     def add(kind, title, rows, save_mode="snapshot", rules=None, tags=None):
         unique = {ck(r): r for r in rows}
         if len(unique) < 4:
@@ -131,7 +159,7 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
         if not info.person or info.group not in ("outfit", "look", "state"):
             continue
         by_actor = {}
-        for row in sorted(candidates, key=lambda r: (-float(r.get("rating_val") or 0), ck(r))):
+        for row in sorted(indexed(by_term[term]), key=lambda r: (-float(r.get("rating_val") or 0), ck(r))):
             names = list(dict.fromkeys(a for a in row.get("actors", []) if a))
             if len(names) == 1 and names[0] in actress_names and has_term(row, term):
                 by_actor.setdefault(names[0], row)
@@ -146,8 +174,8 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
     for i, t in enumerate(terms):
         for u in terms[i+1:]:
             if TERMS[u].group != TERMS[t].group:
-                add("visual_combo", f"{TERMS[t].name} · {TERMS[u].name}", [r for r in candidates if has_term(r, t) and has_term(r, u)], "dynamic", {"visual_terms": [t, u], "unwatched": True}, [TERMS[t].name, TERMS[u].name])
-        add("visual_combo", f"{TERMS[t].name} 精选", [r for r in candidates if has_term(r, t)], "dynamic", {"visual_terms": [t], "unwatched": True}, [TERMS[t].name])
+                add("visual_combo", f"{TERMS[t].name} · {TERMS[u].name}", indexed(by_term[t] & by_term[u]), "dynamic", {"visual_terms": [t, u], "unwatched": True}, [TERMS[t].name, TERMS[u].name])
+        add("visual_combo", f"{TERMS[t].name} 精选", indexed(by_term[t]), "dynamic", {"visual_terms": [t], "unwatched": True}, [TERMS[t].name])
     liked = set(vis.get("liked_cks") or ()) | {k for k, v in ratings.items() if v == 5}
     reference = set().union(*(ck_terms.get(k, set()) for k in liked)) - reduced if liked else set()
     if reference:
@@ -156,17 +184,16 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
         add("visual_twin", "相似画风推荐", twin)
     for t in terms:
         for p in plots:
-            add("visual_plot", f"{TERMS[t].name} · {p}", [r for r in candidates if has_term(r, t) and p in r.get("ptags", [])], "dynamic", {"visual_terms": [t], "plot_tags": [p], "unwatched": True}, [TERMS[t].name, p])
+            add("visual_plot", f"{TERMS[t].name} · {p}", indexed(by_term[t] & by_plot[p]), "dynamic", {"visual_terms": [t], "plot_tags": [p], "unwatched": True}, [TERMS[t].name, p])
     for p in plots:
-        add("plot_night", f"{p} 精选", [r for r in candidates if p in r.get("ptags", []) and chapter_counts.get(ck(r), 0)], "dynamic", {"plot_tags": [p], "has_chapters": True, "unwatched": True}, [p])
+        add("plot_night", f"{p} 精选", [r for r in indexed(by_plot[p]) if chapter_counts.get(ck(r), 0)], "dynamic", {"plot_tags": [p], "has_chapters": True, "unwatched": True}, [p])
     add("story_cinema", "已成书视觉小说", [r for r in all_rows if ck(r) in stories], "dynamic", {"has_story": True})
     for actor in user_ctx.get("birthday_actors") or []:
-        if add("birthday", f"{actor} 生日特辑", [r for r in all_rows if actor in r.get("actors", [])], "dynamic", {"actor": actor}): break
+        if add("birthday", f"{actor} 生日特辑", by_actor_all[actor], "dynamic", {"actor": actor}): break
     people = set(user_ctx.get("followed_actors") or ()) | set((user_ctx.get("actor_w") or {}).keys())
     add("people_universe", "常看演员共演", [r for r in candidates if len(set(r.get("actors", [])) & people) >= 2])
-    for director, weight in sorted((user_ctx.get("director_w") or {}).items(), key=lambda x: -x[1]):
-        if weight > 0:
-            add("director_gems", f"{director} 作品精选", [r for r in candidates if r.get("director") == director], "dynamic", {"director": director, "unwatched": True}, [director])
+    for director in directors:
+        add("director_gems", f"{director} 作品精选", indexed(by_director[director]), "dynamic", {"director": director, "unwatched": True}, [director])
     later = user_ctx.get("watch_later_dates") or {}
     add("watch_later_ready", "稍后再看 · 高清已就位", [r for r in candidates if ck(r) in later and (ck(r) in subs or ready.intersection(versions.get(ck(r), ())))])
     high = {"破解", "无码", "LTX"}
@@ -184,11 +211,11 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
             return old or (not h["finished"] and .15 <= progress <= .60)
         except (ValueError, TypeError, KeyError): return False
     add("rewatch", "高分值得重温", [r for r in all_rows if rewatch(r)])
-    for studio, weight in sorted((user_ctx.get("studio_w") or {}).items(), key=lambda x: -x[1]):
-        if weight <= 0: continue
-        years = sorted({int(str(r.get("release_date") or "")[:4]) for r in candidates if r.get("studio") == studio and str(r.get("release_date") or "")[:4].isdigit()}, reverse=True)
+    for studio in studios:
+        years = sorted((y for s, y in by_studio_year if s == studio), reverse=True)
         for y in years:
-            add("era_capsule", f"{studio} {y-3}–{y}", [r for r in candidates if r.get("studio") == studio and str(y-3) <= str(r.get("release_date") or "")[:4] <= str(y)], "dynamic", {"studio": studio, "year_from": y-3, "year_to": y, "unwatched": True}, [studio])
+            indices = set().union(*(by_studio_year.get((studio, year), set()) for year in range(y - 3, y + 1)))
+            add("era_capsule", f"{studio} {y-3}–{y}", indexed(indices), "dynamic", {"studio": studio, "year_from": y-3, "year_to": y, "unwatched": True}, [studio])
     known = set(user_ctx.get("watched_actors") or ())
     add("explore_gem", "高分冷门推荐", [r for r in candidates if float(r.get("rating_val") or 0) >= 7 and r.get("actors") and not set(r["actors"]) & known])
     add("cloud_gems", "云端高分未看", [r for r in candidates if r.get("no_local") and float(r.get("rating_val") or 0) >= 7])

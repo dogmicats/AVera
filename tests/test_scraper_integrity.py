@@ -137,6 +137,31 @@ def test_clear_corrupt_plot_respects_locks(api, monkeypatch):
         assert conn.execute("SELECT plot FROM catalog_items WHERE id=?", (iid,)).fetchone()[0] == "ZZZ-999 locked"
 
 
+def test_rescrape_clears_cached_translation_of_legacy_jav321_plot(api, monkeypatch):
+    import hashlib
+    _, ctx = api
+    key = "ABW-265"
+    iid = _catalog(ctx, key)
+    raw = "別の作品の紹介文 MGSだけのおまけ映像"
+    translated = "和久井美兔的超最新上瘾按摩服务 53 【附赠仅限MGS的额外影像】"
+    monkeypatch.setattr(ctx.scraper, "fetch_sources_with_telemetry", lambda *a, **k: ({"javdb": ScrapedRawRecord("javdb", key, number=key, title="Film")}, {}, {}))
+    monkeypatch.setattr(ctx.scraper, "_download_and_crop_cover", lambda *a, **k: None)
+    with ctx.db.catalog_db() as conn:
+        conn.execute("UPDATE catalog_items SET plot=?,locked_fields_json='[]' WHERE id=?", (translated, iid))
+        conn.execute("INSERT OR REPLACE INTO scrape_raw_cache(source_id,canonical_key,payload_json,fetched_at,expires_at) VALUES('jav321',?,?,?,?)", (key, json.dumps({"plot": raw}), "now", ""))
+        conn.execute("INSERT INTO translation_cache(src_hash,target_lang,field_type,prompt_ver,translated_text,provider,created_at) VALUES(?,?,?,?,?,?,?)", (hashlib.sha256(raw.encode('utf-8')).hexdigest(), "zh-CN", "plot", "v1", translated, "test", "now"))
+    assert ctx.scraper.scrape_number(key, use_cache=False)["ok"]
+    with ctx.db.catalog_db() as conn:
+        assert conn.execute("SELECT plot FROM catalog_items WHERE id=?", (iid,)).fetchone()[0] == ""
+        assert conn.execute("SELECT plot FROM catalog_fts WHERE rowid=?", (iid,)).fetchone()[0] == ""
+
+
+def test_retail_bonus_title_is_not_a_synopsis():
+    from server.scraper.source_checks import risky_plot
+    assert risky_plot("和久井美兔的超最新上瘾按摩服务 53 【附赠仅限MGS的额外影像】", "Film", "ABW-265")
+    assert not risky_plot("她回到了故乡，开始新的生活。附赠仅限MGS的额外影像。", "Film", "ABW-265")
+
+
 def test_javtrailers_prestige_fallback_and_fanza_videoobject(api):
     from server.scraper.adapters import JavTrailersAdapter, _detail_record
     _, ctx = api
