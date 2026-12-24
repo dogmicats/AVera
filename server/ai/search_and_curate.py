@@ -187,8 +187,8 @@ def _radar_defaults():
         "noise_title_regex": (
             r"(BEST|総集編|总集篇|ベスト|合集|精选|精選|4時間|6時間|8時間|10時間|12時間|16時間|24時間|\d{1,2}時間超|4小时|8小时|"
             r"\d+人\d+時間|大集合|COMPLETE|BOX|オムニバス|Special\s*DVD|スペシャルDVD|キャンペーン|"
-            r"【プレコレ】|【数量限定】|特典DVD付き|A[45]フォトカード|A[45]ポスター|アクリルフレーム|アクリルスタンド|マグネットと特典|"
-            r"生写真\d*枚(?:付き|セット)|チェキセット|ブルーレイディスク|【FANZA限定】.*(?:セット|チェキ|生写真|ブルーレイ)|特典付き|カチコチTV|メイキング|大全集|永久保存版|\bVR\b|【VR】)"
+            r"【プレコレ】|【数量限定】|A[45]フォトカード|A[45]ポスター|アクリルフレーム|アクリルスタンド|マグネットと特典|"
+            r"カチコチTV|メイキング|大全集|永久保存版|\bVR\b|【VR】)"
         ),
     }
 
@@ -1591,6 +1591,22 @@ class SearchAndCurateService:
         for a in (extra_aliases or []):
             _add_raw(str(a or ""))
 
+        aliases = getattr(getattr(self, "rules", None), "active", {}).get("actor_aliases", {})
+        if isinstance(aliases, dict):
+            # Expand transitively: a catalog alias may itself bridge two configured entries.
+            previous = -1
+            while previous != len(collected):
+                previous = len(collected)
+                present = {name.casefold() for name in collected}
+                for canonical, values in aliases.items():
+                    group = [part.strip() for value in [canonical, *(values if isinstance(values, list) else [])]
+                             for part in re.split(r"[,\uFF0C\u3001/|]+", str(value)) if part.strip()]
+                    if present.intersection(str(v).strip().casefold() for v in group):
+                        for value in group:
+                            if str(value).strip().casefold() not in present:
+                                _add_raw(str(value))
+                                present.add(str(value).strip().casefold())
+
         dedup: list[str] = []
         seen_cf: set[str] = set()
         for nm in collected:
@@ -1707,7 +1723,7 @@ class SearchAndCurateService:
         return out
 
     def _fetch_avbase_actor(self, actor_id: int, actor_name: str, local_nums: set[str], hints: dict[str, str], max_pages: int = 10, *, cursor=None, known=None, candidate_names: list[str] | None = None,
-                             sample=None) -> tuple[list[dict], str]:
+                             sample=None, _alias_pass=False) -> tuple[list[dict], str]:
         """首选源：avbase.net 演员页 __NEXT_DATA__ 结构化 JSON（支持增量与断点续查，自动优先尝试日文原名/别名）。"""
         if not self._provider_ok("avbase"):
             return [], "AVBase 处于失败冷却期"
@@ -1724,6 +1740,7 @@ class SearchAndCurateService:
                 urls.append(by_name)
 
         last_err = ""
+        saw_empty = False
         sample = sample if sample is not None else {}
         max_pages = max(1, min(int(max_pages), 10))
         cursor = cursor if cursor is not None else {}
@@ -1767,9 +1784,8 @@ class SearchAndCurateService:
                     if page == 1:
                         total_reported = int(pp.get("total") or 0)
                         if not works and pp.get("total") in (0, "0"):
-                            self._provider_mark("avbase", True)
-                            cursor.clear()
-                            return [], ""
+                            saw_empty = True
+                            break
                 except Exception as exc:
                     interrupted = True
                     if page == 1:
@@ -1793,7 +1809,9 @@ class SearchAndCurateService:
                     seen.add(num)
                     page_new += 1
                     prods = [p for p in (w.get("products") or []) if isinstance(p, dict)]
-                    p0 = {**w, **(prods[0] if prods else {})}
+                    product = min(prods, key=lambda p: bool(re.search(
+                        r"ブルーレイ|FANZA限定|生写真|チェキ|特典", str(p.get("title") or ""), re.I))) if prods else {}
+                    p0 = {**w, **product}
                     rdate = _parse_js_date(w.get("min_date") or p0.get("date") or "")
                     title = str(w.get("title") or p0.get("title") or "").strip()
                     cover = str(p0.get("image_url") or p0.get("thumbnail_url") or "").strip()
@@ -1861,12 +1879,31 @@ class SearchAndCurateService:
                     cursor.clear()
                 elif interrupted and cursor:
                     cursor["interrupted"] = True
-                self._provider_mark("avbase", not interrupted, error)
+                if not _alias_pass:
+                    self._provider_mark("avbase", not interrupted, error)
+                if not _alias_pass and resume == 1:
+                    # Only distinct kana stage names; spelling variants should not multiply requests.
+                    aliases = [n for n in name_pool if re.search(r"[\u3040-\u30ff]", n)]
+                    aliases = list(dict.fromkeys(aliases))[:3]
+                    merged = {item["number"]: item for item in items}
+                    for alias in aliases:
+                        alias_url = f"{base}/talents/{urllib.parse.quote(alias)}"
+                        if alias_url == base_u:
+                            continue
+                        extra, issue = self._fetch_avbase_actor(
+                            0, alias, local_nums, {}, max_pages=1, cursor={}, known=None,
+                            candidate_names=[alias], sample={}, _alias_pass=True)
+                        for item in extra:
+                            merged.setdefault(item["number"], item)
+                        if extra and issue and not error:
+                            error = "\u522b\u540d\u76ee\u5f55\u4ecd\u6709\u4f5c\u54c1\u5f85\u6838\u5bf9\u3002"
+                    items = list(merged.values())
                 return items, error
             if not last_err:
                 last_err = "AVBase 未收录该演员作品"
         err_msg = last_err or "AVBase 不可达"
-        self._provider_mark("avbase", False, err_msg)
+        if not _alias_pass:
+            self._provider_mark("avbase", False, err_msg)
         return [], err_msg
 
 

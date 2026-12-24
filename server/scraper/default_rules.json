@@ -398,6 +398,11 @@
     "OFJE", "MIZD", "IDBD", "BBAN", "KAVR", "MDBK", "PBD", "CADV", "REBD", "BEST"
   ],
   "actor_aliases": {
+    "浅野心": ["浅野こころ", "浅野心", "歌野こころ", "歌野心", "Kokoro Asano", "Kokoro Utano"],
+    "佐佐木纱希": ["佐々木さき", "佐佐木纱希", "佐佐木沙希", "Saki Sasaki"],
+    "三田真铃": ["三田真鈴", "三田真铃", "Marin Mita"],
+    "小仓七海": ["小倉七海", "児玉七海", "儿玉七海", "Nanami Ogura", "Nanami Kodama"],
+    "架乃由罗": ["架乃ゆら", "架乃由羅", "Yura Kano"],
     "三上悠亚": ["三上悠亜", "三上悠亞", "Yua Mikami", "みかみゆあ", "鬼头桃菜", "鬼頭桃菜"],
     "桥本有菜": ["橋本ありな", "新ありな", "Arina Hashimoto", "Arina Arata", "新有菜", "橋本有菜"],
     "河北彩伽": ["河北彩花", "Saika Kawakita", "かわきたさいか"],
