@@ -2,6 +2,7 @@ import json
 from collections import Counter
 
 from server.ai.daily_curator import build_daily_decks
+from server.ai.gallery import explorer
 from server.ai.gallery.terms import TERMS
 from server.ai.vision import WARDROBE_GALLERY_TERMS, WARDROBE_PROFILES
 from server.db.connection import utc_now_iso
@@ -64,6 +65,39 @@ def test_actor_wall_matches_and_sorts(api):
         assert data['items'][0]['name'] == expected
         assert {x['name']: x['works'] for x in data['items']} == {'Alice': 2, 'Bob': 1}
         assert all(len(x['covers']) == len(x['photos']) for x in data['items'])
+
+
+def test_actor_wall_checks_only_page_and_caps_covers(api, monkeypatch):
+    client, ctx = api
+    actor(ctx, 'Alice'); actor(ctx, 'Bob')
+    for i in range(5):
+        iid, _ = sample(ctx, f'W-MANY-{i}', key='W-MANY', people=[['ol']], i=i)
+    credit(ctx, iid, ['Alice'])
+    bob, _ = sample(ctx, 'W-OTHER', people=[['ol']], i=5)
+    credit(ctx, bob, ['Bob'])
+    checked = []
+    original = explorer.Gallery._displayable
+
+    def track(gallery, hit, *, focused=False):
+        checked.append((gallery.photos[hit.id].solo_actor, focused))
+        return original(gallery, hit, focused=focused)
+
+    monkeypatch.setattr(explorer.Gallery, '_displayable', track)
+    payload = {'query': {'groups': [['ol']]}, 'sort': 'works', 'limit': 1}
+    response = client.post('/api/v1/gallery/actors', json=payload)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result['total_actors'] == 2 and result['has_more']
+    card = result['items'][0]
+    assert card['name'] == 'Alice' and card['photo_count'] == 5
+    assert len(card['covers']) == len(card['photos']) == 3
+    assert checked and all(name == 'Alice' and not focused for name, focused in checked)
+
+    checked.clear()
+    response = client.post('/api/v1/gallery/actors', json={**payload, 'offset': 1})
+    assert response.status_code == 200, response.text
+    assert [card['name'] for card in response.json()['items']] == ['Bob']
+    assert checked and all(name == 'Bob' and not focused for name, focused in checked)
 
 
 def test_plot_actor_links(api):
