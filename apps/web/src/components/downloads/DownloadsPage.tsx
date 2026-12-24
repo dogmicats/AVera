@@ -20,12 +20,15 @@ import {
   Link2,
   Loader2,
   Lock,
+  MoreHorizontal,
   Pause,
   Play,
   RefreshCw,
   RotateCcw,
+  Search,
   Settings,
   Shield,
+  Trash2,
   X,
 } from 'lucide-react';
 import { LocalCopyManager } from '@/components/admin/LocalCopyManager';
@@ -460,8 +463,8 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
   if (bossMode) return null;
   return (
     <div key={scope} className="mx-auto w-full max-w-screen-2xl space-y-4 px-3 py-4 sm:px-6 sm:py-6">
-      <header className="flex flex-col gap-3 rounded-2xl border border-[var(--stroke)] bg-[var(--card)] px-4 py-3.5 md:flex-row md:items-center md:justify-between">
-        <h1 className="text-lg font-semibold text-[var(--ink)] sm:text-xl shrink-0">下载中心</h1>
+      <header className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+        <h1 className="text-2xl font-bold text-white tracking-tight shrink-0">下载中心</h1>
         <TransferSections active={tab === 'local' ? 'local' : 'finished'} showLocal={admin}
           showLinks={!!meta?.enabled} showFinished={!!meta?.finished} savedCount={meta?.count} cloudCount={meta?.cloudCount} />
       </header>
@@ -511,6 +514,9 @@ function CloudDownloads({
     }
   }, [urlTab]);
   const [offset, setOffset] = useState<number>(0);
+  const [filterText, setFilterText] = useState<string>('');
+  const [batchMode, setBatchMode] = useState<boolean>(false);
+  const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [snapshot, setData] = useState<(DownloadList & { session: string }) | null>(null);
   const data = snapshot?.session === sessionKey ? snapshot : null;
   const [loading, setLoading] = useState<boolean>(false);
@@ -1312,17 +1318,17 @@ function CloudDownloads({
   return (
     <div className="min-h-screen bg-[var(--bg-root)] text-[var(--text-primary)]">
       <div className="mx-auto w-full max-w-screen-2xl space-y-3.5 px-3 py-4 sm:space-y-4 sm:px-6 sm:py-6">
-        {/* Top bar */}
-        <header className="flex flex-col gap-3 rounded-2xl border border-[var(--stroke)] bg-[var(--card)] px-4 py-3 xl:flex-row xl:items-center xl:justify-between">
+        {/* Clean open page header */}
+        <header className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
           <div className="flex items-center justify-between gap-3">
-            <h1 className="text-lg font-semibold text-[var(--ink)] sm:text-xl shrink-0">下载中心</h1>
+            <h1 className="text-2xl font-bold text-white tracking-tight shrink-0">下载中心</h1>
             {canDownload && !isLinksView && !showOnboarding && (
               <div className="flex items-center gap-1.5 xl:hidden">
                 <button
                   type="button"
                   aria-expanded={settingsOpen}
                   onClick={() => setSettingsOpen((prev) => !prev)}
-                  className="inline-flex min-h-[34px] shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)]"
+                  className="inline-flex h-8 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 text-xs font-medium text-white/90"
                 >
                   <Settings className="h-3.5 w-3.5" />
                   <span>设置</span>
@@ -1332,7 +1338,7 @@ function CloudDownloads({
                   disabled={loading || anyBusy}
                   aria-label="刷新下载队列"
                   onClick={handleManualRefresh}
-                  className="inline-flex min-h-[34px] shrink-0 items-center justify-center rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-2.5 py-1 text-xs text-[var(--text-primary)] disabled:opacity-50"
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.04] text-white/80 disabled:opacity-50"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
                 </button>
@@ -1358,7 +1364,7 @@ function CloudDownloads({
                     type="button"
                     aria-expanded={settingsOpen}
                     onClick={() => setSettingsOpen((prev) => !prev)}
-                    className="inline-flex min-h-[36px] shrink-0 whitespace-nowrap items-center justify-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
+                    className="inline-flex h-9 shrink-0 whitespace-nowrap items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors cursor-pointer"
                     style={
                       settingsOpen || providerSummary?.needsSetup
                         ? {
@@ -1367,8 +1373,8 @@ function CloudDownloads({
                             color: 'var(--gold)',
                           }
                         : {
-                            borderColor: 'var(--stroke)',
-                            backgroundColor: 'var(--soft)',
+                            borderColor: 'rgba(255,255,255,0.09)',
+                            backgroundColor: 'rgba(255,255,255,0.04)',
                             color: 'var(--text-primary)',
                           }
                     }
@@ -1376,16 +1382,16 @@ function CloudDownloads({
                     <Settings className="h-3.5 w-3.5" />
                     <span>下载设置</span>
                     {providerSummary?.needsSetup && (
-                      <span className="h-2 w-2 rounded-full bg-[var(--gold)]" aria-hidden="true" />
+                      <span className="h-1.5 w-1.5 rounded-full bg-[var(--gold)]" aria-hidden="true" />
                     )}
                   </button>
                   <button
                     type="button"
                     disabled={loading || anyBusy}
                     aria-label="刷新下载队列"
-                    title="刷新"
+                    title="刷新队列"
                     onClick={handleManualRefresh}
-                    className="inline-flex min-h-[36px] shrink-0 whitespace-nowrap items-center justify-center rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                    className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/[0.09] bg-white/[0.04] text-[var(--text-primary)] hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
                   </button>
@@ -1752,154 +1758,127 @@ function CloudDownloads({
             ) : (
             <section
               aria-label="后台下载任务列表"
-              className="rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-4 space-y-4"
+              className="overflow-hidden rounded-2xl border border-white/[0.08] bg-[var(--card)]"
             >
-              {/* Tabs */}
-              <div
-                role="tablist"
-                aria-label="任务分类"
-                className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap"
-              >
-                {TABS.map((item) => {
-                  const selected = tab === item.key && !activeQueue?.startsWith('group-');
-                  const count = data.counts[item.key] ?? 0;
-                  return (
-                    <button
-                      key={item.key}
-                      type="button"
-                      role="tab"
-                      aria-selected={selected}
-                      disabled={anyBusy}
-                      onClick={() => handleSelectTab(item.key)}
-                      className="flex min-h-[40px] items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 sm:min-w-[116px] sm:text-sm focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
-                      style={
-                        selected
-                          ? {
-                              borderColor: 'var(--gold)',
-                              backgroundColor: 'color-mix(in srgb, var(--gold) 14%, transparent)',
-                              color: 'var(--ink)',
-                            }
-                          : {
-                              borderColor: 'var(--stroke)',
-                              backgroundColor: 'var(--soft)',
-                              color: 'var(--text-primary)',
-                            }
-                      }
-                    >
-                      <span>{item.label}</span>
-                      <span
-                        className="inline-flex min-w-[22px] shrink-0 items-center justify-center rounded-full px-1.5 py-0.5 text-xs font-semibold"
-                        style={
-                          selected
-                            ? {
-                                backgroundColor: 'var(--gold)',
-                                color: 'var(--bg-root)',
-                              }
-                            : {
-                                backgroundColor: 'var(--card)',
-                                color: 'var(--text-dim)',
-                              }
-                        }
-                      >
-                        {count}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Batch retarget selection bar (current page only, up to 50) */}
-              {retargetEnabled && pageRetargetableTasks.length > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-3 py-2 text-xs">
+              {/* Unified Motrix-style toolbar: tabs + sub-filters + instant search + batch actions */}
+              <div className="flex flex-col gap-2.5 border-b border-white/[0.07] bg-white/[0.015] px-4 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
                   <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={anyBusy}
-                      onClick={() => {
-                        const pageIds = pageRetargetableTasks.map((t) => t.task_id);
-                        const allSelected =
-                          pageIds.length > 0 &&
-                          pageIds.every((id) => selectedRetargetIds.includes(id));
-                        setSelectedRetargetIds(allSelected ? [] : pageIds);
-                      }}
-                      className="min-h-[30px] rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-1 text-xs text-[var(--text-primary)] disabled:opacity-50"
+                    <div
+                      role="tablist"
+                      aria-label="任务分类"
+                      className="inline-flex items-center rounded-xl border border-white/[0.08] bg-black/25 p-0.5"
                     >
-                      {pageRetargetableTasks.every((t) =>
-                        selectedRetargetIds.includes(t.task_id),
-                      )
-                        ? '取消全选'
-                        : `全选本页可改（${pageRetargetableTasks.length}）`}
-                    </button>
+                      {TABS.map((item) => {
+                        const selected = tab === item.key && !activeQueue?.startsWith('group-');
+                        const count = data.counts[item.key] ?? 0;
+                        return (
+                          <button
+                            key={item.key}
+                            type="button"
+                            role="tab"
+                            aria-selected={selected}
+                            disabled={anyBusy}
+                            onClick={() => {
+                              setBatchMode(false);
+                              setSelectedRetargetIds([]);
+                              handleSelectTab(item.key);
+                            }}
+                            className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-all disabled:opacity-50 cursor-pointer ${
+                              selected
+                                ? 'bg-[rgba(var(--accent-rgb),0.22)] text-white shadow-sm'
+                                : 'text-[var(--text-dim)] hover:text-white'
+                            }`}
+                          >
+                            <span>{item.label}</span>
+                            <span
+                              className={`tabular-nums text-[11px] ${
+                                selected ? 'text-[var(--ink)] font-semibold' : 'text-white/40'
+                              }`}
+                            >
+                              {count}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
 
-                    {selectedRetargetTasks.length > 0 && (
-                      <span className="text-[var(--text-dim)] tabular-nums">
-                        已选 {selectedRetargetTasks.length} 笔（单次最多 {MAX_RETARGET_SELECT} 笔）
-                      </span>
+                    {!isBossMode && tab === 'review' && data.review_counts && (
+                      <div className="flex flex-wrap items-center gap-1">
+                        {([['failed', '失败'], ['manual', '待确认'], ['waiting', '待入库']] as const)
+                          .filter(([kind]) => (data.review_counts?.[kind] ?? 0) > 0 || activeQueue === 'review-' + kind)
+                          .map(([kind, label]) => {
+                            const key = 'review-' + kind;
+                            const selected = activeQueue === key;
+                            return (
+                              <button
+                                key={key}
+                                type="button"
+                                aria-pressed={selected}
+                                disabled={loading || anyBusy}
+                                onClick={() => (selected ? handleClearQueue() : handleSelectQueue(key))}
+                                className={`h-7 rounded-full border px-2.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                                  selected
+                                    ? 'border-[rgba(var(--ink-rgb),0.5)] bg-[var(--soft)] text-[var(--ink)]'
+                                    : 'border-white/[0.08] bg-white/[0.03] text-[var(--text-dim)] hover:text-white'
+                                }`}
+                              >
+                                {label} {data.review_counts?.[kind]}
+                              </button>
+                            );
+                          })}
+                      </div>
+                    )}
+
+                    {activeQueue?.startsWith('group-') && (
+                      <button
+                        type="button"
+                        onClick={handleClearQueue}
+                        className="inline-flex h-7 items-center gap-1 rounded-full bg-[var(--soft)] px-2.5 text-[11px] font-medium text-[var(--ink)] cursor-pointer"
+                      >
+                        <span>已筛选 {data.total} 条</span>
+                        <X className="h-3 w-3" />
+                      </button>
                     )}
                   </div>
 
-                  {selectedRetargetTasks.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={anyBusy}
-                        onClick={() => setSelectedRetargetIds([])}
-                        className="min-h-[30px] rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-1 text-xs text-[var(--text-dim)] hover:text-[var(--text-primary)] disabled:opacity-50"
-                      >
-                        清空
-                      </button>
-                      <button
-                        type="button"
-                        disabled={anyBusy}
-                        onClick={() => setRetargetTasks(selectedRetargetTasks)}
-                        className="inline-flex min-h-[30px] items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3 py-1 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50"
-                      >
-                        <ArrowRightLeft className="h-3.5 w-3.5" />
-                        <span>更换网盘或目录（{selectedRetargetTasks.length}）</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {/* Instant search */}
+                    {!isBossMode && data.items.length > 0 && (
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-white/35" />
+                        <input
+                          type="text"
+                          value={filterText}
+                          onChange={(e) => setFilterText(e.target.value)}
+                          placeholder="筛选番号或片名…"
+                          className="h-8 w-40 sm:w-48 rounded-xl border border-white/[0.08] bg-black/25 pl-8 pr-7 text-xs text-white placeholder:text-white/35 focus:border-[var(--ink)] focus:outline-none"
+                        />
+                        {filterText && (
+                          <button
+                            type="button"
+                            aria-label="清空筛选"
+                            onClick={() => setFilterText('')}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-white/40 hover:text-white cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    )}
 
-              {!isBossMode && tab === 'review' && data.review_counts && (
-                <section aria-label="核对进度" className="space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap gap-2">
-                      {([['failed', '失败'], ['manual', '待确认'], ['waiting', '等待入库']] as const)
-                        .filter(([kind]) => (data.review_counts?.[kind] ?? 0) > 0 || activeQueue === 'review-' + kind)
-                        .map(([kind, label]) => {
-                          const key = 'review-' + kind;
-                          const selected = activeQueue === key;
-                          return (
-                            <button key={key} type="button" aria-pressed={selected} disabled={loading || anyBusy}
-                              onClick={() => selected ? handleClearQueue() : handleSelectQueue(key)}
-                              className="rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] aria-pressed:border-[var(--accent)] aria-pressed:text-[var(--accent)]">
-                              {label} {data.review_counts?.[kind]}
-                            </button>
-                          );
-                        })}
-                    </div>
-
-                    {data.can_download && transportCfg.mode !== 'demo' && (
-                      <div className="flex flex-wrap items-center gap-2">
+                    {/* Batch review actions */}
+                    {!isBossMode && tab === 'review' && data.can_download && transportCfg.mode !== 'demo' && data.review_counts && (
+                      <>
                         {((data.review_counts.manual ?? 0) + (data.review_counts.waiting ?? 0) > 0 || (data.arrival_candidates ?? 0) > 0) && (
                           <button
                             type="button"
                             disabled={loading || anyBusy}
                             onClick={() => void executeReviewBatch('recheck_all')}
-                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium text-[var(--gold)] disabled:opacity-50"
-                            style={{
-                              borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
-                              backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
-                            }}
+                            className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-white/90 hover:bg-white/[0.08] disabled:opacity-50 cursor-pointer"
                           >
-                            {batchReviewBusy === 'recheck_all' ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <RefreshCw className="h-3.5 w-3.5" />
-                            )}
-                            <span>{batchReviewBusy === 'recheck_all' ? '检查中...' : '一键重新检查'}</span>
+                            {batchReviewBusy === 'recheck_all' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                            <span>{batchReviewBusy === 'recheck_all' ? '检查中' : '全部重查'}</span>
                           </button>
                         )}
                         {((data.backup_candidates ?? 0) > 0 || data.items.some((t) => t.can_move_to_backup === true)) && (
@@ -1907,17 +1886,13 @@ function CloudDownloads({
                             type="button"
                             disabled={loading || anyBusy}
                             onClick={() => void executeReviewBatch('move_to_backup')}
-                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3 py-1.5 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50 cursor-pointer"
+                            className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-[var(--gold)] px-3 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50 cursor-pointer"
                           >
-                            {batchReviewBusy === 'move_to_backup' ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <ArrowRightLeft className="h-3.5 w-3.5" />
-                            )}
+                            {batchReviewBusy === 'move_to_backup' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ArrowRightLeft className="h-3.5 w-3.5" />}
                             <span>
                               {batchReviewBusy === 'move_to_backup'
-                                ? '转入中...'
-                                : `一键转备用网盘（${data.backup_candidates ?? data.items.filter((t) => t.can_move_to_backup === true).length}）`}
+                                ? '转入中'
+                                : `转备用盘 (${data.backup_candidates ?? data.items.filter((t) => t.can_move_to_backup === true).length})`}
                             </span>
                           </button>
                         )}
@@ -1926,36 +1901,23 @@ function CloudDownloads({
                             type="button"
                             disabled={loading || anyBusy}
                             onClick={() => void executeReviewBatch('confirm_arrivals')}
-                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3 py-1.5 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50"
+                            className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-[var(--gold)] px-3 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50 cursor-pointer"
                           >
-                            {batchReviewBusy === 'confirm_arrivals' ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <CheckCircle2 className="h-3.5 w-3.5" />
-                            )}
-                            <span>
-                              {batchReviewBusy === 'confirm_arrivals'
-                                ? '确认中...'
-                                : `一键确认入库（${data.arrival_candidates}）`}
-                            </span>
+                            {batchReviewBusy === 'confirm_arrivals' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+                            <span>{batchReviewBusy === 'confirm_arrivals' ? '确认中' : `确认入库 (${data.arrival_candidates})`}</span>
                           </button>
                         )}
                         {((data.clearable_review_count ?? 0) > 0 || (data.review_counts.failed ?? 0) > 0 || (data.review_counts.manual ?? 0) > 0) && (
                           confirmDismissFailed ? (
-                            <div className="inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs"
-                              style={{
-                                borderColor: 'color-mix(in srgb, var(--danger) 45%, transparent)',
-                                backgroundColor: 'color-mix(in srgb, var(--danger) 10%, transparent)',
-                              }}
-                            >
+                            <div className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-[rgba(239,68,68,0.4)] bg-[rgba(239,68,68,0.1)] px-2.5 text-xs">
                               <span className="text-[var(--danger)]">
-                                清理 {data.clearable_review_count ?? data.review_counts.failed ?? 0} 条失败/缺失记录？
+                                清理 {data.clearable_review_count ?? data.review_counts.failed ?? 0} 条？
                               </span>
                               <button
                                 type="button"
                                 disabled={loading || anyBusy}
                                 onClick={() => void executeReviewBatch('dismiss_failed')}
-                                className="rounded bg-[var(--danger)] px-2 py-0.5 font-medium text-white disabled:opacity-50"
+                                className="rounded-md bg-[var(--danger)] px-2 py-0.5 text-[11px] font-semibold text-white disabled:opacity-50 cursor-pointer"
                               >
                                 {batchReviewBusy === 'dismiss_failed' ? '清理中' : '确认'}
                               </button>
@@ -1963,7 +1925,7 @@ function CloudDownloads({
                                 type="button"
                                 disabled={loading || anyBusy}
                                 onClick={() => setConfirmDismissFailed(false)}
-                                className="rounded border border-[var(--stroke)] bg-[var(--card)] px-2 py-0.5 text-[var(--text-dim)]"
+                                className="text-[11px] text-white/60 hover:text-white cursor-pointer"
                               >
                                 取消
                               </button>
@@ -1973,184 +1935,249 @@ function CloudDownloads({
                               type="button"
                               disabled={loading || anyBusy}
                               onClick={() => setConfirmDismissFailed(true)}
-                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium text-[var(--danger)] disabled:opacity-50"
-                              style={{
-                                borderColor: 'color-mix(in srgb, var(--danger) 40%, transparent)',
-                                backgroundColor: 'color-mix(in srgb, var(--danger) 8%, transparent)',
-                              }}
+                              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-[rgba(239,68,68,0.35)] bg-[rgba(239,68,68,0.08)] px-2.5 text-xs font-medium text-[var(--danger)] hover:bg-[rgba(239,68,68,0.14)] disabled:opacity-50 cursor-pointer"
                             >
-                              <Ban className="h-3.5 w-3.5" />
+                              <Trash2 className="h-3.5 w-3.5" />
                               <span>
-                                {(data.clearable_review_count ?? data.review_counts.failed ?? 0) > 0
-                                  ? `清理失败/缺失记录（${data.clearable_review_count ?? data.review_counts.failed}）`
-                                  : '清理已缺失记录'}
+                                清理失败{(data.clearable_review_count ?? data.review_counts.failed ?? 0) > 0 ? ` (${data.clearable_review_count ?? data.review_counts.failed})` : ''}
                               </span>
                             </button>
                           )
                         )}
-                      </div>
+                      </>
+                    )}
+
+                    {/* Multi-select batch retarget toggle */}
+                    {retargetEnabled && pageRetargetableTasks.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={anyBusy}
+                        onClick={() => {
+                          setBatchMode((prev) => {
+                            if (prev) setSelectedRetargetIds([]);
+                            return !prev;
+                          });
+                        }}
+                        className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors cursor-pointer ${
+                          batchMode
+                            ? 'border-[rgba(var(--ink-rgb),0.5)] bg-[var(--soft)] text-[var(--ink)]'
+                            : 'border-white/[0.08] bg-white/[0.03] text-[var(--text-dim)] hover:text-white'
+                        }`}
+                      >
+                        <ArrowRightLeft className="h-3.5 w-3.5" />
+                        <span>{batchMode ? '退出多选' : '批量换盘'}</span>
+                      </button>
                     )}
                   </div>
-                  {activeQueue === 'review-manual' && (
-                    <p className="text-xs leading-relaxed text-[var(--text-dim)]">
-                      点「一键重新检查」可重新查询网盘状态，已失败的任务会自动归入「失败」方便清理。
-                    </p>
-                  )}
-                </section>
-              )}
-              {!isBossMode && tab === 'active' && data.can_download && transportCfg.mode !== 'demo' && (data.arrival_candidates ?? 0) > 0 && (
-                <div
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs"
-                  style={{
-                    borderColor: 'color-mix(in srgb, var(--gold) 40%, transparent)',
-                    backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
-                  }}
-                >
-                  <span className="text-[var(--ink)] leading-relaxed">
-                    有 <strong className="text-[var(--gold)]">{data.arrival_candidates}</strong> 部云端已完成的影片已在片库中找到对应新文件（文件名缺少原版本标记），可直接一键收口。
-                  </span>
-                  <button
-                    type="button"
-                    disabled={loading || anyBusy}
-                    onClick={() => void executeReviewBatch('confirm_arrivals')}
-                    className="inline-flex min-h-[32px] shrink-0 items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3 py-1 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50"
-                  >
-                    {batchReviewBusy === 'confirm_arrivals' ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                    )}
-                    <span>
-                      {batchReviewBusy === 'confirm_arrivals'
-                        ? '确认中...'
-                        : `一键确认入库（${data.arrival_candidates}）`}
-                    </span>
-                  </button>
                 </div>
-              )}
-              {activeQueue?.startsWith('group-') && (
-                <button type="button" onClick={handleClearQueue} className="text-sm text-[var(--accent)]">已筛选 {data.total} 笔 · 清除筛选</button>
-              )}
-              {!isBossMode && tab === 'active' && !activeQueue?.startsWith('group-') && (
-                <QueueAlertPanel
-                  alerts={activeQueueAlerts}
-                  activeQueueKey={activeQueue}
-                  filteredTotal={data.total}
-                  disabled={loading || anyBusy}
-                  resolveProviderName={(providerId) =>
-                    formatTaskProviderLabel(providerId, providerMap.get(providerId))
-                  }
-                  onSelectQueue={handleSelectQueue}
-                  onClearQueue={handleClearQueue}
-                />
-              )}
 
-              {/* Empty state */}
-              {data.items.length === 0 ? (
-                <div className="rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-4 py-10 text-center space-y-2">
-                  <Download className="mx-auto h-5 w-5 text-[var(--text-dim)]" />
-                  <p className="text-sm font-medium text-[var(--ink)]">
-                    {activeQueue
-                      ? '这个分组暂无任务'
-                      : tab === 'active'
-                        ? '暂无进行中或等待中的任务'
-                        : tab === 'review'
-                          ? '暂无待核实任务'
-                          : tab === 'completed'
-                            ? '暂无已入库任务'
-                            : '暂无下载记录'}
-                  </p>
-                  {activeQueue && (
+                {/* Contextual multi-select bar (only visible in batchMode) */}
+                {batchMode && retargetEnabled && pageRetargetableTasks.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-black/25 px-3 py-2 text-xs">
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        disabled={anyBusy}
+                        onClick={() => {
+                          const pageIds = pageRetargetableTasks.map((t) => t.task_id);
+                          const allSelected = pageIds.length > 0 && pageIds.every((id) => selectedRetargetIds.includes(id));
+                          setSelectedRetargetIds(allSelected ? [] : pageIds);
+                        }}
+                        className="rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 py-1 text-xs text-white hover:bg-white/[0.08] cursor-pointer"
+                      >
+                        {pageRetargetableTasks.every((t) => selectedRetargetIds.includes(t.task_id))
+                          ? '取消全选'
+                          : `全选本页 (${pageRetargetableTasks.length})`}
+                      </button>
+                      <span className="text-[var(--text-dim)] tabular-nums">
+                        已选 {selectedRetargetTasks.length} 条
+                      </span>
+                    </div>
+                    {selectedRetargetTasks.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={anyBusy}
+                        onClick={() => setRetargetTasks(selectedRetargetTasks)}
+                        className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3 text-xs font-semibold text-[var(--bg-root)] cursor-pointer"
+                      >
+                        <ArrowRightLeft className="h-3.5 w-3.5" />
+                        <span>更换网盘/目录 ({selectedRetargetTasks.length})</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Ready-to-confirm arrivals banner on Active tab */}
+                {!isBossMode && tab === 'active' && data.can_download && transportCfg.mode !== 'demo' && (data.arrival_candidates ?? 0) > 0 && (
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs"
+                    style={{
+                      borderColor: 'color-mix(in srgb, var(--gold) 38%, transparent)',
+                      backgroundColor: 'color-mix(in srgb, var(--gold) 9%, transparent)',
+                    }}
+                  >
+                    <span className="text-white/90">
+                      有 <strong className="text-[var(--gold)]">{data.arrival_candidates}</strong> 部已下载完成并在片库找到文件，可一键确认入库。
+                    </span>
                     <button
                       type="button"
                       disabled={loading || anyBusy}
-                      onClick={handleClearQueue}
-                      className="inline-flex min-h-[34px] items-center justify-center rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-3.5 py-1.5 text-xs font-medium text-[var(--ink)] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
+                      onClick={() => void executeReviewBatch('confirm_arrivals')}
+                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50 cursor-pointer"
                     >
-                      返回全部任务
+                      {batchReviewBusy === 'confirm_arrivals' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+                      <span>{batchReviewBusy === 'confirm_arrivals' ? '确认中' : '一键入库'}</span>
                     </button>
-                  )}
-                </div>
-              ) : (
-                <div className={'grid grid-cols-1 items-start gap-3' + (data.items.length > 1 ? ' xl:grid-cols-2' : '')}>
-                  {data.items.map((task) => {
-                    const { displayCode, displayTitle } = dedupeTitleAndKey(
-                      task.title,
-                      task.canonical_key,
-                    );
-                    const isReceiptUncertain =
-                      task.state === 'completed' && task.receipt_uncertain === true;
-                    const isAwaitingVersionCheck =
-                      !isReceiptUncertain && task.awaiting_version_check === true;
-                    const hasMatchedTarget =
-                      typeof task.matched_item_id === 'number' &&
-                      Number.isInteger(task.matched_item_id) &&
-                      task.matched_item_id > 0 &&
-                      typeof task.matched_source_id === 'number' &&
-                      Number.isInteger(task.matched_source_id) &&
-                      task.matched_source_id > 0;
-                    const isCancelLocked =
-                      !isReceiptUncertain &&
-                      !isAwaitingVersionCheck &&
-                      (task.cancel_status === 'pending' || task.cancel_status === 'unknown');
-                    const isObservationActiveState =
-                      task.state === 'queued' ||
-                      task.state === 'sending' ||
-                      task.state === 'submitted' ||
-                      task.state === 'running';
-                    const stateMeta: ReturnType<typeof getStateMeta> = isReceiptUncertain
-                      ? hasMatchedTarget
-                        ? { label: '目标版本已入库', tone: 'ink' }
-                        : { label: '曾核实入库', tone: 'neutral' }
-                      : isAwaitingVersionCheck
-                        ? { label: '等待版本核对', tone: 'gold' }
-                        : task.intermediate_released
-                          ? { label: '中转已让位 · 等待网盘回执', tone: 'neutral' }
-                        : task.cancel_status === 'pending'
-                          ? { label: '远端取消处理中', tone: 'gold' }
-                          : task.cancel_status === 'unknown'
-                            ? { label: '远端取消结果未知', tone: 'danger' }
-                            : task.cancel_status === 'confirmed'
-                              ? { label: '远端已取消', tone: 'neutral' }
-                              : isObservationActiveState && task.observation?.status === 'stalled'
-                                ? { label: '长时间无进展', tone: 'gold' }
-                                : isObservationActiveState && task.observation?.status === 'unknown'
-                                  ? { label: '暂时无法核实', tone: 'neutral' }
-                                  : isObservationActiveState && task.observation?.status === 'waiting'
-                                    ? { label: '等待空位', tone: 'neutral' }
-                                    : task.intermediate && task.state === 'submitted'
-                                      ? { label: '中转排队 · 等待开始', tone: 'neutral' }
-                                      : task.intermediate && task.state === 'running'
-                                        ? { label: '中转执行中', tone: 'neutral' }
-                                        : getStateMeta(task.state);
-                    const rawProgressPct =
-                      isReceiptUncertain || isAwaitingVersionCheck || task.state === 'needs_review' || task.state === 'failed'
-                        ? null
-                        : normalizeProgress(task.progress);
-                    const progressPct =
-                      (task.state === 'submitted' || task.state === 'needs_review' || task.observation?.status === 'unknown') && rawProgressPct === 0
-                        ? null
-                        : rawProgressPct;
-                    const provider = providerMap.get(task.provider);
-                    const providerLabel = formatTaskProviderLabel(task.provider, provider);
-                    const normalizedProviderId = task.provider.trim().toLowerCase();
-                    const isPendingProvider = normalizedProviderId === 'pending';
-                    const isProviderUnavailable =
-                      !isReceiptUncertain &&
-                      Boolean(normalizedProviderId) &&
-                      !isPendingProvider && normalizedProviderId !== 'bridge' &&
-                      (!provider || provider.state.trim().toLowerCase() === 'unavailable');
-                    const destInfo = provider?.destinations.find(
-                      (d) => d.key === task.destination_key,
-                    );
-                    const uniqueSources = Array.from(
-                      new Set(task.sources.map((s) => s.trim()).filter(Boolean)),
-                    );
-                    const allowedActions: DownloadAction[] = isReceiptUncertain
-                      ? task.actions.includes('check')
-                        ? ['check']
-                        : []
-                      : isCancelLocked
+                  </div>
+                )}
+
+                {/* Queue full / stalled channel alert */}
+                {!isBossMode && tab === 'active' && !activeQueue?.startsWith('group-') && (
+                  <QueueAlertPanel
+                    alerts={activeQueueAlerts}
+                    activeQueueKey={activeQueue}
+                    filteredTotal={data.total}
+                    disabled={loading || anyBusy}
+                    resolveProviderName={(providerId) =>
+                      formatTaskProviderLabel(providerId, providerMap.get(providerId))
+                    }
+                    onSelectQueue={handleSelectQueue}
+                    onClearQueue={handleClearQueue}
+                  />
+                )}
+              </div>
+
+              {/* Compact single-column Motrix/qBittorrent-style task list */}
+              {(() => {
+                const q = filterText.trim().toLowerCase();
+                const visibleTasks = !q || isBossMode
+                  ? data.items
+                  : data.items.filter((t) => {
+                      const info = dedupeTitleAndKey(t.title, t.canonical_key);
+                      const prov = formatTaskProviderLabel(t.provider, providerMap.get(t.provider));
+                      return (
+                        (info.displayCode || '').toLowerCase().includes(q) ||
+                        info.displayTitle.toLowerCase().includes(q) ||
+                        prov.toLowerCase().includes(q)
+                      );
+                    });
+
+                if (visibleTasks.length === 0) {
+                  return (
+                    <div className="px-4 py-12 text-center space-y-2">
+                      <Download className="mx-auto h-5 w-5 text-white/30" />
+                      <p className="text-sm font-medium text-white/80">
+                        {q
+                          ? `当前页没有匹配「${filterText.trim()}」的任务`
+                          : activeQueue
+                            ? '当前筛选下没有任务'
+                            : tab === 'active'
+                              ? '当前没有进行中的下载'
+                              : '没有待处理的任务'}
+                      </p>
+                      {(q || activeQueue) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFilterText('');
+                            if (activeQueue) handleClearQueue();
+                          }}
+                          className="inline-flex h-8 items-center rounded-xl border border-white/[0.1] bg-white/[0.04] px-3 text-xs text-white/80 hover:text-white cursor-pointer"
+                        >
+                          查看全部任务
+                        </button>
+                      )}
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="divide-y divide-white/[0.06]">
+                    {visibleTasks.map((task) => {
+                      const { displayCode, displayTitle } = dedupeTitleAndKey(
+                        task.title,
+                        task.canonical_key,
+                      );
+                      const isReceiptUncertain =
+                        task.state === 'completed' && task.receipt_uncertain === true;
+                      const isAwaitingVersionCheck =
+                        !isReceiptUncertain && task.awaiting_version_check === true;
+                      const hasMatchedTarget =
+                        typeof task.matched_item_id === 'number' &&
+                        Number.isInteger(task.matched_item_id) &&
+                        task.matched_item_id > 0 &&
+                        typeof task.matched_source_id === 'number' &&
+                        Number.isInteger(task.matched_source_id) &&
+                        task.matched_source_id > 0;
+                      const isCancelLocked =
+                        !isReceiptUncertain &&
+                        !isAwaitingVersionCheck &&
+                        (task.cancel_status === 'pending' || task.cancel_status === 'unknown');
+                      const isObservationActiveState =
+                        task.state === 'queued' ||
+                        task.state === 'sending' ||
+                        task.state === 'submitted' ||
+                        task.state === 'running';
+
+                      // Single crisp human-readable status (zero jargon salad!)
+                      const stateMeta: { label: string; tone: 'gold' | 'danger' | 'neutral' | 'ink' } =
+                        task.paused
+                          ? { label: '已暂停', tone: 'neutral' }
+                          : isReceiptUncertain
+                            ? { label: hasMatchedTarget ? '已入库' : '已核实', tone: 'ink' }
+                            : isAwaitingVersionCheck
+                              ? { label: '核对版本中', tone: 'gold' }
+                              : task.intermediate_released
+                                ? { label: '同步中', tone: 'neutral' }
+                                : task.cancel_status === 'pending'
+                                  ? { label: '取消中', tone: 'gold' }
+                                  : task.cancel_status === 'unknown'
+                                    ? { label: '取消待确认', tone: 'danger' }
+                                    : task.cancel_status === 'confirmed'
+                                      ? { label: '已取消', tone: 'neutral' }
+                                      : isObservationActiveState && task.observation?.status === 'stalled'
+                                        ? { label: '卡在 0%', tone: 'gold' }
+                                        : isObservationActiveState && task.observation?.status === 'waiting'
+                                          ? { label: '排队等位', tone: 'neutral' }
+                                          : task.intermediate && task.state === 'submitted'
+                                            ? { label: '排队中', tone: 'neutral' }
+                                            : task.intermediate && task.state === 'running'
+                                              ? { label: '下载中', tone: 'gold' }
+                                              : !isBossMode && task.review_kind === 'waiting'
+                                                ? { label: '待入库', tone: 'gold' }
+                                                : !isBossMode && task.review_kind === 'manual'
+                                                  ? { label: '待确认', tone: 'gold' }
+                                                  : getStateMeta(task.state);
+
+                      const rawProgressPct =
+                        isReceiptUncertain || isAwaitingVersionCheck || task.state === 'needs_review' || task.state === 'failed'
+                          ? null
+                          : normalizeProgress(task.progress);
+                      const progressPct =
+                        (task.state === 'submitted' || task.state === 'needs_review' || task.observation?.status === 'unknown') && rawProgressPct === 0
+                          ? null
+                          : rawProgressPct;
+
+                      const provider = providerMap.get(task.provider);
+                      const providerLabel = formatTaskProviderLabel(task.provider, provider);
+                      const normalizedProviderId = task.provider.trim().toLowerCase();
+                      const isPendingProvider = normalizedProviderId === 'pending';
+                      const isProviderUnavailable =
+                        !isReceiptUncertain &&
+                        Boolean(normalizedProviderId) &&
+                        !isPendingProvider &&
+                        normalizedProviderId !== 'bridge' &&
+                        (!provider || provider.state.trim().toLowerCase() === 'unavailable');
+                      const destInfo = provider?.destinations.find((d) => d.key === task.destination_key);
+                      const destName =
+                        task.intent?.folder?.trim() ||
+                        destInfo?.name?.trim() ||
+                        (task.destination_key === 'default' ? '默认目录' : '');
+                      const routeSummary =
+                        (task.intent?.service?.replace(/\s*[（(]OpenList[)）]/gi, '').trim() || providerLabel) +
+                        (destName ? ` · ${destName}` : '');
+
+                      const allowedActions: DownloadAction[] = isReceiptUncertain || isCancelLocked
                         ? task.actions.includes('check')
                           ? ['check']
                           : []
@@ -2164,695 +2191,529 @@ function CloudDownloads({
                                   transportCfg.mode !== 'demo' &&
                                   data.can_download)),
                           );
-                    const updatedLabel = formatUpdatedAt(task.updated_at);
-                    const checkedAtLabel = isBossMode ? '' : formatCheckedAt(task.inventory_checked_at);
-                    const isTaskBusy = busyAction?.taskId === task.task_id;
-                    const isRemoteCancelRunning = remoteCancelBusyId === task.task_id;
-                    const anyActionBusy = anyBusy;
-                    const needsProviderSetup =
-                      !isReceiptUncertain &&
-                      !isProviderUnavailable &&
-                      (task.state === 'waiting_login' || task.state === 'waiting_destination');
-                    const isDemoMode = transportCfg.mode === 'demo';
-                    const isDownloaded = task.state === 'downloaded';
-                    const canPairArrival =
-                      isAdmin &&
-                      !isBossMode &&
-                      !isDemoMode &&
-                      !isProviderUnavailable &&
-                      isDownloaded &&
-                      task.match_state === 'mapping' &&
-                      task.can_pair_arrival === true;
-                    const legacyInboxMapping =
-                      !isBossMode &&
-                      !isProviderUnavailable &&
-                      isDownloaded &&
-                      task.match_state === 'mapping' &&
-                      task.can_pair_arrival === undefined;
-                    const isIndexedWaiting = !isBossMode && isDownloaded && task.match_state === 'indexed';
-                    const reasonText = isBossMode
-                      ? ''
-                      : task.reason.trim() ||
-                        (isAwaitingVersionCheck
-                          ? '暂时无法确认这份资源的版本，等来源刷新后再次核对。尚未提交'
-                          : '');
-                    const showAutoCheckNote =
-                      !isBossMode &&
-                      task.state === 'needs_review' &&
-                      task.auto_check === true &&
-                      !reasonText.includes('新文件入库后会自动核对') &&
-                      !task.check_hint?.includes('新文件入库后会自动核对');
-                    const showUnavailableTargetNote =
-                      !isBossMode && isReceiptUncertain && !hasMatchedTarget && !reasonText;
-                    const matchLibraryText = isBossMode ? '' : (task.match_library?.trim() ?? '');
-                    const checkHintText = '';
-                    const canOpenMatchedFile =
-                      !isBossMode && task.state === 'completed' && hasMatchedTarget;
-                    const canConfirmArrival =
-                      !isBossMode &&
-                      !isDemoMode &&
-                      canDownload &&
-                      isDownloaded &&
-                      task.can_confirm_arrival === true &&
-                      Boolean(task.arrival_candidate);
 
-                    const showRetargetCheckbox = retargetEnabled && pageRetargetableTasks.length > 0;
-                    const isRetargetChecked = selectedRetargetIds.includes(task.task_id);
-                    const canRecoverTask =
-                      !isBossMode &&
-                      !isReceiptUncertain &&
-                      !isCancelLocked &&
-                      canDownload &&
-                      task.state === 'needs_review' &&
-                      task.can_recover === true;
-                    const canRetargetTask =
-                      !isReceiptUncertain &&
-                      !isCancelLocked &&
-                      !canRecoverTask &&
-                      retargetEnabled &&
-                      Boolean(task.can_retarget);
-                    const canChooseFolder =
-                      !isReceiptUncertain &&
-                      !isCancelLocked &&
-                      Boolean(task.can_choose_folder) &&
-                      !isBossMode &&
-                      Boolean(task.provider.trim());
-                    const canRemoteCancel =
-                      !isBossMode &&
-                      !isDemoMode &&
-                      !isReceiptUncertain &&
-                      !isAwaitingVersionCheck &&
-                      canDownload &&
-                      !task.cancel_status &&
-                      Boolean(
-                        task.remote_cancel &&
-                          (task.remote_cancel.scope === 'intermediate' ||
-                            task.remote_cancel.scope === 'cloud') &&
-                          typeof task.remote_cancel.confirmation === 'string' &&
-                          task.remote_cancel.confirmation.trim().length > 0,
-                      );
+                      const updatedLabel = formatUpdatedAt(task.updated_at);
+                      const checkedAtLabel = isBossMode ? '' : formatCheckedAt(task.inventory_checked_at);
+                      const isTaskBusy = busyAction?.taskId === task.task_id;
+                      const isRemoteCancelRunning = remoteCancelBusyId === task.task_id;
+                      const anyActionBusy = anyBusy;
+                      const needsProviderSetup =
+                        !isReceiptUncertain &&
+                        !isProviderUnavailable &&
+                        (task.state === 'waiting_login' || task.state === 'waiting_destination');
+                      const isDemoMode = transportCfg.mode === 'demo';
+                      const isDownloaded = task.state === 'downloaded';
+                      const canPairArrival =
+                        isAdmin &&
+                        !isBossMode &&
+                        !isDemoMode &&
+                        !isProviderUnavailable &&
+                        isDownloaded &&
+                        task.match_state === 'mapping' &&
+                        task.can_pair_arrival === true;
+                      const legacyInboxMapping =
+                        !isBossMode &&
+                        !isProviderUnavailable &&
+                        isDownloaded &&
+                        task.match_state === 'mapping' &&
+                        task.can_pair_arrival === undefined;
+                      const isIndexedWaiting = !isBossMode && isDownloaded && task.match_state === 'indexed';
+                      const canOpenMatchedFile = !isBossMode && task.state === 'completed' && hasMatchedTarget;
+                      const canConfirmArrival =
+                        !isBossMode &&
+                        !isDemoMode &&
+                        canDownload &&
+                        isDownloaded &&
+                        task.can_confirm_arrival === true &&
+                        Boolean(task.arrival_candidate);
+                      const canRecoverTask =
+                        !isBossMode &&
+                        !isReceiptUncertain &&
+                        !isCancelLocked &&
+                        canDownload &&
+                        task.state === 'needs_review' &&
+                        task.can_recover === true;
+                      const canRetargetTask =
+                        !isReceiptUncertain &&
+                        !isCancelLocked &&
+                        !canRecoverTask &&
+                        retargetEnabled &&
+                        Boolean(task.can_retarget);
+                      const canChooseFolder =
+                        !isReceiptUncertain &&
+                        !isCancelLocked &&
+                        Boolean(task.can_choose_folder) &&
+                        !isBossMode &&
+                        Boolean(task.provider.trim());
+                      const canRemoteCancel =
+                        !isBossMode &&
+                        !isDemoMode &&
+                        !isReceiptUncertain &&
+                        !isAwaitingVersionCheck &&
+                        canDownload &&
+                        !task.cancel_status &&
+                        Boolean(
+                          task.remote_cancel &&
+                            (task.remote_cancel.scope === 'intermediate' ||
+                              task.remote_cancel.scope === 'cloud') &&
+                            typeof task.remote_cancel.confirmation === 'string' &&
+                            task.remote_cancel.confirmation.trim().length > 0,
+                        );
 
-                    return (
-                      <article
-                        key={task.task_id}
-                        className="min-w-0 rounded-xl border border-[var(--stroke)] bg-[var(--card)] p-4 space-y-3 [overflow-wrap:anywhere]"
-                      >
-                        {/* Header row */}
-                        <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-                          <div className="flex items-start gap-2.5 min-w-0">
-                            {showRetargetCheckbox && (
-                              <input
-                                type="checkbox"
-                                aria-label={
-                                  canRetargetTask
-                                    ? `选择 ${displayTitle}`
-                                    : `${displayTitle}（不可更换）`
-                                }
-                                title={
-                                  canRetargetTask
-                                    ? !isRetargetChecked &&
-                                      selectedRetargetIds.length >= MAX_RETARGET_SELECT
-                                      ? `单次最多选择 ${MAX_RETARGET_SELECT} 笔`
-                                      : '勾选用于批量更换网盘或目录'
-                                    : task.retarget_reason?.trim() || '当前状态不可更换网盘或目录'
-                                }
-                                checked={isRetargetChecked}
-                                disabled={
-                                  anyActionBusy ||
-                                  !canRetargetTask ||
-                                  (!isRetargetChecked &&
-                                    selectedRetargetIds.length >= MAX_RETARGET_SELECT)
-                                }
-                                onChange={() => toggleRetargetSelect(task.task_id)}
-                                className="mt-1 h-4 w-4 shrink-0 disabled:opacity-35"
-                              />
-                            )}
-                            <div className="min-w-0 space-y-1.5">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {!isBossMode && displayCode && (
-                                <span className="inline-flex items-center rounded-md border border-[var(--stroke)] bg-[var(--card)] px-2 py-0.5 font-mono text-xs font-medium text-[var(--gold)]">
-                                  {displayCode}
-                                </span>
-                              )}
+                      const shortHint = isBossMode
+                        ? ''
+                        : isProviderUnavailable
+                          ? '网盘服务暂不可用，恢复后可继续'
+                          : canConfirmArrival && task.arrival_candidate
+                            ? `已找到文件：${task.arrival_candidate.file_name}`
+                            : task.reason.trim() ||
+                              (task.observation?.status === 'stalled' ? '长时间无速度，可跳过让后面的先下' : '') ||
+                              (isAwaitingVersionCheck ? '等待来源刷新核对版本' : '') ||
+                              getStateMeta(task.state).actionHint ||
+                              '';
 
-                              <span
-                                className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium"
-                                style={
-                                  stateMeta.tone === 'danger'
-                                    ? {
-                                        color: 'var(--danger)',
-                                        borderColor:
-                                          'color-mix(in srgb, var(--danger) 42%, transparent)',
-                                        backgroundColor:
-                                          'color-mix(in srgb, var(--danger) 12%, transparent)',
-                                      }
-                                    : stateMeta.tone === 'gold'
-                                      ? {
-                                          color: 'var(--gold)',
-                                          borderColor:
-                                            'color-mix(in srgb, var(--gold) 42%, transparent)',
-                                          backgroundColor:
-                                            'color-mix(in srgb, var(--gold) 12%, transparent)',
-                                        }
-                                      : stateMeta.tone === 'ink'
-                                        ? {
-                                            color: 'var(--ink)',
-                                            borderColor: 'var(--stroke)',
-                                            backgroundColor: 'var(--card)',
-                                          }
-                                        : {
-                                            color: 'var(--text-dim)',
-                                            borderColor: 'var(--stroke)',
-                                            backgroundColor: 'var(--card)',
-                                          }
-                                }
-                              >
-                                {task.state === 'completed' &&
-                                  (!isReceiptUncertain || hasMatchedTarget) && (
-                                    <CheckCircle2 className="h-3 w-3 shrink-0 text-[var(--gold)]" />
-                                  )}
-                                {isReceiptUncertain && !hasMatchedTarget && (
-                                  <Info className="h-3 w-3 shrink-0" />
-                                )}
-                                {isAwaitingVersionCheck && (
-                                  <Clock className="h-3 w-3 shrink-0" />
-                                )}
-                                {!isAwaitingVersionCheck && task.state === 'needs_review' && (
-                                  <AlertTriangle className="h-3 w-3 shrink-0" />
-                                )}
-                                <span>{!isBossMode && task.review_kind === 'waiting' ? '等待入库'
-                                  : !isBossMode && task.review_kind === 'manual' ? '待确认' : stateMeta.label}</span>
-                              </span>
+                      const isExpanded = expandedTaskId === task.task_id;
+                      const isRetargetChecked = selectedRetargetIds.includes(task.task_id);
 
-                              {!isBossMode && task.state === 'needs_review' && task.has_remote_receipt === false && (
-                                <span className="text-xs text-[var(--text-dim)]">
-                                  未拿到网盘任务号
-                                </span>
-                              )}
-                              {isReceiptUncertain && (
-                                <span
-                                  className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium"
-                                  style={
-                                    task.remote_outcome
-                                      ? {
-                                          color: 'var(--text-primary)',
-                                          borderColor: 'var(--stroke)',
-                                          backgroundColor: 'var(--card)',
-                                        }
-                                      : {
-                                          color: 'var(--gold)',
-                                          borderColor:
-                                            'color-mix(in srgb, var(--gold) 42%, transparent)',
-                                          backgroundColor:
-                                            'color-mix(in srgb, var(--gold) 12%, transparent)',
-                                        }
+                      // Partition actions: quick inline icons vs overflow drawer
+                      const hasPause = allowedActions.includes('pause');
+                      const hasResume = allowedActions.includes('resume');
+                      const hasCheck = allowedActions.includes('check');
+                      const hasMoveBackup = allowedActions.includes('move_to_backup');
+                      const hasCancel = allowedActions.includes('cancel');
+                      const hasDismiss = allowedActions.includes('dismiss');
+                      const hasPrioritize = allowedActions.includes('prioritize');
+                      const hasNormalize = allowedActions.includes('normalize');
+
+                      const hasMorePanel =
+                        Boolean(shortHint) ||
+                        Boolean(task.intent) ||
+                        hasPrioritize ||
+                        hasNormalize ||
+                        canRetargetTask ||
+                        canChooseFolder ||
+                        canRecoverTask ||
+                        canRemoteCancel ||
+                        canPairArrival ||
+                        legacyInboxMapping ||
+                        Boolean(task.can_compare) ||
+                        isIndexedWaiting;
+
+                      const toneIconBox =
+                        stateMeta.tone === 'danger'
+                          ? 'bg-[rgba(239,68,68,0.12)] text-[var(--danger)] border-[rgba(239,68,68,0.28)]'
+                          : stateMeta.tone === 'gold'
+                            ? 'bg-[rgba(245,196,105,0.12)] text-[var(--gold)] border-[rgba(245,196,105,0.28)]'
+                            : stateMeta.tone === 'ink'
+                              ? 'bg-[rgba(var(--accent-rgb),0.14)] text-[var(--ink)] border-[rgba(var(--ink-rgb),0.3)]'
+                              : 'bg-white/[0.04] text-white/55 border-white/[0.08]';
+
+                      const tonePill =
+                        stateMeta.tone === 'danger'
+                          ? 'text-[var(--danger)] bg-[rgba(239,68,68,0.12)]'
+                          : stateMeta.tone === 'gold'
+                            ? 'text-[var(--gold)] bg-[rgba(245,196,105,0.12)]'
+                            : stateMeta.tone === 'ink'
+                              ? 'text-[var(--ink)] bg-[var(--soft)]'
+                              : 'text-white/60 bg-white/[0.06]';
+
+                      return (
+                        <article
+                          key={task.task_id}
+                          className={`group transition-colors ${
+                            isExpanded ? 'bg-white/[0.03]' : 'hover:bg-white/[0.025]'
+                          }`}
+                        >
+                          <div className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:gap-3.5">
+                            {/* Left: optional batch checkbox + clean status icon */}
+                            <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
+                              {batchMode && retargetEnabled && (
+                                <input
+                                  type="checkbox"
+                                  aria-label={canRetargetTask ? `选择 ${displayTitle}` : `${displayTitle}（不可更换）`}
+                                  checked={isRetargetChecked}
+                                  disabled={
+                                    anyActionBusy ||
+                                    !canRetargetTask ||
+                                    (!isRetargetChecked && selectedRetargetIds.length >= MAX_RETARGET_SELECT)
                                   }
-                                >
-                                  <Info className="h-3 w-3 shrink-0" />
-                                  <span>
-                                    {task.remote_outcome === 'failed'
-                                      ? '网盘回报失败'
-                                      : task.remote_outcome === 'downloaded'
-                                        ? '网盘已确认下载完成'
-                                        : '网盘回执未确认'}
-                                  </span>
-                                </span>
-                              )}
-
-                              {!isReceiptUncertain &&
-                                !isAwaitingVersionCheck &&
-                                task.remote_outcome && (
-                                  <span className="inline-flex items-center gap-1 rounded-full border border-[var(--stroke)] bg-[var(--card)] px-2 py-0.5 text-xs text-[var(--text-dim)]">
-                                    <span>
-                                      {task.remote_outcome === 'failed'
-                                        ? '网盘回报失败'
-                                        : '网盘已确认下载完成'}
-                                    </span>
-                                  </span>
-                                )}
-
-                              {task.paused && (
-                                <span className="inline-flex items-center gap-1 rounded-full border border-[var(--stroke)] bg-[var(--card)] px-2 py-0.5 text-xs text-[var(--text-dim)]">
-                                  <Pause className="h-3 w-3" />
-                                  <span>已暂停</span>
-                                </span>
-                              )}
-
-                              {task.migration_hold && (
-                                <span
-                                  className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium"
-                                  style={{
-                                    color: 'var(--gold)',
-                                    borderColor: 'color-mix(in srgb, var(--gold) 40%, transparent)',
-                                    backgroundColor:
-                                      'color-mix(in srgb, var(--gold) 10%, transparent)',
-                                  }}
-                                >
-                                  <Lock className="h-3 w-3" />
-                                  <span>交接冻结</span>
-                                </span>
-                              )}
-
-                              {task.priority > 0 && (
-                                <span
-                                  className="inline-flex items-center gap-0.5 rounded-full border px-2 py-0.5 text-xs font-medium"
-                                  style={{
-                                    color: 'var(--gold)',
-                                    borderColor: 'color-mix(in srgb, var(--gold) 40%, transparent)',
-                                    backgroundColor:
-                                      'color-mix(in srgb, var(--gold) 10%, transparent)',
-                                  }}
-                                >
-                                  <ArrowUp className="h-3 w-3" />
-                                  <span>优先</span>
-                                </span>
-                              )}
-                            </div>
-
-                            <h3 className="text-sm font-semibold text-[var(--ink)] break-words">
-                              {isBossMode ? '隐私遮罩中' : displayTitle}
-                            </h3>
-                            </div>
-                          </div>
-
-                          {task.legacy_order !== null && Number.isFinite(task.legacy_order) && (
-                            <span className="inline-flex w-fit shrink-0 items-center rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2 py-0.5 text-xs text-[var(--text-dim)]">
-                              原排队位 #{task.legacy_order}
-                            </span>
-                          )}
-                        </div>
-
-                        {/* Progress */}
-                        {!isReceiptUncertain && (progressPct !== null || task.state === 'running') && (
-                          <div className="space-y-1">
-                            <div className="flex items-center justify-between text-xs text-[var(--text-dim)]">
-                              <span>
-                                {isDownloaded ? '云盘进度' : '进度'}
-                              </span>
-                              <span className="font-medium text-[var(--text-primary)]">
-                                {progressPct !== null
-                                  ? `${progressPct}%`
-                                  : task.observation?.status === 'unknown'
-                                    ? '暂时无法核实'
-                                    : task.observation?.status === 'stalled'
-                                      ? '暂无进度'
-                                      : task.observation?.status === 'waiting'
-                                        ? '等待空位'
-                                        : '同步中'}
-                              </span>
-                            </div>
-                            {progressPct !== null && (
-                              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--card)]">
-                                <div
-                                  className="h-full rounded-full transition-all"
-                                  style={{
-                                    width: `${progressPct}%`,
-                                    backgroundColor:
-                                      !isAwaitingVersionCheck &&
-                                      (task.state === 'failed' || task.state === 'needs_review')
-                                        ? 'var(--danger)'
-                                        : task.paused || task.state === 'cancelled'
-                                          ? 'var(--text-dim)'
-                                          : 'var(--gold)',
-                                  }}
+                                  onChange={() => toggleRetargetSelect(task.task_id)}
+                                  className="mt-1 sm:mt-0 h-4 w-4 shrink-0 accent-[var(--gold)] disabled:opacity-30 cursor-pointer"
                                 />
+                              )}
+
+                              <div
+                                className={`hidden sm:flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${toneIconBox}`}
+                              >
+                                {task.state === 'failed' ? (
+                                  <AlertTriangle className="h-4 w-4" />
+                                ) : task.state === 'completed' || isDownloaded ? (
+                                  <CheckCircle2 className="h-4 w-4" />
+                                ) : task.paused ? (
+                                  <Pause className="h-4 w-4" />
+                                ) : task.state === 'running' ? (
+                                  <Download className="h-4 w-4" />
+                                ) : task.state === 'needs_review' ? (
+                                  <AlertTriangle className="h-4 w-4" />
+                                ) : (
+                                  <Clock className="h-4 w-4" />
+                                )}
                               </div>
-                            )}
-                          </div>
-                        )}
 
-                        {/* Prominent target service -> folder & concise explanation */}
-                        {task.can_compare && !isBossMode && <AlternateLinks key={task.revision} task={task} refresh={handleManualRefresh} />}
-                        {task.intent && !isBossMode ? (
-                          <TransferIntent value={task.intent} booked historical={isReceiptUncertain} />
-                        ) : !task.intent && !isBossMode ? (
-                          <div className="flex flex-wrap items-baseline gap-1 text-xs font-medium text-[var(--ink)] break-words">
-                            {isReceiptUncertain && (
-                              <span className="font-normal text-[var(--text-dim)]">提交时去向：</span>
-                            )}
-                            <span>{providerLabel}</span>
-                            {task.destination_key && (
-                              <>
-                                <span aria-hidden="true" className="text-[var(--text-dim)]">→</span>
-                                <span className={destInfo?.name ? 'text-[var(--ink)]' : 'text-[var(--gold)]'}>
-                                  {destInfo
-                                    ? destInfo.name || '未选文件夹'
-                                    : task.destination_key === 'default'
-                                      ? '默认保存目录'
-                                      : '原任务目录'}
-                                </span>
-                              </>
-                            )}
-                          </div>
-                        ) : null}
+                              {/* Center: Title + single status + route/hint + slim progress */}
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                  {!isBossMode && displayCode && (
+                                    <span className="shrink-0 rounded-md bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[var(--gold)]">
+                                      {displayCode}
+                                    </span>
+                                  )}
+                                  <h3
+                                    title={isBossMode ? undefined : displayTitle}
+                                    className="min-w-0 flex-1 truncate text-[13.5px] font-medium text-white"
+                                  >
+                                    {isBossMode ? '隐私遮罩中' : displayTitle}
+                                  </h3>
+                                  <span
+                                    className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ${tonePill}`}
+                                  >
+                                    {stateMeta.label}
+                                  </span>
+                                  {task.priority > 0 && (
+                                    <span
+                                      title="优先下载"
+                                      className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[rgba(245,196,105,0.14)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--gold)]"
+                                    >
+                                      <ArrowUp className="h-2.5 w-2.5" /> 优先
+                                    </span>
+                                  )}
+                                </div>
 
-                        {/* Compact metadata */}
-                        {(matchLibraryText ||
-                          checkedAtLabel ||
-                          (!task.intent && uniqueSources.length > 0) ||
-                          updatedLabel) && (
-                          <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-[var(--text-dim)]">
-                            {matchLibraryText && (
-                              <span>关联片库：{matchLibraryText}</span>
-                            )}
+                                {/* Compact single metadata + inline hint line */}
+                                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11.5px] text-[var(--text-dim)]">
+                                  {!isBossMode && <span className="text-white/65">{routeSummary}</span>}
+                                  {(checkedAtLabel || updatedLabel) && (
+                                    <span className="tabular-nums text-white/35">
+                                      {checkedAtLabel || updatedLabel}
+                                    </span>
+                                  )}
+                                  {shortHint && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setExpandedTaskId(isExpanded ? null : task.task_id)}
+                                      className={`max-w-full truncate text-left hover:underline cursor-pointer ${
+                                        stateMeta.tone === 'danger' || isProviderUnavailable
+                                          ? 'text-[var(--danger)]'
+                                          : 'text-[var(--gold)]/90'
+                                      }`}
+                                      title={shortHint}
+                                    >
+                                      · {shortHint}
+                                    </button>
+                                  )}
+                                </div>
 
-                            {checkedAtLabel && (
-                              <span className="tabular-nums">核实于 {checkedAtLabel}</span>
-                            )}
-
-                            {!task.intent && uniqueSources.length > 0 && (
-                              <span>来源：{isBossMode ? '已隐藏' : uniqueSources.join('、')}</span>
-                            )}
-
-                            {updatedLabel && !checkedAtLabel && (
-                              <span className="inline-flex items-center gap-1">
-                                <Clock className="h-3 w-3" />
-                                <span>{updatedLabel}</span>
-                              </span>
-                            )}
-                          </div>
-                        )}
-
-                        {/* Actionable hint / reason only when needed */}
-                        {(reasonText ||
-                          showAutoCheckNote ||
-                          showUnavailableTargetNote ||
-                          stateMeta.actionHint ||
-                          isProviderUnavailable ||
-                          isIndexedWaiting ||
-                          legacyInboxMapping ||
-                          checkHintText) && (
-                          <div
-                            className="flex flex-col gap-1.5 rounded-lg border px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between"
-                            style={
-                              isProviderUnavailable ||
-                              (!isAwaitingVersionCheck && task.state === 'failed')
-                                ? {
-                                    borderColor:
-                                      'color-mix(in srgb, var(--danger) 35%, transparent)',
-                                    backgroundColor:
-                                      'color-mix(in srgb, var(--danger) 8%, transparent)',
-                                    color: 'var(--text-primary)',
-                                  }
-                                : isDownloaded ||
-                                    isReceiptUncertain ||
-                                    isAwaitingVersionCheck ||
-                                    task.state === 'needs_review'
-                                  ? {
-                                      borderColor:
-                                        'color-mix(in srgb, var(--gold) 35%, transparent)',
-                                      backgroundColor:
-                                        'color-mix(in srgb, var(--gold) 8%, transparent)',
-                                      color: 'var(--text-primary)',
-                                    }
-                                  : {
-                                      borderColor: 'var(--stroke)',
-                                      backgroundColor: 'var(--card)',
-                                      color: 'var(--text-dim)',
-                                    }
-                            }
-                          >
-                            <div className="space-y-0.5 min-w-0">
-                              {isProviderUnavailable && (
-                                <p className="font-medium text-[var(--danger)]">
-                                  原服务暂不可用，恢复后可继续。
-                                </p>
-                              )}
-                              {reasonText && <p className="break-words leading-relaxed">{reasonText}</p>}
-                              {showUnavailableTargetNote && (
-                                <p className="break-words leading-relaxed">
-                                  当前无可直达的可用文件，请以片库当前权限与在线状态为准。
-                                </p>
-                              )}
-                              {!reasonText && !showUnavailableTargetNote && stateMeta.actionHint && (
-                                <p>{stateMeta.actionHint}</p>
-                              )}
-                              {showAutoCheckNote && (
-                                <p className="text-[11px] text-[var(--text-dim)]">
-                                  新文件入库后会自动核对。
-                                </p>
-                              )}
-                              {isAdmin && isIndexedWaiting && !isBossMode && (
-                                <p className="text-[11px] text-[var(--text-dim)]">
-                                  <Link to="/admin?tab=sources" className="underline underline-offset-4">查看片库来源</Link>
-                                </p>
-                              )}
-                              {canConfirmArrival && task.arrival_candidate && (
-                                <p className="text-[11px] font-medium text-[var(--gold)] break-all">
-                                  已找到新文件：{task.arrival_candidate.file_name}（{task.arrival_candidate.library_name}）
-                                </p>
-                              )}
-                              {checkHintText && (
-                                <p className="text-[11px] text-[var(--text-dim)]">
-                                  {checkHintText}
-                                </p>
-                              )}
+                                {/* Slim progress bar when active */}
+                                {!isReceiptUncertain && (progressPct !== null || task.state === 'running') && (
+                                  <div className="flex items-center gap-2.5 pt-0.5">
+                                    <div className="h-1 flex-1 overflow-hidden rounded-full bg-white/[0.08]">
+                                      <div
+                                        className="h-full rounded-full transition-all duration-300"
+                                        style={{
+                                          width: `${progressPct ?? 12}%`,
+                                          background:
+                                            stateMeta.tone === 'danger'
+                                              ? 'var(--danger)'
+                                              : task.paused
+                                                ? 'rgba(255,255,255,0.3)'
+                                                : 'linear-gradient(90deg, var(--accent), var(--gold))',
+                                        }}
+                                      />
+                                    </div>
+                                    <span className="w-10 shrink-0 text-right text-[11px] font-medium tabular-nums text-white/75">
+                                      {progressPct !== null ? `${progressPct}%` : '同步中'}
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
                             </div>
 
-                            {legacyInboxMapping && !isBossMode ? (
-                              <button
-                                type="button"
-                                onClick={() => handleOpenProviderSettings(task.provider)}
-                                className="inline-flex min-h-[30px] shrink-0 items-center justify-center rounded-lg border px-2.5 py-1 text-xs font-medium text-[var(--gold)]"
-                                style={{
-                                  borderColor: 'color-mix(in srgb, var(--gold) 45%, transparent)',
-                                  backgroundColor:
-                                    'color-mix(in srgb, var(--gold) 12%, transparent)',
-                                }}
-                              >
-                                去服务设置关联片库
-                              </button>
-                            ) : needsProviderSetup ? (
-                              <button
-                                type="button"
-                                onClick={() => handleOpenProviderSettings(task.provider)}
-                                className="inline-flex min-h-[30px] shrink-0 items-center justify-center rounded-lg border px-2.5 py-1 text-xs font-medium text-[var(--gold)]"
-                                style={{
-                                  borderColor: 'color-mix(in srgb, var(--gold) 45%, transparent)',
-                                  backgroundColor:
-                                    'color-mix(in srgb, var(--gold) 12%, transparent)',
-                                }}
-                              >
-                                去服务设置处理
-                              </button>
-                            ) : null}
-                          </div>
-                        )}
-
-                        {!isBossMode && !isReceiptUncertain && !isAwaitingVersionCheck && (
-                          <TaskObservationEvidence
-                            observation={task.observation}
-                            cancelStatus={task.cancel_status}
-                            hasServerReason={Boolean(reasonText)}
-                          />
-                        )}
-
-                        {canPairArrival && (
-                          <ArrivalLibrary
-                            taskId={task.task_id}
-                            disabled={anyActionBusy}
-                            onPaired={handleSilentRefresh}
-                            onOpenChange={(isOpen) =>
-                              setArrivalOpenId((prev) =>
-                                isOpen ? task.task_id : prev === task.task_id ? null : prev,
-                              )
-                            }
-                          />
-                        )}
-
-                        {/* Backend-allowed actions only */}
-                        {(allowedActions.length > 0 ||
-                          canOpenMatchedFile ||
-                          canConfirmArrival ||
-                          canRetargetTask ||
-                          canChooseFolder ||
-                          canRemoteCancel) && (
-                          <div className="flex flex-wrap items-center gap-2 border-t border-[var(--stroke)] pt-2.5">
-                            {canConfirmArrival && (
-                              <button
-                                type="button"
-                                disabled={anyActionBusy}
-                                onClick={() => void executeTaskAction(task, 'confirm_arrival')}
-                                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3 py-1.5 text-xs font-semibold text-[var(--bg-root)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
-                              >
-                                {isTaskBusy && busyAction?.action === 'confirm_arrival' ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                ) : (
-                                  <CheckCircle2 className="h-3.5 w-3.5" />
-                                )}
-                                <span>
-                                  {isTaskBusy && busyAction?.action === 'confirm_arrival'
-                                    ? '确认中'
-                                    : '确认已入库'}
-                                </span>
-                              </button>
-                            )}
-                            {canRetargetTask && (
-                              <button
-                                type="button"
-                                disabled={anyActionBusy}
-                                onClick={() => setRetargetTasks([task])}
-                                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium text-[var(--gold)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
-                                style={{
-                                  borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
-                                  backgroundColor:
-                                    'color-mix(in srgb, var(--gold) 10%, transparent)',
-                                }}
-                              >
-                                <ArrowRightLeft className="h-3.5 w-3.5" />
-                                <span>换网盘/目录</span>
-                              </button>
-                            )}
-                            {canChooseFolder && (
-                              <button
-                                type="button"
-                                disabled={anyActionBusy}
-                                onClick={() => setFolderTask(task)}
-                                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium text-[var(--gold)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
-                                style={{
-                                  borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
-                                  backgroundColor:
-                                    'color-mix(in srgb, var(--gold) 10%, transparent)',
-                                }}
-                              >
-                                <FolderOpen className="h-3.5 w-3.5" />
-                                <span>选文件夹</span>
-                              </button>
-                            )}
-                            {canOpenMatchedFile && (
-                              <ArrivalLink
-                                task={task}
-                                refreshList={() => void fetchList(tab, offset)}
-                                to={`/item/${task.matched_item_id}?tab=files&via=downloads&arrival=${task.matched_source_id}`}
-                                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium text-[var(--gold)] focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
-                                style={{
-                                  borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
-                                  backgroundColor:
-                                    'color-mix(in srgb, var(--gold) 10%, transparent)',
-                                }}
-                              >
-                                <HardDrive className="h-3.5 w-3.5" />
-                                <span>{isReceiptUncertain ? '查看影片' : '查看 / 存本地'}</span>
-                              </ArrivalLink>
-                            )}
-                            {allowedActions.map((action) => {
-                              const meta = getActionMeta(action);
-                              const isThisRunning =
-                                isTaskBusy && busyAction?.action === action;
-                              const displayLabel =
-                                action === 'check'
-                                  ? isDownloaded
-                                    ? '检查入库'
-                                    : '重新检查'
-                                  : action === 'dismiss' && task.state !== 'failed'
-                                    ? '移出列表'
-                                    : meta.label;
-                              const actionTitle =
-                                action === 'check'
-                                  ? checkHintText || meta.title
-                                  : meta.title;
-
-                              return (
+                            {/* Right: Fixed-aligned quick action buttons */}
+                            <div className="flex shrink-0 items-center justify-end gap-1.5">
+                              {canConfirmArrival && (
                                 <button
-                                  key={action}
                                   type="button"
-                                  title={actionTitle}
                                   disabled={anyActionBusy}
-                                  onClick={() => handleTaskActionClick(task, action)}
-                                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
-                                  style={
-                                    meta.tone === 'danger'
-                                      ? {
-                                          color: 'var(--danger)',
-                                          borderColor:
-                                            'color-mix(in srgb, var(--danger) 42%, transparent)',
-                                          backgroundColor:
-                                            'color-mix(in srgb, var(--danger) 10%, transparent)',
-                                        }
-                                      : meta.tone === 'gold'
-                                        ? {
-                                            color: 'var(--gold)',
-                                            borderColor:
-                                              'color-mix(in srgb, var(--gold) 42%, transparent)',
-                                            backgroundColor:
-                                              'color-mix(in srgb, var(--gold) 10%, transparent)',
-                                          }
-                                        : {
-                                            color: 'var(--text-primary)',
-                                            borderColor: 'var(--stroke)',
-                                            backgroundColor: 'var(--card)',
-                                          }
-                                  }
+                                  onClick={() => void executeTaskAction(task, 'confirm_arrival')}
+                                  className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--gold)] px-2.5 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50 cursor-pointer"
                                 >
-                                  {renderActionIcon(action, isThisRunning)}
-                                  <span>{isThisRunning ? meta.busyLabel : displayLabel}</span>
+                                  {isTaskBusy && busyAction?.action === 'confirm_arrival' ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <CheckCircle2 className="h-3.5 w-3.5" />
+                                  )}
+                                  <span>确认入库</span>
                                 </button>
-                              );
-                            })}
-                            {canRemoteCancel && task.remote_cancel && (
-                              <button
-                                type="button"
-                                disabled={anyActionBusy}
-                                title={
-                                  task.remote_cancel.scope === 'intermediate'
-                                    ? '仅请求取消中间服务上的单笔任务（需单独确认，不删除文件）'
-                                    : '仅请求取消网盘上的单笔任务（需单独确认，不删除文件）'
-                                }
-                                onClick={() => {
-                                  if (!actionLockRef.current) setRemoteCancelTarget(task);
-                                }}
-                                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
-                                style={{
-                                  color: 'var(--danger)',
-                                  borderColor:
-                                    'color-mix(in srgb, var(--danger) 42%, transparent)',
-                                  backgroundColor:
-                                    'color-mix(in srgb, var(--danger) 10%, transparent)',
-                                }}
-                              >
-                                {isRemoteCancelRunning ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                ) : (
-                                  <Ban className="h-3.5 w-3.5" />
-                                )}
-                                <span>
-                                  {isRemoteCancelRunning
-                                    ? '请求中'
-                                    : getRemoteCancelButtonLabel(task.remote_cancel.scope)}
-                                </span>
-                              </button>
-                            )}
-                          </div>
-                        )}
+                              )}
 
-                        {canRecoverTask && (
-                          <details className="rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-3 py-2 text-xs text-[var(--text-dim)]">
-                            <summary className="cursor-pointer select-none font-medium text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2">
-                              更多操作（确认原任务未送达时）
-                            </summary>
-                            <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                              <p className="min-w-0 leading-relaxed break-words">
-                                缺少回执不等于失败；若你已核实网盘未收到该任务，可调整去向后再处理。
-                              </p>
-                              <button
-                                type="button"
-                                disabled={anyActionBusy}
-                                onClick={() => setRecoverTask(task)}
-                                className="inline-flex min-h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--gold)] focus-visible:outline-offset-2"
-                              >
-                                <ArrowRightLeft className="h-3.5 w-3.5" />
-                                <span>修改任务</span>
-                              </button>
+                              {canOpenMatchedFile && (
+                                <ArrivalLink
+                                  task={task}
+                                  refreshList={() => void fetchList(tab, offset)}
+                                  to={`/item/${task.matched_item_id}?tab=files&via=downloads&arrival=${task.matched_source_id}`}
+                                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-[rgba(245,196,105,0.35)] bg-[rgba(245,196,105,0.1)] px-2.5 text-xs font-medium text-[var(--gold)] hover:bg-[rgba(245,196,105,0.18)]"
+                                >
+                                  <HardDrive className="h-3.5 w-3.5" />
+                                  <span>查看影片</span>
+                                </ArrivalLink>
+                              )}
+
+                              {hasMoveBackup && !canConfirmArrival && (
+                                <button
+                                  type="button"
+                                  disabled={anyActionBusy}
+                                  onClick={() => handleTaskActionClick(task, 'move_to_backup')}
+                                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-[rgba(245,196,105,0.35)] bg-[rgba(245,196,105,0.1)] px-2.5 text-xs font-medium text-[var(--gold)] hover:bg-[rgba(245,196,105,0.18)] disabled:opacity-50 cursor-pointer"
+                                >
+                                  {isTaskBusy && busyAction?.action === 'move_to_backup' ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <ArrowRightLeft className="h-3.5 w-3.5" />
+                                  )}
+                                  <span>转备用盘</span>
+                                </button>
+                              )}
+
+                              {needsProviderSetup && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenProviderSettings(task.provider)}
+                                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-[rgba(245,196,105,0.35)] bg-[rgba(245,196,105,0.1)] px-2.5 text-xs font-medium text-[var(--gold)] cursor-pointer"
+                                >
+                                  去设置
+                                </button>
+                              )}
+
+                              {hasPause && (
+                                <button
+                                  type="button"
+                                  title="暂停"
+                                  aria-label="暂停"
+                                  disabled={anyActionBusy}
+                                  onClick={() => handleTaskActionClick(task, 'pause')}
+                                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03] text-white/75 hover:bg-white/[0.08] hover:text-white disabled:opacity-45 cursor-pointer"
+                                >
+                                  {isTaskBusy && busyAction?.action === 'pause' ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <Pause className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
+                              )}
+
+                              {hasResume && (
+                                <button
+                                  type="button"
+                                  title="继续"
+                                  aria-label="继续"
+                                  disabled={anyActionBusy}
+                                  onClick={() => handleTaskActionClick(task, 'resume')}
+                                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[rgba(245,196,105,0.35)] bg-[rgba(245,196,105,0.1)] text-[var(--gold)] hover:bg-[rgba(245,196,105,0.18)] disabled:opacity-45 cursor-pointer"
+                                >
+                                  {isTaskBusy && busyAction?.action === 'resume' ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <Play className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
+                              )}
+
+                              {hasCheck && (
+                                <button
+                                  type="button"
+                                  title={isDownloaded ? '检查入库' : '重新检查状态'}
+                                  aria-label="重新检查"
+                                  disabled={anyActionBusy}
+                                  onClick={() => handleTaskActionClick(task, 'check')}
+                                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03] text-white/75 hover:bg-white/[0.08] hover:text-white disabled:opacity-45 cursor-pointer"
+                                >
+                                  {isTaskBusy && busyAction?.action === 'check' ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <RefreshCw className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
+                              )}
+
+                              {(hasCancel || hasDismiss) && (
+                                <button
+                                  type="button"
+                                  title={hasDismiss ? '移出列表（不删视频文件）' : '取消任务'}
+                                  aria-label={hasDismiss ? '移出列表' : '取消任务'}
+                                  disabled={anyActionBusy}
+                                  onClick={() => handleTaskActionClick(task, hasDismiss ? 'dismiss' : 'cancel')}
+                                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03] text-white/55 hover:border-[rgba(239,68,68,0.4)] hover:bg-[rgba(239,68,68,0.1)] hover:text-[var(--danger)] disabled:opacity-45 cursor-pointer"
+                                >
+                                  {isTaskBusy && (busyAction?.action === 'cancel' || busyAction?.action === 'dismiss') ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
+                              )}
+
+                              {hasMorePanel && (
+                                <button
+                                  type="button"
+                                  title={isExpanded ? '收起详情' : '更多操作与详情'}
+                                  aria-expanded={isExpanded}
+                                  onClick={() => setExpandedTaskId(isExpanded ? null : task.task_id)}
+                                  className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+                                    isExpanded
+                                      ? 'border-[rgba(var(--ink-rgb),0.45)] bg-[var(--soft)] text-[var(--ink)]'
+                                      : 'border-white/[0.08] bg-white/[0.03] text-white/55 hover:bg-white/[0.08] hover:text-white'
+                                  }`}
+                                >
+                                  <MoreHorizontal className="h-3.5 w-3.5" />
+                                </button>
+                              )}
                             </div>
-                          </details>
-                        )}
-                      </article>
-                    );
-                  })}
-                </div>
-              )}
+                          </div>
 
-              {totalPages > 1 && <div className="flex flex-col gap-2.5 border-t border-[var(--stroke)] pt-3 sm:flex-row sm:items-center sm:justify-between">
+                          {/* On-demand expanded details & secondary actions (clean, hidden by default) */}
+                          {isExpanded && !isBossMode && (
+                            <div className="border-t border-white/[0.06] bg-black/20 px-4 py-3 sm:pl-16 space-y-2.5 text-xs">
+                              {shortHint && (
+                                <p className={stateMeta.tone === 'danger' ? 'text-[var(--danger)]' : 'text-[var(--gold)]'}>
+                                  {shortHint}
+                                </p>
+                              )}
+
+                              {task.intent && (
+                                <TransferIntent value={task.intent} booked historical={isReceiptUncertain} />
+                              )}
+
+                              {!isReceiptUncertain && !isAwaitingVersionCheck && (
+                                <TaskObservationEvidence
+                                  observation={task.observation}
+                                  cancelStatus={task.cancel_status}
+                                  hasServerReason={Boolean(task.reason.trim())}
+                                />
+                              )}
+
+                              {task.can_compare && (
+                                <AlternateLinks key={task.revision} task={task} refresh={handleManualRefresh} />
+                              )}
+
+                              {canPairArrival && (
+                                <ArrivalLibrary
+                                  taskId={task.task_id}
+                                  disabled={anyActionBusy}
+                                  onPaired={handleSilentRefresh}
+                                  onOpenChange={(isOpen) =>
+                                    setArrivalOpenId((prev) =>
+                                      isOpen ? task.task_id : prev === task.task_id ? null : prev,
+                                    )
+                                  }
+                                />
+                              )}
+
+                              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                {hasPrioritize && (
+                                  <button
+                                    type="button"
+                                    disabled={anyActionBusy}
+                                    onClick={() => handleTaskActionClick(task, 'prioritize')}
+                                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 text-[11px] text-white/85 hover:bg-white/[0.08] cursor-pointer"
+                                  >
+                                    <ArrowUp className="h-3 w-3 text-[var(--gold)]" /> 优先下载
+                                  </button>
+                                )}
+                                {hasNormalize && (
+                                  <button
+                                    type="button"
+                                    disabled={anyActionBusy}
+                                    onClick={() => handleTaskActionClick(task, 'normalize')}
+                                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 text-[11px] text-white/75 hover:bg-white/[0.08] cursor-pointer"
+                                  >
+                                    <RotateCcw className="h-3 w-3" /> 恢复默认顺序
+                                  </button>
+                                )}
+                                {canRetargetTask && (
+                                  <button
+                                    type="button"
+                                    disabled={anyActionBusy}
+                                    onClick={() => setRetargetTasks([task])}
+                                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 text-[11px] text-white/85 hover:bg-white/[0.08] cursor-pointer"
+                                  >
+                                    <ArrowRightLeft className="h-3 w-3 text-[var(--gold)]" /> 换网盘/目录
+                                  </button>
+                                )}
+                                {canChooseFolder && (
+                                  <button
+                                    type="button"
+                                    disabled={anyActionBusy}
+                                    onClick={() => setFolderTask(task)}
+                                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 text-[11px] text-white/85 hover:bg-white/[0.08] cursor-pointer"
+                                  >
+                                    <FolderOpen className="h-3 w-3 text-[var(--gold)]" /> 选文件夹
+                                  </button>
+                                )}
+                                {canRecoverTask && (
+                                  <button
+                                    type="button"
+                                    disabled={anyActionBusy}
+                                    onClick={() => setRecoverTask(task)}
+                                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 text-[11px] text-white/85 hover:bg-white/[0.08] cursor-pointer"
+                                  >
+                                    <ArrowRightLeft className="h-3 w-3" /> 重新指定去向
+                                  </button>
+                                )}
+                                {canRemoteCancel && task.remote_cancel && (
+                                  <button
+                                    type="button"
+                                    disabled={anyActionBusy}
+                                    onClick={() => {
+                                      if (!actionLockRef.current) setRemoteCancelTarget(task);
+                                    }}
+                                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-[rgba(239,68,68,0.35)] bg-[rgba(239,68,68,0.08)] px-2.5 text-[11px] text-[var(--danger)] hover:bg-[rgba(239,68,68,0.14)] cursor-pointer"
+                                  >
+                                    {isRemoteCancelRunning ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <Ban className="h-3 w-3" />
+                                    )}
+                                    <span>{getRemoteCancelButtonLabel(task.remote_cancel.scope)}</span>
+                                  </button>
+                                )}
+                                {legacyInboxMapping && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenProviderSettings(task.provider)}
+                                    className="inline-flex h-7 items-center rounded-lg border border-[rgba(245,196,105,0.35)] px-2.5 text-[11px] text-[var(--gold)] cursor-pointer"
+                                  >
+                                    关联片库目录
+                                  </button>
+                                )}
+                                {isAdmin && isIndexedWaiting && (
+                                  <Link
+                                    to="/admin?tab=sources"
+                                    className="inline-flex h-7 items-center rounded-lg border border-white/[0.1] px-2.5 text-[11px] text-white/75 hover:text-white"
+                                  >
+                                    查看片库来源
+                                  </Link>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </article>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+
+              {totalPages > 1 && <div className="flex flex-col gap-2.5 border-t border-white/[0.07] px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
                 <p className="text-xs text-[var(--text-dim)]">
                   {totalItems > 0
                     ? `第 ${rangeStart}–${rangeEnd} 条 / 共 ${totalItems} 条（${currentPage}/${totalPages} 页）`
@@ -3019,7 +2880,7 @@ function CloudDownloads({
                   busyAction.action === cancelTarget.action && (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   )}
-                <span>{cancelTarget.action === 'dismiss' ? '确认停止跟踪' : '确认取消待发'}</span>
+                <span>{cancelTarget.action === 'dismiss' ? '移出列表' : '确认取消'}</span>
               </button>
             </div>
           </dialog>
