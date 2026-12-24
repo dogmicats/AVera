@@ -102,10 +102,20 @@ class ShortsWaveEngine:
         pyear_to: int = 0,
         pmin_score: float = 0.0,
         pstate: str = "",
+        group_key: str = "",
+        group_item_ids: set[int] | None = None,
+        content_type: str = "",
         allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         """Build an ordered Shorts clip stream with inline subtitle cues, signed media URLs & ambient palette."""
         if allowed_library_keys is not None and len(allowed_library_keys) == 0:
+            return {"ok": True, "items": [], "pace": pace, "show_heat_ui": False}
+        if group_key.strip() and group_item_ids is None:
+            groups = getattr(self, "smart_groups", None)
+            group, members = groups.get_group_member_ids(group_key.strip()) if groups is not None else (None, set())
+            # Without a principal, private group access cannot be established.
+            group_item_ids = members if group and group.get("visibility_mode") != "private" else set()
+        if group_item_ids is not None and not group_item_ids:
             return {"ok": True, "items": [], "pace": pace, "show_heat_ui": False}
         rng = random.Random(seed or None)
         clip_dur_sec = max(5, min(60, int(dur_sec or 15)))
@@ -129,8 +139,13 @@ class ShortsWaveEngine:
                 src_sql += " AND is_strm = 0"
             src_map: dict[int, dict[str, Any]] = {}
             lib_filter = {x.strip() for x in (plib or "").split(",") if x.strip()}
+            if lib_filter:
+                lib_filter |= {str(r["library_key"]) for r in cconn.execute("SELECT id, library_key FROM libraries")
+                               if str(r["id"]) in lib_filter}
             for s in cconn.execute(src_sql).fetchall():
                 iid_s = int(s["item_id"])
+                if group_item_ids is not None and iid_s not in group_item_ids:
+                    continue
                 if iid_s in home_hidden_ids:
                     continue
                 lkey = str(s["library_key"] or "")
@@ -151,7 +166,7 @@ class ShortsWaveEngine:
                 chunk = eligible_ids[i : i + 500]
                 ph = ",".join("?" for _ in chunk)
                 for r in cconn.execute(
-                    f"SELECT id, canonical_key, number, title, actors_json, tags_json, release_date, "
+                    f"SELECT id, canonical_key, number, title, content_type, actors_json, tags_json, release_date, "
                     f"studio, scores_json, runtime_sec, poster_path, fanart_path FROM catalog_items WHERE id IN ({ph})",
                     tuple(chunk),
                 ).fetchall():
@@ -184,9 +199,12 @@ class ShortsWaveEngine:
         want_tag = (ptag or "").strip().lower()
         want_actor = (pactor or "").strip().lower()
         want_state = (pstate or pool or "").strip().lower()
+        want_types = {part.strip().lower() for part in (content_type or "").split(",") if part.strip()}
         filtered_items: list[dict[str, Any]] = []
         for it in all_items:
             ck = str(it["canonical_key"])
+            if want_types and str(it.get("content_type") or "").strip().lower() not in want_types:
+                continue
             if want_tag:
                 tags_l = [str(t).lower() for t in json.loads(it.get("tags_json") or "[]")]
                 if not any(want_tag in t for t in tags_l):

@@ -15,13 +15,23 @@ import {
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
   Sparkles,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { formatTime } from '@/adapters/player';
-import { fetchChapters, fetchShorts, sendShortsFeedback } from '@/api/client';
+import {
+  fetchChapters,
+  fetchClientConfig,
+  fetchShorts,
+  sendShortsFeedback,
+  type ShortsPoolFilter,
+} from '@/api/client';
+import { fetchSmartGroupsV1 } from '@/api/averaV1';
 import { AmbientBackdrop, EmptyGlassState, GlassCapsule, GlassIconButton, PrimaryCta } from '@/components/ui/GlassKit';
 import { LIKED_SHORTS_META_KEY, useScopedShortLikes, type LikedShortRecord } from '@/state/shortLikes';
 import type { ShortsItem } from '@/types/amane';
@@ -38,6 +48,62 @@ function splitCueLines(text: string): { primary: string; secondary: string } {
   return { primary: lines[0], secondary: lines.slice(1).join('\n') };
 }
 
+const SHORTS_POOL_STORAGE_KEY = 'avera_shorts_pool_filter_v1';
+
+const DEFAULT_SHORTS_POOL: ShortsPoolFilter = {
+  allow_cloud: false,
+  group_key: '',
+  content_type: '',
+  plib: [],
+  pstate: '',
+  pactor: '',
+  ptag: '',
+  pyear_from: '',
+  pyear_to: '',
+  pmin_score: 0,
+  dur: 25,
+};
+
+function loadShortsPoolFilter(): ShortsPoolFilter {
+  try {
+    const raw = localStorage.getItem(SHORTS_POOL_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_SHORTS_POOL };
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_SHORTS_POOL };
+    return {
+      ...DEFAULT_SHORTS_POOL,
+      allow_cloud: Boolean(parsed.allow_cloud),
+      group_key: typeof parsed.group_key === 'string' ? parsed.group_key : '',
+      content_type: typeof parsed.content_type === 'string' ? parsed.content_type : '',
+      plib: Array.isArray(parsed.plib) ? parsed.plib.filter((x: unknown): x is string => typeof x === 'string' && Boolean(x.trim())) : [],
+      pstate: parsed.pstate === 'unwatched' || parsed.pstate === 'fav' || parsed.pstate === 'watched' ? parsed.pstate : '',
+      pactor: typeof parsed.pactor === 'string' ? parsed.pactor : '',
+      ptag: typeof parsed.ptag === 'string' ? parsed.ptag : '',
+      pyear_from: typeof parsed.pyear_from === 'string' ? parsed.pyear_from : '',
+      pyear_to: typeof parsed.pyear_to === 'string' ? parsed.pyear_to : '',
+      pmin_score: typeof parsed.pmin_score === 'number' && Number.isFinite(parsed.pmin_score) ? parsed.pmin_score : 0,
+      dur: typeof parsed.dur === 'number' && [15, 25, 45].includes(parsed.dur) ? parsed.dur : 25,
+    };
+  } catch {
+    return { ...DEFAULT_SHORTS_POOL };
+  }
+}
+
+function countActiveShortsFilters(pool: ShortsPoolFilter): number {
+  let n = 0;
+  if (pool.allow_cloud) n += 1;
+  if (pool.group_key) n += 1;
+  if (pool.content_type) n += 1;
+  if (pool.plib && pool.plib.length > 0) n += 1;
+  if (pool.pstate) n += 1;
+  if (pool.pactor?.trim()) n += 1;
+  if (pool.ptag?.trim()) n += 1;
+  if (pool.pyear_from?.trim() || pool.pyear_to?.trim()) n += 1;
+  if (pool.pmin_score && pool.pmin_score > 0) n += 1;
+  if (pool.dur && pool.dur !== 25) n += 1;
+  return n;
+}
+
 export const ShortsPage: React.FC = () => {
   const navigate = useNavigate();
   const { isLiked, toggleLikeShort, linkReceipt, scope } = useScopedShortLikes();
@@ -48,9 +114,64 @@ export const ShortsPage: React.FC = () => {
   const key = scope?.storageKey;
   const [saved] = useState(() => navigationType === 'POP'
     ? cache.getQueryData<{ batch: number; index: number }>(['reel-return', key, location.key]) : undefined);
+  const [shortsPool, setShortsPoolState] = useState<ShortsPoolFilter>(() => loadShortsPoolFilter());
+  const [scopeOpen, setScopeOpen] = useState(false);
+  const [draftPool, setDraftPool] = useState<ShortsPoolFilter>(shortsPool);
   const [batchSeed, setBatchSeed] = useState(saved?.batch ?? 0);
   const [index, setIndex] = useState(saved?.index ?? 0);
   const [drawerOpen, setDrawerOpen] = useState(true);
+
+  const persistShortsPool = useCallback((next: ShortsPoolFilter) => {
+    setShortsPoolState(next);
+    setIndex(0);
+    setBatchSeed((s) => s + 1);
+    try {
+      localStorage.setItem(SHORTS_POOL_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  const openScopeDialog = useCallback(() => {
+    setDraftPool({ ...shortsPool, plib: [...(shortsPool.plib ?? [])] });
+    setScopeOpen(true);
+  }, [shortsPool]);
+
+  const activeScopeCount = useMemo(() => countActiveShortsFilters(shortsPool), [shortsPool]);
+
+  const { data: clientConfig } = useQuery({
+    queryKey: ['client-config'],
+    queryFn: fetchClientConfig,
+    enabled: scopeOpen || activeScopeCount > 0,
+    staleTime: 60_000,
+  });
+
+  const { data: smartGroups = [] } = useQuery({
+    queryKey: ['smart-groups'],
+    queryFn: fetchSmartGroupsV1,
+    enabled: (scopeOpen || Boolean(shortsPool.group_key)) && !transport.isDemoMode(),
+    staleTime: 60_000,
+  });
+
+  const activeScopeLabel = useMemo(() => {
+    const parts: string[] = [];
+    if (shortsPool.group_key) {
+      const grp = smartGroups.find((g) => g.group_key === shortsPool.group_key);
+      parts.push(grp ? `片单:${grp.name}` : '指定片单');
+    }
+    if (shortsPool.content_type) {
+      const ct = clientConfig?.content_types?.find((c) => c.key === shortsPool.content_type);
+      parts.push(ct?.label || shortsPool.content_type);
+    }
+    if (shortsPool.allow_cloud) parts.push('含云盘');
+    if (shortsPool.pstate === 'unwatched') parts.push('未看');
+    else if (shortsPool.pstate === 'fav') parts.push('收藏');
+    else if (shortsPool.pstate === 'watched') parts.push('已看');
+    if (shortsPool.pactor?.trim()) parts.push(shortsPool.pactor.trim());
+    if (shortsPool.ptag?.trim()) parts.push(`#${shortsPool.ptag.trim()}`);
+    if (shortsPool.plib && shortsPool.plib.length > 0) parts.push(`${shortsPool.plib.length}个文件夹`);
+    return parts.slice(0, 2).join(' · ');
+  }, [shortsPool, smartGroups, clientConfig]);
   const advanced = useRef(false);
   const warned = useRef(false);
   const feedbackFailed = useCallback(() => {
@@ -71,9 +192,9 @@ export const ShortsPage: React.FC = () => {
   const burstTimerRef = useRef<number | null>(null);
 
   const { data: items = [], isLoading, isFetching, isError, refetch } = useQuery({
-    queryKey: ['shorts', key, location.key, batchSeed],
+    queryKey: ['shorts', key, location.key, batchSeed, shortsPool],
     staleTime: Infinity,
-    queryFn: () => fetchShorts(24),
+    queryFn: () => fetchShorts(24, { ...shortsPool, seed: batchSeed }),
   });
 
   const current = items[index];
@@ -196,7 +317,19 @@ export const ShortsPage: React.FC = () => {
   );
 
   useEffect(() => {
-    if (!current) return;
+    if (!scopeOpen) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setScopeOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [scopeOpen]);
+
+  useEffect(() => {
+    if (!current || scopeOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.key === 'ArrowDown' || e.key === 'j' || e.key === 'J') {
@@ -230,7 +363,7 @@ export const ShortsPage: React.FC = () => {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [goNext, goPrev, seekRelative, toggleLike, jumpToFullMovie, togglePlayPause, current]);
+  }, [goNext, goPrev, seekRelative, toggleLike, jumpToFullMovie, togglePlayPause, current, scopeOpen]);
 
   useEffect(() => {
     const v = videoRef.current;
@@ -320,16 +453,311 @@ export const ShortsPage: React.FC = () => {
     return () => stage.removeEventListener('wheel', onWheel);
   }, [hasClip, goNext, goPrev]);
 
+  const scopeDialogNode = scopeOpen ? (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="配置刷一刷范围"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/72 backdrop-blur-md p-3 sm:p-4"
+      onClick={() => setScopeOpen(false)}
+    >
+      <div
+        className="w-full max-w-lg max-h-[86dvh] flex flex-col rounded-3xl bg-[#16121A]/96 border border-[var(--stroke-hi)] edge-light shadow-2xl overflow-hidden text-xs text-[var(--text-primary)]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-2 px-5 py-3.5 border-b border-[var(--stroke)]">
+          <div className="flex items-center gap-2">
+            <SlidersHorizontal className="w-4 h-4 text-[var(--ink)]" />
+            <h2 className="text-sm font-bold text-white">刷一刷范围设置</h2>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭范围设置"
+            onClick={() => setScopeOpen(false)}
+            className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
+          {/* 1. 片源模式 */}
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-semibold text-[var(--text-dim)]">片源位置</div>
+            <div className="flex flex-wrap gap-1.5">
+              <GlassCapsule
+                size="sm"
+                active={!draftPool.allow_cloud}
+                onClick={() => setDraftPool((p) => ({ ...p, allow_cloud: false }))}
+              >
+                仅本地极速（默认，零卡顿）
+              </GlassCapsule>
+              <GlassCapsule
+                size="sm"
+                active={Boolean(draftPool.allow_cloud)}
+                onClick={() => setDraftPool((p) => ({ ...p, allow_cloud: true }))}
+              >
+                包含云盘片源
+              </GlassCapsule>
+            </div>
+          </div>
+
+          {/* 2. 我的片单 */}
+          {smartGroups.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-semibold text-[var(--text-dim)]">我的片单</div>
+              <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pr-1">
+                <GlassCapsule
+                  size="sm"
+                  active={!draftPool.group_key}
+                  onClick={() => setDraftPool((p) => ({ ...p, group_key: '' }))}
+                >
+                  全部片库
+                </GlassCapsule>
+                {smartGroups.map((g) => (
+                  <GlassCapsule
+                    key={g.group_key}
+                    size="sm"
+                    active={draftPool.group_key === g.group_key}
+                    onClick={() =>
+                      setDraftPool((p) => ({
+                        ...p,
+                        group_key: p.group_key === g.group_key ? '' : g.group_key,
+                      }))
+                    }
+                  >
+                    <span>{g.name}</span>
+                    <span className="ml-1 opacity-65 tabular-nums">{g.item_count}</span>
+                  </GlassCapsule>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* 3. 内容大类 */}
+          {(clientConfig?.content_types?.length ?? 0) > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-semibold text-[var(--text-dim)]">内容大类</div>
+              <div className="flex flex-wrap gap-1.5">
+                <GlassCapsule
+                  size="sm"
+                  active={!draftPool.content_type}
+                  onClick={() => setDraftPool((p) => ({ ...p, content_type: '' }))}
+                >
+                  全部大类
+                </GlassCapsule>
+                {clientConfig!.content_types!.map((ct) => (
+                  <GlassCapsule
+                    key={ct.key}
+                    size="sm"
+                    active={draftPool.content_type === ct.key}
+                    onClick={() =>
+                      setDraftPool((p) => ({
+                        ...p,
+                        content_type: p.content_type === ct.key ? '' : ct.key,
+                      }))
+                    }
+                  >
+                    {ct.label}
+                  </GlassCapsule>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* 4. 指定文件夹 */}
+          {(clientConfig?.libraries?.length ?? 0) > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-semibold text-[var(--text-dim)]">指定文件夹（可多选，留空不限）</div>
+              <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pr-1">
+                {clientConfig!.libraries!.map((lib) => {
+                  const libKey = lib.key || String(lib.id);
+                  const active = (draftPool.plib ?? []).includes(libKey);
+                  return (
+                    <GlassCapsule
+                      key={lib.id}
+                      size="sm"
+                      active={active}
+                      onClick={() =>
+                        setDraftPool((p) => {
+                          const cur = p.plib ?? [];
+                          const next = cur.includes(libKey) ? cur.filter((x) => x !== libKey) : [...cur, libKey];
+                          return { ...p, plib: next };
+                        })
+                      }
+                    >
+                      {lib.name}
+                    </GlassCapsule>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* 5. 观看状态 */}
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-semibold text-[var(--text-dim)]">观看状态</div>
+            <div className="flex flex-wrap gap-1.5">
+              {([
+                { key: '', label: '全部' },
+                { key: 'unwatched', label: '只刷未看' },
+                { key: 'fav', label: '只刷收藏' },
+                { key: 'watched', label: '只刷已看' },
+              ] as const).map((opt) => (
+                <GlassCapsule
+                  key={opt.key || 'all'}
+                  size="sm"
+                  active={(draftPool.pstate || '') === opt.key}
+                  onClick={() => setDraftPool((p) => ({ ...p, pstate: opt.key }))}
+                >
+                  {opt.label}
+                </GlassCapsule>
+              ))}
+            </div>
+          </div>
+
+          {/* 6. 演员、标签、年份与评分 */}
+          <div className="grid grid-cols-2 gap-2.5">
+            <label className="space-y-1">
+              <span className="text-[11px] text-[var(--text-dim)]">指定演员</span>
+              <input
+                type="text"
+                value={draftPool.pactor || ''}
+                onChange={(e) => setDraftPool((p) => ({ ...p, pactor: e.target.value }))}
+                placeholder="输入演员名…"
+                className="w-full rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)] px-3 py-1.5 text-xs text-white placeholder:text-[var(--text-faint)] focus:border-[var(--ink)] focus:outline-none"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] text-[var(--text-dim)]">标签关键词</span>
+              <input
+                type="text"
+                value={draftPool.ptag || ''}
+                onChange={(e) => setDraftPool((p) => ({ ...p, ptag: e.target.value }))}
+                placeholder="如：制服、剧情…"
+                className="w-full rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)] px-3 py-1.5 text-xs text-white placeholder:text-[var(--text-faint)] focus:border-[var(--ink)] focus:outline-none"
+              />
+            </label>
+            <div className="space-y-1">
+              <span className="text-[11px] text-[var(--text-dim)]">发行年份</span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={4}
+                  value={draftPool.pyear_from || ''}
+                  onChange={(e) => setDraftPool((p) => ({ ...p, pyear_from: e.target.value.replace(/\D/g, '') }))}
+                  placeholder="起"
+                  className="min-w-0 w-full rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)] px-2.5 py-1.5 text-xs text-white placeholder:text-[var(--text-faint)] focus:border-[var(--ink)] focus:outline-none"
+                />
+                <span className="text-[var(--text-dim)]">—</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={4}
+                  value={draftPool.pyear_to || ''}
+                  onChange={(e) => setDraftPool((p) => ({ ...p, pyear_to: e.target.value.replace(/\D/g, '') }))}
+                  placeholder="止"
+                  className="min-w-0 w-full rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)] px-2.5 py-1.5 text-xs text-white placeholder:text-[var(--text-faint)] focus:border-[var(--ink)] focus:outline-none"
+                />
+              </div>
+            </div>
+            <div className="space-y-1">
+              <span className="text-[11px] text-[var(--text-dim)]">作品最低分</span>
+              <div className="flex flex-wrap gap-1">
+                {[0, 4, 4.5].map((sc) => (
+                  <GlassCapsule
+                    key={sc}
+                    size="sm"
+                    active={(draftPool.pmin_score || 0) === sc}
+                    onClick={() => setDraftPool((p) => ({ ...p, pmin_score: sc }))}
+                  >
+                    {sc === 0 ? '不限' : `≥${sc}`}
+                  </GlassCapsule>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* 7. 单段时长 */}
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-semibold text-[var(--text-dim)]">每段试刷时长</div>
+            <div className="flex flex-wrap gap-1.5">
+              {[15, 25, 45].map((sec) => (
+                <GlassCapsule
+                  key={sec}
+                  size="sm"
+                  active={(draftPool.dur || 25) === sec}
+                  onClick={() => setDraftPool((p) => ({ ...p, dur: sec }))}
+                >
+                  {sec} 秒{sec === 25 ? '（默认）' : ''}
+                </GlassCapsule>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-2 px-5 py-3 border-t border-[var(--stroke)] bg-black/25">
+          <GlassCapsule
+            size="sm"
+            onClick={() => {
+              const reset = { ...DEFAULT_SHORTS_POOL };
+              setDraftPool(reset);
+              persistShortsPool(reset);
+              setScopeOpen(false);
+              pushToast('已恢复默认刷片范围', 'info');
+            }}
+          >
+            <RotateCcw className="w-3.5 h-3.5" /> 恢复默认
+          </GlassCapsule>
+          <div className="flex items-center gap-2">
+            <GlassCapsule size="sm" onClick={() => setScopeOpen(false)}>取消</GlassCapsule>
+            <PrimaryCta
+              size="sm"
+              onClick={() => {
+                persistShortsPool({ ...draftPool, plib: [...(draftPool.plib ?? [])] });
+                setScopeOpen(false);
+                pushToast('已应用刷一刷范围', 'accent');
+              }}
+            >
+              应用范围
+            </PrimaryCta>
+          </div>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   if (!isLoading && items.length === 0) {
     const btnCls = 'inline-flex items-center gap-1.5 rounded-full border border-[var(--stroke)] bg-[var(--card)] px-4 py-2 text-sm text-inherit hover:bg-[var(--soft)] disabled:opacity-50 cursor-pointer';
     return (
       <div className="flex min-h-[60vh] flex-col items-center justify-center gap-4 px-4">
         <EmptyGlassState
           icon={<Flame className="w-6 h-6" />}
-          title={isError ? '加载失败' : '暂时没得刷'}
-          desc={isError ? '未能获取刷一刷内容，请重试或前往片库查看' : '当前暂无可刷的高光片段，可先前往片库查看'}
+          title={isError ? '加载失败' : activeScopeCount > 0 ? '当前范围下暂无可刷片段' : '暂时没得刷'}
+          desc={
+            isError
+              ? '未能获取刷一刷内容，请重试或前往片库查看'
+              : activeScopeCount > 0
+                ? '可以放宽筛选条件，或开启「包含云盘片源」后重试'
+                : '当前暂无可刷的高光片段，可开启「包含云盘片源」或前往片库查看'
+          }
         />
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center justify-center gap-3">
+          <button type="button" className={btnCls} onClick={openScopeDialog}>
+            <SlidersHorizontal className="w-4 h-4 text-[var(--ink)]" />
+            <span>调整刷片范围</span>
+          </button>
+          {activeScopeCount > 0 && (
+            <button
+              type="button"
+              className={btnCls}
+              onClick={() => persistShortsPool({ ...DEFAULT_SHORTS_POOL })}
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span>恢复默认范围</span>
+            </button>
+          )}
           {isError && (
             <button type="button" className={btnCls} disabled={isFetching} onClick={() => { void refetch(); }}>
               <RefreshCw className={`w-4 h-4 ${isFetching ? 'animate-spin' : ''}`} />
@@ -341,6 +769,7 @@ export const ShortsPage: React.FC = () => {
             <span>去片库</span>
           </button>
         </div>
+        {scopeDialogNode}
       </div>
     );
   }
@@ -510,6 +939,22 @@ export const ShortsPage: React.FC = () => {
                 ) : null}
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={openScopeDialog}
+                  title="配置刷一刷片源、片单、大类、状态与时长范围"
+                  className={[
+                    'px-2.5 py-1 rounded-full backdrop-blur-md border inline-flex items-center gap-1.5 cursor-pointer max-w-[200px]',
+                    activeScopeCount > 0
+                      ? 'bg-[var(--soft)]/90 border-[rgba(var(--ink-rgb),0.5)] text-[var(--ink)] font-medium'
+                      : 'bg-black/55 hover:bg-black/75 border-white/12 text-white/90',
+                  ].join(' ')}
+                >
+                  <SlidersHorizontal className="w-3 h-3 shrink-0" />
+                  <span className="truncate">
+                    {activeScopeCount > 0 ? (activeScopeLabel || `范围 (${activeScopeCount})`) : '刷片范围'}
+                  </span>
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -873,6 +1318,7 @@ export const ShortsPage: React.FC = () => {
           ) : null}
         </>
       ) : null}
+      {scopeDialogNode}
     </div>
   );
 };
