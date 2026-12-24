@@ -154,6 +154,7 @@ export const DiscoverPage: React.FC = () => {
   const [browseDrama, setBrowseDrama] = useState(false);
   const [view, setView] = useState<DiscoverView>(() => resolveView(searchParams.get('tab') || searchParams.get('view')));
   const activePlotTagId = Number(searchParams.get('tag') || 0);
+  const activePlotTagName = (searchParams.get('tagName') || '').trim();
   const activePlotActor = (searchParams.get('actor') || '').trim();
   const activePinMid = Number(searchParams.get('pin') || 0);
   const activePinChapter = Number(searchParams.get('chidx') || 0);
@@ -161,6 +162,7 @@ export const DiscoverPage: React.FC = () => {
   const classicGallery = searchParams.get('classic') === '1';
   const galleryDeepView = (searchParams.get('gv') || '').trim();
   const galleryDeepMode = searchParams.get('gmode') === 'actors' ? 'actors' : undefined;
+  const galleryDeepLabel = (searchParams.get('glabel') || '').trim();
   const galleryDeepTerms = useMemo(
     () =>
       (searchParams.get('gterms') || '')
@@ -169,7 +171,7 @@ export const DiscoverPage: React.FC = () => {
         .filter(Boolean),
     [searchParams],
   );
-  const galleryDeepKey = `${galleryDeepView}:${galleryDeepMode || ''}:${galleryDeepTerms.join(',')}`;
+  const galleryDeepKey = `${galleryDeepView}:${galleryDeepMode || ''}:${galleryDeepLabel}:${galleryDeepTerms.join(',')}`;
   const groupKey = searchParams.get('group')?.trim() || '';
   const { data: smartGroups = [] } = useQuery({
     queryKey: ['smart-groups'],
@@ -193,6 +195,7 @@ export const DiscoverPage: React.FC = () => {
       else next.delete('chidx');
     } else {
       next.delete('tag');
+      next.delete('tagName');
       next.delete('pin');
       next.delete('chidx');
       next.delete('actor');
@@ -416,17 +419,18 @@ export const DiscoverPage: React.FC = () => {
   });
   const plotTags = useMemo(() => tagsQuery.data?.pages.flatMap(p => p.items) ?? [], [tagsQuery.data]);
   const filmsQuery = useInfiniteQuery({
-    queryKey: ['plot-tag-media-paged', viewer, activePlotTagId, activePinMid, activePinChapter, groupKey, activePlotActor],
+    queryKey: ['plot-tag-media-paged', viewer, activePlotTagId, activePlotTagName, activePinMid, activePinChapter, groupKey, activePlotActor],
     initialPageParam: 1,
     queryFn: ({ pageParam }) =>
       fetchPlotTagMedia(activePlotTagId, pageParam, {
+        tagName: activePlotTagName || undefined,
         pinMid: activePinMid,
         pinChapter: activePinChapter,
         groupKey: groupKey || undefined,
         actor: activePlotActor || undefined,
       }),
     getNextPageParam: (p, pages) => p.items.length && pages.length * 40 < p.total ? pages.length + 1 : undefined,
-    enabled: view === 'plot' && activePlotTagId > 0,
+    enabled: view === 'plot' && (activePlotTagId > 0 || Boolean(activePlotTagName)),
   });
   const routePlotHero = (loc.state as { plotHero?: PlotHeroOrigin } | null)?.plotHero ?? null;
   const activeHeroOrigin = useMemo<PlotHeroOrigin | null>(() => {
@@ -711,7 +715,7 @@ export const DiscoverPage: React.FC = () => {
                       className="group relative mb-[3px] break-inside-avoid overflow-hidden bg-[#121017] cursor-pointer"
                     >
                       <img
-                        src={transport.resolveMediaUrl(s.url)}
+                        src={transport.resolveMediaUrl((s as StillItem & { thumb_url?: string }).thumb_url || s.url)}
                         onLoad={(e) => {
                           const img = e.currentTarget;
                           if (img.naturalWidth < 260 || img.naturalHeight < 150) {
@@ -720,7 +724,8 @@ export const DiscoverPage: React.FC = () => {
                         }}
                         onError={() => rejectArt(s.url)}
                         alt=""
-                        loading="lazy"
+                        decoding="async"
+                        loading={idx < 12 ? 'eager' : 'lazy'}
                         className="w-full block transition-transform duration-500 ease-out group-hover:scale-[1.03] group-hover:brightness-[1.04]"
                       />
                       {/* 仅悬停轻浮操作，平时 100% 零遮挡 */}
@@ -958,7 +963,7 @@ export const DiscoverPage: React.FC = () => {
           ) : null}
 
           {/* Sub 1: AI 剧情桥段 */}
-          {view === 'plot' && !activePlotTagId ? (
+          {view === 'plot' && !(activePlotTagId > 0 || Boolean(activePlotTagName)) ? (
             <div className="space-y-3">
               <div className="relative">
                 <Search className="w-4 h-4 text-[var(--text-faint)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -997,42 +1002,49 @@ export const DiscoverPage: React.FC = () => {
             </div>
           ) : null}
           {view === 'plot' ? (
-            activePlotTagId > 0 ? (() => {
-              const matchedTag = plotTags.find((t) => t.id === activePlotTagId);
-              const heroName = plotTagDetail?.tag?.name || activeHeroOrigin?.name || matchedTag?.name || '剧情桥段';
+            activePlotTagId > 0 || Boolean(activePlotTagName) ? (() => {
+              const matchedTag = plotTags.find((t) => t.id === activePlotTagId || (activePlotTagName && t.name === activePlotTagName));
+              const rawTagName = plotTagDetail?.tag?.name || activePlotTagName || activeHeroOrigin?.name || matchedTag?.name || '剧情桥段';
+              const heroName = activePlotActor ? `${rawTagName} · ${activePlotActor}` : rawTagName;
               const heroCount = plotTagDetail?.total ?? activeHeroOrigin?.count ?? matchedTag?.count ?? 0;
               const heroQuote =
+                (activePlotActor ? plotTagDetail?.scenes?.[0]?.quote_text : '') ||
                 activeHeroOrigin?.hookQuote ||
                 plotTagDetail?.scenes?.[0]?.quote_text ||
                 matchedTag?.hook_quote ||
                 '';
-              const heroCovers =
-                activeHeroOrigin?.covers?.length
+              const actorFilteredCovers = [
+                plotTagDetail?.scenes?.[0]?.thumb,
+                plotTagDetail?.scenes?.[0]?.fanart,
+                plotTagDetail?.items?.[0]?.fanart,
+                plotTagDetail?.items?.[0]?.poster,
+              ].filter((u): u is string => Boolean(u));
+              const heroCovers = activePlotActor && actorFilteredCovers.length > 0
+                ? actorFilteredCovers
+                : activeHeroOrigin?.covers?.length
                   ? activeHeroOrigin.covers
                   : matchedTag
                     ? collectPlotTagArt(matchedTag)
-                    : [plotTagDetail?.scenes?.[0]?.thumb, plotTagDetail?.scenes?.[0]?.fanart].filter(
-                        (u): u is string => Boolean(u),
-                      );
+                    : actorFilteredCovers;
               const spotlightScene = plotTagDetail?.scenes?.[0];
 
               return (
                 <div className="space-y-6">
                   <PlotTagDetailHero
-                    key={`hero-${activePlotTagId}`}
+                    key={`hero-${activePlotTagId}-${activePlotTagName}-${activePlotActor}`}
                     tagId={activePlotTagId}
                     name={heroName}
                     count={heroCount}
                     hookQuote={heroQuote}
                     covers={heroCovers}
-                    origin={activeHeroOrigin}
+                    origin={activePlotActor ? null : activeHeroOrigin}
                     spotlightScene={spotlightScene}
                     backLabel={activeHeroOrigin?.fromLabel || '全部桥段'}
                     onBack={closePlotTag}
                     onJumpSpotlight={(sc) => void jumpChapter(sc.metadata_id, sc.start_ms)}
                   />
 
-                  <div key={`body-${activePlotTagId}`} className="space-y-6 plot-hero-rise">
+                  <div key={`body-${activePlotTagId}-${activePlotTagName}-${activePlotActor}`} className="space-y-6 plot-hero-rise">
                     {!plotTagDetail ? (
                       filmsQuery.isError ? (
                         <GlassCapsule onClick={() => void filmsQuery.refetch()}>影片读取失败，重试</GlassCapsule>
@@ -1322,6 +1334,7 @@ export const DiscoverPage: React.FC = () => {
                 }
                 initialResultView={galleryDeepMode}
                 initialTerms={galleryDeepTerms.length > 0 ? galleryDeepTerms : undefined}
+                initialLabel={galleryDeepLabel || undefined}
                 onDetail={(metadataId) => navigate(`/item/${metadataId}`)}
                 onActor={(actorId) => navigate(`/actors/${actorId}`)}
                 onViewer={(viewerPhotos: GalleryPhoto[], index: number) =>

@@ -43,6 +43,20 @@ from server.db.connection import DatabaseManager, utc_now_iso
 from server.db.text_norm import norm_query
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 
+
+def _wardrobe_with_covers(entries):
+    result = []
+    for entry in entries:
+        cover = entry.get("cover")
+        if not isinstance(cover, str) or not cover.strip():
+            cover = next((str(s.get("portrait_url") or s.get("url") or "").strip()
+                          for s in entry.get("stills", [])
+                          if isinstance(s, dict) and str(s.get("portrait_url") or s.get("url") or "").strip()), "")
+        if cover:
+            entry["cover"] = cover
+            result.append(entry)
+    return result
+
 # 16 curated preset Visual Channels (DESIGN_AI_EXPERIENCE.md §5.3)
 PRESET_VISUAL_CHANNELS: list[dict[str, Any]] = [
     {"id": "stockings", "name": "黑丝与高跟", "keywords": ["黑丝", "丝袜", "パンスト", "美腿", "高跟"], "mood": "rose", "color": "#D95382", "vtags": ["dark"], "styles": ["暗调胶片", "霓虹夜景"]},
@@ -1818,7 +1832,7 @@ class VisionIntelligenceService:
         scope = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
         return self._wardrobe_cache.get_or_create(
             (actor_id, user_id, scope), lambda: self._build_wardrobe(actor_id, user_id=user_id, scope=scope),
-            version=self.db.version("actors", "catalog_items", "catalog_sources", "item_actors", "actor_gallery", "actor_photos", "still_attrs", "smart_groups", "group_members", "personal_works"),
+            version=self.db.version("actors", "catalog_items", "catalog_sources", "item_actors", "actor_gallery", "actor_photos", "still_attrs", "gallery_links", "gallery_runs", "users", "smart_groups", "group_members", "personal_works"),
         )
 
     def _build_wardrobe(self, actor_id: int, *, user_id: int, scope=None):
@@ -2016,10 +2030,10 @@ class VisionIntelligenceService:
             if len(stills) >= 2:
                 shelves.append({"name": label, "film_count": 0, "count": len(stills),
                                 "cover": stills[0]["portrait_url"], "stills": stills[:24]})
-        outfits = (outfits + shelves)[:24]
+        outfits = _wardrobe_with_covers(outfits + shelves)[:24]
         for item in outfits:
             item.update(label=item["name"],
-                        preview_urls=[s["portrait_url"] for s in item["stills"][:4]])
+                        preview_urls=[s.get("portrait_url") or s.get("url", "") for s in item["stills"][:4]])
         profiles = {p["name"]: p for p in WARDROBE_PROFILES}
         for item in outfits:
             profile = profiles.get(item["name"], {})
@@ -2070,7 +2084,7 @@ class VisionIntelligenceService:
             films.append(f)
         return films
 
-    def _wardrobe_observations(self, films):
+    def _wardrobe_observations(self, films, *, user_id=1, scope=None):
         from server.ai.gallery.terms import ACTIVE_ONLY, TERMS
         from server.ai.gallery.curation import LAYOUT
         by_key = {f["canonical_key"]: f for f in films}
@@ -2084,7 +2098,7 @@ class VisionIntelligenceService:
                     continue
                 try:
                     attrs = json.loads(raw or "{}")
-                    if attrs.get("dup_of") or float(attrs.get("clean_score", 1.0)) < 0.45:
+                    if attrs.get("dup_of") or float(attrs.get("clean_score", 1.0)) < 0.35:
                         continue
                     skin_ratio = float(attrs.get("skin_ratio") or 0.0)
                     proof = attrs.get("gallery_v1", {})
@@ -2097,6 +2111,7 @@ class VisionIntelligenceService:
                                 values.extend(subject)
                     found = {t for t in values if isinstance(t, str) and t in TERMS and
                              TERMS[t].person and TERMS[t].group in ("outfit", "look", "state") and
+                             (TERMS[t].group != "outfit" or float(attrs.get("clean_score", 1.0)) >= 0.45) and
                              t not in ACTIVE_ONLY and t not in LAYOUT and
                              (TERMS[t].group != "outfit" or (t not in _MALE_PRONE_GALLERY_OUTFITS and
                               (t in _RELAXED_GALLERY_OUTFITS or skin_ratio <= 0.38)))}
@@ -2104,6 +2119,32 @@ class VisionIntelligenceService:
                     continue
                 if found:
                     observations.append((f, ref, found))
+        # Reuse the gallery's owner, album, proof and current-file checks for
+        # supplemental classifications; raw gallery_links alone are not proof.
+        if films:
+            with self.db.user_db() as conn:
+                has_overlay = conn.execute(
+                    "SELECT 1 FROM gallery_links WHERE owner=? AND work IN "
+                    "(SELECT value FROM json_each(?)) LIMIT 1", (user_id, json.dumps(list(by_key))),
+                ).fetchone()
+            if has_overlay:
+                from types import SimpleNamespace
+                from server.ai.gallery import library
+                ctx = SimpleNamespace(db=self.db, settings=SimpleNamespace(assets_dir=self.assets_dir), vision=self)
+                gallery_scope = (user_id, None if scope is None else frozenset(scope),
+                                 frozenset(self.hidden_gallery_items(user_id)))
+                photos = library._load(ctx, gallery_scope)
+                for picture in photos.values():
+                    f = by_key.get(picture.key)
+                    if (not picture.supplement or not f or picture.iid != f["id"]
+                            or picture.original not in f["refs"] or picture.quality < .35
+                            or picture.stale_vector or not library.confirm(ctx, photos, picture)):
+                        continue
+                    terms = set().union(*picture.derived.subjects) if picture.derived.subjects else set()
+                    found = {t for t in terms if t in TERMS and TERMS[t].person
+                             and TERMS[t].group in ("look", "state") and t not in ACTIVE_ONLY and t not in LAYOUT}
+                    if found:
+                        observations.append((f, picture.original, found))
         return observations
 
     def _wardrobe_dimensions(self, actor_id, name, outfits, scope, user_id, ref):
@@ -2111,7 +2152,7 @@ class VisionIntelligenceService:
         films = [f for f in self._wardrobe_solo_films(scope, user_id) if f["actor_id"] == actor_id]
         observed = {}
         observed_alternatives = {}
-        for f, raw, terms in self._wardrobe_observations(films):
+        for f, raw, terms in self._wardrobe_observations(films, user_id=user_id, scope=scope):
             for term in terms:
                 by_film = observed.setdefault(term, {})
                 observed_alternatives.setdefault((term, f["id"]), []).append((1.0, raw))
@@ -2146,6 +2187,7 @@ class VisionIntelligenceService:
                         alternatives.setdefault(key, []).extend(observed_alternatives.get((term, still["metadata_id"]), []))
             alternatives = {key: list(dict.fromkeys(values)) for key, values in alternatives.items()}
             self._prefer_wardrobe_stills(dimensions[group], alternatives, ref)
+            dimensions[group] = _wardrobe_with_covers(dimensions[group])
             dimensions[group].sort(key=lambda o: (-o["film_count"], o["name"]))
             if group != "outfit":
                 dimensions[group] = dimensions[group][:24]
@@ -2164,7 +2206,7 @@ class VisionIntelligenceService:
                                       and t not in ACTIVE_ONLY and t not in LAYOUT))
         films = [f for f in self._wardrobe_solo_films(allowed_library_keys, user_id) if f["actor_id"] != actor_id]
         hits = {}
-        for f, raw, terms in self._wardrobe_observations(films):
+        for f, raw, terms in self._wardrobe_observations(films, user_id=user_id, scope=allowed_library_keys):
             if set(resolved) & terms:
                 entry = hits.setdefault(f["actor_id"], {"film": {}, "stills": set()})
                 entry["film"].setdefault(f["id"], (f, raw))

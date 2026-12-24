@@ -61,6 +61,7 @@ import {
   SectionHeader,
   SkeletonBlock,
 } from '@/components/ui/GlassKit';
+import { HorizontalScrollRail } from '@/components/ui/HorizontalScrollRail';
 import { PosterCard } from '@/components/media/PosterCard';
 
 import type { ActorDetail, MediaItem } from '@/types/amane';
@@ -160,7 +161,7 @@ function OutfitAlbum({ outfit, actor, dimension, onClose }: {
   const resolvedTermIds = peersResp?.term_ids?.length ? peersResp.term_ids : termIds;
 
   const openStyleWall = () => {
-    const sp = new URLSearchParams({ tab: 'gallery', gv: dimension, gmode: 'actors' });
+    const sp = new URLSearchParams({ tab: 'gallery', gv: dimension, gmode: 'actors', glabel: outfit.name });
     if (resolvedTermIds.length > 0) {
       sp.set('gterms', resolvedTermIds.slice(0, 4).join(','));
     }
@@ -1512,26 +1513,44 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
               ) : null
             }
           />
-          <div
+          <HorizontalScrollRail
             key={`wardrobe-grid-${activeWardrobeDim}`}
-            className="flex gap-3 overflow-x-auto pb-3 transition-opacity duration-200"
+            ariaLabel="人设衣橱列表"
+            trackClassName="flex gap-3 pb-2"
           >
-            {wardrobe.map(o => (
-              <button key={`${activeWardrobeDim}-${o.name}`} aria-haspopup="dialog" onClick={() => setOutfit(o.name)}
-                className="w-[132px] sm:w-[144px] aspect-[2/3] rounded-2xl overflow-hidden border border-white/15 hover:border-[rgba(var(--ink-rgb),0.55)] relative group cursor-pointer shrink-0 shadow-lg bg-[var(--soft)] text-left transition-all duration-200">
-                <Shirt className="absolute top-1/3 left-1/2 -translate-x-1/2 text-[var(--ink)]" />
-                {o.cover && <img loading="lazy" alt="" src={transport.resolveMediaUrl(o.cover)}
-                  onError={e => { e.currentTarget.hidden = true; }}
-                  className="relative object-cover object-top size-full transition-transform duration-300 group-hover:scale-105" />}
-                <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#0B0B0F]/92 via-[#0B0B0F]/35 to-transparent px-3 pb-3 pt-12">
-                  <strong className="block truncate text-white text-sm">{o.name}</strong>
-                  <span className="block mt-0.5 text-xs font-semibold text-[var(--ink)] tabular-nums">
-                    {o.film_count > 0 ? `${o.film_count} 部作品` : `${o.count} 张写真`}
-                  </span>
-                </span>
-              </button>
-            ))}
-          </div>
+            {wardrobe
+              .filter((o) => Boolean(o.cover || o.stills?.[0]?.portrait_url || o.stills?.[0]?.url))
+              .map(o => {
+                const primaryCover = o.cover || o.stills?.[0]?.portrait_url || o.stills?.[0]?.url || '';
+                const fallbackCover = o.stills?.[0]?.url || '';
+                return (
+                  <button key={`${activeWardrobeDim}-${o.name}`} aria-haspopup="dialog" onClick={() => setOutfit(o.name)}
+                    className="w-[136px] sm:w-[148px] aspect-[3/4] rounded-2xl overflow-hidden border border-white/15 hover:border-[rgba(var(--ink-rgb),0.55)] relative group cursor-pointer shrink-0 shadow-lg bg-[#16131C] text-left transition-all duration-200">
+                    <img
+                      loading="lazy"
+                      alt=""
+                      src={transport.resolveMediaUrl(primaryCover)}
+                      onError={(e) => {
+                        const img = e.currentTarget;
+                        if (fallbackCover && img.dataset.fallbackApplied !== '1') {
+                          img.dataset.fallbackApplied = '1';
+                          img.src = transport.resolveMediaUrl(fallbackCover);
+                        } else {
+                          img.hidden = true;
+                        }
+                      }}
+                      className="relative object-cover object-[50%_18%] size-full transition-transform duration-300 group-hover:scale-105"
+                    />
+                    <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#0B0B0F]/92 via-[#0B0B0F]/35 to-transparent px-3 pb-3 pt-12">
+                      <strong className="block truncate text-white text-sm">{o.name}</strong>
+                      <span className="block mt-0.5 text-xs font-semibold text-[var(--ink)] tabular-nums">
+                        {o.film_count > 0 ? `${o.film_count} 部作品` : `${o.count} 张写真`}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+          </HorizontalScrollRail>
           {selected && (
             <OutfitAlbum
               key={`${actorId}-${activeWardrobeDim}-${selected.name}`}
@@ -1565,6 +1584,7 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
                   const sp = new URLSearchParams({
                     tab: 'plot',
                     tag: String(pt.id),
+                    tagName: pt.tag || pt.name,
                     actor: actor.name,
                   });
                   navigate(`/discover?${sp.toString()}`);

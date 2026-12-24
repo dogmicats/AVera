@@ -129,7 +129,13 @@ def test_gacha_prefers_crisp_stills_and_excludes_placeholders_and_clips(tmp_path
         conn.execute("UPDATE catalog_items SET content_type='clip' WHERE id=2")
         conn.execute("UPDATE catalog_items SET extrafanart_json='[]' WHERE id IN (3,4)")
     sizes = {"portrait.jpg": (400, 800), "tiny.jpg": (160, 90), "crisp.jpg": (1280, 720)}
-    mexp.vision.probe_image_dims = lambda url, **kw: sizes[url.rsplit('/', 1)[-1]]
+    with ctx.db.user_db() as conn:
+        for name, (width, height) in sizes.items():
+            conn.execute("INSERT INTO still_attrs(canonical_key,still_ref,attrs_json,updated_at) VALUES(?,?,?,?)",
+                         ("GIGA-001", "https://example.invalid/" + name, json.dumps({"w": width, "h": height}), utc_now_iso()))
+    def no_disk_probe(*args, **kwargs):
+        raise AssertionError("gacha must use cached dimensions")
+    mexp.vision.probe_image_dims = no_disk_probe
     result = mexp.get_stills_gacha(limit=1)
     assert len(result["items"]) == 1
     assert "crisp.jpg" in result["items"][0]["url"]

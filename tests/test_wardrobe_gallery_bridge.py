@@ -160,6 +160,8 @@ def test_dimensions_filter_and_frame_stills(api):
     outfit_terms = {t for o in dimensions["outfit"] for t in o.get("term_ids", [])}
     assert not {"nurse", "maid", "police"} & outfit_terms
     assert "bikini" in outfit_terms
+    long_hair = next(o for o in dimensions["look"] if "long-hair" in o["term_ids"])
+    assert long_hair["film_count"] == 2
 
 
 def test_gallery_actor_attribution_excludes_men(api):

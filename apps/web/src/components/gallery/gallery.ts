@@ -192,6 +192,7 @@ export interface VisualExplorerProps {
   initialView?: GalleryView;
   initialResultView?: 'actors' | 'photos';
   initialTerms?: string[];
+  initialLabel?: string;
   onDetail: (metadataId: number) => void;
   onActor?: (actorId: number) => void;
   onViewer: (photos: Photo[], index: number) => void;
@@ -469,8 +470,63 @@ export function createVisitEventId(): string {
   return `v-${Date.now().toString(36)}-${rand}`;
 }
 
+const TERM_LABEL_FALLBACK: Record<string, string> = {
+  'black-stockings': '黑丝',
+  'white-stockings': '白丝',
+  'fishnet': '渔网袜',
+  'pantyhose': '丝袜',
+  'garter': '吊带袜',
+  'heels': '高跟鞋',
+  'nurse': '护士装',
+  'maid': '女仆装',
+  'school-uniform': '水手服/校服',
+  'sailor': '水手服',
+  'swimsuit': '泳装',
+  'bikini': '比基尼',
+  'school-swimsuit': '死库水',
+  'glasses': '眼镜',
+  'kimono': '和服/浴衣',
+  'yukata': '浴衣',
+  'cheongsam': '旗袍',
+  'lingerie': '情趣内衣',
+  'bunny': '兔女郎',
+  'bodysuit': '紧身衣',
+  'leotard': '连体衣',
+  'sportswear': '运动装',
+  'gym': '运动装',
+  'cosplay': 'Cosplay',
+  'office-lady': '职场 OL',
+  'suit': '西装',
+  'white-shirt': '白衬衫',
+  'sweater': '毛衣',
+  'apron': '围裙',
+  'bathrobe': '浴袍',
+  'towel': '浴巾',
+  'dress': '连衣裙',
+  'mini-skirt': '短裙',
+  'short-hair': '短发',
+  'long-hair': '长发',
+  'ponytail': '马尾',
+  'pigtails': '双马尾',
+  'updo': '盘发',
+  'bangs': '齐刘海',
+  'red-lips': '红唇',
+  'wet-hair': '湿发',
+  'sweat': '香汗',
+  'tears': '泪眼',
+  'blush': '红晕',
+  'ahegao': '陶醉神态',
+  'bedroom': '卧室',
+  'bathroom': '浴室',
+  'office': '办公室',
+  'classroom': '教室',
+  'outdoor': '户外',
+  'hotel': '酒店',
+  'hot-spring': '温泉',
+};
+
 export function resolveTermName(termMap: ReadonlyMap<string, Term>, termId: string): string {
-  return termMap.get(termId)?.name ?? termId;
+  return termMap.get(termId)?.name ?? TERM_LABEL_FALLBACK[termId] ?? termId;
 }
 
 export function canMarkTerm(term: Term): boolean {
