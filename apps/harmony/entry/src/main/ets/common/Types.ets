@@ -246,6 +246,8 @@ export interface HomeRow {
   id: string;
   title: string;
   library_id: number;
+  group_key?: string;
+  name?: string;
   count: number;
   items: MediaItem[];
 }
@@ -300,6 +302,7 @@ export interface HomeData {
   /** 每日推荐桶幅：服务端已校验过的真横图（宽≥720、宽高比≥1.25），带 fanart_ratio。 */
   banners: MediaItem[];
   rows: HomeRow[];
+  category_rows?: HomeRow[];
   libraries: LibraryInfo[];
   generated_at: string;
   /** 全库统计摘要；老服务端不下发，客户端按 undefined 处理。 */
@@ -422,6 +425,8 @@ export interface BrowseParams {
   ageGender?: string;
   /** 只看某个清单的片（2.5.5.25）：清单页 / 详情页跳进来时给。 */
   collectionId?: number;
+  /** 自定义分组键（从首页固定分组或片库分组菜单进入）。 */
+  groupKey?: string;
 }
 
 /**

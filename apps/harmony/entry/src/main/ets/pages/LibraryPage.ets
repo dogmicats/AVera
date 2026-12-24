@@ -15,6 +15,8 @@ struct LibraryPage {
   @State libraryId: number = 0;
   /** 只看某个清单的片（2.5.5.25，从清单页 / 详情页跳进来）。 */
   @State collectionId: number = 0;
+  /** 自定义分组键（从首页固定分组或片库菜单进来）。 */
+  @State groupKey: string = '';
   /** 详情页点演员「N 岁」进来时预置的年龄分桶 / 排序 / 性别。 */
   @State ageBand: string = '';
   @State sort: string = '';
@@ -35,6 +37,7 @@ struct LibraryPage {
     if (params !== undefined && params !== null) {
       this.libraryId = params.libraryId === undefined ? 0 : params.libraryId;
       this.collectionId = params.collectionId === undefined ? 0 : params.collectionId;
+      this.groupKey = params.groupKey === undefined ? '' : params.groupKey;
       const t: string = params.title === undefined ? '' : params.title;
       this.title = t.length > 0 ? t : '媒体库';
       this.ageBand = params.ageBand === undefined ? '' : params.ageBand;
@@ -149,6 +152,7 @@ struct LibraryPage {
           BrowseGrid({
             libraryId: this.libraryId,
             collectionId: this.collectionId,
+            groupKey: this.groupKey,
             refreshKey: 0,
             initialAgeBand: this.ageBand,
             initialSort: this.sort,

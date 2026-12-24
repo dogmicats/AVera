@@ -1234,6 +1234,23 @@ export struct HomeTab {
       });
       keys.push('libs');
     }
+    // 固定到首页的自定义分组货架（来自 /api/user/home category_rows）
+    const catRows: HomeRow[] = this.home.category_rows !== undefined && Array.isArray(this.home.category_rows)
+      ? this.home.category_rows : [];
+    for (let i = 0; i < catRows.length; i++) {
+      const crow: HomeRow = catRows[i];
+      if (crow.kind === 'group' && crow.group_key !== undefined && crow.group_key.length > 0
+        && crow.items !== undefined && crow.items.length > 0) {
+        const gKey: string = `grp:${crow.group_key}`;
+        const gTitle: string = (crow.title !== undefined && crow.title.length > 0)
+          ? crow.title : (crow.name !== undefined ? crow.name : crow.group_key);
+        avail.push({
+          key: gKey, kind: 'group', title: gTitle, subtitle: `分组 · ${crow.count} 部`,
+          libraryId: 0, groupKey: crow.group_key, moreKind: 'group', items: crow.items
+        });
+        keys.push(gKey);
+      }
+    }
     for (let i = 0; i < this.home.rows.length; i++) {
       const row: HomeRow = this.home.rows[i];
       const key: string = `row:${row.id}`;
@@ -1269,6 +1286,11 @@ export struct HomeTab {
 
   private openLibrary(id: number, title: string): void {
     const params: BrowseParams = { libraryId: id, title: title };
+    router.pushUrl({ url: 'pages/LibraryPage', params: params });
+  }
+
+  private openGroup(groupKey: string, title: string): void {
+    const params: BrowseParams = { libraryId: 0, groupKey: groupKey, title: title };
     router.pushUrl({ url: 'pages/LibraryPage', params: params });
   }
 
@@ -1640,13 +1662,35 @@ export struct HomeTab {
       }
       .height(32)
       .padding({ left: 12, right: 12 })
-      .margin({ bottom: 4 })
+      .margin({ right: 8, bottom: 4 })
       .backgroundColor(Theme.CARD)
       .border({ width: 0.75, color: Theme.STROKE })
       .borderRadius(Theme.R_PILL)
       .alignItems(VerticalAlign.Center)
       .onClick(() => {
         router.pushUrl({ url: 'pages/ArrivalsPage' });
+      })
+
+      Row({ space: 6 }) {
+        Column()
+          .width(6)
+          .height(6)
+          .borderRadius(3)
+          .backgroundColor('#E6BC7B')
+        Text('故事书架 ›')
+          .fontSize(12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Theme.TEXT)
+      }
+      .height(32)
+      .padding({ left: 12, right: 12 })
+      .margin({ bottom: 4 })
+      .backgroundColor(Theme.CARD)
+      .border({ width: 0.75, color: Theme.STROKE })
+      .borderRadius(Theme.R_PILL)
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        router.pushUrl({ url: 'pages/AnalyzedFilmsPage' });
       })
     }
     .width('100%')
@@ -2081,6 +2125,8 @@ export struct HomeTab {
                   onMore: () => {
                     if (s.moreKind === 'history') {
                       router.pushUrl({ url: 'pages/HistoryPage' });
+                    } else if (s.moreKind === 'group' && s.groupKey !== undefined && s.groupKey.length > 0) {
+                      this.openGroup(s.groupKey, s.title);
                     } else {
                       this.openLibrary(s.libraryId, s.title);
                     }

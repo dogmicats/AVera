@@ -237,9 +237,14 @@ export interface UsageLogRow {
 }
 
 export interface AnalyzedFilmItem {
+  id?: number;
   metadata_id: number;
   number: string;
   title: string;
+  story_title?: string;
+  story_epigraph?: string;
+  story_updated_at?: string;
+  actors?: string[];
   poster: string;
   fanart: string;
   summary: string;
@@ -249,9 +254,19 @@ export interface AnalyzedFilmItem {
   updated_at: string;
 }
 
+export interface AnalyzedMoodCounts {
+  dialogue: number;
+  long: number;
+  recent: number;
+  favorite: number;
+}
+
 export interface AnalyzedFilmsResp {
   ok: boolean;
   total: number;
+  story_total?: number;
+  unwritten_total?: number;
+  mood_counts?: AnalyzedMoodCounts;
   items: AnalyzedFilmItem[];
 }
 
@@ -332,6 +347,8 @@ export interface StoryPage {
   quote: string;
   thumb: string;
   frames?: string[];
+  clip?: string;
+  frame_clips?: string[];
 }
 
 export interface StoryScriptResp {
@@ -831,6 +848,71 @@ export async function fetchAiPriceHint(model: string, baseUrl: string = ''): Pro
 export async function recalculateLlmLedger(): Promise<RecalcCostResp> {
   const raw: string = await httpPost(`${Store.I.user}/api/user/llm/recalculate-cost`, Store.I.token, '{}', 15000);
   return JSON.parse(raw) as RecalcCostResp;
+}
+
+export interface StoryStartResult {
+  ok: boolean;
+  pending: boolean;
+  alreadyReady: boolean;
+  error: string;
+}
+
+/** 选稿台原地启动执笔（不跳转，后台生成） */
+export async function startStoryWritingInPlace(mid: number, style: string = 'ultimate'): Promise<StoryStartResult> {
+  try {
+    const qs: string = `?style=${encodeURIComponent(style)}&regen=0&auto=0&voices=1&previous=0&read_only=0&deferred=1`;
+    const raw: string = await httpGet(`${Store.I.user}/api/user/story/${mid}${qs}`, Store.I.token, 30000);
+    const data = JSON.parse(raw) as StoryScriptResp;
+    if (data.pending === true) {
+      return { ok: true, pending: true, alreadyReady: false, error: '' };
+    }
+    if (data.ok) {
+      return { ok: true, pending: false, alreadyReady: true, error: '' };
+    }
+    return { ok: false, pending: false, alreadyReady: false, error: data.error || '执笔启动失败' };
+  } catch (_err) {
+    return { ok: false, pending: false, alreadyReady: false, error: '网络异常，请稍后再试' };
+  }
+}
+
+export async function fetchAnalyzedFilmsEx(
+  limit: number = 40,
+  offset: number = 0,
+  q: string = '',
+  mode: string = 'books',
+  sort: string = 'recent',
+  mood: string = ''
+): Promise<AnalyzedFilmsResp> {
+  if (!Store.I.ready) {
+    return { ok: true, total: 0, story_total: 0, unwritten_total: 0, items: [] };
+  }
+  let url: string = `${Store.I.user}/api/v1/ai/analyzed?limit=${limit}&offset=${offset}&include_counts=1`;
+  if (q.trim().length > 0) {
+    url += `&q=${encodeURIComponent(q.trim())}`;
+  }
+  if (mode === 'books') {
+    url += '&story_only=1';
+  } else if (mode === 'unwritten') {
+    url += '&exclude_story=1';
+  }
+  if (sort.length > 0 && sort !== 'recent') {
+    url += `&sort=${encodeURIComponent(sort)}`;
+  }
+  if (mood.length > 0) {
+    url += `&mood=${encodeURIComponent(mood)}`;
+  }
+  const raw: string = await httpGet(url, Store.I.token);
+  const data = JSON.parse(raw) as AnalyzedFilmsResp;
+  if (!Array.isArray(data.items)) {
+    data.items = [];
+  }
+  for (let i = 0; i < data.items.length; i++) {
+    const it: AnalyzedFilmItem = data.items[i];
+    if ((it.metadata_id === undefined || it.metadata_id <= 0) && it.id !== undefined && it.id > 0) {
+      it.metadata_id = it.id;
+    }
+  }
+  return data;
 }
 
 export async function fetchAnalyzedFilmsPage(

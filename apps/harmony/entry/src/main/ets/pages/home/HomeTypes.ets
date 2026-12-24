@@ -44,7 +44,9 @@ export interface HomeSection {
   title: string;
   subtitle: string;
   libraryId: number;
-  /** `more` 按钮去哪：`history` 走观看记录，`library` 走这个媒体库。 */
+  /** 自定义分组键（当 kind==='group' 时有效）。 */
+  groupKey?: string;
+  /** `more` 按钮去哪：`history` 走观看记录，`group` 走自定义分组，`library` 走这个媒体库。 */
   moreKind: string;
   items: MediaItem[];
 }
