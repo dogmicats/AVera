@@ -76,13 +76,14 @@ def missing_issue(c, task):
 def _normalized(value):
     name = unicodedata.normalize("NFKC", value).casefold()
     name = re.sub(r"\.(?:mkv|mp4|mov|avi|wmv|webm|m4v|strm)$", "", name.strip())
+    name = re.sub(r"(?:\s*[\[(]\s*\d+[pv](?:\s*\+\s*\d+[pv])*\s*[\])]|\s*\+?\s*\d+[pv])\s*$", "", name, flags=re.I)
     # Accept a release inside a quality-decorated folder, never a partial
     # title, episode prefix or a creator handle shared by unrelated releases.
     name = re.sub(r"[\W_]+(?:2160p|1080p|720p|4k|uhd|hd)[\W_]*$", "", name)
     return "".join(ch for ch in name if ch.isalnum())
 
 
-def creator_sources(cat, task, roots, hidden, original):
+def creator_sources(cat, task, roots, hidden, original, *, allow_earlier=False):
     """Look for a complete release name, never just a creator or a common word."""
     try:
         leaf = filename(task["uri"])
@@ -92,17 +93,25 @@ def creator_sources(cat, task, roots, hidden, original):
     names = {name for name in names if len(name) >= 12 and not name.isdecimal()}
     by_key = {root["key"]: root for root in roots.values()}
     visible, args = source_condition(set(by_key))
+    cutoff = task["created_at"]
+    if allow_earlier and task["state"] == "downloaded" and any(len(name) >= 16 for name in names):
+        try:
+            cutoff = (dt.datetime.fromisoformat(cutoff.replace("Z", "+00:00")) - dt.timedelta(days=7)).isoformat()
+        except (ValueError, TypeError, AttributeError):
+            pass
     rows = cat.execute(
         "SELECT cs.id,cs.item_id,cs.library_key,cs.provider,cs.file_path,cs.file_size,cs.version_tags_json,"
-        "cs.has_external_sub,i.title AS catalog_title,i.canonical_key "
+        "cs.has_external_sub,cs.media_info_json,cs.created_at,i.title AS catalog_title,i.canonical_key "
         "FROM catalog_sources cs JOIN catalog_items i ON i.id=cs.item_id "
         "WHERE cs.is_online=1 AND (cs.file_size>0 OR cs.is_strm=1) AND cs.created_at>=? AND " + visible,
-        (task["created_at"], *args))
+        (cutoff, *args))
     found = []
     for row in rows:
         if row["item_id"] in hidden or (original and row["item_id"] != original):
             continue
         root = by_key[row["library_key"]]["root"]
+        if row["created_at"] < task["created_at"] and len(by_key) != 1:
+            continue
         path = row["file_path"]
         folder, stem = ntpath.split(path)
         if (not inboxes._inside(path, root) or _PART.search(stem)
@@ -112,10 +121,16 @@ def creator_sources(cat, task, roots, hidden, original):
         labels = [_normalized(stem), _normalized(row["catalog_title"])]
         if inboxes._inside(folder, root):
             labels.append(_normalized(ntpath.basename(folder)))
+        if row["created_at"] < task["created_at"] and not any(label in names and len(label) >= 16 for label in labels):
+            continue
         if row["canonical_key"] == task["canonical_key"] or any(label in names for label in labels):
             found.append(row)
-            if len(found) > 1:
+            if len(found) > 50:
                 break
+    if 1 < len(found) <= 50:
+        folders = {(r["library_key"], ntpath.normcase(ntpath.normpath(ntpath.dirname(r["file_path"])))) for r in found}
+        if len(folders) == 1 or len({r["item_id"] for r in found}) == 1:
+            return [min(found, key=lambda r: (-int(r["file_size"] or 0), r["id"]))]
     return found
 
 

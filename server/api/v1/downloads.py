@@ -75,7 +75,7 @@ class RotationPolicy(_Payload):
 
 class TaskAction(_Payload):
     action: Literal["pause", "resume", "cancel", "dismiss", "prioritize", "normalize", "check",
-                    "confirm_arrival", "move_to_backup"]
+                    "confirm_arrival", "mark_arrived", "move_to_backup"]
     revision: int = Field(ge=1, le=2**53 - 1)
 
 

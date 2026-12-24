@@ -73,6 +73,7 @@ const TABS: { key: DownloadTab; label: string }[] = [
 
 const ACTION_ORDER: DownloadAction[] = [
   'move_to_backup',
+  'mark_arrived',
   'prioritize',
   'normalize',
   'pause',
@@ -255,6 +256,14 @@ function getActionMeta(action: DownloadAction): {
         title: '确认片库中的对应文件已完成入库',
         tone: 'gold',
       };
+    case 'mark_arrived':
+      return {
+        label: '已在库，标为完成',
+        busyLabel: '标为完成中',
+        toastSuccess: '已标为完成入库',
+        title: '你已在片库中看到对应影片时，可直接将此待入库任务标为完成',
+        tone: 'gold',
+      };
     case 'move_to_backup':
       return {
         label: '转备用网盘',
@@ -282,6 +291,7 @@ function renderActionIcon(action: DownloadAction, spinning: boolean) {
     case 'check':
       return <RefreshCw className="h-3.5 w-3.5" />;
     case 'confirm_arrival':
+    case 'mark_arrived':
       return <CheckCircle2 className="h-3.5 w-3.5" />;
     case 'cancel':
     case 'dismiss':
@@ -2226,6 +2236,13 @@ function CloudDownloads({
                         isDownloaded &&
                         task.can_confirm_arrival === true &&
                         Boolean(task.arrival_candidate);
+                      const canMarkArrived =
+                        !isBossMode &&
+                        !isDemoMode &&
+                        canDownload &&
+                        isDownloaded &&
+                        !canConfirmArrival &&
+                        task.actions.includes('mark_arrived');
                       const canRecoverTask =
                         !isBossMode &&
                         !isReceiptUncertain &&
@@ -2453,6 +2470,23 @@ function CloudDownloads({
                                     <CheckCircle2 className="h-3.5 w-3.5" />
                                   )}
                                   <span>确认入库</span>
+                                </button>
+                              )}
+
+                              {canMarkArrived && (
+                                <button
+                                  type="button"
+                                  disabled={anyActionBusy}
+                                  title="已在片库中看到对应影片，直接标为完成入库"
+                                  onClick={() => void executeTaskAction(task, 'mark_arrived')}
+                                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-[rgba(245,196,105,0.4)] bg-[rgba(245,196,105,0.12)] px-2.5 text-xs font-medium text-[var(--gold)] hover:bg-[rgba(245,196,105,0.22)] disabled:opacity-50 cursor-pointer"
+                                >
+                                  {isTaskBusy && busyAction?.action === 'mark_arrived' ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <CheckCircle2 className="h-3.5 w-3.5" />
+                                  )}
+                                  <span>已在库，标为完成</span>
                                 </button>
                               )}
 

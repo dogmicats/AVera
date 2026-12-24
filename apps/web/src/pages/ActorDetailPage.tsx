@@ -1782,7 +1782,20 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
               <option value="myrating" className="bg-[var(--bg-raised)]">按我的评分</option>
               <option value="number" className="bg-[var(--bg-raised)]">按番号</option>
             </select>
-            <GlassCapsule size="sm" onClick={() => navigate(`/advanced-filter?actor_id=${actorId}`)}>
+            <GlassCapsule
+              size="sm"
+              onClick={() => {
+                const sp = new URLSearchParams();
+                const ids = [actorId];
+                if (workCoActor && workCoActor.id > 0 && workCoActor.id !== actorId) {
+                  ids.push(workCoActor.id);
+                }
+                sp.set('actor_id', ids.join(','));
+                if (workQ.trim()) sp.set('q', workQ.trim());
+                if (workMark) sp.set('marks', workMark);
+                navigate(`/advanced-filter?${sp.toString()}`);
+              }}
+            >
               高级筛选 →
             </GlassCapsule>
           </div>

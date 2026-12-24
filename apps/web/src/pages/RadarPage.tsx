@@ -35,6 +35,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
+  ChevronUp,
   ClipboardCopy,
   Download,
   GalleryHorizontalEnd,
@@ -68,6 +69,7 @@ import {
   type RadarSyncStatus,
   type RadarKind,
   createOrUpdatePoolChannel,
+  dispatchReadyWantedPool,
   fetchPoolChannels,
   fetchPoolItems,
   listReceivingTools,
@@ -144,9 +146,11 @@ async function postPoolDecisionV1(
   itemId: number,
   decision: PoolDecision,
   revision?: string,
+  autoDownload?: boolean,
 ): Promise<Record<string, unknown>> {
   const payload: Record<string, unknown> = { decision };
   if (revision) payload.revision = revision;
+  if (autoDownload !== undefined) payload.auto_download = autoDownload;
   return transport.request(`/api/v1/pool/items/${itemId}/decide`, {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -1712,6 +1716,8 @@ export const RadarPage: React.FC = () => {
   const [quickPick, setQuickPick] = useState<{ itemId: number; options: QuickVersionOption[] } | null>(null);
   const [sniffedEmptyKeys, setSniffedEmptyKeys] = useState<Record<string, boolean>>({});
   const [recheckingWanted, setRecheckingWanted] = useState(false);
+  const [dispatchingReadyWanted, setDispatchingReadyWanted] = useState(false);
+  const [actorStripExpanded, setActorStripExpanded] = useState(false);
   const [syncingFeedKey, setSyncingFeedKey] = useState('');
   const [checkingFeedStatus, setCheckingFeedStatus] = useState(false);
   const feedSyncReqRef = React.useRef(0);
@@ -2231,7 +2237,12 @@ export const RadarPage: React.FC = () => {
       anchorKey: prevAnchor,
     });
   }, [authUser, authKey, mode, facetKey, channel, stateFilter, poolSearch, query, offset, poolView, reviewedIds]);
-  const handleDecision = async (item: ReviewItem, decision: PoolDecision, previousRevision?: string) => {
+  const handleDecision = async (
+    item: ReviewItem,
+    decision: PoolDecision,
+    previousRevision?: string,
+    autoDownload?: boolean,
+  ) => {
     if (decideBusyRef.current || busyRef.current || historicalDecision(item) || bossModeRef.current || transport.isDemoMode()) return;
     const reqId = ++decideReqRef.current;
     const reqAuthKey = authKeyRef.current;
@@ -2239,10 +2250,15 @@ export const RadarPage: React.FC = () => {
     decideBusyRef.current = true;
     setDeciding(true);
     try {
-      const receipt = await postPoolDecisionV1(item.id, decision, previousRevision || item.work?.revision);
+      const receipt = await postPoolDecisionV1(
+        item.id,
+        decision,
+        previousRevision || item.work?.revision,
+        decision === 'want' ? autoDownload : undefined,
+      );
       if (decideReqRef.current !== reqId || authKeyRef.current !== reqAuthKey) return;
       const msg = decision === 'want'
-        ? `${label} 已加入想看`
+        ? (autoDownload ? `${label} 已加入想看，待资源或网盘就绪后将自动进下载` : `${label} 已加入想看`)
         : decision === 'tombstone'
           ? `${label} 已逐出，以后订阅不再拉回`
           : decision === 'defer'
@@ -2340,7 +2356,7 @@ export const RadarPage: React.FC = () => {
     setTargetDraft(normalizeWaitTarget(item.wait_target));
   };
 
-  const handleSaveTarget = async (item: PoolItem, next: WaitTarget | null) => {
+  const handleSaveTarget = async (item: PoolItem, next: WaitTarget | null, autoDownload?: boolean) => {
     if (targetBusyRef.current || busy || poolError || transport.isDemoMode() || !canEditWaitTarget(item)) return;
     if (next && !hasAnyWaitTargetRule(next)) return;
     const reqId = ++targetReqRef.current;
@@ -2349,10 +2365,11 @@ export const RadarPage: React.FC = () => {
     targetBusyRef.current = true;
     setSavingTargetId(item.id);
     try {
-      const res = await setPoolTarget(item.id, next);
+      const res = await setPoolTarget(item.id, next, autoDownload);
       if (targetReqRef.current === reqId) {
         setTargetOpenId(null);
-        const msg = !next ? '已恢复普通想看' : res.target_met && res.target_online === false ? '已设目标（已拥有但暂离线）' : res.target_met ? '已满足目标版本' : isOwned ? '已设为只等目标版' : '已加入特定版本等待';
+        const autoSuffix = autoDownload ? '（达标后自动进下载）' : '';
+        const msg = !next ? '已恢复普通想看' : res.target_met && res.target_online === false ? '已设目标（已拥有但暂离线）' : res.target_met ? '已满足目标版本' : isOwned ? `已设为只等目标版${autoSuffix}` : `已加入特定版本等待${autoSuffix}`;
         pushToast(`${label} ${msg}`, !next || (res.target_met && res.target_online === false) ? 'info' : 'accent');
       }
       await refreshPoolAndRadar();
@@ -2499,6 +2516,26 @@ export const RadarPage: React.FC = () => {
     }
   };
 
+  const handleDispatchReadyWanted = async () => {
+    if (dispatchingReadyWanted || busy || transport.isDemoMode() || bossMode) return;
+    setDispatchingReadyWanted(true);
+    try {
+      const res = await dispatchReadyWantedPool(50);
+      transfersChanged();
+      const parts = [
+        res.dispatched > 0 ? `已将 ${res.dispatched} 部可用想看发往云盘` : (res.message || '暂无可立即发往云盘的想看项'),
+        res.skipped > 0 ? `跳过 ${res.skipped} 部（已在队列或待条件）` : '',
+        res.failed > 0 ? `${res.failed} 部提交失败` : '',
+      ].filter(Boolean);
+      pushToast(parts.join('，'), res.dispatched > 0 ? 'accent' : res.failed > 0 ? 'danger' : 'info');
+      await refreshPoolAndRadar();
+    } catch (e) {
+      pushToast(`批量发往云盘失败，${radarError(e)}`, 'danger');
+    } finally {
+      setDispatchingReadyWanted(false);
+    }
+  };
+
   const handleSyncIntakeFeed = async (feed: PoolIntakeFeed) => {
     const sync = feed.sync;
     if (!sync?.can_sync || syncingFeedKey || checkingFeedStatus || transport.isDemoMode() || bossMode) return;
@@ -2591,33 +2628,35 @@ export const RadarPage: React.FC = () => {
       Boolean(sniffedEmptyKeys[item.canonical_key]),
     );
     const label = item.number || item.canonical_key;
+    // 用户开启了「点要自动进下载」但因暂缺源/未发售/网盘临时不可用而回退到想看时，保留 auto_download 意图
+    const preserveAutoDownload = Boolean(quickDownloadPref && canDownloadAccess);
 
-    // 仅标想看模式（不自动下载）：若开了「只要破解版」，同时写入版本等待条件
+    // 仅标想看模式（或网盘暂未就绪时自动回退想看并保留自动下载意图）：若开了「只要破解版」，同时写入版本等待条件
     if (!quickDownloadActive || alreadyDelivered || item.state === 'fulfilled') {
       setQuickPick(null);
       if (!quickDownloadActive && targetEdition && !item.wait_target?.min_edition && canEditWaitTarget(item)) {
-        await handleSaveTarget(item, { ...normalizeWaitTarget(item.wait_target), min_edition: targetEdition });
+        await handleSaveTarget(item, { ...normalizeWaitTarget(item.wait_target), min_edition: targetEdition }, preserveAutoDownload);
         return;
       }
-      await handleDecision(item, 'want');
+      await handleDecision(item, 'want', undefined, !alreadyDelivered && item.state !== 'fulfilled' ? preserveAutoDownload : undefined);
       return;
     }
 
-    // 明确「仅有普通源、缺目标版本」：不误下普通版，一键设为等破解源
+    // 明确「仅有普通源、缺目标版本」：不误下普通版，一键设为等破解源并保留自动下载意图
     if (!explicitLink && cardInfo.state === 'edition_missing' && targetEdition) {
       setQuickPick(null);
-      await handleSaveTarget(item, { ...normalizeWaitTarget(item.wait_target), min_edition: targetEdition });
+      await handleSaveTarget(item, { ...normalizeWaitTarget(item.wait_target), min_edition: targetEdition }, true);
       return;
     }
 
-    // 未发售 / 已嗅探无源：直接进盯源（若偏好破解版则写入 min_edition）
+    // 未发售 / 已嗅探无源：直接进盯源（若偏好破解版则写入 min_edition），并保留自动下载意图
     if (!explicitLink && (cardInfo.state === 'upcoming' || cardInfo.state === 'searched_empty')) {
       setQuickPick(null);
       if (targetEdition && canEditWaitTarget(item)) {
-        await handleSaveTarget(item, { ...normalizeWaitTarget(item.wait_target), min_edition: targetEdition });
+        await handleSaveTarget(item, { ...normalizeWaitTarget(item.wait_target), min_edition: targetEdition }, true);
         return;
       }
-      await handleDecision(item, 'want');
+      await handleDecision(item, 'want', undefined, true);
       return;
     }
 
@@ -2663,12 +2702,12 @@ export const RadarPage: React.FC = () => {
         decideBusyRef.current = false;
         setQuickBusyId(null);
         if (targetEdition && canEditWaitTarget(item)) {
-          await setPoolTarget(item.id, { ...normalizeWaitTarget(item.wait_target), min_edition: targetEdition });
-          pushToast(`${label} 已全网嗅探，暂未发现源，已加入「等${EDITION_LABELS[targetEdition]}」`, 'info');
+          await setPoolTarget(item.id, { ...normalizeWaitTarget(item.wait_target), min_edition: targetEdition }, true);
+          pushToast(`${label} 已全网嗅探，暂未发现源，已加入「等${EDITION_LABELS[targetEdition]}」（有源后自动进下载）`, 'info');
           await refreshPoolAndRadar();
         } else {
-          await postPoolDecisionV1(item.id, 'want', item.work?.revision);
-          pushToast(`${label} 已全网嗅探，暂未发现可用源，已加入持续盯源`, 'info');
+          await postPoolDecisionV1(item.id, 'want', item.work?.revision, true);
+          pushToast(`${label} 已全网嗅探，暂未发现可用源，已加入盯源（有源后自动进下载）`, 'info');
           await refreshPoolAndRadar();
         }
         return;
@@ -2677,9 +2716,9 @@ export const RadarPage: React.FC = () => {
       const candidateLinks = targetEdition ? links.filter(l => linkMatchesEdition(l, targetEdition)) : links;
       if (targetEdition && !candidateLinks.length) {
         setSniffedMap(prev => ({ ...prev, [item.canonical_key]: links }));
-        await setPoolTarget(item.id, { ...normalizeWaitTarget(item.wait_target), min_edition: targetEdition });
+        await setPoolTarget(item.id, { ...normalizeWaitTarget(item.wait_target), min_edition: targetEdition }, true);
         pushToast(
-          `${label} 仅有 ${links.length} 条普通源，暂无${EDITION_LABELS[targetEdition]}；已加入「等${EDITION_LABELS[targetEdition]}」，未误下普通版`,
+          `${label} 仅有 ${links.length} 条普通源，暂无${EDITION_LABELS[targetEdition]}；已加入「等${EDITION_LABELS[targetEdition]}」（达标后自动进下载）`,
           'accent',
         );
         await refreshPoolAndRadar();
@@ -4307,15 +4346,28 @@ export const RadarPage: React.FC = () => {
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
                 {stateFilter === 'wanted' && !transport.isDemoMode() && !bossMode && (
-                  <GlassCapsule
-                    size="sm"
-                    disabled={recheckingWanted || busy}
-                    title="对已发售但暂缺匹配源的想看作品执行一次全网复查（每部 6 小时冷却）"
-                    onClick={() => void handleRecheckWanted()}
-                  >
-                    <RefreshCw className={`size-3.5 ${recheckingWanted ? 'animate-spin' : ''}`} />
-                    {recheckingWanted ? '复查中…' : '复查缺源想看'}
-                  </GlassCapsule>
+                  <>
+                    {canDownloadAccess && (
+                      <PrimaryCta
+                        size="sm"
+                        disabled={dispatchingReadyWanted || busy}
+                        title="将「想看」中已有可用资源且尚未入队的影片，一键批量发往默认云盘下载"
+                        onClick={() => void handleDispatchReadyWanted()}
+                      >
+                        <Download className={`size-3.5 ${dispatchingReadyWanted ? 'animate-pulse' : ''}`} />
+                        {dispatchingReadyWanted ? '提交中…' : '一键发往云盘'}
+                      </PrimaryCta>
+                    )}
+                    <GlassCapsule
+                      size="sm"
+                      disabled={recheckingWanted || busy}
+                      title="对已发售但暂缺匹配源的想看作品执行一次全网复查（每部 6 小时冷却）"
+                      onClick={() => void handleRecheckWanted()}
+                    >
+                      <RefreshCw className={`size-3.5 ${recheckingWanted ? 'animate-spin' : ''}`} />
+                      {recheckingWanted ? '复查中…' : '复查缺源想看'}
+                    </GlassCapsule>
+                  </>
                 )}
                 <GlassCapsule size="sm" active={filtersOpen} aria-expanded={filtersOpen} disabled={busy}
                   onClick={() => setFiltersOpen(v => !v)}>
@@ -4344,6 +4396,32 @@ export const RadarPage: React.FC = () => {
             </div>
           </div>
 
+          {stateFilter === 'wanted' && canDownloadAccess && !transport.isDemoMode() && !bossMode && (() => {
+            const readyWantedCount = poolItems.filter((it) => {
+              if (it.delivery && it.delivery.state !== 'failed') return false;
+              const links = resolveCardResources(it);
+              return links.length > 0 || (it.work?.resource_count ?? 0) > 0;
+            }).length;
+            if (readyWantedCount <= 0) return null;
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[rgba(245,196,105,0.38)] bg-[rgba(245,196,105,0.09)] px-3.5 py-2.5 text-xs">
+                <div className="flex items-center gap-2 text-white">
+                  <Zap className="size-4 shrink-0 text-[var(--gold)]" />
+                  <span>
+                    当前页发现 <strong className="text-[var(--gold)] tabular-nums">{readyWantedCount}</strong> 部已有可用资源但尚未下载的想看影片，可直接一键全部发往云盘（自动去重，不重复入队）。
+                  </span>
+                </div>
+                <PrimaryCta
+                  size="sm"
+                  disabled={dispatchingReadyWanted || busy}
+                  onClick={() => void handleDispatchReadyWanted()}
+                >
+                  <Download className="size-3.5" />
+                  {dispatchingReadyWanted ? '正在发往云盘…' : '一键全部发往云盘'}
+                </PrimaryCta>
+              </div>
+            );
+          })()}
           {gapActor !== undefined && (
             <div className="flex flex-wrap items-center gap-2 rounded-2xl bg-[var(--soft)] px-3 py-2 text-sm">
               <strong className="min-w-0 break-all">{poolRes?.scope?.actor || (gapActor ? '这位演员' : '全部追更')} · 缺片</strong>
@@ -5338,113 +5416,153 @@ export const RadarPage: React.FC = () => {
               </div>
             );
           })()}
-          <div className="flex items-center gap-2 min-w-0">
-            <RadarRoster key={authKey} actors={actorEntries} busy={syncing || saving} demo={transport.isDemoMode() || bossMode}
-              openActor={(id, name) => {setActorId(id, name); setRadarTab('all');}}
-              check={names => void handleSync('incremental', 0, names)} />
-            <HorizontalScrollRail
-              railRef={actorRail}
-              ariaLabel="追更演员列表"
-              className="min-w-0 flex-1"
-              trackClassName="flex items-center gap-2 pb-0.5"
-            >
-            <GlassCapsule
-              active={!actorId && !actorName}
-              className="shrink-0"
-              title={`全部追更（${actors.size} 位演员${workSubscriptions.length + creatorSubscriptions.length > 0 ? ` · ${workSubscriptions.length + creatorSubscriptions.length} 项其他订阅` : ''}）`}
-              onClick={() => { setActorId(0); setRadarTab('all'); }}
-            >
-              <span>全部追更</span>
-              <span className="tabular-nums opacity-75">
-                {actors.size}{workSubscriptions.length + creatorSubscriptions.length > 0 ? `+${workSubscriptions.length + creatorSubscriptions.length}` : ''}
-              </span>
-            </GlassCapsule>
-            {actorEntries.map(({ name, follow: f, subscription, meta }) => {
-              const active = actorName ? actorName === name : actorId > 0 && actorId === f.actor_id;
-              const modeText = subscription?.mode === 'full_backfill' ? '提醒含旧作' : '新作提醒';
-              const savedPage = checkpoint(meta);
-              const cardSyncing = syncing && (!batchNames.length || batchNames.includes(name)) && (
-                syncTargetActorId === 0 || (syncTargetActorId !== null && syncTargetActorId > 0 && syncTargetActorId === f.actor_id)
-              );
-              const attemptText = formatSyncTime(meta.lastAttempt);
-              const syncTimeText = formatSyncTime(meta.lastSync);
-              const okTimeText = formatSyncTime(meta.lastAttempt || meta.lastSync);
-              const hasKnown = f.total_count > 0;
-              const hasOwned = f.owned_count > 0;
-              const syncTitle = [
-                name,
-                modeText,
-                hasKnown ? `${active && collection ? '已收' : '在库'} ${f.owned_count} · ${active && collection ? '缺' : '提醒'} ${f.missing_count}` : hasOwned ? `在库 ${f.owned_count} 部` : '暂无已知作品',
-                savedPage ? progressText(meta.coverage!) : cardSyncing
-                  ? '正在检查'
-                  : meta.status === 'never'
-                    ? '未检查'
-                    : !savedPage && meta.status === 'partial'
-                      ? `本轮部分结果${attemptText ? `（${attemptText}）` : ''}`
-                      : !savedPage && meta.status === 'error'
-                        ? `最近检查失败${attemptText ? `（${attemptText}）` : ''}`
-                        : `已完成${okTimeText ? `（${okTimeText}）` : ''}`,
-                meta.status !== 'ok' && syncTimeText ? `上次完整成功：${syncTimeText}` : '',
-                (meta.status === 'ok' || !savedPage && meta.status === 'partial') && (meta.lastFetched != null || meta.lastAdded != null)
-                  ? `本轮返回 ${meta.lastFetched ?? 0} 条，新增待审 ${meta.lastAdded ?? 0} 部`
-                  : '',
-                meta.lastSources.length > 0 ? `有结果来源：${meta.lastSources.join('、')}` : '',
-                (!savedPage && meta.status === 'error' || !savedPage && meta.status === 'partial') ? meta.lastError : '',
-              ].filter(Boolean).join(' · ');
-              const metricsText = loadingRadar && follows.length === 0
-                ? '加载中…'
-                : hasKnown
-                  ? `已有 ${f.owned_count} · 缺 ${f.missing_count}`
-                  : hasOwned
-                    ? `已有 ${f.owned_count}`
-                    : cardSyncing
-                      ? '更新中'
+          {(() => {
+            const actorChips = (
+              <>
+                <GlassCapsule
+                  active={!actorId && !actorName}
+                  className="shrink-0"
+                  title={`全部追更（${actors.size} 位演员${workSubscriptions.length + creatorSubscriptions.length > 0 ? ` · ${workSubscriptions.length + creatorSubscriptions.length} 项其他订阅` : ''}）`}
+                  onClick={() => { setActorId(0); setRadarTab('all'); }}
+                >
+                  <span>全部追更</span>
+                  <span className="tabular-nums opacity-75">
+                    {actors.size}{workSubscriptions.length + creatorSubscriptions.length > 0 ? `+${workSubscriptions.length + creatorSubscriptions.length}` : ''}
+                  </span>
+                </GlassCapsule>
+                {actorEntries.map(({ name, follow: f, subscription, meta }) => {
+                  const active = actorName ? actorName === name : actorId > 0 && actorId === f.actor_id;
+                  const modeText = subscription?.mode === 'full_backfill' ? '提醒含旧作' : '新作提醒';
+                  const savedPage = checkpoint(meta);
+                  const cardSyncing = syncing && (!batchNames.length || batchNames.includes(name)) && (
+                    syncTargetActorId === 0 || (syncTargetActorId !== null && syncTargetActorId > 0 && syncTargetActorId === f.actor_id)
+                  );
+                  const attemptText = formatSyncTime(meta.lastAttempt);
+                  const syncTimeText = formatSyncTime(meta.lastSync);
+                  const okTimeText = formatSyncTime(meta.lastAttempt || meta.lastSync);
+                  const hasKnown = f.total_count > 0;
+                  const hasOwned = f.owned_count > 0;
+                  const syncTitle = [
+                    name,
+                    modeText,
+                    hasKnown ? `${active && collection ? '已收' : '在库'} ${f.owned_count} · ${active && collection ? '缺' : '提醒'} ${f.missing_count}` : hasOwned ? `在库 ${f.owned_count} 部` : '暂无已知作品',
+                    savedPage ? progressText(meta.coverage!) : cardSyncing
+                      ? '正在检查'
                       : meta.status === 'never'
-                        ? '未更新'
-                        : '已有 0';
-              const statusTag = (hasKnown || hasOwned)
-                ? (cardSyncing ? { label: '更新中', tone: 'text-[var(--ink)]' } : null)
-                : null;
-              const metricsTone = active ? 'text-[var(--ink)]/90' : 'text-[var(--text-dim)]';
-              return (
-                <div key={name} className={`group relative shrink-0 rounded-2xl border transition-colors ${
-                  active
-                    ? 'border-[var(--accent)] bg-[var(--soft)] ring-1 ring-[var(--accent)]/35'
-                    : cardSyncing
-                      ? 'border-[var(--stroke-hi)] bg-[var(--soft)]'
-                      : 'border-[var(--stroke)] bg-[var(--card)]/70 hover:border-[var(--stroke-hi)]'
-                }`}>
-                  <button type="button" className="flex items-center gap-2 px-2 py-1.5 pr-8 text-left enabled:cursor-pointer" disabled={!f.actor_id && transport.isDemoMode()}
-                    title={syncTitle} aria-pressed={active}
-                    onClick={() => { setActorId(f.actor_id, name); setRadarTab('all'); }}>
-                    <span className="relative grid place-items-center rounded-full size-8 shrink-0 bg-[var(--bg-root)]/70 text-xs font-medium">
-                      {name.slice(0, 1)}
-                      {f.avatar && <img src={transport.resolveMediaUrl(f.avatar)} loading="lazy" alt=""
-                        className="absolute inset-0 size-full rounded-full object-cover object-top" onError={e => { e.currentTarget.hidden = true; }} />}
-                      {cardSyncing && (
-                        <span className="absolute -top-0.5 -right-0.5 grid size-3.5 place-items-center rounded-full bg-[var(--soft)] text-[var(--ink)]">
-                          <RefreshCw className="size-2.5 animate-spin" />
+                        ? '未检查'
+                        : !savedPage && meta.status === 'partial'
+                          ? `本轮部分结果${attemptText ? `（${attemptText}）` : ''}`
+                          : !savedPage && meta.status === 'error'
+                            ? `最近检查失败${attemptText ? `（${attemptText}）` : ''}`
+                            : `已完成${okTimeText ? `（${okTimeText}）` : ''}`,
+                    meta.status !== 'ok' && syncTimeText ? `上次完整成功：${syncTimeText}` : '',
+                    (meta.status === 'ok' || !savedPage && meta.status === 'partial') && (meta.lastFetched != null || meta.lastAdded != null)
+                      ? `本轮返回 ${meta.lastFetched ?? 0} 条，新增待审 ${meta.lastAdded ?? 0} 部`
+                      : '',
+                    meta.lastSources.length > 0 ? `有结果来源：${meta.lastSources.join('、')}` : '',
+                    (!savedPage && meta.status === 'error' || !savedPage && meta.status === 'partial') ? meta.lastError : '',
+                  ].filter(Boolean).join(' · ');
+                  const metricsText = loadingRadar && follows.length === 0
+                    ? '加载中…'
+                    : hasKnown
+                      ? `已有 ${f.owned_count} · 缺 ${f.missing_count}`
+                      : hasOwned
+                        ? `已有 ${f.owned_count}`
+                        : cardSyncing
+                          ? '更新中'
+                          : meta.status === 'never'
+                            ? '未更新'
+                            : '已有 0';
+                  const statusTag = (hasKnown || hasOwned)
+                    ? (cardSyncing ? { label: '更新中', tone: 'text-[var(--ink)]' } : null)
+                    : null;
+                  const metricsTone = active ? 'text-[var(--ink)]/90' : 'text-[var(--text-dim)]';
+                  return (
+                    <div key={name} className={`group relative shrink-0 rounded-2xl border transition-colors ${
+                      active
+                        ? 'border-[var(--accent)] bg-[var(--soft)] ring-1 ring-[var(--accent)]/35'
+                        : cardSyncing
+                          ? 'border-[var(--stroke-hi)] bg-[var(--soft)]'
+                          : 'border-[var(--stroke)] bg-[var(--card)]/70 hover:border-[var(--stroke-hi)]'
+                    }`}>
+                      <button type="button" className="flex items-center gap-2 px-2 py-1.5 pr-8 text-left enabled:cursor-pointer" disabled={!f.actor_id && transport.isDemoMode()}
+                        title={syncTitle} aria-pressed={active}
+                        onClick={() => { setActorId(f.actor_id, name); setRadarTab('all'); }}>
+                        <span className="relative grid place-items-center rounded-full size-8 shrink-0 bg-[var(--bg-root)]/70 text-xs font-medium">
+                          {name.slice(0, 1)}
+                          {f.avatar && <img src={transport.resolveMediaUrl(f.avatar)} loading="lazy" alt=""
+                            className="absolute inset-0 size-full rounded-full object-cover object-top" onError={e => { e.currentTarget.hidden = true; }} />}
+                          {cardSyncing && (
+                            <span className="absolute -top-0.5 -right-0.5 grid size-3.5 place-items-center rounded-full bg-[var(--soft)] text-[var(--ink)]">
+                              <RefreshCw className="size-2.5 animate-spin" />
+                            </span>
+                          )}
                         </span>
-                      )}
-                    </span>
-                    <span className="min-w-0 max-w-36 space-y-0.5">
-                      <strong className={`block truncate text-xs font-semibold leading-tight ${active ? 'text-[var(--ink)]' : 'text-[var(--text-primary)]'}`}>
-                        {name}
-                      </strong>
-                      <span className={`block truncate text-[11px] leading-tight tabular-nums ${metricsTone}`}>
-                        {metricsText}
-                        {statusTag && <span className={statusTag.tone}> · {statusTag.label}</span>}
-                      </span>
-                    </span>
-                  </button>
-                  <button type="button" aria-label={`取消追更 ${name}`} title="取消追更" disabled={saving || transport.isDemoMode()}
-                    className="absolute top-1/2 right-1.5 -translate-y-1/2 grid place-items-center size-6 bg-[var(--bg-root)]/75 rounded-full cursor-pointer hover:bg-[var(--danger)]/50 [@media(hover:hover)]:md:opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100"
-                    onClick={() => void cancelFollow(name, subscription, f.actor_id)}><X className="size-3" /></button>
+                        <span className="min-w-0 max-w-36 space-y-0.5">
+                          <strong className={`block truncate text-xs font-semibold leading-tight ${active ? 'text-[var(--ink)]' : 'text-[var(--text-primary)]'}`}>
+                            {name}
+                          </strong>
+                          <span className={`block truncate text-[11px] leading-tight tabular-nums ${metricsTone}`}>
+                            {metricsText}
+                            {statusTag && <span className={statusTag.tone}> · {statusTag.label}</span>}
+                          </span>
+                        </span>
+                      </button>
+                      <button type="button" aria-label={`取消追更 ${name}`} title="取消追更" disabled={saving || transport.isDemoMode()}
+                        className="absolute top-1/2 right-1.5 -translate-y-1/2 grid place-items-center size-6 bg-[var(--bg-root)]/75 rounded-full cursor-pointer hover:bg-[var(--danger)]/50 [@media(hover:hover)]:md:opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100"
+                        onClick={() => void cancelFollow(name, subscription, f.actor_id)}><X className="size-3" /></button>
+                    </div>
+                  );
+                })}
+              </>
+            );
+            const canExpandActors = actorEntries.length > 4;
+            return (
+              <div className="space-y-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <RadarRoster key={authKey} actors={actorEntries} busy={syncing || saving} demo={transport.isDemoMode() || bossMode}
+                    openActor={(id, name) => {setActorId(id, name); setRadarTab('all');}}
+                    check={names => void handleSync('incremental', 0, names)} />
+                  {!actorStripExpanded ? (
+                    <HorizontalScrollRail
+                      railRef={actorRail}
+                      ariaLabel="追更演员列表"
+                      className="min-w-0 flex-1"
+                      trackClassName="flex items-center gap-2 pb-0.5"
+                    >
+                      {actorChips}
+                    </HorizontalScrollRail>
+                  ) : (
+                    <div className="flex-1 text-xs text-[var(--text-dim)]">
+                      已展开全部 <strong className="text-white tabular-nums">{actorEntries.length}</strong> 位追更演员，点击即可筛选
+                    </div>
+                  )}
+                  {canExpandActors && (
+                    <GlassCapsule
+                      size="sm"
+                      active={actorStripExpanded}
+                      aria-expanded={actorStripExpanded}
+                      className="shrink-0"
+                      onClick={() => setActorStripExpanded((v) => !v)}
+                      title={actorStripExpanded ? '收起为单行横条' : `向下展开全部 ${actorEntries.length} 位追更演员`}
+                    >
+                      <span>{actorStripExpanded ? '收起' : `展开全部 (${actorEntries.length})`}</span>
+                      {actorStripExpanded ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+                    </GlassCapsule>
+                  )}
                 </div>
-              );
-            })}
-            </HorizontalScrollRail>
-          </div>
+                {actorStripExpanded && (
+                  <div
+                    role="region"
+                    aria-label="全部追更演员展开列表"
+                    className="flex flex-wrap items-center gap-2 rounded-2xl border border-[var(--stroke)] bg-[var(--bg-raised)]/55 p-2.5"
+                  >
+                    {actorChips}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {!!workSubscriptions.length && (
             <div className="grid grid-cols-1 gap-2 min-[390px]:grid-cols-2 lg:grid-cols-3">

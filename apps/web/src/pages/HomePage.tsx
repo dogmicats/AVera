@@ -168,13 +168,13 @@ export const HomePage: React.FC = () => {
       return 0;
     }
   });
-  const [dailyMode, setDailyMode] = useState<'all' | 'plot' | 'visual' | 'explore'>('all');
   const [shufflingDaily, setShufflingDaily] = useState(false);
   const [dismissedDailyIds, setDismissedDailyIds] = useState<Record<number, boolean>>({});
 
   const { data: home, isLoading, isError, refetch, isFetching } = useQuery({
-    queryKey: ['home', heroPool, dailyBatch, dailyMode],
-    queryFn: () => fetchHome(false, heroPool, dailyBatch, dailyMode),
+    queryKey: ['home', heroPool],
+    queryFn: () => fetchHome(false, heroPool, dailyBatch, 'all'),
+    staleTime: 60_000,
     placeholderData: (prev) => prev,
   });
 
@@ -341,8 +341,8 @@ export const HomePage: React.FC = () => {
 
   const handleRefreshHero = async () => {
     try {
-      const fresh = await fetchHome(true, heroPool, dailyBatch, dailyMode);
-      qc.setQueryData(['home', heroPool, dailyBatch, dailyMode], fresh);
+      const fresh = await fetchHome(true, heroPool, dailyBatch, 'all');
+      qc.setQueryData(['home', heroPool], fresh);
       setReplay((n) => n + 1);
       setHeroIdx(0);
     } catch {
@@ -350,24 +350,22 @@ export const HomePage: React.FC = () => {
     }
   };
 
-  const applyDailyUpdate = async (
-    nextMode: 'all' | 'plot' | 'visual' | 'explore',
-    nextBatch: number,
-  ) => {
+  const handleShuffleDaily = async () => {
     if (shufflingDaily || transport.isDemoMode()) return;
+    const nextBatch = (dailyBatch + 1) % 1000;
     setShufflingDaily(true);
     try {
-      const pack = await fetchDailyDecksV1(nextMode, nextBatch, 12);
-      const current = qc.getQueryData<typeof home>(['home', heroPool, dailyBatch, dailyMode]) ?? home;
-      if (current) {
-        qc.setQueryData(['home', heroPool, nextBatch, nextMode], {
-          ...current,
-          recommend: pack.recommend ?? current.recommend,
-          daily_decks: pack.decks ?? current.daily_decks,
-          daily_mode: nextMode,
-        });
-      }
-      setDailyMode(nextMode);
+      const pack = await fetchDailyDecksV1('all', nextBatch, 12);
+      qc.setQueryData<typeof home>(['home', heroPool], (prev) => {
+        const base = prev ?? home;
+        if (!base) return prev;
+        return {
+          ...base,
+          recommend: pack.recommend ?? base.recommend,
+          daily_decks: pack.decks ?? base.daily_decks,
+          daily_mode: 'all',
+        };
+      });
       setDailyBatch(nextBatch);
       try {
         window.sessionStorage.setItem(`avera:home:daily_batch:${todayLocalKey}`, String(nextBatch));
@@ -375,22 +373,10 @@ export const HomePage: React.FC = () => {
         // ignore storage quota errors
       }
     } catch {
-      try {
-        const nextData = await fetchHome(false, heroPool, nextBatch, nextMode);
-        qc.setQueryData(['home', heroPool, nextBatch, nextMode], nextData);
-        setDailyMode(nextMode);
-        setDailyBatch(nextBatch);
-      } catch {
-        pushToast('切换推荐失败，请稍后重试', 'danger');
-      }
+      pushToast('切换推荐失败，请稍后重试', 'danger');
     } finally {
       setShufflingDaily(false);
     }
-  };
-
-  const handleShuffleDaily = async () => {
-    const nextBatch = (dailyBatch + 1) % 1000;
-    await applyDailyUpdate(dailyMode, nextBatch);
   };
 
   const handleDismissDailyItem = async (item: { id: number; canonical_key?: string }) => {
@@ -1275,35 +1261,15 @@ export const HomePage: React.FC = () => {
           badge={home?.home_date || '今日'}
           action={
             <div className="flex flex-wrap items-center gap-2 max-sm:max-w-full">
-              {activeDeckTab === 'recommend' && !transport.isDemoMode() ? (
-                <div className="flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle edge-light">
-                  {([
-                    { id: 'all', label: '综合' },
-                    { id: 'plot', label: '剧情' },
-                    { id: 'visual', label: '视觉' },
-                    { id: 'explore', label: '破圈' },
-                  ] as const).map((m) => (
-                    <GlassCapsule
-                      key={m.id}
-                      size="sm"
-                      disabled={shufflingDaily}
-                      active={dailyMode === m.id}
-                      onClick={() => void applyDailyUpdate(m.id, 0)}
-                    >
-                      {m.label}
-                    </GlassCapsule>
-                  ))}
-                </div>
-              ) : null}
               {((home?.recommend ?? []).length > 0 || (home?.daily_decks ?? []).length > 0) && !transport.isDemoMode() ? (
                 <GlassCapsule
                   size="sm"
                   disabled={shufflingDaily}
-                  title="换一批新的每日推荐与片单"
+                  title="换一批新的排列组合片单与单部精选（不刷新整页）"
                   onClick={() => void handleShuffleDaily()}
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${shufflingDaily ? 'animate-spin' : ''}`} />
-                  {shufflingDaily ? '切换中…' : '换一批'}
+                  {shufflingDaily ? '切换中…' : '换一批组合'}
                 </GlassCapsule>
               ) : null}
             </div>

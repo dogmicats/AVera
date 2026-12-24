@@ -201,7 +201,9 @@ def actions(row):
     if state in WAIT:
         return ["resume" if row["paused"] else "pause", "cancel",
                 "normalize" if row["priority"] else "prioritize"]
-    if state in ("submitted", "running", "downloaded", "needs_review"):
+    if state == "downloaded":
+        return ["check", "dismiss", "mark_arrived"]
+    if state in ("submitted", "running", "needs_review"):
         return ["check", "dismiss"]
     return []
 

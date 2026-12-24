@@ -57,6 +57,18 @@ def test_creator_indexes_unique_visible_file_in_other_mount(api, monkeypatch, pa
     assert remote.calls == before
 
 
+def test_creator_multifile_pack_uses_largest_file(api):
+    client, ctx = api
+    title = TITLE + " (6V)"
+    remote, _, iid = creator(client, ctx, title)
+    small = indexed_file(ctx, iid, TITLE + " (6V)/one", library="creator", size=200)
+    large = indexed_file(ctx, iid, TITLE + " (6V)/two", library="creator", size=600)
+    assert ctx.downloads.dispatch.reconcile_indexed() == 1
+    with txn(ctx) as c:
+        assert c.execute("SELECT source_id FROM download_matches").fetchone()[0] == large
+    assert small != large
+
+
 @pytest.mark.parametrize("fault", ["short", "ambiguous", "hidden", "offline", "older", "different", "claimed"])
 def test_creator_does_not_guess(api, monkeypatch, fault):
     client, ctx = api
@@ -65,7 +77,8 @@ def test_creator_does_not_guess(api, monkeypatch, fault):
     name = title + (" Part 2" if fault == "different" else "")
     sid = indexed_file(ctx, iid, name, library="creator", online=fault != "offline")
     if fault == "ambiguous":
-        indexed_file(ctx, iid, name)
+        other_iid = _catalog(ctx, "NONSTD-OTHER987654")
+        indexed_file(ctx, other_iid, name)
     if fault == "hidden":
         monkeypatch.setattr(ctx.smart_groups, "get_hidden_item_ids", lambda **_: {iid})
     if fault == "older":

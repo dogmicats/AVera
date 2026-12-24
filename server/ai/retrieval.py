@@ -7,6 +7,7 @@ ordinary search path.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections import defaultdict
 
@@ -223,6 +224,44 @@ class Retrieval:
         self.planner = Planner(db)
         self._index = TTLCache(300, 3)
         self._hits = TTLCache(120, 36)
+        self._evidence = TTLCache(300, 2)
+
+    def _cached_blobs(self, allowed, visual):
+        table = "still_attrs" if visual else "media_chapters"
+        # DatabaseManager tracks writes in this process. File stamps also pick
+        # up changes made by another process, including uncheckpointed WALs.
+        path = os.fspath(self.db.user_path)
+        stamps = []
+        for name in (path, path + "-wal"):
+            try:
+                stat = os.stat(name)
+                stamps.append((stat.st_mtime_ns, stat.st_size))
+            except FileNotFoundError:
+                stamps.append(None)
+        version = (path, self.db.version(table), tuple(stamps))
+
+        def load():
+            with self.db.user_db() as conn:
+                # _blobs chooses a full scan for this deliberately broad scope.
+                if visual:
+                    rows = conn.execute("SELECT canonical_key, still_ref, attrs_json FROM still_attrs WHERE canonical_key!='_dims'")
+                else:
+                    rows = conn.execute("SELECT canonical_key, summary, chapters_json FROM media_chapters WHERE status='ok' ORDER BY canonical_key, updated_at DESC, id DESC")
+                result = []
+                last = None
+                for ck, field, raw in rows:
+                    if not visual and ck == last:
+                        continue
+                    last = ck
+                    data = _decode(raw, {} if visual else [])
+                    if visual:
+                        flat = norm_query(_still_words(data))
+                    else:
+                        flat = norm_query(" ".join(str(ch.get(k) or "") for ch in data if isinstance(ch, dict) for k in ("title", "detail", "quote_text")))
+                    result.append((ck, field or "", flat, data))
+                return result
+        rows = self._evidence.get_or_create((table,), load, version=version, shared=True)
+        return (row for row in rows if row[0] in allowed)
 
     def scope(self, builder, user_id, allowed):
         # Stamp before reading the snapshot: a concurrent catalog write must
@@ -366,50 +405,47 @@ class Retrieval:
         # No chapter can prove that several attributes occur in the same
         # picture. No photograph can establish dialogue or sequence.
         if not want_frame and not moods:
-            with self.db.user_db() as conn:
-                for ck, summary, raw in _blobs(conn, works, False):
-                    if (summary and not want_scene and ck not in meta
-                            and (not forms or _possible(summary, forms))):
-                        hits = evidence(summary, groups, ordered, anti)
-                        if len(hits) == count:
-                            meta[ck] = (0, _reasons("剧情概述", hits))
-                        elif hits:
-                            partial.add(ck)
-                            textual[ck].update({label: ("剧情概述", term) for label, term in hits})
-                    if not _possible(raw, probes):
+            for ck, summary, flat, data in self._cached_blobs(works, False):
+                if (summary and not want_scene and ck not in meta
+                        and (not forms or _possible(summary, forms))):
+                    hits = evidence(summary, groups, ordered, anti)
+                    if len(hits) == count:
+                        meta[ck] = (0, _reasons("剧情概述", hits))
+                    elif hits:
+                        partial.add(ck)
+                        textual[ck].update({label: ("剧情概述", term) for label, term in hits})
+                if not _possible(flat, probes):
+                    continue
+                for ch in data:
+                    if not isinstance(ch, dict):
                         continue
-                    for ch in _decode(raw, []):
-                        if not isinstance(ch, dict):
-                            continue
-                        text = " ".join(str(ch.get(k) or "") for k in ("title", "detail", "quote_text"))
-                        hits = evidence(text, groups, ordered, anti)
-                        if len(hits) == count:
-                            chapters[ck] = (sum(t == norm_query(label) for label, t in hits),
-                                            _reasons("同一章节", hits), _chapter_hit(ch, hits))
-                            break
-                        if hits:
-                            partial.add(ck)
-                            textual[ck].update({label: ("剧情章节", term) for label, term in hits})
+                    text = " ".join(str(ch.get(k) or "") for k in ("title", "detail", "quote_text"))
+                    hits = evidence(text, groups, ordered, anti)
+                    if len(hits) == count:
+                        chapters[ck] = (sum(t == norm_query(label) for label, t in hits),
+                                        _reasons("同一章节", hits), _chapter_hit(ch, hits))
+                        break
+                    if hits:
+                        partial.add(ck)
+                        textual[ck].update({label: ("剧情章节", term) for label, term in hits})
 
         if not want_scene and not ordered:
             choices = {}
             pending = defaultdict(list)
             colors = any(c in t for t in words for c in ("暖", "冷", "霓虹", "暗", "亮", "饱和"))
-            with self.db.user_db() as conn:
-                for ck, ref, raw in _blobs(conn, works, True):
-                    if not ref or (not colors and not _possible(raw, probes)):
+            for ck, ref, flat, data in self._cached_blobs(works, True):
+                if not ref or (not colors and not _possible(flat, probes)):
+                    continue
+                hits = evidence(_still_words(data), groups, False, anti)
+                if len(hits) == count:
+                    try:
+                        score = float(data.get("clean_score", .7))
+                    except (ValueError, TypeError):
                         continue
-                    data = _decode(raw, {})
-                    hits = evidence(_still_words(data), groups, False, anti)
-                    if len(hits) == count:
-                        try:
-                            score = float(data.get("clean_score", .7))
-                        except (ValueError, TypeError):
-                            continue
-                        pending[ck].append((score, _reasons("同一张剧照", hits), ref, data.get("url")))
-                    elif hits:
-                        partial.add(ck)
-                        visual[ck].append((hits, ref, data.get("url")))
+                    pending[ck].append((score, _reasons("同一张剧照", hits), ref, data.get("url")))
+                elif hits:
+                    partial.add(ck)
+                    visual[ck].append((hits, ref, data.get("url")))
             refs = _references(self.db, pending)
             for ck, hits in pending.items():
                 for score, reasons, ref, legacy in sorted(hits, key=lambda m: -m[0]):
@@ -435,8 +471,6 @@ class Retrieval:
 
 
 def _possible(blob, terms):
-    if "\\u" in blob:
-        return True
     if any(t.isascii() for t in terms):
         blob = blob.lower()
     return any(t in blob for t in terms)

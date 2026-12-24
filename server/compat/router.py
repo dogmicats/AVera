@@ -338,8 +338,8 @@ def build_compat_router() -> APIRouter:
             "personal_hidden_metadata", "catalog_items", "catalog_sources", "libraries", "actors", "item_actors",
             "source_observations", "local_copy_proofs",
             "favorites", "history", "user_ratings", "watch_later", "cover_override",
-            "smart_groups", "group_members", "app_settings", "media_chapters", "story_scripts",
-            "media_plot_tags", "tombstone_ledger", "meta_override", "collection_items", "temp_cover", "still_likes", "still_attrs", "collections",
+            "smart_groups", "group_members", "app_settings", "story_scripts",
+            "media_plot_tags", "tombstone_ledger", "meta_override", "collection_items", "temp_cover", "still_likes", "collections",
         )
         with ctx._home_snapshot_lock:
             entry = cache.get(cache_key)
@@ -739,7 +739,7 @@ def build_compat_router() -> APIRouter:
         with ctx._home_snapshot_lock:
             if len(cache) >= 128 and cache_key not in cache:
                 cache.pop(next(iter(cache), None), None)
-            cache[cache_key] = (time.monotonic() + 45, qp, snapshot, version)
+            cache[cache_key] = (time.monotonic() + 60, qp, snapshot, version)
         return snapshot
 
     @router.get("/browse")

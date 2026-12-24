@@ -1081,9 +1081,12 @@ class SubtitlePlotService:
         from server.ai.subtitle_review import SubtitleReview
         self.review = SubtitleReview(self)
         self._estimate_cache = TTLCache(60, 32)
+        self._analyzed_films_cache = TTLCache(60, 64)
+        self._analyzed_index_cache = TTLCache(60, 32)
         self._chapter_start_lock = threading.Lock()
         self.playback_active = lambda: False
         self._plot_tags_summary_cache: tuple[float, list[dict[str, Any]], tuple] | None = None
+        self._plot_tags_summary_caches: dict[tuple, tuple] = {}
         self.story_jobs = StoryJobs()
         self._plot_tags_lock = threading.Lock()
         self._batch_lock = threading.Lock()
@@ -5122,10 +5125,11 @@ class SubtitlePlotService:
         }
         sort_mode = sort_aliases.get(str(sort or "").strip().lower(), "discover")
         with self._plot_tags_lock:
-            cached = self._plot_tags_summary_cache
             visibility = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
             version = self.db.version("catalog_items", "media_plot_tags", "plot_tags", "media_chapters", "catalog_sources")
             version = (version, visibility, None if group_canonical_keys is None else tuple(sorted(group_canonical_keys)))
+            cached = self._plot_tags_summary_caches.get(version)
+            self._plot_tags_summary_cache = cached
             if not cached or time.monotonic() >= cached[0] or cached[2] != version:
                 # Don't read the catalog on a fresh install with no bindings.
                 with self.db.user_db() as uconn:
@@ -5287,7 +5291,10 @@ class SubtitlePlotService:
                     item["_analyzed_ids"] = a_ids
                     item["hook_quote"] = quote_by_tag.get(tn, "")
 
-                cached = self._plot_tags_summary_cache = (time.monotonic() + 300, summary, version)
+                cached = self._plot_tags_summary_cache = (time.monotonic() + 60, summary, version)
+                self._plot_tags_summary_caches[version] = cached
+                if len(self._plot_tags_summary_caches) > 32:
+                    self._plot_tags_summary_caches.pop(next(iter(self._plot_tags_summary_caches)))
 
             ql = (q or "").strip().lower()
             if ql:
@@ -5858,6 +5865,32 @@ class SubtitlePlotService:
         user_id: int = 0, include_counts: bool = False,
         allowed_library_keys: set[str] | None = None, hidden_ids: set[int] | None = None,
     ) -> dict[str, Any]:
+        # Cache unsigned data, then issue fresh URLs for each caller.
+        libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
+        hidden = None if hidden_ids is None else tuple(sorted(hidden_ids))
+        key = (limit, offset, content_type, q, story_only, exclude_story, sort, mood, seed,
+               user_id, include_counts, libs, hidden)
+        version = self.db.version("catalog_items", "catalog_sources", "media_chapters", "story_scripts",
+                                  "favorites", "media_plot_tags")
+        result = self._analyzed_films_cache.get_or_create(
+            key, lambda: self._list_analyzed_films_uncached(
+                limit=limit, offset=offset, sign_fn=lambda _: {"thumb_md": "__poster__", "fanart": "__fanart__"},
+                content_type=content_type, q=q, story_only=story_only, exclude_story=exclude_story,
+                sort=sort, mood=mood, seed=seed, user_id=user_id, include_counts=include_counts,
+                allowed_library_keys=allowed_library_keys, hidden_ids=hidden_ids), version=version)
+        for item in result.get("items", []):
+            signed = sign_fn(item["id"]) if callable(sign_fn) and item["id"] else {}
+            item["poster"] = signed.get("thumb_md", "") if item["poster"] else ""
+            item["fanart"] = signed.get("fanart", "") if item["fanart"] else ""
+        return result
+
+    def _list_analyzed_films_uncached(
+        self, *, limit: int = 30, offset: int = 0, sign_fn: Any = None, content_type: str = "",
+        q: str = "", story_only: bool = False, exclude_story: bool = False,
+        sort: str = "recent", mood: str = "", seed: int = 0,
+        user_id: int = 0, include_counts: bool = False,
+        allowed_library_keys: set[str] | None = None, hidden_ids: set[int] | None = None,
+    ) -> dict[str, Any]:
         """Count visible films before category filtering. Hydrate only the requested page."""
         lim = max(1, min(100, int(limit or 30)))
         off = max(0, int(offset or 0))
@@ -5870,13 +5903,26 @@ class SubtitlePlotService:
         if mood_key not in ("", "dialogue", "long", "recent", "favorite"):
             mood_key = ""
         seed_int = int(seed or 0)
-        with self.db.catalog_db() as cconn:
-            categories = dict(visible_categories(cconn, allowed_library_keys, hidden_ids))
-            matching_keys = {
-                ck for ck, number, title, actors in cconn.execute("SELECT canonical_key, number, title, CASE WHEN json_valid(actors_json) THEN CASE WHEN json_type(actors_json)='array' THEN actors_json ELSE '[]' END ELSE '[]' END FROM catalog_items")
-                if ck in categories and (needle in (number or "").casefold() or needle in (title or "").casefold()
-                                         or any(needle in str(actor).casefold() for actor in json.loads(actors or "[]")))
-            } if needle else set()
+        scope = (None if allowed_library_keys is None else tuple(sorted(allowed_library_keys)),
+                 None if hidden_ids is None else tuple(sorted(hidden_ids)))
+        def load_categories():
+            with self.db.catalog_db() as cconn:
+                return dict(visible_categories(cconn, allowed_library_keys, hidden_ids))
+        categories = self._analyzed_index_cache.get_or_create(
+            ("categories", *scope), load_categories,
+            version=self.db.version("catalog_items", "catalog_sources", "libraries"))
+        def load_search_index():
+            with self.db.catalog_db() as cconn:
+                return [(ck, number, title, json.loads(actors or "[]")) for ck, number, title, actors in cconn.execute(
+                    "SELECT canonical_key,number,title,CASE WHEN json_valid(actors_json) "
+                    "THEN CASE WHEN json_type(actors_json)='array' THEN actors_json ELSE '[]' END ELSE '[]' END FROM catalog_items")]
+        search_rows = (self._analyzed_index_cache.get_or_create(
+            ("search",), load_search_index, version=self.db.version("catalog_items")) if needle else [])
+        matching_keys = {
+            ck for ck, number, title, actors in search_rows
+            if ck in categories and (needle in (number or "").casefold() or needle in (title or "").casefold()
+                                     or any(needle in str(actor).casefold() for actor in actors))
+        }
         counts: dict[str, int] = {}
         total = 0
         story_total = 0
@@ -5914,26 +5960,25 @@ class SubtitlePlotService:
                         story_title_match_cks.add(sck)
             valid_story_cks = set(story_upd_by_ck.keys())
 
-            # Query media_chapters with lightweight SQL chapter metrics (JSON1 fallback safe)
-            try:
-                base_rows = uconn.execute(
-                    "SELECT id, canonical_key, "
-                    + ("summary" if needle else "NULL")
-                    + ", updated_at, "
-                    "COALESCE(json_array_length(chapters_json), 0) AS ch_len, "
-                    "CASE WHEN (chapters_json LIKE '%\"quote\":%' OR chapters_json LIKE '%\"quote_text\":%') "
-                    "AND length(chapters_json) >= 600 THEN 1 ELSE 0 END AS rich_q, "
-                    "length(chapters_json) AS raw_len "
-                    "FROM media_chapters WHERE status='ok' ORDER BY updated_at DESC, id DESC"
-                ).fetchall()
-            except Exception:
-                raw_rows = uconn.execute(
-                    "SELECT id, canonical_key, "
-                    + ("summary" if needle else "NULL")
-                    + ", updated_at, 0 AS ch_len, 0 AS rich_q, length(chapters_json) AS raw_len "
-                    "FROM media_chapters WHERE status='ok' ORDER BY updated_at DESC, id DESC"
-                ).fetchall()
-                base_rows = raw_rows
+            # The same chapter index serves every page and filter in this process.
+            def load_chapter_index():
+                with self.db.user_db() as index_conn:
+                    try:
+                        result = index_conn.execute(
+                            "SELECT id,canonical_key,summary,updated_at,"
+                            "COALESCE(json_array_length(chapters_json),0),"
+                            "CASE WHEN (chapters_json LIKE '%\"quote\":%' OR chapters_json LIKE '%\"quote_text\":%') "
+                            "AND length(chapters_json)>=600 THEN 1 ELSE 0 END,length(chapters_json) "
+                            "FROM media_chapters WHERE status='ok' ORDER BY updated_at DESC,id DESC"
+                        ).fetchall()
+                    except Exception:
+                        result = index_conn.execute(
+                            "SELECT id,canonical_key,summary,updated_at,0,0,length(chapters_json) "
+                            "FROM media_chapters WHERE status='ok' ORDER BY updated_at DESC,id DESC"
+                        ).fetchall()
+                    return [tuple(row) for row in result]
+            base_rows = self._analyzed_index_cache.get_or_create(
+                ("chapters",), load_chapter_index, version=self.db.version("media_chapters"))
 
             recent_cutoff = ""
             if include_counts or mood_key == "recent":

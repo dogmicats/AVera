@@ -83,7 +83,7 @@ export interface DownloadTask {
   remote_cancel?: RemoteCancelCapability;
   cancel_status?: RemoteCancelStatus;
 }
-export type DownloadAction = 'pause' | 'resume' | 'cancel' | 'dismiss' | 'prioritize' | 'normalize' | 'check' | 'confirm_arrival' | 'move_to_backup';
+export type DownloadAction = 'pause' | 'resume' | 'cancel' | 'dismiss' | 'prioritize' | 'normalize' | 'check' | 'confirm_arrival' | 'mark_arrived' | 'move_to_backup';
 export type ReviewBatchAction = 'recheck_all' | 'confirm_arrivals' | 'dismiss_failed' | 'move_to_backup';
 export interface ReviewBatchResult {
   action: ReviewBatchAction;

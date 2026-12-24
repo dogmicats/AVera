@@ -369,7 +369,9 @@ def match(center, c, task, entry, *, inventory=None, manual_target=False, _candi
     hidden = center.smart_groups.get_hidden_item_ids(user_id=uid)
     with center.db.catalog_db() as cat:
         if creator:
-            rows = reconcile.creator_sources(cat, task, roots, hidden, original)
+            mapped_roots = {pair[0]: root} if pair and inventory == tuple(pair) else roots
+            rows = reconcile.creator_sources(cat, task, mapped_roots, hidden, original,
+                                             allow_earlier=bool(pair and inventory == tuple(pair)))
             if len(rows) != 1:
                 return None, "check_library" if rows else missing()
             iid = rows[0]["item_id"]
@@ -445,6 +447,16 @@ def arrival_candidate(center, c, task, entry):
     """Find a unique unclaimed source without changing any receipt or match."""
     candidate, _ = match(center, c, task, entry, _candidate=True)
     return candidate
+
+
+def mark_arrived(center, uid, task_id, revision):
+    with center.db.user_db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        q.check_user(c, uid)
+        task = q.get_task(c, uid, task_id)
+        if task["revision"] != revision or task["state"] != "downloaded" or "mark_arrived" not in q.actions(task):
+            raise ValueError("任务已变化，请刷新后核对。")
+        return q.update(c, task, "marked_arrived", state="completed", progress=100, issue="", not_before=0)
 
 
 def confirm_arrival(center, uid, task_id, revision):
@@ -549,6 +561,7 @@ def explain(center, c, uid, tasks):
             if candidate:
                 item["arrival_candidate"] = {k: candidate[k] for k in ("source_id", "item_id", "file_name", "library_name")}
                 item["can_confirm_arrival"] = True
+                item["actions"] = [action for action in item.get("actions", []) if action != "mark_arrived"]
                 item["reason"] = "云端已完成，目标片库中已找到对应新文件（文件名与所选标记不完全一致），可点「确认已入库」收口。"
     from server.downloads import reconcile
     reconcile.explain(center, c, uid, by_id, roots)

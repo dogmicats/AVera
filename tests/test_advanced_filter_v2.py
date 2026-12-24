@@ -13,6 +13,28 @@ def test_stock_and_saved_guard():
     with pytest.raises(ValueError, match='个人记录'):
         saved_params({'library_query': {'has_picks': '1'}})
     assert saved_params({'library_query': {'has_picks': '1'}}, allow_personal=True)
+    params = {'group_key': 'existing', 'state': 'unfinished', 'exclude_studio': 'studio', 'exclude_series': 'series', 'marks': '4K', 'multi': '1', 'myrating': '4', 'min_score': '7', 'visual_terms': 'ol', 'plot_tags': 'tag', 'stock': 'no_local'}
+    assert saved_params({'library_query': params}) == params
+
+
+def test_unfinished_and_studio_series_exclusions(api):
+    client, ctx = api
+    ids = [_catalog(ctx, f'UF-{i}') for i in range(4)]
+    for i, iid in enumerate(ids):
+        _source(ctx, iid, f'UF-{i}')
+    with ctx.db.catalog_db() as conn:
+        conn.execute("UPDATE catalog_items SET studio='Studio Keep',series='Series Keep' WHERE id IN (?,?)", ids[:2])
+        conn.execute("UPDATE catalog_items SET studio='Studio Block',series='Series Keep' WHERE id=?", (ids[2],))
+        conn.execute("UPDATE catalog_items SET studio='Studio Keep',series='Series Block' WHERE id=?", (ids[3],))
+    with ctx.db.user_db() as conn:
+        for i in range(4):
+            conn.execute("INSERT INTO history(user_id,canonical_key,position,duration,finished,plays,played_at,client_ts) VALUES(1,?,?,100,0,1,'now',0)", (f'UF-{i}', 10 if i == 1 else 20))
+    result = ctx.query_builder.query_items({'state': 'unfinished', 'exclude_studio': 'BLOCK', 'exclude_series': 'block'}, user_id=1, card_style='membership')
+    assert result['items'] == [ids[0]]
+    group = ctx.smart_groups.create_group(name='unfinished scope', include_keys=['UF-0', 'UF-2'])
+    result = ctx.query_builder.query_items({'state': 'unfinished', 'group_key': group['group_key'],
+                                            'exclude_studio': 'block', 'exclude_series': 'block'}, user_id=1, card_style='membership')
+    assert result['items'] == [ids[0]]
 
 
 def test_queries_and_facets(api):

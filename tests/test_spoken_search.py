@@ -5,6 +5,61 @@ import secrets
 from test_subscription_inventory import api, _catalog, _source, _login
 
 
+def test_analyzed_films_cache_is_scoped_and_invalidates(api, monkeypatch):
+    _, ctx = api
+    _movie(ctx, 911, "缓存影片")
+    _chapter(ctx, 911, ["雨天重逢"])
+    service = ctx.subtitles
+    original = service._list_analyzed_films_uncached
+    cache_get = service._analyzed_index_cache.get_or_create
+    scans = []
+    def observe(key, load, **kwargs):
+        def counted_load():
+            scans.append(key[0])
+            return load()
+        return cache_get(key, counted_load, **kwargs)
+    monkeypatch.setattr(service._analyzed_index_cache, "get_or_create", observe)
+    calls = []
+    def counted(**kwargs):
+        calls.append(1)
+        return original(**kwargs)
+    monkeypatch.setattr(service, "_list_analyzed_films_uncached", counted)
+    first = service.list_analyzed_films(user_id=1)
+    assert first == service.list_analyzed_films(user_id=1)
+    assert len(calls) == 1
+    service.list_analyzed_films(user_id=1, offset=1)
+    assert scans.count("chapters") == 1 and scans.count("categories") == 1
+    service.list_analyzed_films(user_id=1, q="缓存")
+    service.list_analyzed_films(user_id=1, q="影片")
+    assert scans.count("search") == 1 and scans.count("chapters") == 1
+    service.list_analyzed_films(user_id=1, allowed_library_keys=set())
+    assert len(calls) == 5
+    _chapter(ctx, 911, ["新的章节"], version="b")
+    service.list_analyzed_films(user_id=1)
+    assert len(calls) == 6 and scans.count("chapters") == 2
+
+
+def test_plot_summary_reuses_snapshot_until_change(api):
+    _, ctx = api
+    _movie(ctx, 912, "剧情缓存")
+    _chapter(ctx, 912, ["重逢"])
+    with ctx.db.user_db() as db:
+        db.execute("INSERT INTO media_plot_tags(canonical_key,tag_name,confidence,created_at) VALUES(?,?,1,'now')",
+                   ("FIND-912", "重逢"))
+    service = ctx.subtitles
+    first = service.list_plot_tags_summary(sort="popular")
+    cached = service._plot_tags_summary_cache
+    assert service.list_plot_tags_summary(sort="popular") == first
+    assert service._plot_tags_summary_cache is cached
+    service.list_plot_tags_summary(sort="popular", allowed_library_keys=set())
+    assert service.list_plot_tags_summary(sort="popular") == first
+    assert service._plot_tags_summary_cache is cached
+    with ctx.db.user_db() as db:
+        db.execute("UPDATE media_chapters SET updated_at='new' WHERE canonical_key='FIND-912'")
+    service.list_plot_tags_summary(sort="popular")
+    assert service._plot_tags_summary_cache is not cached
+
+
 def _movie(ctx, n, title, actors=(), year="2023", score=8.1, tags=None, files=None):
     ck = f"FIND-{n}"
     iid = _catalog(ctx, ck)
@@ -35,6 +90,30 @@ def _find(c, q, **extra):
 
 def _ids(res):
     return {i["id"] for i in res["films"]}
+
+
+def test_evidence_cache_decodes_escaped_chinese_once_and_invalidates(api, monkeypatch):
+    from server.ai import retrieval
+    _, ctx = api
+    with ctx.db.user_db() as db:
+        db.execute("INSERT INTO media_chapters(canonical_key,chapters_json,updated_at) VALUES(?,?,?)",
+                   ("CACHE-1", json.dumps([{"detail": "雨天重逢"}]), "a"))
+        db.execute("INSERT INTO still_attrs VALUES(?,?,?,?)",
+                   ("CACHE-1", "ref", json.dumps({"caption": "红色雨伞"}), "a"))
+    index = retrieval.Retrieval(ctx.db)
+    chapters = list(index._cached_blobs({"CACHE-1"}, False))
+    stills = list(index._cached_blobs({"CACHE-1"}, True))
+    assert "雨天重逢" in chapters[0][2]
+    assert "红色雨伞" in stills[0][2]
+    assert not retrieval._possible(chapters[0][2], ("游泳",))
+    original = retrieval._decode
+    monkeypatch.setattr(retrieval, "_decode", lambda *args: (_ for _ in ()).throw(AssertionError("cache missed")))
+    assert list(index._cached_blobs({"CACHE-1"}, False)) == chapters
+    assert list(index._cached_blobs({"CACHE-1"}, True)) == stills
+    monkeypatch.setattr(retrieval, "_decode", original)
+    with ctx.db.user_db() as db:
+        db.execute("UPDATE media_chapters SET chapters_json=? WHERE canonical_key='CACHE-1'", (json.dumps([{"detail": "晴天"}]),))
+    assert "晴天" in list(index._cached_blobs({"CACHE-1"}, False))[0][2]
 
 
 def test_actors_negation_prefix_coappearance_year_and_drop(api):

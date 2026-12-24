@@ -408,7 +408,7 @@ class Planning:
                 output.append(data)
         return dict(items=output, groups=[dict(service=s, folder=f, count=n) for (s, f), n in groups.items()])
 
-    def select(self, uid, *, plan_revision="", confirm_history=False, **pick):
+    def select(self, uid, *, plan_revision="", confirm_history=False, _wanted_auto=None, **pick):
         prior = self._prior(uid, [pick])
         entries = self.center.plugins.download_providers()
         with self.db.user_db() as c:
@@ -423,6 +423,18 @@ class Planning:
                     pick["folder_key"] = ""
             choice = self.plan(c, uid, entries, prior=prior, **pick)
             result = choice.result
+            if _wanted_auto is not None:
+                from server.ingest.work_cards import link_matches_wait_target
+                row = c.execute("SELECT decision,meta_json FROM subscription_pool_items WHERE user_id=? AND id=?",
+                                (uid, choice.resource.item_id)).fetchone()
+                meta = json.loads(row["meta_json"] or "{}") if row else {}
+                if (not row or row["decision"] != "wanted" or not isinstance(meta, dict)
+                        or (_wanted_auto and meta.get("auto_download") is not True)
+                        or not link_matches_wait_target(choice.resource.marks, meta.get("wait_target"))
+                        or result.get("existing") or not result.get("can_confirm")
+                        or c.execute("SELECT 1 FROM download_tasks WHERE user_id=? AND work_key=? AND state!='cancelled' LIMIT 1",
+                                     (uid, q.work_key(choice.resource.key))).fetchone()):
+                    raise ValueError("想看条件或已有任务已变化，请重新核对。")
             reviewing = bool(result.get("history_review"))
             if confirm_history is not reviewing or (reviewing and (not pick.get("link_id") or not plan_revision)):
                 raise ValueError("请单独预览并核对旧记录。")
