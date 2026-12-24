@@ -3027,8 +3027,13 @@ export struct PlayerView {
     }
     this.subBusy = true;
     try {
-      const res = await SubtitleClient.list(this.metaId);
-      const choiceId: string = res.choice !== undefined && res.choice !== null
+      const srcId: number = parseSourceId(this.fileKey);
+      const res = await SubtitleClient.list(this.metaId, srcId);
+      const choiceDisabled: boolean = res.choice !== undefined && res.choice !== null && res.choice.disabled === true;
+      if (choiceDisabled) {
+        this.subChosen = true;
+      }
+      const choiceId: string = !choiceDisabled && res.choice !== undefined && res.choice !== null
         && res.choice.subtitle_id !== undefined && res.choice.subtitle_id !== null
         ? res.choice.subtitle_id : '';
       const activeId: string = this.currentSubId.length > 0 ? this.currentSubId : choiceId;
@@ -3284,7 +3289,8 @@ export struct PlayerView {
     }
     this.showPanel = false;
     try {
-      const item: SubtitleItem = await SubtitleClient.loadLocal(this.metaId, name);
+      const srcId: number = parseSourceId(this.fileKey);
+      const item: SubtitleItem = await SubtitleClient.loadLocal(this.metaId, name, srcId);
       this.applySub(item.id, true, true, name);
     } catch (error) {
       console.error(`[amane] local sub: ${JSON.stringify(error)}`);
@@ -3339,10 +3345,9 @@ export struct PlayerView {
     this.currentSubId = '';
     this.currentLocalName = '';
     this.subChosen = true;
-    // 清掉服务端记住的外挂字幕 choice：用户明确切到「不使用」或「内嵌轨」，
-    // 下次重开面板/影片时不再被旧的本地/外挂字幕强制覆写。
+    // 用户点「不使用」(index < 0) 时持久保存 disabled=true；选内嵌轨 (index >= 0) 时清除外挂 choice 且不禁用字幕。
     if (this.metaId > 0) {
-      SubtitleClient.remember(this.metaId, '').catch(() => {
+      SubtitleClient.remember(this.metaId, '', index >= 0).catch(() => {
       });
     }
     if (this.player === undefined) {

@@ -139,6 +139,7 @@ export interface LocalCandidate {
 export interface SubtitleChoice {
   item_id: number;
   subtitle_id: string;
+  disabled?: boolean;
 }
 
 export interface SubtitleListResult {

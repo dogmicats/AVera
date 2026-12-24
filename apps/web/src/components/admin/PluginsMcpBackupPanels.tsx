@@ -1549,7 +1549,7 @@ export const BackupAndStoragePanel: React.FC = () => {
         <SectionHeader
           title="数据备份与恢复"
           badge={`${backups.length} 份备份`}
-          subtitle="备份你的收藏、观看进度、评分、片单、字幕与自改信息"
+          subtitle="个人迁移包（JSON）：含收藏、评分、观看进度、片单、个人标签、字幕偏好与可见章节；不含原始视频与磁盘外挂字幕。热备份（ZIP）额外保留服务端数据库快照。"
         />
         <div className="flex flex-wrap items-center gap-2.5">
           <PrimaryCta
@@ -1600,8 +1600,14 @@ export const BackupAndStoragePanel: React.FC = () => {
                 reader.onload = async () => {
                   try {
                     const parsed = JSON.parse(String(reader.result || '{}')) as Record<string, unknown>;
+                    const preview = (await importV1Backup({ ...parsed, mode: 'merge', dry_run: true })) as Record<string, unknown>;
+                    const applied = (preview.applied ?? preview.counts ?? {}) as Record<string, number>;
+                    const skipped = Number(preview.skipped ?? 0);
+                    const totalNew = Object.values(applied).reduce((acc, v) => acc + (typeof v === 'number' ? v : 0), 0);
+                    const summary = `合并导入预演：预计写入 ${totalNew} 项，跳过较旧/重复 ${skipped} 项（不会覆盖你更新过的本地资料，且不包含原始视频和磁盘字幕文件）。确认继续导入？`;
+                    if (!window.confirm(summary)) return;
                     await importV1Backup({ ...parsed, mode: 'merge', dry_run: false });
-                    pushToast('备份已合并导入', 'accent');
+                    pushToast('备份已合并导入（较新本地资料已保留）', 'accent');
                     await refetchRb();
                   } catch (err) {
                     pushToast(err instanceof Error ? err.message : '导入失败', 'danger');
