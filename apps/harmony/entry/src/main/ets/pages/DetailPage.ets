@@ -77,6 +77,7 @@ import {
 /** `/api/user/stream-choice` 的回包（2.6.1.14）。 */
 import { PendingDecide, PickRow, StillParams, StreamChoiceResult, WARM_AT, emptyDetail } from './detail/DetailTypes';
 import { LocalCopyItemSheet } from './LocalCopies';
+import { SourceCorrectionSheet } from '../view/SourceCorrectionSheet';
 
 interface BookmarkVersionOption {
   sourceId: number;
@@ -247,6 +248,8 @@ export struct DetailPage {
   @State localCopyAdminNow: boolean = false;
   @State showLocalCopySheet: boolean = false;
   @State localCopySourceId: number = 0;
+  @State showCorrectionSheet: boolean = false;
+  @State correctionSourceId: number = 0;
   @State localCopyPageVisible: boolean = true;
   private localCopySession: AccountSession = Store.I.captureSession();
   /** 仅保留本次活跃详情请求返回的服务端令牌，切账号/切影片/离页即失效，不落盘不进日志。 */
@@ -1257,6 +1260,17 @@ export struct DetailPage {
           .borderRadius(Theme.R_PILL)
           .onClick(() => {
             this.openLocalCopy(file.id);
+          })
+        Text('识别错了？')
+          .fontSize(10)
+          .fontColor('#FCD34D')
+          .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+          .backgroundColor('#22F59E0B')
+          .border({ width: 0.5, color: '#55F59E0B' })
+          .borderRadius(Theme.R_PILL)
+          .onClick(() => {
+            this.correctionSourceId = file.id;
+            this.showCorrectionSheet = true;
           })
       }
 
@@ -3512,7 +3526,7 @@ export struct DetailPage {
             .width('100%')
         }
         if (this.localCopyAdminNow) {
-          Row() {
+          Row({ space: 6 }) {
             Text('存到片库（服务器）')
               .fontSize(9.5)
               .fontColor(Theme.ACCENT_INK)
@@ -3523,6 +3537,19 @@ export struct DetailPage {
               .onClick(() => {
                 this.openLocalCopy(this.streamSourceId(s));
               })
+            if (this.streamSourceId(s) > 0) {
+              Text('识别错了？')
+                .fontSize(9.5)
+                .fontColor('#FCD34D')
+                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                .backgroundColor('#22F59E0B')
+                .border({ width: 0.5, color: '#55F59E0B' })
+                .borderRadius(Theme.R_PILL)
+                .onClick(() => {
+                  this.correctionSourceId = this.streamSourceId(s);
+                  this.showCorrectionSheet = true;
+                })
+            }
           }
           .width('100%')
           .padding({ top: 2 })
@@ -6056,6 +6083,19 @@ export struct DetailPage {
             onClose: () => {
               this.showLocalCopySheet = false;
               this.localCopySourceId = 0;
+            }
+          })
+        }
+
+        if (this.showCorrectionSheet && this.correctionSourceId > 0) {
+          SourceCorrectionSheet({
+            sourceId: this.correctionSourceId,
+            onClose: () => {
+              this.showCorrectionSheet = false;
+              this.correctionSourceId = 0;
+            },
+            onApplied: () => {
+              this.load();
             }
           })
         }

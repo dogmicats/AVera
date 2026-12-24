@@ -35,6 +35,8 @@ class LibraryPage extends StatefulWidget {
   const LibraryPage({
     super.key,
     this.initialLibraryKey,
+    this.initialGroupKey,
+    this.initialGroupName,
     this.userTagId,
     this.userTagName,
     this.onOpenAdvancedFilter,
@@ -43,6 +45,8 @@ class LibraryPage extends StatefulWidget {
   });
 
   final String? initialLibraryKey;
+  final String? initialGroupKey;
+  final String? initialGroupName;
   final int? userTagId;
   final String? userTagName;
   final VoidCallback? onOpenAdvancedFilter;
@@ -58,6 +62,9 @@ class _LibraryPageState extends State<LibraryPage> {
   Timer? _searchDebounce;
 
   String _libraryKey = '';
+  String _groupKey = '';
+  String _groupName = '';
+  List<Map<String, dynamic>> _smartGroups = const [];
   String _keyword = '';
   bool _searchOpen = false;
   bool _gachaMode = false;
@@ -110,12 +117,139 @@ class _LibraryPageState extends State<LibraryPage> {
   void initState() {
     super.initState();
     _libraryKey = widget.initialLibraryKey ?? '';
+    _groupKey = widget.initialGroupKey ?? '';
+    _groupName = widget.initialGroupName ?? '';
     _scrollCtrl.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _load(reset: true);
       _loadPoolSummary();
+      _loadSmartGroups();
     });
+  }
+
+  Future<void> _loadSmartGroups() async {
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn) return;
+    try {
+      final res = await app.api.getJson('/api/v1/groups', query: const {'include_previews': 'true'});
+      if (!mounted) return;
+      final list = ((res['items'] as List?) ?? const [])
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+      setState(() => _smartGroups = list);
+    } catch (_) {}
+  }
+
+  Future<void> _openSaveGroupDialog() async {
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn) return;
+    final hasAny = _filterCount > 0 || _libraryKey.isNotEmpty || _keyword.trim().isNotEmpty;
+    if (!hasAny) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先选择媒体库或至少一个筛选条件后再保存分组')),
+      );
+      return;
+    }
+    final nameCtrl = TextEditingController(
+      text: _keyword.trim().isNotEmpty
+          ? _keyword.trim()
+          : (_fMosaic == 'CRACKED'
+              ? '破解精选'
+              : (_fSub == '1' ? '中字精选' : (_libraryKey.isNotEmpty ? _currentLibName(app) : '我的分组'))),
+    );
+    var pinned = true;
+    var saving = false;
+    await showDialog<void>(
+      context: context,
+      builder: (dctx) => StatefulBuilder(
+        builder: (dctx, setDlg) => AlertDialog(
+          backgroundColor: AveraThemeScope.paletteOf(context).bgRaised,
+          title: const Text('将当前筛选存为分组', style: TextStyle(fontSize: 16, color: AveraTokens.textPrimary)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nameCtrl,
+                style: const TextStyle(color: AveraTokens.textPrimary),
+                decoration: const InputDecoration(
+                  labelText: '分组名称',
+                  hintText: '如：本地破解、高分中字',
+                ),
+              ),
+              const SizedBox(height: 8),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('固定到首页展示', style: TextStyle(fontSize: 13.5, color: AveraTokens.textPrimary)),
+                value: pinned,
+                onChanged: (v) => setDlg(() => pinned = v),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(dctx).pop(), child: const Text('取消')),
+            FilledButton(
+              onPressed: saving
+                  ? null
+                  : () async {
+                      final name = nameCtrl.text.trim();
+                      if (name.isEmpty) return;
+                      setDlg(() => saving = true);
+                      try {
+                        final lq = <String, String>{
+                          if (_libraryKey.isNotEmpty) 'libs': _libraryKey,
+                          if (_keyword.trim().isNotEmpty) 'q': _keyword.trim(),
+                          if (_stock.isNotEmpty) 'stock': _stock,
+                          if (_fState.isNotEmpty) 'state': _fState,
+                          if (_fSub.isNotEmpty) 'sub': _fSub,
+                          if (_fMosaic.isNotEmpty) 'mosaic': _fMosaic,
+                          if (_fMulti.isNotEmpty) 'multi': _fMulti,
+                          if (_fMyRating.isNotEmpty) 'myrating': _fMyRating,
+                          if (_fScore.isNotEmpty) 'min_score': _fScore,
+                          if (_fYear.isNotEmpty) 'year_from': _fYear,
+                          if (_fAge.isNotEmpty) 'age': _fAge,
+                          if (_stock != 'missing') ..._fileFilter.toQueryParams(),
+                        };
+                        final filter = <String, dynamic>{
+                          'library_query': lq,
+                          if (_libraryKey.isNotEmpty) 'libraries': [_libraryKey],
+                          if (_keyword.trim().isNotEmpty) 'q': _keyword.trim(),
+                          if (_fState.isNotEmpty) 'state': _fState,
+                          if (_fScore.isNotEmpty) 'min_score': double.tryParse(_fScore),
+                          if (_fMulti == '1') 'multi_version': true,
+                        };
+                        await app.api.postJson('/api/v1/groups', body: {
+                          'name': name,
+                          'icon': '📁',
+                          'pinned': pinned,
+                          'visibility_mode': 'normal',
+                          'default_sort': _sort,
+                          'filter': filter,
+                        });
+                        if (dctx.mounted) Navigator.of(dctx).pop();
+                        if (mounted) {
+                          unawaited(_loadSmartGroups());
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text(pinned ? '已保存分组「$name」并固定到首页' : '已保存分组「$name」')),
+                          );
+                        }
+                      } catch (_) {
+                        setDlg(() => saving = false);
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('保存分组失败，请检查网络或权限')),
+                          );
+                        }
+                      }
+                    },
+              child: Text(saving ? '保存中…' : '保存'),
+            ),
+          ],
+        ),
+      ),
+    );
+    nameCtrl.dispose();
   }
 
   @override
@@ -296,6 +430,7 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   String _currentLibName(AveraAppState app) {
+    if (_groupKey.isNotEmpty) return _groupName.isNotEmpty ? _groupName : _groupKey;
     if (_libraryKey.isEmpty) return '全部';
     for (final lib in app.libraries) {
       if (lib.libraryKey == _libraryKey) return lib.name;
@@ -369,7 +504,8 @@ class _LibraryPageState extends State<LibraryPage> {
         'limit': '36',
         if (_isUserTagMode) 'facet_kind': 'user_tag_id',
         if (_isUserTagMode) 'facet_name': '${widget.userTagId}',
-        if (!_isUserTagMode && _libraryKey.isNotEmpty) 'library_key': _libraryKey,
+        if (!_isUserTagMode && _groupKey.isNotEmpty) 'group_key': _groupKey,
+        if (!_isUserTagMode && _groupKey.isEmpty && _libraryKey.isNotEmpty) 'library_key': _libraryKey,
         if (_keyword.isNotEmpty) 'q': _keyword,
         if (!_isUserTagMode && _stock.isNotEmpty) 'stock': _stock,
         if (_fState.isNotEmpty) 'state': _fState,
@@ -537,20 +673,28 @@ class _LibraryPageState extends State<LibraryPage> {
                   children: [
                     VelvetChip(
                       label: '全部',
-                      active: _libraryKey.isEmpty,
+                      active: _libraryKey.isEmpty && _groupKey.isEmpty,
                       onTap: () {
                         Navigator.of(ctx).pop();
-                        setState(() => _libraryKey = '');
+                        setState(() {
+                          _libraryKey = '';
+                          _groupKey = '';
+                          _groupName = '';
+                        });
                         _load(reset: true);
                       },
                     ),
                     for (final lib in app.libraries)
                       VelvetChip(
                         label: '${lib.name} (${lib.count})',
-                        active: _libraryKey == lib.libraryKey,
+                        active: _groupKey.isEmpty && _libraryKey == lib.libraryKey,
                         onTap: () {
                           Navigator.of(ctx).pop();
-                          setState(() => _pickLibrary(lib.libraryKey));
+                          setState(() {
+                            _groupKey = '';
+                            _groupName = '';
+                            _pickLibrary(lib.libraryKey);
+                          });
                           _load(reset: true);
                         },
                       ),
@@ -566,6 +710,91 @@ class _LibraryPageState extends State<LibraryPage> {
                       ),
                   ],
                 ),
+                if (_smartGroups.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  const Text(
+                    '我的分组（筛选保存）',
+                    style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary),
+                  ),
+                  const SizedBox(height: 8),
+                  for (final g in _smartGroups)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: _groupKey == '${g['group_key']}' ? pal.accent.withValues(alpha: 0.2) : pal.card,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: _groupKey == '${g['group_key']}' ? pal.accent : AveraTokens.stroke,
+                            width: 0.75,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: GestureDetector(
+                                onTap: () {
+                                  Navigator.of(ctx).pop();
+                                  setState(() {
+                                    _libraryKey = '';
+                                    _groupKey = '${g['group_key']}';
+                                    _groupName = '${g['name'] ?? g['group_key']}';
+                                  });
+                                  _load(reset: true);
+                                },
+                                child: Text(
+                                  '${g['name'] ?? g['group_key']} (${g['item_count'] ?? 0})',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    color: _groupKey == '${g['group_key']}' ? pal.ink : AveraTokens.textPrimary,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(horizontal: 8),
+                              ),
+                              onPressed: () async {
+                                final gkey = '${g['group_key']}';
+                                final nextPinned = g['pinned'] == false;
+                                await app.api.putJson('/api/v1/groups/${Uri.encodeComponent(gkey)}',
+                                    body: {'pinned': nextPinned});
+                                await _loadSmartGroups();
+                                if (ctx.mounted) Navigator.of(ctx).pop();
+                              },
+                              child: Text(
+                                g['pinned'] != false ? '已固首页' : '固到首页',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: g['pinned'] != false ? pal.ink : AveraTokens.textDim,
+                                ),
+                              ),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.delete_outline_rounded, size: 17, color: Color(0xFFFF7A7A)),
+                              visualDensity: VisualDensity.compact,
+                              onPressed: () async {
+                                final gkey = '${g['group_key']}';
+                                await app.api.deleteJson('/api/v1/groups/${Uri.encodeComponent(gkey)}');
+                                if (_groupKey == gkey && mounted) {
+                                  setState(() {
+                                    _groupKey = '';
+                                    _groupName = '';
+                                  });
+                                  _load(reset: true);
+                                }
+                                await _loadSmartGroups();
+                                if (ctx.mounted) Navigator.of(ctx).pop();
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
               ],
             ),
           ),
@@ -765,6 +994,20 @@ class _LibraryPageState extends State<LibraryPage> {
                 _load(reset: true);
               },
             ),
+            if (!_isUserTagMode) ...[
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  icon: const Icon(Icons.bookmark_add_outlined, size: 17),
+                  label: Text('将当前筛选存为分组（匹配 $_total 部）'),
+                  onPressed: () {
+                    Navigator.of(ctx).pop();
+                    _openSaveGroupDialog();
+                  },
+                ),
+              ),
+            ],
           ],
         ),
       ),

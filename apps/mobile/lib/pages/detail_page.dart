@@ -18,6 +18,7 @@ import '../widgets/ambient_backdrop.dart';
 import '../widgets/fx.dart';
 import '../widgets/glass_kit.dart';
 import '../widgets/local_copies.dart';
+import '../widgets/source_correction_sheet.dart';
 import '../widgets/mark_badges.dart';
 import '../widgets/personal_tags.dart';
 import '../widgets/poster_card.dart';
@@ -1170,6 +1171,26 @@ class _DetailPageState extends State<DetailPage> {
                                             initialSourceId: sid,
                                           ),
                                         );
+                                      },
+                                    ),
+                                  if (app.isAdmin &&
+                                      app.isLoggedIn &&
+                                      d.item.id > 0 &&
+                                      verifiedSourceIdFor(src) != null)
+                                    IconButton(
+                                      icon: const Icon(Icons.help_outline_rounded, size: 18, color: Color(0xFFFCD34D)),
+                                      tooltip: '识别错了？',
+                                      constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                                      padding: EdgeInsets.zero,
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: () async {
+                                        final sid = verifiedSourceIdFor(src);
+                                        if (sid == null) return;
+                                        Navigator.of(ctx).pop();
+                                        final changed = await showSourceCorrectionSheet(context, sourceId: sid);
+                                        if (changed && mounted) {
+                                          unawaited(_load());
+                                        }
                                       },
                                     ),
                                   const SizedBox(width: 2),
@@ -2833,6 +2854,31 @@ class _DetailPageState extends State<DetailPage> {
                                                                   initialSourceId: sid,
                                                                 ),
                                                               );
+                                                            },
+                                                          ),
+                                                          IconButton(
+                                                            icon: const Icon(
+                                                              Icons.help_outline_rounded,
+                                                              size: 18,
+                                                              color: Color(0xFFFCD34D),
+                                                            ),
+                                                            tooltip: '识别错了？',
+                                                            constraints: const BoxConstraints(
+                                                              minWidth: 34,
+                                                              minHeight: 34,
+                                                            ),
+                                                            padding: EdgeInsets.zero,
+                                                            visualDensity: VisualDensity.compact,
+                                                            onPressed: () async {
+                                                              final sid = verifiedSourceIdFor(src);
+                                                              if (sid == null) return;
+                                                              final changed = await showSourceCorrectionSheet(
+                                                                context,
+                                                                sourceId: sid,
+                                                              );
+                                                              if (changed && mounted) {
+                                                                unawaited(_load());
+                                                              }
                                                             },
                                                           ),
                                                           const SizedBox(width: 2),

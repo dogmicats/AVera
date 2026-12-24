@@ -1,6 +1,7 @@
 import { curves, router } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { httpGet, httpGetCached, cachedBody } from '../common/Http';
+import { httpGet, httpGetCached, cachedBody, dropPageCache } from '../common/Http';
+import { createSmartGroup, SmartGroupCreateBody } from '../common/SmartGroupsApi';
 import { Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 import { TimerBag } from '../common/TimerBag';
@@ -92,6 +93,10 @@ export struct BrowseGrid {
   @Prop @Watch('onExternalChange') libraryIds: number[] = [];
   /** 只看某个清单里的片（详情页 / 清单页跳过来）。0 = 不限。 */
   @Prop @Watch('onExternalChange') collectionId: number = 0;
+  /** 自定义分组键（从首页固定分组或片库菜单进来）。空串 = 不限。 */
+  @Prop @Watch('onExternalChange') groupKey: string = '';
+  /** 保存为分组成功后的外部通知回调。 */
+  onGroupSaved?: () => void;
   @Prop @Watch('onExternalChange') refreshKey: number = 0;
   /** 外部（媒体库顶栏）点「快选」时自增触发卡片选片模式。 */
   @Prop @Watch('onSwipeSignal') swipeSignal: number = 0;
@@ -208,6 +213,10 @@ export struct BrowseGrid {
   @State multiSelect: boolean = false;
   @State selectedIds: number[] = [];
   @State batchToast: string = '';
+  @State saveGroupOpen: boolean = false;
+  @State saveGroupName: string = '';
+  @State saveGroupPinned: boolean = true;
+  @State savingGroup: boolean = false;
   @State fMyRating: string = '';
   @State fCollection: string = '';
   /** 收藏夹筛选的选项是用户自创的，运行时从服务端拉。 */
@@ -433,6 +442,10 @@ export struct BrowseGrid {
       parts.push(`libs=${libIds.join(',')}`);
     } else if (libIds.length === 1) {
       parts.push(`library_id=${libIds[0]}`);
+    }
+    // 自定义分组视图：服务端直接按 smart group 过滤
+    if (this.groupKey.length > 0) {
+      parts.push(`group_key=${encodeURIComponent(this.groupKey)}`);
     }
     // 清单视图（2.5.5.25）：`collection=<id>` 由 collections 扩展在 browse 里加条件
     if (this.collectionId > 0) {
@@ -861,6 +874,117 @@ export struct BrowseGrid {
     return out;
   }
 
+  private suggestedGroupName(): string {
+    const segs: string[] = [];
+    if (this.fMosaic === 'CRACKED') {
+      segs.push('破解');
+    } else if (this.fMosaic === 'LEAKED') {
+      segs.push('无码流出');
+    } else if (this.fMosaic === 'NONE') {
+      segs.push('原版');
+    }
+    if (this.fSub === '1') {
+      segs.push('中字');
+    }
+    if (this.fScore.length > 0) {
+      segs.push(`${this.fScore}分+`);
+    }
+    if (this.fYear.length > 0) {
+      segs.push(this.fYear === 'old' ? '经典旧作' : `${this.fYear}年`);
+    }
+    if (this.keyword.trim().length > 0) {
+      segs.push(this.keyword.trim());
+    }
+    if (segs.length > 0) {
+      return segs.slice(0, 2).join(' · ');
+    }
+    return this.scopeLabel() !== '全部' ? this.scopeLabel() : '我的分组';
+  }
+
+  private async submitSaveGroup(): Promise<void> {
+    if (this.savingGroup) {
+      return;
+    }
+    const name: string = this.saveGroupName.trim();
+    if (name.length === 0) {
+      this.showBatchToast('请先输入分组名称');
+      return;
+    }
+    this.savingGroup = true;
+    try {
+      const libIds: number[] = this.activeLibIds();
+      const libKeys: string[] = [];
+      for (let i = 0; i < libIds.length; i++) {
+        libKeys.push(`lib-${libIds[i]}`);
+      }
+      const lq: Record<string, string> = {};
+      if (libKeys.length > 0) {
+        lq['libs'] = libKeys.join(',');
+      }
+      if (this.fMosaic.length > 0) { lq['mosaic'] = this.fMosaic; }
+      if (this.fCtype.length > 0) { lq['ctype'] = this.fCtype; }
+      if (this.fSub.length > 0) { lq['sub'] = this.fSub; }
+      if (this.fMulti.length > 0) { lq['multi'] = this.fMulti; }
+      if (this.fScore.length > 0) { lq['min_score'] = this.fScore; }
+      if (this.fYear === 'old') {
+        lq['year_to'] = '2023';
+      } else if (this.fYear.length > 0) {
+        lq['year_from'] = this.fYear;
+      }
+      if (this.fState.length > 0) { lq['state'] = this.fState; }
+      if (this.fMyRating.length > 0) { lq['myrating'] = this.fMyRating; }
+      if (this.fCollection.length > 0) { lq['collection'] = this.fCollection; }
+      if (this.keyword.trim().length > 0) { lq['q'] = this.keyword.trim(); }
+      const ageParts: string[] = ageBandParams(this.fAge);
+      for (let i = 0; i < ageParts.length; i++) {
+        const kv: string[] = ageParts[i].split('=');
+        if (kv.length === 2) {
+          lq[kv[0]] = kv[1];
+        }
+      }
+      if (this.fAge.length > 0 || this.sort === 'cast_age') {
+        lq['age_gender'] = this.fAgeGender;
+      }
+      const filterObj: Record<string, Object> = {};
+      filterObj['library_query'] = lq;
+      if (libKeys.length > 0) { filterObj['libraries'] = libKeys; }
+      if (this.keyword.trim().length > 0) { filterObj['q'] = this.keyword.trim(); }
+      if (this.fYear === 'old') {
+        filterObj['year_to'] = '2023';
+      } else if (this.fYear.length > 0) {
+        filterObj['year_from'] = this.fYear;
+      }
+      if (this.fState.length > 0) { filterObj['state'] = this.fState; }
+      if (this.fScore.length > 0) { filterObj['min_score'] = Number(this.fScore); }
+      if (this.fMulti === '1') { filterObj['multi_version'] = true; }
+      const body: SmartGroupCreateBody = {
+        name: name,
+        icon: '📁',
+        pinned: this.saveGroupPinned,
+        visibility_mode: 'normal',
+        default_sort: this.sort,
+        filter: filterObj
+      };
+      const created = await createSmartGroup(body);
+      if (created !== undefined) {
+        dropPageCache();
+        this.saveGroupOpen = false;
+        this.saveGroupName = '';
+        this.closeSheets();
+        this.showBatchToast(this.saveGroupPinned ? `已保存分组「${name}」并固定到首页` : `已保存分组「${name}」`);
+        if (this.onGroupSaved !== undefined) {
+          this.onGroupSaved();
+        }
+      } else {
+        this.showBatchToast('保存分组失败，请检查网络或权限');
+      }
+    } catch (_err) {
+      this.showBatchToast('保存分组失败，请检查网络或权限');
+    } finally {
+      this.savingGroup = false;
+    }
+  }
+
   @Builder
   FilterSheet() {
     BottomSheet({
@@ -969,6 +1093,95 @@ export struct BrowseGrid {
           }
         })
       }
+
+      // 筛选存为分组（同步 Web 端 /api/v1/groups，支持固定到首页）
+      Column({ space: 10 }) {
+        Row() {
+          Column({ space: 2 }) {
+            Text('将当前筛选存为分组')
+              .fontSize(13.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.TEXT)
+            Text(this.filterCount() > 0 || this.activeLibIds().length > 0 || this.keyword.trim().length > 0
+              ? `当前匹配 ${this.total} 部，可在首页与片库一键切换`
+              : '先勾选至少一个库或筛选条件后再保存')
+              .fontSize(11.5)
+              .fontColor(Theme.TEXT_DIM)
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          Text(this.saveGroupOpen ? '收起' : '存为分组')
+            .fontSize(12.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.saveGroupOpen ? Theme.TEXT_DIM : Theme.ACCENT_INK)
+            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+            .backgroundColor(this.saveGroupOpen ? Theme.BG_RAISED : Theme.accentAlpha(0.18))
+            .borderRadius(Theme.R_PILL)
+            .onClick(() => {
+              if (!this.saveGroupOpen) {
+                if (this.filterCount() === 0 && this.activeLibIds().length === 0 && this.keyword.trim().length === 0) {
+                  this.showBatchToast('请先选择媒体库或至少一个筛选条件');
+                  return;
+                }
+                this.saveGroupName = this.suggestedGroupName();
+                this.saveGroupPinned = true;
+                this.saveGroupOpen = true;
+              } else {
+                this.saveGroupOpen = false;
+              }
+            })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        if (this.saveGroupOpen) {
+          TextInput({ placeholder: '输入分组名称（如：本地破解、高分中字）', text: this.saveGroupName })
+            .height(38)
+            .fontSize(13.5)
+            .fontColor(Theme.TEXT)
+            .placeholderColor(Theme.TEXT_FAINT)
+            .backgroundColor(Theme.BG_RAISED)
+            .borderRadius(10)
+            .padding({ left: 12, right: 12 })
+            .onChange((val: string) => {
+              this.saveGroupName = val;
+            })
+
+          Row() {
+            Text('固定到首页展示')
+              .fontSize(13)
+              .fontColor(Theme.TEXT)
+              .layoutWeight(1)
+            Toggle({ type: ToggleType.Switch, isOn: this.saveGroupPinned })
+              .selectedColor(Theme.ACCENT)
+              .onChange((on: boolean) => {
+                this.saveGroupPinned = on;
+              })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Button(this.savingGroup ? '保存中…' : '确认保存分组')
+            .width('100%')
+            .height(38)
+            .fontSize(13.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.ON_ACCENT)
+            .backgroundColor(Theme.ACCENT)
+            .borderRadius(10)
+            .enabled(!this.savingGroup)
+            .onClick(() => {
+              this.submitSaveGroup();
+            })
+        }
+      }
+      .width('100%')
+      .padding(12)
+      .margin({ top: 6 })
+      .backgroundColor(Theme.CARD)
+      .borderRadius(12)
+      .border({ width: 0.75, color: Theme.STROKE })
     }
   }
 

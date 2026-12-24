@@ -18,6 +18,7 @@ import { PipHub } from '../common/PipHub';
 import { BackAudio } from '../common/BackAudio';
 import { PlayerChrome } from '../view/PlayerChrome';
 import { ExperienceFocus } from '../common/ExperienceFocus';
+import { fetchStoryScript, StoryPage, StoryScriptResp } from '../common/ChaptersApi';
 
 const SPEEDS: number[] = [0.75, 1.0, 1.25, 1.5, 2.0];
 
@@ -122,6 +123,12 @@ struct PlayerPage {
   @Local subBorder: number = 0;
   @Local subPos: number = 100;
   @Local subDelay: number = 0;
+  /** 播放页同屏伴读小说（只读已缓存脚本，不额外消耗模型额度）。 */
+  @Local storyPages: StoryPage[] = [];
+  @Local storyTitle: string = '';
+  @Local storyLoading: boolean = false;
+  @Local storyLoaded: boolean = false;
+  @Local storyError: string = '';
 
   /**
    * 播放中保持屏幕常亮（用户 2.6.1.4：「播放状态下会自动息屏，没有保护」）。
@@ -646,6 +653,52 @@ struct PlayerPage {
   }
 
 
+  private openCompanionStory(): void {
+    this.panelKind = 'story';
+    this.showPanel = true;
+    this.panelOpenedAt = Date.now();
+    if (this.storyLoaded || this.storyLoading || this.metaId <= 0) {
+      return;
+    }
+    this.loadCompanionStory();
+  }
+
+  private async loadCompanionStory(): Promise<void> {
+    this.storyLoading = true;
+    this.storyError = '';
+    try {
+      const resp: StoryScriptResp = await fetchStoryScript(
+        this.metaId, 'ultimate', false, true, false, '', true
+      );
+      if (resp.ok && Array.isArray(resp.pages) && resp.pages.length > 0) {
+        this.storyPages = resp.pages;
+        this.storyTitle = resp.story_title || this.metaTitle || this.metaNumber || '视觉小说';
+      } else {
+        this.storyPages = [];
+        this.storyError = '这部影片还没有已成书的视觉小说，可先在详情页或书架执笔生成。';
+      }
+      this.storyLoaded = true;
+    } catch (_err) {
+      this.storyError = '读取伴读小说失败，请稍后重试。';
+    } finally {
+      this.storyLoading = false;
+    }
+  }
+
+  private activeStoryIdx(): number {
+    if (this.storyPages.length === 0) {
+      return -1;
+    }
+    const nowMs: number = Math.max(0, Math.round(this.pos * 1000));
+    let best: number = 0;
+    for (let i = 0; i < this.storyPages.length; i++) {
+      if (this.storyPages[i].start_ms <= nowMs) {
+        best = i;
+      }
+    }
+    return best;
+  }
+
   /** 打开字幕面板时拉取来源，做去重合并；仅在本会话尚未手动选择时恢复上次选择。 */
   private async loadSubSources(): Promise<void> {
     if (this.metaId <= 0) {
@@ -1150,6 +1203,29 @@ struct PlayerPage {
             this.applyVolume(this.volume);
           }
         })
+
+        // 同屏伴读小说入口（不改动冻结的 PlayerChrome 参数与玻璃播控）
+        if (this.metaId > 0 && !this.showPanel) {
+          Row({ space: 5 }) {
+            SymbolGlyph($r('sys.symbol.book'))
+              .fontSize(12)
+              .fontColor(['#E6BC7B'])
+            Text('伴读')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FAF6EE')
+          }
+          .padding({ left: 11, right: 12, top: 6, bottom: 6 })
+          .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+          .backgroundColor('#7A12101A')
+          .border({ width: 0.6, color: '#55E6BC7B' })
+          .borderRadius(16)
+          .position({ x: '100%', y: 16 })
+          .translate({ x: -86 })
+          .onClick(() => {
+            this.openCompanionStory();
+          })
+        }
       }
 
       // 中央提示（液态玻璃 HUD）
@@ -1270,11 +1346,30 @@ struct PlayerPage {
           Blank()
           Scroll() {
             Column({ space: 2 }) {
-            Row() {
-              Text(this.panelKind === 'subs' ? '字幕' : '音轨')
-                .fontSize(14)
-                .fontColor(Theme.TEXT)
-                .fontWeight(FontWeight.Medium)
+            Row({ space: 12 }) {
+              Text('字幕')
+                .fontSize(13.5)
+                .fontColor(this.panelKind === 'subs' ? Theme.ACCENT_INK : Theme.TEXT_DIM)
+                .fontWeight(this.panelKind === 'subs' ? FontWeight.Bold : FontWeight.Normal)
+                .onClick(() => {
+                  this.panelKind = 'subs';
+                })
+              Text('音轨')
+                .fontSize(13.5)
+                .fontColor(this.panelKind === 'audio' ? Theme.ACCENT_INK : Theme.TEXT_DIM)
+                .fontWeight(this.panelKind === 'audio' ? FontWeight.Bold : FontWeight.Normal)
+                .onClick(() => {
+                  this.panelKind = 'audio';
+                })
+              if (this.metaId > 0) {
+                Text('伴读')
+                  .fontSize(13.5)
+                  .fontColor(this.panelKind === 'story' ? '#E6BC7B' : Theme.TEXT_DIM)
+                  .fontWeight(this.panelKind === 'story' ? FontWeight.Bold : FontWeight.Normal)
+                  .onClick(() => {
+                    this.openCompanionStory();
+                  })
+              }
               Blank()
               Text('关闭')
                 .fontSize(12)
@@ -1497,6 +1592,69 @@ struct PlayerPage {
                 .onChange((value: string) => {
                   this.subUrlInput = value;
                 })
+            } else if (this.panelKind === 'story') {
+              Column({ space: 10 }) {
+                if (this.storyLoading) {
+                  Row({ space: 8 }) {
+                    LoadingProgress().width(18).height(18).color('#E6BC7B')
+                    Text('正在加载伴读小说…').fontSize(12).fontColor(Theme.TEXT_DIM)
+                  }
+                  .padding({ left: 16, right: 16, top: 18, bottom: 18 })
+                } else if (this.storyPages.length === 0) {
+                  Text(this.storyError.length > 0 ? this.storyError : '暂无伴读内容')
+                    .fontSize(12)
+                    .fontColor(Theme.TEXT_DIM)
+                    .lineHeight(19)
+                    .padding({ left: 16, right: 16, top: 12, bottom: 16 })
+                } else {
+                  if (this.storyTitle.length > 0) {
+                    Text(this.storyTitle)
+                      .fontSize(14)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor('#FAF6EE')
+                      .width('100%')
+                      .padding({ left: 16, right: 16, top: 4 })
+                  }
+                  ForEach(this.storyPages, (pg: StoryPage, idx: number) => {
+                    Column({ space: 6 }) {
+                      Row({ space: 6 }) {
+                        Text(`第 ${idx + 1} 章 · ${pg.title}`)
+                          .fontSize(12.5)
+                          .fontWeight(idx === this.activeStoryIdx() ? FontWeight.Bold : FontWeight.Medium)
+                          .fontColor(idx === this.activeStoryIdx() ? '#E6BC7B' : '#E6FFFFFF')
+                          .layoutWeight(1)
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        Text(clock(pg.start_ms / 1000))
+                          .fontSize(10.5)
+                          .fontColor('#99FFFFFF')
+                          .fontFeature('"tnum" 1')
+                      }
+                      .width('100%')
+                      .onClick(() => {
+                        this.seekTo(pg.start_ms / 1000);
+                        this.toast(`跳到第 ${idx + 1} 章`);
+                      })
+
+                      Text(pg.narration)
+                        .fontSize(12.5)
+                        .fontColor(idx === this.activeStoryIdx() ? '#F5F0E6' : '#B3FFFFFF')
+                        .lineHeight(20.5)
+                        .width('100%')
+                    }
+                    .width('100%')
+                    .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+                    .margin({ left: 8, right: 8 })
+                    .backgroundColor(idx === this.activeStoryIdx() ? '#28E6BC7B' : '#12FFFFFF')
+                    .borderRadius(12)
+                    .border({
+                      width: idx === this.activeStoryIdx() ? 0.8 : 0.4,
+                      color: idx === this.activeStoryIdx() ? '#77E6BC7B' : '#1FFFFFFF'
+                    })
+                  }, (pg: StoryPage, idx: number) => `cs-${pg.idx}-${idx}-${this.activeStoryIdx() === idx ? 1 : 0}`)
+                }
+              }
+              .width('100%')
             } else {
               ForEach(this.audioLabels, (label: string, index: number) => {
                 this.PanelRow(label, index)

@@ -101,6 +101,10 @@ struct StoryModePage {
   // 帧长按反馈态
   @State pressingKey: string = '';
   @State jumpToastText: string = '';
+  // 3 档无声高清短动图 MP4 策略：'off'(静帧纯享) | 'curated'(精选呼吸，默认) | 'chapter'(每章主图)
+  @State clipMode: string = 'curated';
+  @State activeClipChapter: number = -1;
+  @State readerFontSize: number = 15.5;
 
   // 一镜到底大图预览态
   @State lightboxOpen: boolean = false;
@@ -217,8 +221,51 @@ struct StoryModePage {
     }
     const savedStyle: string = Store.I.prefString(PREF_STORY_STYLE, 'ultimate');
     this.style = savedStyle.length > 0 ? savedStyle : 'ultimate';
+    const savedClipMode: string = Store.I.prefString('story_clip_mode', 'curated');
+    if (savedClipMode === 'off' || savedClipMode === 'curated' || savedClipMode === 'chapter') {
+      this.clipMode = savedClipMode;
+    }
+    const savedFont: number = Number(Store.I.prefString('story_font_size', '15.5'));
+    if (savedFont >= 13 && savedFont <= 22) {
+      this.readerFontSize = savedFont;
+    }
+    // 同步案头续读记录
+    if (this.metaId > 0) {
+      Store.I.prefSetString('story_last_read_id', `${this.metaId}`);
+      if (this.title.length > 0) {
+        Store.I.prefSetString('story_last_read_title', this.title);
+      }
+      Store.I.prefSetString('story_last_read_num', this.number);
+      Store.I.prefSetString('story_last_read_cover', this.fallbackImg);
+    }
     // 先校验当前影片与会话的故事能力：无权限/无服务/无 Key 且无缓存时不发生成请求
     this.initAndLoad();
+  }
+
+  private heroClipUrlOf(pg: StoryPage): string {
+    if (this.clipMode === 'off') {
+      return '';
+    }
+    if (this.clipMode === 'curated') {
+      return (pg.clip !== undefined && pg.clip.length > 0) ? pg.clip : '';
+    }
+    if (pg.frame_clips !== undefined && Array.isArray(pg.frame_clips) && pg.frame_clips.length > 0
+      && pg.frame_clips[0] !== undefined && pg.frame_clips[0].length > 0) {
+      return pg.frame_clips[0];
+    }
+    return (pg.clip !== undefined && pg.clip.length > 0) ? pg.clip : '';
+  }
+
+  private setClipMode(mode: string): void {
+    this.clipMode = mode;
+    this.activeClipChapter = -1;
+    Store.I.prefSetString('story_clip_mode', mode);
+  }
+
+  private adjustFontSize(delta: number): void {
+    const next: number = Math.max(13.5, Math.min(20.5, this.readerFontSize + delta));
+    this.readerFontSize = next;
+    Store.I.prefSetString('story_font_size', `${next}`);
   }
 
   private canGenerateStory(): boolean {
@@ -1364,7 +1411,7 @@ struct StoryModePage {
                   .lineHeight(27)
                   .width('100%')
 
-                // 本章电影插画组（主插画 + 两幅辅帧：轻触放大/找类似，长按直达正片时间点）
+                // 本章电影插画组（主插画支持 3 档无声高清短动图 MP4 + 两幅辅帧：轻触放大/找类似，长按直达正片时间点）
                 if (this.pageFrames(pg).length > 0) {
                   Column({ space: 7 }) {
                     Stack({ alignContent: Alignment.BottomStart }) {
@@ -1378,6 +1425,20 @@ struct StoryModePage {
                           width: this.pressingKey === `bk-${pg.idx}-0` ? 1.5 : 0.6,
                           color: this.pressingKey === `bk-${pg.idx}-0` ? this.glow : '#24FFFFFF'
                         })
+
+                      if (this.heroClipUrlOf(pg).length > 0 && (this.activeClipChapter === pg.idx || this.activeClipChapter < 0)) {
+                        Video({ src: Store.I.img(this.heroClipUrlOf(pg)) })
+                          .muted(true)
+                          .autoPlay(true)
+                          .loop(true)
+                          .controls(false)
+                          .objectFit(ImageFit.Cover)
+                          .width('100%')
+                          .aspectRatio(16 / 9)
+                          .borderRadius(12)
+                          .hitTestBehavior(HitTestMode.None)
+                      }
+
                       Row({ space: 4 }) {
                         SymbolGlyph($r('sys.symbol.play_fill'))
                           .fontSize(8.5)
@@ -1391,6 +1452,28 @@ struct StoryModePage {
                       .backgroundColor('#7A0B0B12')
                       .borderRadius(8)
                       .margin({ left: 8, bottom: 8 })
+
+                      if (this.heroClipUrlOf(pg).length > 0) {
+                        Row() {
+                          Blank()
+                          Text(this.activeClipChapter === pg.idx || this.activeClipChapter < 0 ? '动图' : '静帧')
+                            .fontSize(9.5)
+                            .fontColor('#E6BC7B')
+                            .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+                            .backgroundColor('#8A0B0B12')
+                            .borderRadius(8)
+                            .border({ width: 0.5, color: '#55E6BC7B' })
+                            .margin({ right: 8, bottom: 8 })
+                            .onClick(() => {
+                              if (this.activeClipChapter === pg.idx || this.activeClipChapter < 0) {
+                                this.activeClipChapter = -2;
+                              } else {
+                                this.activeClipChapter = pg.idx;
+                              }
+                            })
+                        }
+                        .width('100%')
+                      }
                     }
                     .width('100%')
                     .onClick(() => {
@@ -1449,9 +1532,9 @@ struct StoryModePage {
                 Column({ space: 14 }) {
                   ForEach(this.narrationLines(pg.narration), (para: string, pi: number) => {
                     Text(para)
-                      .fontSize(15.5)
+                      .fontSize(this.readerFontSize)
                       .fontColor('#ECE7DF')
-                      .lineHeight(28.5)
+                      .lineHeight(this.readerFontSize + 13)
                       .letterSpacing(0.4)
                       .width('100%')
                   }, (para: string, pi: number) => `bkp-${pg.idx}-${pi}`)
@@ -2057,6 +2140,88 @@ struct StoryModePage {
               });
             }
           })
+
+          // 3 档无声高清短动图 MP4 策略 + 字号调节
+          Column({ space: 8 }) {
+            Row() {
+              Text('高清短动图')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#E6FFFFFF')
+              Blank()
+              Text('无声 MP4')
+                .fontSize(10)
+                .fontColor('#99FFFFFF')
+            }
+            .width('100%')
+
+            Row({ space: 5 }) {
+              Text('静帧纯享')
+                .fontSize(11)
+                .fontColor(this.clipMode === 'off' ? '#16111F' : '#CCFFFFFF')
+                .fontWeight(this.clipMode === 'off' ? FontWeight.Bold : FontWeight.Normal)
+                .textAlign(TextAlign.Center)
+                .layoutWeight(1)
+                .padding({ top: 6, bottom: 6 })
+                .backgroundColor(this.clipMode === 'off' ? '#E6BC7B' : '#14FFFFFF')
+                .borderRadius(8)
+                .onClick(() => { this.setClipMode('off'); })
+
+              Text('精选呼吸')
+                .fontSize(11)
+                .fontColor(this.clipMode === 'curated' ? '#16111F' : '#CCFFFFFF')
+                .fontWeight(this.clipMode === 'curated' ? FontWeight.Bold : FontWeight.Normal)
+                .textAlign(TextAlign.Center)
+                .layoutWeight(1)
+                .padding({ top: 6, bottom: 6 })
+                .backgroundColor(this.clipMode === 'curated' ? '#E6BC7B' : '#14FFFFFF')
+                .borderRadius(8)
+                .onClick(() => { this.setClipMode('curated'); })
+
+              Text('每章主图')
+                .fontSize(11)
+                .fontColor(this.clipMode === 'chapter' ? '#16111F' : '#CCFFFFFF')
+                .fontWeight(this.clipMode === 'chapter' ? FontWeight.Bold : FontWeight.Normal)
+                .textAlign(TextAlign.Center)
+                .layoutWeight(1)
+                .padding({ top: 6, bottom: 6 })
+                .backgroundColor(this.clipMode === 'chapter' ? '#E6BC7B' : '#14FFFFFF')
+                .borderRadius(8)
+                .onClick(() => { this.setClipMode('chapter'); })
+            }
+            .width('100%')
+
+            Row({ space: 8 }) {
+              Text('正文字号')
+                .fontSize(12)
+                .fontColor('#CCFFFFFF')
+              Blank()
+              Text('A-')
+                .fontSize(12)
+                .fontColor('#F5FFFFFF')
+                .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                .backgroundColor('#18FFFFFF')
+                .borderRadius(8)
+                .onClick(() => { this.adjustFontSize(-1); })
+              Text(`${Math.round(this.readerFontSize)}`)
+                .fontSize(12)
+                .fontColor('#E6BC7B')
+                .fontFeature('"tnum" 1')
+              Text('A+')
+                .fontSize(12)
+                .fontColor('#F5FFFFFF')
+                .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                .backgroundColor('#18FFFFFF')
+                .borderRadius(8)
+                .onClick(() => { this.adjustFontSize(1); })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+          }
+          .width('100%')
+          .padding(10)
+          .backgroundColor('#12FFFFFF')
+          .borderRadius(12)
 
           if (this.priorRevision.length > 0 || this.previous) {
             Button(this.previous ? '回到当前稿' : '读上一稿').fontSize(14).width('100%')
