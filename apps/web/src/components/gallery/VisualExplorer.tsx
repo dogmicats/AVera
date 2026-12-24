@@ -1985,16 +1985,6 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
               <span className="hidden sm:inline">新建</span>
             </button>
 
-            <button
-              type="button"
-              onClick={onLegacy}
-              aria-label="旧版视觉频道"
-              className="hidden sm:inline-flex items-center gap-1 rounded-full glass-bar edge-light-subtle border border-[var(--stroke)] px-2.5 py-1 text-xs text-[var(--text-dim)] hover:text-[var(--text-primary)] cursor-pointer"
-            >
-              <Layers className="w-3.5 h-3.5" />
-              <span>旧版频道</span>
-            </button>
-
             <div ref={headerMenuOpen ? headerMenuRef : undefined} className="relative">
               <button
                 type="button"
@@ -2301,13 +2291,6 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                 className="inline-flex items-center gap-1.5 rounded-full glass-bar edge-light-subtle px-3 py-1.5 text-[var(--text-primary)] hover:bg-[var(--soft)] cursor-pointer"
               >
                 <Heart className="w-3.5 h-3.5 text-[var(--ink)]" /> 已收藏剧照
-              </button>
-              <button
-                type="button"
-                onClick={onLegacy}
-                className="inline-flex items-center gap-1.5 rounded-full glass-bar edge-light-subtle px-3 py-1.5 text-[var(--text-primary)] hover:bg-[var(--soft)] cursor-pointer"
-              >
-                <Layers className="w-3.5 h-3.5 text-[var(--text-dim)]" /> 旧版视觉频道
               </button>
               <button
                 type="button"
