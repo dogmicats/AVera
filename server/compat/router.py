@@ -33,7 +33,7 @@ from server.db.text_norm import norm_query
 from server.domains.query_builder import BadFilterError, _best_score_of, visible_categories
 from server.media.classifier import catalog_content_type, get_all_content_type_meta
 from server.media.cloud_guard import configured_cloud_mount
-from server.providers.base import compute_marks, source_filename
+from server.providers.base import compute_marks, source_filename, source_edition_marks
 from server.rbac import assert_item_allowed, resolve_allowed_library_keys
 
 
@@ -102,21 +102,18 @@ _SQLITE_IN_BATCH = 500
 def _marks_map_for_ids(cconn: sqlite3.Connection, item_ids: list[int]) -> dict[int, list[str]]:
     if not item_ids:
         return {}
-    by_id_tags: dict[int, set[str]] = {}
-    by_id_sub: dict[int, bool] = {}
+    by_id_marks: dict[int, set[str]] = {}
     for i in range(0, len(item_ids), _SQLITE_IN_BATCH):
         chunk = item_ids[i : i + _SQLITE_IN_BATCH]
         ph = ",".join("?" * len(chunk))
         for s in cconn.execute(
-            f"SELECT item_id, version_tags_json, has_external_sub FROM catalog_sources WHERE item_id IN ({ph})",
+            f"SELECT item_id, provider, file_path, media_info_json, version_tags_json, has_external_sub FROM catalog_sources WHERE item_id IN ({ph})",
             tuple(chunk),
         ):
             iid = int(s["item_id"])
-            by_id_tags.setdefault(iid, set()).update(json.loads(s["version_tags_json"] or "[]"))
-            if s["has_external_sub"]:
-                by_id_sub[iid] = True
+            by_id_marks.setdefault(iid, set()).update(source_edition_marks(s))
     return {
-        iid: compute_marks(by_id_tags.get(iid, set()), has_external_sub=by_id_sub.get(iid, False))
+        iid: compute_marks(by_id_marks.get(iid, set()))
         for iid in item_ids
     }
 
@@ -536,29 +533,15 @@ def build_compat_router() -> APIRouter:
                     })
         except Exception:
             pass
-        with ctx.db.user_db() as uconn:
-            cw_rows = uconn.execute(
-                "SELECT canonical_key, position, duration, played_at, client_ts, file_key, source_stamp FROM history "
-                "WHERE user_id = ? AND finished = 0 ORDER BY played_at DESC LIMIT 12",
-                (principal.user_id,),
-            ).fetchall()
+        with ctx.db.catalog_for_user(principal.user_id) as cconn:
+            _, cw_rows = _visible_personal_page(
+                cconn, principal.user_id, allowed_libs, history=True, unfinished=True,
+                limit=12, offset=0,
+            )
+            by_ck = _fetch_cards_by_cks(cconn, [r["canonical_key"] for r in cw_rows], ctx)
         cw_items: list[dict[str, Any]] = []
         if cw_rows:
             cks = [r["canonical_key"] for r in cw_rows]
-            with ctx.db.catalog_db() as cconn:
-                by_ck = _fetch_cards_by_cks(cconn, cks, ctx)
-                if allowed_libs is not None and by_ck:
-                    cw_ids = [int(v["id"]) for v in by_ck.values()]
-                    ph = ",".join("?" * len(cw_ids))
-                    ok_ids = {
-                        int(s["item_id"])
-                        for s in cconn.execute(
-                            f"SELECT DISTINCT item_id, library_key FROM catalog_sources WHERE item_id IN ({ph})",
-                            tuple(cw_ids),
-                        ).fetchall()
-                        if str(s["library_key"] or "") in allowed_libs
-                    }
-                    by_ck = {k: v for k, v in by_ck.items() if int(v["id"]) in ok_ids}
             versions = playback_history.sources_for(ctx.db, cks, allowed_libs)
             for hr in cw_rows:
                 base = by_ck.get(hr["canonical_key"])
@@ -843,7 +826,7 @@ def build_compat_router() -> APIRouter:
                     triage_reason = triage["reason_human"]
         ck = row["canonical_key"]
         raw_vtags = {t for s in srcs for t in json.loads(s["version_tags_json"] or "[]")}
-        marks = compute_marks(raw_vtags, has_external_sub=any(bool(s["has_external_sub"]) for s in srcs))
+        marks = compute_marks({mark for s in srcs for mark in source_edition_marks(s)})
         data = _item_card(row, ctx, marks=marks)
         is_non_std = bool(row["is_non_standard"]) or str(ck).startswith("NONSTD-")
         has_media_meta = bool(row["poster_path"] or row["fanart_path"] or row["plot"] or data.get("actors"))
@@ -1134,7 +1117,7 @@ def build_compat_router() -> APIRouter:
             finished = bool(body.get("finished") or (dur and pos >= dur * FINISH_RATIO))
             local_hour = int(body["local_hour"]) if body.get("local_hour") is not None else -1
             h = playback_history.save_progress(
-                ctx.db, principal.user_id, ck, pos, dur, finished, body.get("client_ts"), body.get("client_ts_ms"),
+                ctx.db, principal.user_id, ck, pos, dur, finished, body.get("client_ts"), body.get("client_ts_ms") or body.get("updated_ms"),
                 body.get("file_key"), resolve_allowed_library_keys(ctx, principal),
             )
         except (ValueError, TypeError, OverflowError) as exc:
@@ -1165,7 +1148,7 @@ def build_compat_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.backup.export_portable(user_id=principal.user_id)
+        return ctx.backup.export_portable(user_id=principal.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, principal))
 
     @router.post("/backup/import")
     async def compat_backup_import(
@@ -1207,6 +1190,8 @@ def build_compat_router() -> APIRouter:
             return ctx.backup.rollback_last_import(user_id=principal.user_id)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.get("/taste")
     def compat_taste(
@@ -1227,6 +1212,8 @@ def build_compat_router() -> APIRouter:
         seeds = (set(fav_cks) | {r["canonical_key"] for r in rated_rows if r["score"] >= 4}) - disliked
         weights = Counter(implicit)
         weights.update(seeds)
+        for ck in set(fav_cks) - disliked:
+            weights[ck] = max(0.85, weights[ck])
         for ck in disliked:
             weights[ck] = -1.0
         counts: dict[str, Counter[str]] = {

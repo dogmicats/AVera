@@ -892,6 +892,22 @@ export const DetailPage: React.FC = () => {
   }
 
   if (!detail) {
+    if (detailQuery.isError && !detailAccessRevoked) {
+      const status = getErrorStatus(detailQuery.error);
+      if (status !== 404) {
+        return (
+          <EmptyGlassState
+            title="影片详情暂时加载失败"
+            desc="服务器暂时不可用或网络异常，请稍后重试（不会影响已有片库数据）。"
+            action={
+              <PrimaryCta size="sm" onClick={() => void detailQuery.refetch()}>
+                重新加载
+              </PrimaryCta>
+            }
+          />
+        );
+      }
+    }
     return <EmptyGlassState title="未找到影片详情" />;
   }
 

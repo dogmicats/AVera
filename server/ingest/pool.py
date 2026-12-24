@@ -408,7 +408,11 @@ class SubscriptionPoolService:
             ):
                 key = row["canonical_key"]
                 tags = json.loads(row["version_tags_json"] or "[]")
-                sub = bool(row["has_external_sub"])
+                sub = row["zh_subtitle"] == 1
+                if row["zh_subtitle"] == 0:
+                    tags = [t for t in tags if str(t).upper() not in ("中字", "SUB", "CHS", "CHT")]
+                elif sub and "中字" not in tags:
+                    tags.append("中字")
                 score, label = quality_score_of(tags, int(row["file_size"] or 0), sub)
                 evidence = OwnedEdition.from_source(row, Edition.from_tags(tags, sub), score, cloud_keys, cloud_roots)
                 for ck in ({key} | aliases.get(key, set())) & keys:

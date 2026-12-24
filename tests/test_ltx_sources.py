@@ -72,7 +72,8 @@ def register(db: DatabaseManager):
             if n != 172:
                 upsert_catalog_source(c, item_id=iid, provider="local", library_key="ltxTest",
                                       file_path=f"/offline/{key}_restored_wm.mp4",
-                                      version_tags=["4K"] if n == 171 else [], has_external_sub=n == 171)
+                                      version_tags=["4K"] if n == 171 else [], has_external_sub=n == 171,
+                                      media_info={"zh_subtitle": True} if n == 171 else {})
     return ids
 
 
@@ -128,7 +129,8 @@ def test_browse_and_saved_filters_cannot_join_marks_across_files(api):
     info = client.post("/api/v1/groups", json={"name": "高清标记", "filter": flt}).json()["group"]
     assert info["item_count"] == 1
     with ctx.db.catalog_db() as c:
-        c.execute("UPDATE catalog_sources SET has_external_sub=1 WHERE item_id=? AND file_path LIKE '%restored%'", (work,))
+        c.execute("UPDATE catalog_sources SET has_external_sub=1, media_info_json=? WHERE item_id=? AND file_path LIKE '%restored%'",
+                  ('{"zh_subtitle":true}', work))
     ctx.smart_groups.recompute_item(work)
     assert client.post("/api/v1/groups/recompute").is_success
     groups = client.get("/api/v1/groups").json()["items"]

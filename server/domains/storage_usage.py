@@ -140,7 +140,9 @@ def stale_backups(root: Path):
 def trim_zips(root: Path) -> tuple[list[Path], int]:
     if linked(root) or not root.is_dir():
         return [], 0
-    archives = [p for p in root.iterdir() if p.suffix.lower() == ".zip" and not linked(p) and p.is_file()]
+    archives = [p for p in root.iterdir()
+                if p.name.lower().startswith("avera_hot_") and p.suffix.lower() == ".zip"
+                and not linked(p) and p.is_file()]
     archives.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
     return archives[3:], min(len(archives), 3)
 

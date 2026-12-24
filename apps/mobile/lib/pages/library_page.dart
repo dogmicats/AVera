@@ -193,6 +193,18 @@ class _LibraryPageState extends State<LibraryPage> {
               onPressed: saving
                   ? null
                   : () async {
+                      if (_groupKey.isNotEmpty) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('当前已在分组视图中，请先切回全库再新建分组')),
+                        );
+                        return;
+                      }
+                      if (_fMosaic.isNotEmpty || _fAge.isNotEmpty) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('马赛克或年龄筛选项暂不支持写入共享分组，请先清除后再保存')),
+                        );
+                        return;
+                      }
                       final name = nameCtrl.text.trim();
                       if (name.isEmpty) return;
                       setDlg(() => saving = true);
@@ -203,12 +215,10 @@ class _LibraryPageState extends State<LibraryPage> {
                           if (_stock.isNotEmpty) 'stock': _stock,
                           if (_fState.isNotEmpty) 'state': _fState,
                           if (_fSub.isNotEmpty) 'sub': _fSub,
-                          if (_fMosaic.isNotEmpty) 'mosaic': _fMosaic,
                           if (_fMulti.isNotEmpty) 'multi': _fMulti,
                           if (_fMyRating.isNotEmpty) 'myrating': _fMyRating,
                           if (_fScore.isNotEmpty) 'min_score': _fScore,
                           if (_fYear.isNotEmpty) 'year_from': _fYear,
-                          if (_fAge.isNotEmpty) 'age': _fAge,
                           if (_stock != 'missing') ..._fileFilter.toQueryParams(),
                         };
                         final filter = <String, dynamic>{
@@ -440,15 +450,17 @@ class _LibraryPageState extends State<LibraryPage> {
 
   void _pickLibrary(String key) {
     _libraryKey = key;
+    _groupKey = '';
+    _groupName = '';
     if (key.isNotEmpty && _stock == 'missing') _stock = '';
   }
 
   void _cycleLibrary(AveraAppState app, int dir) {
     final keys = ['', ...app.libraries.map((l) => l.libraryKey)];
     if (keys.length <= 1) return;
-    final cur = keys.indexOf(_libraryKey);
+    final cur = _groupKey.isNotEmpty ? 0 : keys.indexOf(_libraryKey);
     final next = (cur + dir).clamp(0, keys.length - 1);
-    if (next == cur) return;
+    if (_groupKey.isEmpty && next == cur) return;
     setState(() => _pickLibrary(keys[next]));
     _load(reset: true);
   }
@@ -752,44 +764,75 @@ class _LibraryPageState extends State<LibraryPage> {
                                 ),
                               ),
                             ),
-                            TextButton(
-                              style: TextButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
-                                padding: const EdgeInsets.symmetric(horizontal: 8),
-                              ),
-                              onPressed: () async {
-                                final gkey = '${g['group_key']}';
-                                final nextPinned = g['pinned'] == false;
-                                await app.api.putJson('/api/v1/groups/${Uri.encodeComponent(gkey)}',
-                                    body: {'pinned': nextPinned});
-                                await _loadSmartGroups();
-                                if (ctx.mounted) Navigator.of(ctx).pop();
-                              },
-                              child: Text(
-                                g['pinned'] != false ? '已固首页' : '固到首页',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  color: g['pinned'] != false ? pal.ink : AveraTokens.textDim,
+                            if (app.isAdmin) ...[
+                              TextButton(
+                                style: TextButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                                ),
+                                onPressed: () async {
+                                  final gkey = '${g['group_key']}';
+                                  final nextPinned = g['pinned'] == false;
+                                  try {
+                                    await app.api.putJson('/api/v1/groups/${Uri.encodeComponent(gkey)}',
+                                        body: {'pinned': nextPinned});
+                                    await _loadSmartGroups();
+                                    if (ctx.mounted) Navigator.of(ctx).pop();
+                                  } catch (_) {
+                                    if (mounted) {
+                                      ScaffoldMessenger.of(context).showSnackBar(
+                                        const SnackBar(content: Text('更新分组固定状态失败，请检查权限')),
+                                      );
+                                    }
+                                  }
+                                },
+                                child: Text(
+                                  g['pinned'] != false ? '已固首页' : '固到首页',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: g['pinned'] != false ? pal.ink : AveraTokens.textDim,
+                                  ),
                                 ),
                               ),
-                            ),
-                            IconButton(
-                              icon: const Icon(Icons.delete_outline_rounded, size: 17, color: Color(0xFFFF7A7A)),
-                              visualDensity: VisualDensity.compact,
-                              onPressed: () async {
-                                final gkey = '${g['group_key']}';
-                                await app.api.deleteJson('/api/v1/groups/${Uri.encodeComponent(gkey)}');
-                                if (_groupKey == gkey && mounted) {
-                                  setState(() {
-                                    _groupKey = '';
-                                    _groupName = '';
-                                  });
-                                  _load(reset: true);
-                                }
-                                await _loadSmartGroups();
-                                if (ctx.mounted) Navigator.of(ctx).pop();
-                              },
-                            ),
+                              IconButton(
+                                icon: const Icon(Icons.delete_outline_rounded, size: 17, color: Color(0xFFFF7A7A)),
+                                visualDensity: VisualDensity.compact,
+                                onPressed: () async {
+                                  final gkey = '${g['group_key']}';
+                                  final gname = '${g['name'] ?? gkey}';
+                                  final confirmed = await showDialog<bool>(
+                                    context: ctx,
+                                    builder: (dctx) => AlertDialog(
+                                      title: Text('删除共享分组「$gname」'),
+                                      content: const Text('删除后仅移除该分组规则，不会删除片库中的影片。确定删除？'),
+                                      actions: [
+                                        TextButton(onPressed: () => Navigator.of(dctx).pop(false), child: const Text('取消')),
+                                        FilledButton(onPressed: () => Navigator.of(dctx).pop(true), child: const Text('确认删除')),
+                                      ],
+                                    ),
+                                  );
+                                  if (confirmed != true) return;
+                                  try {
+                                    await app.api.deleteJson('/api/v1/groups/${Uri.encodeComponent(gkey)}');
+                                    if (_groupKey == gkey && mounted) {
+                                      setState(() {
+                                        _groupKey = '';
+                                        _groupName = '';
+                                      });
+                                      _load(reset: true);
+                                    }
+                                    await _loadSmartGroups();
+                                    if (ctx.mounted) Navigator.of(ctx).pop();
+                                  } catch (_) {
+                                    if (mounted) {
+                                      ScaffoldMessenger.of(context).showSnackBar(
+                                        const SnackBar(content: Text('删除分组失败，请检查管理员权限')),
+                                      );
+                                    }
+                                  }
+                                },
+                              ),
+                            ],
                           ],
                         ),
                       ),

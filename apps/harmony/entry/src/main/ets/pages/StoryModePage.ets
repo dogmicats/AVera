@@ -229,14 +229,19 @@ struct StoryModePage {
     if (savedFont >= 13 && savedFont <= 22) {
       this.readerFontSize = savedFont;
     }
-    // 同步案头续读记录
+    // 同步案头续读记录（严格按服务器+账号隔离，避免跨账号泄露）
     if (this.metaId > 0) {
-      Store.I.prefSetString('story_last_read_id', `${this.metaId}`);
-      if (this.title.length > 0) {
-        Store.I.prefSetString('story_last_read_title', this.title);
+      const uid: number = Store.I.me !== undefined ? Store.I.me.user_id : 0;
+      const srv: string = Store.I.serverId.length > 0 ? Store.I.serverId : Store.I.user;
+      if (uid > 0 && srv.length > 0) {
+        const pfx: string = `story_last_read_v2_${srv}_${uid}_`;
+        Store.I.prefSetString(`${pfx}id`, `${this.metaId}`);
+        if (this.title.length > 0) {
+          Store.I.prefSetString(`${pfx}title`, this.title);
+        }
+        Store.I.prefSetString(`${pfx}num`, this.number);
+        Store.I.prefSetString(`${pfx}cover`, this.fallbackImg);
       }
-      Store.I.prefSetString('story_last_read_num', this.number);
-      Store.I.prefSetString('story_last_read_cover', this.fallbackImg);
     }
     // 先校验当前影片与会话的故事能力：无权限/无服务/无 Key 且无缓存时不发生成请求
     this.initAndLoad();
@@ -1426,7 +1431,7 @@ struct StoryModePage {
                           color: this.pressingKey === `bk-${pg.idx}-0` ? this.glow : '#24FFFFFF'
                         })
 
-                      if (this.heroClipUrlOf(pg).length > 0 && (this.activeClipChapter === pg.idx || this.activeClipChapter < 0)) {
+                      if (this.heroClipUrlOf(pg).length > 0 && (this.activeClipChapter === pg.idx || this.activeClipChapter === -1)) {
                         Video({ src: Store.I.img(this.heroClipUrlOf(pg)) })
                           .muted(true)
                           .autoPlay(true)
@@ -1456,7 +1461,7 @@ struct StoryModePage {
                       if (this.heroClipUrlOf(pg).length > 0) {
                         Row() {
                           Blank()
-                          Text(this.activeClipChapter === pg.idx || this.activeClipChapter < 0 ? '动图' : '静帧')
+                          Text(this.activeClipChapter === pg.idx || this.activeClipChapter === -1 ? '动图' : '静帧')
                             .fontSize(9.5)
                             .fontColor('#E6BC7B')
                             .padding({ left: 7, right: 7, top: 3, bottom: 3 })
@@ -1465,7 +1470,7 @@ struct StoryModePage {
                             .border({ width: 0.5, color: '#55E6BC7B' })
                             .margin({ right: 8, bottom: 8 })
                             .onClick(() => {
-                              if (this.activeClipChapter === pg.idx || this.activeClipChapter < 0) {
+                              if (this.activeClipChapter === pg.idx || this.activeClipChapter === -1) {
                                 this.activeClipChapter = -2;
                               } else {
                                 this.activeClipChapter = pg.idx;

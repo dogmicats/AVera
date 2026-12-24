@@ -217,7 +217,14 @@ export struct LibraryTab {
     this.activeGroupName = g.name;
   }
 
+  @State pendingDeleteGroupKey: string = '';
+
+  private isAdminUser(): boolean {
+    return Store.I.me !== undefined && Store.I.me.role === 'admin';
+  }
+
   private async toggleGroupPin(g: SmartGroupItem): Promise<void> {
+    if (!this.isAdminUser()) { return; }
     const nextPinned: boolean = g.pinned === false;
     const ok: boolean = await updateSmartGroup(g.group_key, { pinned: nextPinned });
     if (ok) {
@@ -227,6 +234,12 @@ export struct LibraryTab {
   }
 
   private async removeSmartGroup(g: SmartGroupItem): Promise<void> {
+    if (!this.isAdminUser()) { return; }
+    if (this.pendingDeleteGroupKey !== g.group_key) {
+      this.pendingDeleteGroupKey = g.group_key;
+      return;
+    }
+    this.pendingDeleteGroupKey = '';
     const ok: boolean = await deleteSmartGroup(g.group_key);
     if (ok) {
       dropPageCache();
@@ -929,25 +942,27 @@ export struct LibraryTab {
                     this.selectSmartGroup(g);
                   })
 
-                Text(g.pinned !== false ? '首页' : '未固')
-                  .fontSize(10.5)
-                  .fontColor(g.pinned !== false ? Theme.ACCENT_INK : Theme.TEXT_FAINT)
-                  .padding({ left: 6, right: 6, top: 3, bottom: 3 })
-                  .backgroundColor(g.pinned !== false ? Theme.accentAlpha(0.18) : Theme.BG_RAISED)
-                  .borderRadius(8)
-                  .onClick(() => {
-                    this.toggleGroupPin(g);
-                  })
+                if (this.isAdminUser()) {
+                  Text(g.pinned !== false ? '首页' : '未固')
+                    .fontSize(10.5)
+                    .fontColor(g.pinned !== false ? Theme.ACCENT_INK : Theme.TEXT_FAINT)
+                    .padding({ left: 6, right: 6, top: 3, bottom: 3 })
+                    .backgroundColor(g.pinned !== false ? Theme.accentAlpha(0.18) : Theme.BG_RAISED)
+                    .borderRadius(8)
+                    .onClick(() => {
+                      this.toggleGroupPin(g);
+                    })
 
-                Text('删')
-                  .fontSize(10.5)
-                  .fontColor('#FF7A7A')
-                  .padding({ left: 6, right: 6, top: 3, bottom: 3 })
-                  .backgroundColor('#1FFF5252')
-                  .borderRadius(8)
-                  .onClick(() => {
-                    this.removeSmartGroup(g);
-                  })
+                  Text(this.pendingDeleteGroupKey === g.group_key ? '确认删' : '删')
+                    .fontSize(10.5)
+                    .fontColor('#FF7A7A')
+                    .padding({ left: 6, right: 6, top: 3, bottom: 3 })
+                    .backgroundColor(this.pendingDeleteGroupKey === g.group_key ? '#44FF5252' : '#1FFF5252')
+                    .borderRadius(8)
+                    .onClick(() => {
+                      this.removeSmartGroup(g);
+                    })
+                }
               }
               .width('100%')
               .padding({ left: 10, right: 8, top: 7, bottom: 7 })

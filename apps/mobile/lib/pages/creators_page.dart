@@ -1108,6 +1108,12 @@ class _CreatorsPageState extends State<CreatorsPage>
     _discLoading = false;
     _discError = '';
     _discLoaded = false;
+    _feedItems = const [];
+    _feedLoading = false;
+    _feedLoaded = false;
+    _feedOffset = 0;
+    _feedTotal = 0;
+    _feedSeq++;
     _expandedDiscKey = '';
     _busyKey = '';
     _feedbackText = '';
@@ -1188,9 +1194,12 @@ class _CreatorsPageState extends State<CreatorsPage>
     } catch (_) {}
   }
 
+  int _feedSeq = 0;
+
   Future<void> _loadCnFeed({bool append = false}) async {
     final app = AveraAppScope.of(context);
     if (!app.isLoggedIn) return;
+    final e = _epoch, scope = _scopeKey(app), seq = ++_feedSeq;
     setState(() => _feedLoading = true);
     final offset = append ? _feedOffset : 0;
     try {
@@ -1204,7 +1213,7 @@ class _CreatorsPageState extends State<CreatorsPage>
           'offset': '$offset',
         },
       );
-      if (!mounted) return;
+      if (!_reqAlive(e, scope) || seq != _feedSeq) return;
       final list = ((res['items'] as List?) ?? const [])
           .whereType<Map>()
           .map((e) => Map<String, dynamic>.from(e))
@@ -1218,7 +1227,7 @@ class _CreatorsPageState extends State<CreatorsPage>
         _feedLoading = false;
       });
     } catch (_) {
-      if (mounted) {
+      if (_reqAlive(e, scope) && seq == _feedSeq) {
         setState(() {
           _feedLoading = false;
           _feedbackText = '加载国产/网黄动态流失败，请稍后重试';
@@ -3131,21 +3140,25 @@ class _CreatorsPageState extends State<CreatorsPage>
                           }
                           final fi = _feedItems[idx];
                           final mid = (fi['id'] as num?)?.toInt() ?? 0;
+                          final ck = '${fi['canonical_key'] ?? ''}'.trim();
+                          final numStr = '${fi['number'] ?? ck}'.trim();
+                          final key = ck.isNotEmpty ? ck : numStr;
                           final poster = '${fi['poster'] ?? ''}';
                           final resText = '${fi['resolution'] ?? ''}';
                           final hasCreator = fi['has_creator'] == true;
                           return GestureDetector(
-                            onTap: mid <= 0
+                            onTap: (mid <= 0 || key.isEmpty)
                                 ? null
                                 : () => Navigator.of(context).push(
                                       MaterialPageRoute<void>(
                                         builder: (_) => DetailPage(
-                                          itemId: mid,
-                                          seed: MediaItem(
+                                          canonicalKey: key,
+                                          previewItem: MediaItem(
                                             id: mid,
-                                            canonicalKey: '${fi['canonical_key'] ?? ''}',
+                                            canonicalKey: key,
+                                            number: numStr.isNotEmpty ? numStr : key,
                                             title: '${fi['title'] ?? ''}',
-                                            posterUrl: poster,
+                                            poster: poster,
                                           ),
                                         ),
                                       ),

@@ -183,7 +183,12 @@ export const CategorySourceConfigPanel: React.FC<{
   const [embySelectedViewIds, setEmbySelectedViewIds] = useState<string[]>([]);
   const [embyBusy, setEmbyBusy] = useState(false);
 
-  const { data: mountsResp, isFetching: mountsLoading } = useQuery({
+  const {
+    data: mountsResp,
+    isFetching: mountsLoading,
+    isError: mountsError,
+    refetch: refetchMounts,
+  } = useQuery({
     queryKey: ['v1-browse-mounts', browsePath],
     queryFn: () => browseMountedDirsV1(browsePath),
     enabled: pickerCatId !== null || editPathPickerOpen,
@@ -336,7 +341,12 @@ export const CategorySourceConfigPanel: React.FC<{
       setManualPath('');
       setAddLocationMode('auto');
       await refetchLibs();
-      void queryClient.invalidateQueries({ queryKey: ['browse'] });
+      queryClient.removeQueries({ queryKey: ['home'] });
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['home'] }),
+        queryClient.invalidateQueries({ queryKey: ['client-config'] }),
+        queryClient.invalidateQueries({ queryKey: ['browse'] }),
+      ]);
       if (!isSameSession() || prevAccountKeyRef.current !== accountKey) return;
       const outcome = classifyCreateReceipt(created, policy.is_cloud_mount);
       if (outcome === 'discovering') {
@@ -579,6 +589,17 @@ export const CategorySourceConfigPanel: React.FC<{
 
                   {mountsLoading ? (
                     <div className="py-3 text-center text-[var(--text-faint)]">读取目录中…</div>
+                  ) : mountsError ? (
+                    <div className="py-2.5 px-3 rounded-lg bg-rose-500/10 border border-rose-500/25 flex items-center justify-between gap-2 text-[11px] text-rose-200">
+                      <span>读取目录列表失败，请检查服务端连接后重试（原目录设置不受影响）</span>
+                      <button
+                        type="button"
+                        onClick={() => void refetchMounts()}
+                        className="shrink-0 px-2.5 py-0.5 rounded-md bg-white/10 text-white hover:bg-white/20 cursor-pointer"
+                      >
+                        重试
+                      </button>
+                    </div>
                   ) : mountEntries.length > 0 ? (
                     <div className="max-h-52 overflow-y-auto space-y-1 pr-1">
                       {mountEntries.map((ent) => {

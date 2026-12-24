@@ -62,8 +62,8 @@ def compute_marks(version_tags: list[str] | set[str], has_external_sub: bool = F
             normalized.add("中字")
         elif t.upper() == "4K":
             normalized.add("4K")
-    if has_external_sub:
-        normalized.add("中字")
+    # has_external_sub indicates presence, not language. Only explicit
+    # Chinese-language evidence may produce this badge.
     return [m for m in MARK_ORDER if m in normalized]
 
 
@@ -74,15 +74,39 @@ def source_edition_marks(source: sqlite3.Row) -> set[str]:
         raise ValueError("片源版本资料不完整。")
     if source["provider"] in ("local", "legacy_amane", "strm"):
         tags.extend(ltx_filename_tags(source["file_path"]))
-    return set(compute_marks(tags, has_external_sub=bool(source["has_external_sub"])))
+    tags = _subtitle_tags(tags, source)
+    if _chinese_subtitle(source):
+        tags.append("中字")
+    return set(compute_marks(tags))
+
+
+def _chinese_subtitle(source: sqlite3.Row) -> bool:
+    try:
+        info = json.loads(source["media_info_json"] or "{}")
+    except (KeyError, IndexError, TypeError, ValueError):
+        info = {}
+    return isinstance(info, dict) and info.get("zh_subtitle") is True or isinstance(info, dict) and info.get("zh_subtitle") == 1
+
+
+def _subtitle_tags(tags: list[str], source: sqlite3.Row) -> list[str]:
+    try:
+        info = json.loads(source["media_info_json"] or "{}")
+    except (KeyError, IndexError, TypeError, ValueError):
+        info = {}
+    if isinstance(info, dict) and info.get("zh_subtitle") is not None and not info["zh_subtitle"]:
+        return [t for t in tags if str(t).upper() not in ("中字", "SUB", "CHS", "CHT")]
+    return tags
 
 
 def accumulate_source_tags(slot: dict[str, Any], source: sqlite3.Row, *,
                            location: tuple[str, str], kind: str = "") -> None:
     """Keep per-file evidence for filters alongside the work's combined badges."""
     tags = json.loads(source["version_tags_json"] or "[]")
+    tags = _subtitle_tags(tags, source)
+    if _chinese_subtitle(source):
+        tags.append("中字")
     slot["vtags"].update(tags)
-    subtitled = bool(source["has_external_sub"]) or any(t in ("中字", "CHS", "CHT", "SUB") for t in tags)
+    subtitled = _chinese_subtitle(source) or any(t in ("中字", "CHS", "CHT", "SUB") for t in tags)
     marks = tuple(compute_marks(tags, has_external_sub=subtitled))
     slot.setdefault("file_marks", set()).add(marks)
     if "LTX" in marks:

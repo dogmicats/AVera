@@ -382,6 +382,7 @@ class HistoryUpsertPayload(BaseModel):
     canonical_key: str
     file_key: str = Field("", max_length=64)
     client_ts_ms: int = Field(0, ge=0)
+    updated_ms: int = Field(0, ge=0)
     position: float = 0.0
     duration: float = 0.0
     finished: bool = False
@@ -1988,7 +1989,11 @@ def build_v1_router() -> APIRouter:
             ).fetchone()
 
         all_vtags = sorted({t for s in srcs for t in s["version_tags"]})
-        marks = compute_marks(all_vtags, has_external_sub=any(bool(s.get("has_external_sub")) for s in srcs))
+        from server.providers.base import source_edition_marks
+        marks = compute_marks({mark for s in srcs for mark in source_edition_marks({
+            **s, "version_tags_json": json.dumps(s["version_tags"], ensure_ascii=False),
+            "media_info_json": json.dumps(s["media_info"], ensure_ascii=False),
+        })})
         raw_stills = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
         signed_stills = [ctx.public_image_url(u) for u in raw_stills]
         signed_poster = ctx.public_image_url(r["poster_path"] or r["fanart_path"] or "")
@@ -2082,6 +2087,7 @@ def build_v1_router() -> APIRouter:
         visible, scope = source_condition(allowed_libs)
         owned_ids: dict[str, int] = {}
         vtags_by_ck: dict[str, list[str]] = {}
+        source_marks_by_ck: dict[str, set[str]] = {}
         ext_sub_by_ck: dict[str, bool] = {}
         with ctx.db.catalog_db() as cconn:
             from server.db.number_alias import catalog_pairs
@@ -2089,7 +2095,7 @@ def build_v1_router() -> APIRouter:
             lookup = sorted(set(cks).union(pairs.values()))
             marks_sql = ",".join("?" * len(lookup))
             for source in cconn.execute(
-                "SELECT ci.canonical_key, cs.item_id, cs.version_tags_json, cs.has_external_sub "
+                "SELECT ci.canonical_key, cs.item_id, cs.provider, cs.file_path, cs.media_info_json, cs.version_tags_json, cs.has_external_sub "
                 "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id=ci.id "
                 f"WHERE ci.canonical_key IN ({marks_sql}) AND {visible} AND NOT EXISTS ("
                 "SELECT 1 FROM group_members gm JOIN smart_groups gr ON gr.id=gm.group_id "
@@ -2097,7 +2103,9 @@ def build_v1_router() -> APIRouter:
             ):
                 ck = source["canonical_key"]
                 owned_ids[ck] = int(source["item_id"])
+                from server.providers.base import source_edition_marks
                 vtags_by_ck.setdefault(ck, []).extend(json.loads(source["version_tags_json"] or "[]"))
+                source_marks_by_ck.setdefault(ck, set()).update(source_edition_marks(source))
                 if source["has_external_sub"]:
                     ext_sub_by_ck[ck] = True
 
@@ -2121,6 +2129,7 @@ def build_v1_router() -> APIRouter:
             if stored in owned_ids:
                 owned_ids[incoming] = owned_ids[stored]
                 vtags_by_ck[incoming] = vtags_by_ck[stored]
+                source_marks_by_ck[incoming] = source_marks_by_ck.get(stored, set())
                 ext_sub_by_ck[incoming] = ext_sub_by_ck.get(stored, False)
         for ck in cks:
             if ck in owned_ids:
@@ -2137,7 +2146,7 @@ def build_v1_router() -> APIRouter:
                 "status": status,
                 "item_id": owned_ids.get(ck),
                 "version_tags": vtags_sorted,
-                "marks": compute_marks(vtags_sorted, has_external_sub=ext_sub_by_ck.get(ck, False)) if ck in owned_ids else [],
+                "marks": compute_marks(source_marks_by_ck.get(ck, set())) if ck in owned_ids else [],
             }
         return {"results": results}
 
@@ -2188,7 +2197,7 @@ def build_v1_router() -> APIRouter:
         try:
             row = playback_history.save_progress(
                 ctx.db, principal.user_id, payload.canonical_key, pos, dur, finished, payload.client_ts,
-                payload.client_ts_ms, payload.file_key, resolve_allowed_library_keys(ctx, principal),
+                payload.client_ts_ms or payload.updated_ms, payload.file_key, resolve_allowed_library_keys(ctx, principal),
             )
         except (ValueError, TypeError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail="此版本或进度无效，请重新打开影片。") from exc
@@ -3064,7 +3073,7 @@ def build_v1_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.backup.export_portable(user_id=principal.user_id)
+        return ctx.backup.export_portable(user_id=principal.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, principal))
 
     @router.post("/backup/import")
     def backup_import(
@@ -3112,6 +3121,8 @@ def build_v1_router() -> APIRouter:
             return ctx.backup.rollback_last_import(user_id=admin.user_id)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.post("/housekeeping/run")
     def housekeeping_run(

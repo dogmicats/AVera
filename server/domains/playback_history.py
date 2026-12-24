@@ -115,7 +115,8 @@ def save_progress(db, uid, ck, position, duration, finished, client_ts, client_t
         raise ValueError("进度时间无效。")
     if not finished and pos < 5:
         return {"ok": True, "skipped": True}
-    ts = ts if ts > 0 else time.time()
+    received_at = time.time()
+    ts = received_at if ts <= 0 or ts > received_at + 60 else ts
     key, stamp = check_source(db, ck, file_key, allowed)
     now = utc_now_iso()
     with db.user_db() as conn:

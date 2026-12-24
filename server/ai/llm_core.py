@@ -789,28 +789,6 @@ class LLMCore:
         if est_in > MAX_INPUT_TOKENS_HARD:
             raise LLMFuseTrippedError(f"输入预估 {est_in} tokens 超过单次硬上限 {MAX_INPUT_TOKENS_HARD}，已跳过。")
 
-        # Fuse #1: dual-pool daily budget ceiling (count deduplicated canonical_key items!)
-        usage = self.today_usage(pool)
-        if usage["tok_total"] >= usage["token_limit"]:
-            raise LLMFuseTrippedError(
-                f"今日 {pool} 池额度已触顶（{usage['tok_total']}/{usage['token_limit']} tokens），自动挂起保护。"
-            )
-        if pool == "backfill" and usage["items_count"] >= self.cfg.daily_backfill_item_limit:
-            already_counted = False
-            if item_key:
-                today_prefix = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
-                with self.db.user_db() as conn:
-                    already_counted = bool(
-                        conn.execute(
-                            "SELECT 1 FROM llm_usage_log WHERE created_at LIKE ? AND status = 'ok' AND note LIKE ? LIMIT 1",
-                            (f"{today_prefix}%", f"ck:{item_key}%"),
-                        ).fetchone()
-                    )
-            if not already_counted:
-                raise LLMFuseTrippedError(
-                    f"今日批量回填影片数已达上限（{usage['items_count']}/{self.cfg.daily_backfill_item_limit}），自动挂起。"
-                )
-
         # Limit the output and request reasoning-off when supported. A generic
         # 400 is never sufficient evidence to change that setting or retry.
         capped_max = min(max(64, int(max_tokens)), MAX_OUTPUT_TOKENS_HARD)
@@ -826,6 +804,36 @@ class LLMCore:
         # Fuse #6: strict serial concurrency = 1
         search = task_type == "smart_search"
         with self._chat_slot(interactive_search=search):
+            if self.cfg.paused:
+                raise LLMFuseTrippedError("LLM 调度已处于紧急暂停状态，请在设置中恢复后再运行。")
+            if self._circuit_tripped:
+                raise LLMFuseTrippedError(f"LLM 熔断器已触发停机：{self._trip_reason}")
+            # Fuse #1: dual-pool daily budget ceiling (count deduplicated canonical_key items!)
+            usage = self.today_usage(pool)
+            if usage["tok_total"] >= usage["token_limit"]:
+                raise LLMFuseTrippedError(
+                    f"今日 {pool} 池额度已触顶（{usage['tok_total']}/{usage['token_limit']} tokens），自动挂起保护。"
+                )
+            remaining = usage["token_limit"] - usage["tok_total"]
+            if est_in >= remaining:
+                raise LLMFuseTrippedError("今日剩余 token 额度不足以发起请求。")
+            body["max_tokens"] = min(body["max_tokens"], remaining - est_in)
+            if pool == "backfill" and usage["items_count"] >= self.cfg.daily_backfill_item_limit:
+                already_counted = False
+                if item_key:
+                    today_prefix = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+                    with self.db.user_db() as conn:
+                        already_counted = bool(
+                            conn.execute(
+                                "SELECT 1 FROM llm_usage_log WHERE created_at LIKE ? AND status = 'ok' AND (note = ? OR substr(note, 1, length(?) + 1) = ? || '|') AND task_type IN ('metadata_translate', 'translate_meta', 'plot_split', 'plot_split_backfill', 'chapters', 'analyze_chapters', 'creator_norm', 'creator_normalize') LIMIT 1",
+                                (f"{today_prefix}%", f"ck:{item_key}", f"ck:{item_key}", f"ck:{item_key}"),
+                            ).fetchone()
+                        )
+                if not already_counted:
+                    raise LLMFuseTrippedError(
+                        f"今日批量回填影片数已达上限（{usage['items_count']}/{self.cfg.daily_backfill_item_limit}），自动挂起。"
+                    )
+
             try:
                 resp = self._post_chat(profile, body, min(9.5, self.cfg.timeout_sec) if search else self.cfg.timeout_sec)
             except httpx.HTTPError as exc:

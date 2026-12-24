@@ -23,7 +23,14 @@ def source_marks(row):
         from server.db.canonical import extract_version_tags
         inherited = set(extract_version_tags(path.rsplit("/", 1)[-1], filename=""))
         tags = [t for t in tags if t not in inherited]
-    return file_marks(leaf, tags, bool(row["has_external_sub"]))
+    info = json.loads(row["media_info_json"] or "{}")
+    zh = info.get("zh_subtitle") if isinstance(info, dict) else None
+    if zh is not None and not zh:
+        tags = [t for t in tags if t.upper() not in ("中字", "SUB", "CHS", "CHT")]
+    marks = set(file_marks(leaf, tags, zh == 1))
+    if zh is not None and not zh:
+        marks.discard("中字")
+    return tuple(sorted(marks))
 
 
 @dataclass(frozen=True)
@@ -69,7 +76,7 @@ def inspect(center, uid, key, marks, *, original=None, check_spelling=False):
                 original is not None and original != iid or iid in center.smart_groups.get_hidden_item_ids(user_id=uid)):
             return Evidence(ambiguous=True)
         rows = cat.execute(
-            "SELECT cs.provider,cs.file_path,cs.is_online,cs.version_tags_json,cs.has_external_sub "
+            "SELECT cs.provider,cs.file_path,cs.is_online,cs.version_tags_json,cs.has_external_sub,cs.media_info_json "
             "FROM catalog_sources cs WHERE cs.item_id=? AND " + visible +
             " AND lower(cs.file_path) NOT GLOB '*.part' AND lower(cs.file_path) NOT GLOB '*.tmp' "
             "AND lower(cs.file_path) NOT GLOB '*.downloading'", (iid, *args),

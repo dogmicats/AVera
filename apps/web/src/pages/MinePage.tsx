@@ -420,7 +420,7 @@ const MineContent: React.FC = () => {
   const metrics = [
     { label: '收藏', value: favoriteCount, jump: () => go('favorites') },
     { label: '稍后再看', value: watchLater.total, jump: () => go('footprint', 'watch_later') },
-    { label: '已看', value: history.total, jump: () => go('footprint', 'history') },
+    { label: '看过', value: history.total, jump: () => go('footprint', 'history') },
     { label: '累计', value: hours != null ? `${Number(hours.toFixed(1))}h` : undefined, jump: () => go('stats', 'report') },
   ];
 
@@ -559,7 +559,15 @@ function WatchHistoryView() {
     try {
       await task();
       pushToast(toastMsg, 'info');
-      void qc.invalidateQueries({ queryKey: ['history'] });
+      qc.removeQueries({ queryKey: ['home'] });
+      void Promise.all([
+        qc.invalidateQueries({ queryKey: ['history'] }),
+        qc.invalidateQueries({ queryKey: ['home'] }),
+        qc.invalidateQueries({ queryKey: ['item-detail'] }),
+        qc.invalidateQueries({ queryKey: ['stats'] }),
+        qc.invalidateQueries({ queryKey: ['mine-stats'] }),
+        qc.invalidateQueries({ queryKey: ['user-stats'] }),
+      ]);
     } catch {
       setDeleteError(true);
     } finally {

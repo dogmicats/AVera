@@ -2664,7 +2664,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             if age_int < 0:
                 raise HTTPException(status_code=400, detail="age_days/days 不能为负数")
         try:
-            return await asyncio.to_thread(ctx.search_stats_tier.clean_storage, str(body.get("key") or ""), age_days=age_int)
+            return await asyncio.to_thread(ctx.search_stats_tier.clean_storage, str(body.get("key") or ""), age_days=age_int,
+                                           confirm_delete_all=body.get("confirm_delete_all") is True)
         except PermissionError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:

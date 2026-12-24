@@ -54,13 +54,14 @@ def selected_cards(ctx: AppContext, user: AuthPrincipal, ids: list[int]) -> list
     clouds = get_cloud_mount_scope(ctx.db)
     with ctx.db.catalog_db() as conn:
         for source in conn.execute(
-            "SELECT cs.id,cs.item_id,cs.version_tags_json,cs.has_external_sub,cs.library_key,cs.is_online,"
+            "SELECT cs.id,cs.item_id,cs.version_tags_json,cs.has_external_sub,cs.media_info_json,cs.library_key,cs.is_online,"
             "cs.is_strm,cs.file_path,cs.provider,l.provider AS library_provider FROM catalog_sources cs "
             "LEFT JOIN libraries l ON l.library_key=cs.library_key "
             f"WHERE cs.item_id IN (SELECT value FROM json_each(?)) AND {visible} "
             "ORDER BY cs.file_size DESC,cs.id", (json.dumps(ordered), *params),
         ):
-            tags[source["item_id"]].update(json.loads(source["version_tags_json"] or "[]"))
+            from server.providers.base import source_edition_marks
+            tags[source["item_id"]].update(source_edition_marks(source))
             iid = source["item_id"]
             counts[iid] += 1
             if source["is_online"]:
@@ -97,9 +98,7 @@ def selected_cards(ctx: AppContext, user: AuthPrincipal, ids: list[int]) -> list
             edition = previews[iid]
             result[-1]["preview_source_id"] = edition["id"]
             # No 4K label from a cloud copy above the stills of a different 720p cut.
-            result[-1]["marks"] = compute_marks(
-                json.loads(edition["version_tags_json"] or "[]"), has_external_sub=bool(edition["has_external_sub"]),
-            )
+            result[-1]["marks"] = compute_marks(source_edition_marks(edition))
     return result
 
 

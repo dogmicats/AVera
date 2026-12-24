@@ -3,23 +3,39 @@ import { Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 
 interface DownloadTaskItem {
-  id: string;
-  revision: number;
+  task_id?: string;
+  id?: string;
+  revision?: number;
   title?: string;
+  canonical_key?: string;
   number?: string;
   provider?: string;
   provider_label?: string;
   state?: string;
   status_label?: string;
   progress?: number;
+  reason?: string;
   error_text?: string;
+  actions?: string[];
   can_move_to_backup?: boolean;
 }
 
 interface DownloadsListResp {
   items?: DownloadTaskItem[];
   tasks?: DownloadTaskItem[];
+  total?: number;
   counts?: Record<string, number>;
+}
+
+interface ReviewBatchResp {
+  ok?: boolean;
+  moved?: number;
+  confirmed?: number;
+  dismissed?: number;
+  rechecked?: number;
+  skipped?: number;
+  failed?: number;
+  error?: string;
 }
 
 /**
@@ -32,10 +48,48 @@ interface DownloadsListResp {
 export struct DownloadsCenterCard {
   @State tab: string = 'review'; // 'active' | 'review' | 'completed'
   @State tasks: DownloadTaskItem[] = [];
+  @State totalCount: number = 0;
   @State loading: boolean = true;
   @State busyId: string = '';
   @State batchBusy: boolean = false;
   @State feedback: string = '';
+
+  private taskIdOf(t: DownloadTaskItem): string {
+    const a: string = t.task_id !== undefined ? t.task_id.trim() : '';
+    if (a.length > 0) { return a; }
+    return t.id !== undefined ? t.id.trim() : '';
+  }
+
+  private taskCodeOf(t: DownloadTaskItem): string {
+    const a: string = t.canonical_key !== undefined ? t.canonical_key.trim() : '';
+    if (a.length > 0) { return a; }
+    return t.number !== undefined ? t.number.trim() : '';
+  }
+
+  private taskReasonOf(t: DownloadTaskItem): string {
+    const a: string = t.reason !== undefined ? t.reason.trim() : '';
+    if (a.length > 0) { return a; }
+    return t.error_text !== undefined ? t.error_text.trim() : '';
+  }
+
+  private taskActionsOf(t: DownloadTaskItem): string[] {
+    if (Array.isArray(t.actions) && t.actions.length > 0) {
+      return t.actions;
+    }
+    return [];
+  }
+
+  private actionLabel(act: string): string {
+    if (act === 'check') { return '核对'; }
+    if (act === 'move_to_backup') { return '转备用'; }
+    if (act === 'dismiss') { return '移除'; }
+    if (act === 'pause') { return '暂停'; }
+    if (act === 'resume') { return '继续'; }
+    if (act === 'cancel') { return '取消'; }
+    if (act === 'prioritize') { return '优先'; }
+    if (act === 'confirm_arrival') { return '确认入库'; }
+    return act;
+  }
 
   aboutToAppear(): void {
     this.load();
@@ -44,54 +98,80 @@ export struct DownloadsCenterCard {
   private async load(): Promise<void> {
     this.loading = true;
     try {
-      const raw: string = await httpGet(`${Store.I.user}/api/v1/downloads?tab=${this.tab}`, Store.I.token);
+      const raw: string = await httpGet(`${Store.I.user}/api/v1/downloads?tab=${this.tab}&limit=60`, Store.I.token);
       const data: DownloadsListResp = JSON.parse(raw) as DownloadsListResp;
       const list: DownloadTaskItem[] = Array.isArray(data.items)
         ? data.items
         : (Array.isArray(data.tasks) ? data.tasks : []);
       this.tasks = list;
+      this.totalCount = data.total !== undefined && data.total > list.length ? data.total : list.length;
     } catch (_err) {
       this.tasks = [];
+      this.totalCount = 0;
       this.feedback = '读取下载中心失败，请检查权限或稍后重试';
     } finally {
       this.loading = false;
     }
   }
 
-  private async runTaskAction(t: DownloadTaskItem, action: string, okMsg: string): Promise<void> {
-    if (this.busyId.length > 0 || t.id.length === 0) { return; }
-    this.busyId = t.id;
+  private async runTaskAction(t: DownloadTaskItem, action: string): Promise<void> {
+    const tid: string = this.taskIdOf(t);
+    if (this.busyId.length > 0 || this.batchBusy || tid.length === 0) {
+      if (tid.length === 0) { this.feedback = '该任务缺少有效标识，无法执行操作'; }
+      return;
+    }
+    this.busyId = tid;
     this.feedback = '';
     try {
-      await httpPost(
-        `${Store.I.user}/api/v1/downloads/tasks/${encodeURIComponent(t.id)}`,
+      const rev: number = t.revision !== undefined && t.revision >= 1 ? t.revision : 1;
+      const raw: string = await httpPost(
+        `${Store.I.user}/api/v1/downloads/tasks/${encodeURIComponent(tid)}`,
         Store.I.token,
-        JSON.stringify({ action: action, revision: Math.max(1, t.revision || 1) })
+        JSON.stringify({ action: action, revision: rev })
       );
-      this.feedback = okMsg;
+      const res: ReviewBatchResp = JSON.parse(raw) as ReviewBatchResp;
+      if (res.ok === false) {
+        this.feedback = res.error || '操作未生效，请刷新后查看最新状态';
+      } else {
+        this.feedback = `已执行「${this.actionLabel(action)}」`;
+      }
       await this.load();
     } catch (_err) {
-      this.feedback = '操作未生效，任务状态可能已刷新';
+      this.feedback = '操作未生效，任务状态可能已变化';
       await this.load();
     } finally {
       this.busyId = '';
     }
   }
 
-  private async runReviewBatch(action: string, okMsg: string): Promise<void> {
-    if (this.batchBusy) { return; }
+  private async runReviewBatch(action: string, label: string): Promise<void> {
+    if (this.batchBusy || this.busyId.length > 0) { return; }
     this.batchBusy = true;
     this.feedback = '';
     try {
-      await httpPost(
+      const raw: string = await httpPost(
         `${Store.I.user}/api/v1/downloads/review-batch`,
         Store.I.token,
         JSON.stringify({ action: action })
       );
-      this.feedback = okMsg;
+      const res: ReviewBatchResp = JSON.parse(raw) as ReviewBatchResp;
+      const count: number = action === 'move_to_backup'
+        ? (res.moved || 0)
+        : (action === 'confirm_arrivals'
+          ? (res.confirmed || 0)
+          : (action === 'dismiss_failed' ? (res.dismissed || 0) : (res.rechecked || 0)));
+      const skipped: number = res.skipped || 0;
+      const failed: number = res.failed || 0;
+      if (res.ok === false) {
+        this.feedback = res.error || `${label}失败`;
+      } else if (count === 0) {
+        this.feedback = `${label}：当前无可处理条目（跳过 ${skipped} 条）`;
+      } else {
+        this.feedback = `${label}完成：成功 ${count} 条${skipped > 0 ? `，跳过 ${skipped} 条` : ''}${failed > 0 ? `，失败 ${failed} 条` : ''}`;
+      }
       await this.load();
     } catch (_err) {
-      this.feedback = '批量操作失败，请检查备用服务配置';
+      this.feedback = `${label}失败，请检查服务连接或备用配置`;
     } finally {
       this.batchBusy = false;
     }
@@ -124,6 +204,10 @@ export struct DownloadsCenterCard {
       .width('100%')
 
       if (this.tab === 'review' && this.tasks.length > 0) {
+        Text(`当前显示 ${this.tasks.length} / 共 ${this.totalCount} 条（批处理作用于全部符合条件的待核对记录）`)
+          .fontSize(10.5)
+          .fontColor(Theme.TEXT_FAINT)
+          .width('100%')
         Flex({ wrap: FlexWrap.Wrap }) {
           Text('全部重查')
             .fontSize(11.5)
@@ -132,7 +216,7 @@ export struct DownloadsCenterCard {
             .backgroundColor(Theme.CARD)
             .borderRadius(10)
             .margin({ right: 6, bottom: 6 })
-            .onClick(() => { this.runReviewBatch('recheck_all', '已触发待核对任务全部重查'); })
+            .onClick(() => { this.runReviewBatch('recheck_all', '全部重查'); })
           Text('失败转备用')
             .fontSize(11.5)
             .fontColor('#E6BC7B')
@@ -140,7 +224,7 @@ export struct DownloadsCenterCard {
             .backgroundColor('#22E6BC7B')
             .borderRadius(10)
             .margin({ right: 6, bottom: 6 })
-            .onClick(() => { this.runReviewBatch('move_to_backup', '已将失败任务批量转入备用下载服务'); })
+            .onClick(() => { this.runReviewBatch('move_to_backup', '失败转备用'); })
           Text('批量确认入库')
             .fontSize(11.5)
             .fontColor('#9EF0C8')
@@ -148,15 +232,15 @@ export struct DownloadsCenterCard {
             .backgroundColor('#2234D399')
             .borderRadius(10)
             .margin({ right: 6, bottom: 6 })
-            .onClick(() => { this.runReviewBatch('confirm_arrivals', '已批量确认到位任务'); })
-          Text('清理失败')
+            .onClick(() => { this.runReviewBatch('confirm_arrivals', '批量确认入库'); })
+          Text('清理全部失败')
             .fontSize(11.5)
             .fontColor('#FF8FA0')
             .padding({ left: 10, right: 10, top: 5, bottom: 5 })
             .backgroundColor('#22FF5252')
             .borderRadius(10)
             .margin({ bottom: 6 })
-            .onClick(() => { this.runReviewBatch('dismiss_failed', '已清理失败记录'); })
+            .onClick(() => { this.runReviewBatch('dismiss_failed', '清理失败记录'); })
         }
         .width('100%')
       }
@@ -188,7 +272,7 @@ export struct DownloadsCenterCard {
           ForEach(this.tasks, (t: DownloadTaskItem) => {
             Column({ space: 6 }) {
               Row({ space: 8 }) {
-                Text(t.number !== undefined && t.number.length > 0 ? `${t.number} · ${t.title || ''}` : (t.title || t.id))
+                Text(this.taskCodeOf(t).length > 0 ? `${this.taskCodeOf(t)}${t.title ? ' · ' + t.title : ''}` : (t.title || this.taskIdOf(t)))
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(Theme.TEXT)
@@ -201,35 +285,24 @@ export struct DownloadsCenterCard {
               }
               .width('100%')
 
-              Text(`${t.provider_label || t.provider || '下载服务'}${t.error_text ? ' · ' + t.error_text : ''}`)
+              Text(`${t.provider_label || t.provider || '下载服务'}${this.taskReasonOf(t).length > 0 ? ' · ' + this.taskReasonOf(t) : ''}`)
                 .fontSize(11)
-                .fontColor(t.error_text ? '#FF8FA0' : Theme.TEXT_DIM)
+                .fontColor(this.taskReasonOf(t).length > 0 ? '#FF8FA0' : Theme.TEXT_DIM)
                 .maxLines(2)
                 .width('100%')
 
-              if (this.tab !== 'completed') {
-                Row({ space: 8 }) {
-                  Text('核对')
-                    .fontSize(11.5)
-                    .fontColor(Theme.TEXT)
-                    .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-                    .backgroundColor(Theme.BG_RAISED)
-                    .borderRadius(8)
-                    .onClick(() => { this.runTaskAction(t, 'check', '已重新核对状态'); })
-                  Text('转备用')
-                    .fontSize(11.5)
-                    .fontColor('#E6BC7B')
-                    .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-                    .backgroundColor('#22E6BC7B')
-                    .borderRadius(8)
-                    .onClick(() => { this.runTaskAction(t, 'move_to_backup', '已转入备用下载服务'); })
-                  Text('移除')
-                    .fontSize(11.5)
-                    .fontColor('#FF8FA0')
-                    .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-                    .backgroundColor('#1FFF5252')
-                    .borderRadius(8)
-                    .onClick(() => { this.runTaskAction(t, 'dismiss', '已移出列表'); })
+              if (this.tab !== 'completed' && this.taskActionsOf(t).length > 0) {
+                Flex({ wrap: FlexWrap.Wrap }) {
+                  ForEach(this.taskActionsOf(t), (act: string) => {
+                    Text(this.actionLabel(act))
+                      .fontSize(11.5)
+                      .fontColor(act === 'dismiss' || act === 'cancel' ? '#FF8FA0' : (act === 'move_to_backup' ? '#E6BC7B' : Theme.TEXT))
+                      .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                      .backgroundColor(act === 'dismiss' || act === 'cancel' ? '#1FFF5252' : (act === 'move_to_backup' ? '#22E6BC7B' : Theme.BG_RAISED))
+                      .borderRadius(8)
+                      .margin({ right: 6, bottom: 4 })
+                      .onClick(() => { this.runTaskAction(t, act); })
+                  }, (act: string) => `${this.taskIdOf(t)}-${act}`)
                 }
                 .width('100%')
               }
@@ -239,7 +312,7 @@ export struct DownloadsCenterCard {
             .backgroundColor(Theme.CARD)
             .borderRadius(12)
             .border({ width: 0.75, color: Theme.STROKE })
-          }, (t: DownloadTaskItem) => `dt-${t.id}-${t.revision}-${t.state || ''}`)
+          }, (t: DownloadTaskItem) => `dt-${this.taskIdOf(t)}-${t.revision || 0}-${t.state || ''}`)
         }
         .width('100%')
       }

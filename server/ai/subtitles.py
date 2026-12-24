@@ -5739,8 +5739,9 @@ class SubtitlePlotService:
         with self.db.catalog_db() as cconn:
             categories = dict(visible_categories(cconn, allowed_library_keys, hidden_ids))
             matching_keys = {
-                ck for ck, number, title in cconn.execute("SELECT canonical_key, number, title FROM catalog_items")
-                if ck in categories and (needle in (number or "").casefold() or needle in (title or "").casefold())
+                ck for ck, number, title, actors in cconn.execute("SELECT canonical_key, number, title, CASE WHEN json_valid(actors_json) THEN CASE WHEN json_type(actors_json)='array' THEN actors_json ELSE '[]' END ELSE '[]' END FROM catalog_items")
+                if ck in categories and (needle in (number or "").casefold() or needle in (title or "").casefold()
+                                         or any(needle in str(actor).casefold() for actor in json.loads(actors or "[]")))
             } if needle else set()
         counts: dict[str, int] = {}
         total = 0
@@ -5837,6 +5838,8 @@ class SubtitlePlotService:
                     continue
                 if mood_key == "long" and int(ch_len or 0) < 10:
                     continue
+                if mood_key == "recent" and not (recent_cutoff and str(upd or "") >= recent_cutoff):
+                    continue
                 if mood_key == "favorite" and ck_s not in fav_cks:
                     continue
                 if needle and (
@@ -5853,9 +5856,6 @@ class SubtitlePlotService:
                     continue
                 eff_upd = story_upd_by_ck.get(ck_s, str(upd or "")) if story_only else str(upd or "")
                 candidates.append((int(rid), ck_s, eff_upd, int(ch_len or 0), int(rich_q or 0), int(raw_len or 0)))
-
-            if include_counts and mood_counts["recent"] == 0 and unwritten_total > 0:
-                mood_counts["recent"] = min(60, unwritten_total)
 
             if sort_key == "chapters":
                 candidates.sort(key=lambda x: (-x[3], -x[5], x[2] == "", x[0]))

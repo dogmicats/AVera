@@ -104,14 +104,18 @@ class Views:
             all_tags = set()
             for r in c.execute(
                 "SELECT id,provider,library_key,is_online,is_strm,disc_part,file_size,duration_sec,"
-                "version_tags_json,has_external_sub FROM catalog_sources WHERE item_id=? ORDER BY id", (row["id"],)
+                "file_path,media_info_json,version_tags_json,has_external_sub FROM catalog_sources WHERE item_id=? ORDER BY id", (row["id"],)
             ):
                 if self.allowed is not None and r["library_key"] not in self.allowed:
                     continue
                 src = dict(r)
+                from server.providers.base import source_edition_marks
+                marks = source_edition_marks(src)
+                src.pop("file_path", None)
+                src.pop("media_info_json", None)
                 tags = src["version_tags"] = json.loads(src.pop("version_tags_json") or "[]")
-                src["marks"] = compute_marks(tags, has_external_sub=bool(src["has_external_sub"]))
-                all_tags.update(tags)
+                src["marks"] = compute_marks(marks)
+                all_tags.update(marks)
                 sources.append(src)
             completeness = c.execute(
                 "SELECT tier0_status,updated_at FROM item_completeness WHERE item_id=?", (row["id"],)

@@ -450,7 +450,7 @@ class _ProfilePageState extends State<ProfilePage> {
               ]),
               const SizedBox(height: 12),
 
-              if (app.canDownload || (app.isLoggedIn && app.isAdmin)) ...[
+              if (app.canDownload || app.isLoggedIn) ...[
                 _groupCard(pal, [
                   if (app.canDownload)
                     _row(
