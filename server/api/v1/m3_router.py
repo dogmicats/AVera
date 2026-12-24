@@ -573,6 +573,8 @@ def build_m3_router() -> APIRouter:
         dur: int = Query(default=15, ge=5, le=60),
         pace: str = Query(default="balanced"),
         seed: int = Query(default=0),
+        group_key: str = Query(default=""),
+        content_type: str = Query(default=""),
         allow_cloud: bool = Query(default=False),
         pool: str = Query(default=""),
         plib: str = Query(default=""),
@@ -585,11 +587,18 @@ def build_m3_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        group_ids = None
+        if group_key.strip():
+            from server.domains.group_scope import resolve_group_scope
+            group_ids, _ = resolve_group_scope(ctx, principal, group_key)
         return ctx.shorts.build_feed(
             limit=limit,
             dur_sec=dur,
             pace=pace,
             seed=seed,
+            group_key=group_key,
+            group_item_ids=group_ids,
+            content_type=content_type,
             user_id=principal.user_id,
             allow_cloud=allow_cloud,
             pool=pool,
