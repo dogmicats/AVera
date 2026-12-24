@@ -160,7 +160,15 @@ def preview(ctx, uid, iid, fields, source="", detail_url=""):
         if k == "plot" and value and risky_plot(value, merged.title, key):
             value = ""
         if not value:
-            line.update(reason="未找到清晰的封面，保留原图" if image else "没有可信新资料，保留原值")
+            if not valid and errors:
+                reason = "来源查询失败或受限，请检查来源状态后重试，保留原值"
+            elif image:
+                reason = "未找到可用的清晰图片，候选可能是占位图或无法访问，保留原图"
+            elif k == "plot":
+                reason = "来源没有可确认的本片简介，请尝试其他来源，保留原值"
+            else:
+                reason = "没有可信新资料，保留原值"
+            line.update(reason=reason)
             continue
         if image:
             if len(value) > 2000000:

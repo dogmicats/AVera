@@ -56,6 +56,7 @@ class ScrapedRawRecord:
     original_title: str = ""
     plot: str = ""
     actors: list[str] = field(default_factory=list)
+    male_actors: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     giga_tags: list[str] = field(default_factory=list)
     studio: str = ""
@@ -82,6 +83,7 @@ class ScrapedRawRecord:
             "plot": self.plot,
             "verified_synopsis": self.verified_synopsis,
             "actors": self.actors,
+            "male_actors": self.male_actors,
             "tags": self.tags,
             "giga_tags": self.giga_tags,
             "studio": self.studio,
@@ -109,6 +111,7 @@ class ScrapedRawRecord:
             plot=str(d.get("plot") or ""),
             verified_synopsis=d.get("verified_synopsis") is True,
             actors=list(d.get("actors") or []),
+            male_actors=list(d.get("male_actors") or []),
             tags=list(d.get("tags") or []),
             giga_tags=list(d.get("giga_tags") or []),
             studio=str(d.get("studio") or ""),
@@ -124,6 +127,18 @@ class ScrapedRawRecord:
             trailer_urls=list(d.get("trailer_urls") or []),
             source_url=str(d.get("source_url") or ""),
         )
+
+
+def _matches_canonical_code(found_code: str, canonical_key: str) -> bool:
+    found = re.sub(r"[^A-Za-z0-9]", "", found_code or "").upper()
+    key = re.sub(r"[^A-Za-z0-9]", "", canonical_key or "").upper()
+    if not found or not key:
+        return False
+    if found == key:
+        return True
+    target = re.fullmatch(r"([A-Z]{2,8})(\d+)", key)
+    candidate = re.fullmatch(r"(?:\d{1,4})?([A-Z]{2,8})(\d+)", found)
+    return bool(target and candidate and target[1] == candidate[1] and int(target[2]) == int(candidate[2]))
 
 
 def _strip_tags(raw: str) -> str:
@@ -450,6 +465,9 @@ class JavBusAdapter(BaseScraperAdapter):
                 html = self._page_text(resp)
                 if "driver-verify" in str(resp.url) or "Age Verification" in html[:2500]:
                     break
+                identifier = re.search(r"識別碼\s*[:：]\s*</span>\s*(?:<[^>]+>\s*)*([^<\s]+)", html, re.I)
+                if identifier and not _matches_canonical_code(identifier.group(1), lookup_code):
+                    continue
                 title_m = re.search(r"<h3[^>]*>(.*?)</h3>", html, re.S | re.I)
                 if not title_m:
                     continue
@@ -534,21 +552,16 @@ class JavDBAdapter(BaseScraperAdapter):
         return re.sub(r"^(?:1PONDO|CARIB|10MUSUME|PACO|MURAMURA|TOKYOHOT)-", "", ck, flags=re.I)
 
     def _pick_detail_href(self, search_html: str, query_code: str) -> str:
-        target_compact = re.sub(r"[^A-Za-z0-9]", "", query_code).upper()
-        target_variants = {re.sub(r"[^A-Za-z0-9]", "", v).upper() for v in _short_code_padding_variants(query_code)}
         # Match anchor cards in JavDB search results
         cards = re.findall(r'<a[^>]*href="(/v/[A-Za-z0-9]+)"[^>]*>([\s\S]*?)</a>', search_html)
-        fallback = ""
         for href, body in cards:
             uid_m = re.search(r'<div class="video-title"[^>]*>[\s\S]*?<strong>([^<]+)</strong>', body)
             if not uid_m:
                 uid_m = re.search(r"<strong>([^<]+)</strong>", body)
             code_txt = re.sub(r"[^A-Za-z0-9]", "", uid_m.group(1)).upper() if uid_m else ""
-            if code_txt in target_variants or code_txt == target_compact:
+            if _matches_canonical_code(code_txt, query_code):
                 return href
-            if not fallback and target_compact and target_compact in code_txt:
-                fallback = href
-        return fallback
+        return ""
 
     def fetch(self, canonical_key: str) -> ScrapedRawRecord | None:
         return self._fetch_from_domains(canonical_key, "https://javdb.com", self._fetch_domain)
@@ -590,6 +603,9 @@ class JavDBAdapter(BaseScraperAdapter):
                 return None
 
         # Parse real JavDB detail page (or synthetic fallback markup)
+        code_m = re.search(r"(?:番號|番号|ID)\s*[:：]\s*</strong>\s*<span[^>]*>(.*?)</span>", html, re.I | re.S)
+        if code_m and not _matches_canonical_code(_strip_tags(code_m.group(1)), q):
+            return None
         cur_title_m = re.search(r'<strong class="current-title"[^>]*>([\s\S]*?)</strong>', html, re.I)
         orig_title_m = re.search(r'<span class="origin-title"[^>]*>([\s\S]*?)</span>', html, re.I)
         if cur_title_m:
@@ -631,14 +647,13 @@ class JavDBAdapter(BaseScraperAdapter):
 
         # Female actresses from 演員 panel-block (exclude male actors marked symbol male)
         actors: list[str] = []
-        act_blk = re.search(r"演員:</strong>\s*<span[^>]*>([\s\S]*?)</span>", html)
+        male_actors: list[str] = []
+        act_blk = re.search(r"演員[:：]</strong>\s*<span[^>]*>([\s\S]*?)(?=</div>|</span>\s*</div>|$)", html)
         if act_blk:
             for a_name, after in re.findall(r'<a[^>]*>([^<]+)</a>([\s\S]{0,60}?)(?=<a|$)', act_blk.group(1)):
-                if "symbol male" in after:
-                    continue
                 nm = html_lib.unescape(a_name).strip()
                 if nm and nm not in ("N/A", "暫無"):
-                    actors.append(nm)
+                    (male_actors if re.search(r"symbol\s+male", after, re.I) else actors).append(nm)
         if not actors:
             actors = [html_lib.unescape(a).strip() for a in re.findall(r'class="actor-name"[^>]*>([^<]+)<', html) if a.strip()]
 
@@ -660,6 +675,7 @@ class JavDBAdapter(BaseScraperAdapter):
             title=title,
             original_title=original_title,
             actors=actors,
+            male_actors=male_actors,
             tags=tags,
             studio=html_lib.unescape(studio_m.group(1)).strip() if studio_m else "",
             publisher=html_lib.unescape(pub_m.group(1)).strip() if pub_m else "",
@@ -697,6 +713,10 @@ class Jav321Adapter(BaseScraperAdapter):
         if resp is None:
             return None
         html = self._page_text(resp)
+        code_m = re.search(r"<b>\s*(?:品番|商品番号)\s*</b>\s*[:：]\s*([^<\s]+)", html, re.I)
+        found_code = code_m.group(1) if code_m else str(resp.url).split("/video/", 1)[-1].split("?", 1)[0].strip("/")
+        if not _matches_canonical_code(found_code, canonical_key):
+            return None
         h3_m = re.search(r"<h3[^>]*>([\s\S]*?)</h3>", html, re.I)
         if not h3_m:
             return None
@@ -730,7 +750,7 @@ class Jav321Adapter(BaseScraperAdapter):
             cover = ""
         stills = list(dict.fromkeys(
             _abs_url(base, u)
-            for u in re.findall(r'<img[^>]*class="img-responsive"[^>]*src="([^"]+)"', html, re.I)
+            for u in re.findall(r'<a\b[^>]*href=["\']/?snapshot/[^"\']*["\'][^>]*>\s*<img\b[^>]*src=["\']([^"\']+)', html, re.I)
             if u and _abs_url(base, u) != cover and not portrait_asset(u)
         ))
         plot = structured_plot(html, title, canonical_key) or jav321_plot(html, title, canonical_key)
@@ -811,17 +831,25 @@ class AVBaseAdapter(BaseScraperAdapter):
 
     @classmethod
     def from_work(cls, canonical_key: str, work: dict[str, Any], source_url: str = "") -> ScrapedRawRecord | None:
+        if work.get("work_id") and not _matches_canonical_code(str(work["work_id"]), canonical_key):
+            return None
         products = [p for p in work.get("products") or [] if isinstance(p, dict)]
-        product = next((p for p in products if p.get("source") == "DMM"), None)
-        if product is None:
-            product = next((p for p in products if p.get("image_url")), products[0] if products else {})
+        from server.scraper.cropper import is_placeholder_url
+        def useful_image(p):
+            image = str(p.get("image_url") or p.get("thumbnail_url") or "")
+            return image if not is_placeholder_url(image, ("nowprinting", "now_printing", "noimage", "no_image", "placeholder")) else ""
+        def score(p):
+            return (bool(useful_image(p)), len(p.get("sample_image_urls") or []), bool((p.get("iteminfo") or {}).get("description")))
+        ordered = sorted(products, key=score, reverse=True)
+        product = ordered[0] if ordered else {}
         title = str(work.get("title") or product.get("title") or "").strip()
         if not title:
             return None
         info = product.get("iteminfo") or {}
         minutes = re.search(r"\d+", str(info.get("volume") or ""))
         stills = []
-        for image in product.get("sample_image_urls") or []:
+        samples = max((p.get("sample_image_urls") or [] for p in ordered), key=len, default=[])
+        for image in samples:
             if isinstance(image, dict):
                 image = image.get("l") or image.get("s")
             if isinstance(image, str) and image:
@@ -829,10 +857,10 @@ class AVBaseAdapter(BaseScraperAdapter):
         return ScrapedRawRecord(
             source_id=cls.source_id,
             canonical_key=canonical_key,
-            number=str(work.get("work_id") or canonical_key),
+            number=canonical_key,
             title=title,
             original_title=title,
-            plot=str(info.get("description") or "").strip(),
+            plot=next((str((p.get("iteminfo") or {}).get("description")).strip() for p in ordered if (p.get("iteminfo") or {}).get("description")), ""),
             actors=[
                 c["actor"]["name"] for c in work.get("casts") or []
                 if isinstance(c, dict) and isinstance(c.get("actor"), dict) and c["actor"].get("name")
@@ -844,8 +872,8 @@ class AVBaseAdapter(BaseScraperAdapter):
             director=cls._director(info.get("director")),
             release_date=cls._release_date(work.get("min_date") or product.get("date")),
             runtime_sec=int(minutes.group()) * 60 if minutes else 0,
-            poster_url=str(product.get("thumbnail_url") or product.get("image_url") or ""),
-            fanart_url=str(product.get("image_url") or product.get("thumbnail_url") or ""),
+            poster_url=next((useful_image(p) for p in ordered if useful_image(p)), ""),
+            fanart_url=next((useful_image(p) for p in ordered if useful_image(p)), ""),
             extrafanart=stills,
             trailer_urls=[str(product["sample_movie_url"])] if product.get("sample_movie_url") else [],
             source_url=source_url,
@@ -911,6 +939,12 @@ class MGStageAdapter(BaseScraperAdapter):
         if not h1_m:
             return None
         title = _strip_tags(h1_m.group(1))
+        def label(name):
+            m = re.search(rf"{name}\s*[:：]?\s*</th>\s*<td[^>]*>(.*?)</td>", html, re.I | re.S)
+            return _strip_tags(m.group(1)) if m else ""
+        code = label("品番")
+        if code and not _matches_canonical_code(code, canonical_key):
+            return None
         cover_m = re.search(r'class="link_magnify"[^>]*href="([^"]+)"', html)
         plot_m = re.search(r'<p class="txt introduction"[^>]*>([\s\S]*?)</p>', html, re.I)
         rel_m = re.search(r"配信開始日：</th>\s*<td[^>]*>\s*([0-9]{4}/[0-9]{2}/[0-9]{2})", html)
@@ -927,6 +961,7 @@ class MGStageAdapter(BaseScraperAdapter):
             plot=_strip_tags(plot_m.group(1)) if plot_m else "",
             actors=[html_lib.unescape(a).strip() for a in actors if a.strip()],
             tags=[html_lib.unescape(t).strip() for t in tags if t.strip()],
+            studio=label("メーカー"), series=label("シリーズ"), publisher=label("レーベル"),
             release_date=rel_m.group(1).replace("/", "-") if rel_m else "",
             runtime_sec=int(len_m.group(1)) * 60 if len_m else 0,
             poster_url=_abs_url(base, cover_m.group(1)) if cover_m else "",
@@ -1410,7 +1445,7 @@ class TokyoHotAdapter(BaseScraperAdapter):
         sresp = self._get(f"{base}/product/?q={quote(code)}")
         if sresp.status_code == 404:
             return None
-        ids = list(dict.fromkeys(re.findall(r'href="/product/(\d+)/"', sself._page_text(resp))))
+        ids = list(dict.fromkeys(re.findall(r'href="/product/(\d+)/"', self._page_text(sresp))))
         if not ids:
             return None
         url = f"{base}/product/{ids[0]}/"
@@ -1748,7 +1783,7 @@ def _detail_record(sid: str, key: str, url: str, page: str) -> ScrapedRawRecord 
     if sid == "fc2hub":
         code = rf"FC2[-_ ]?(?:PPV[-_ ]?)?{number}"
     elif sid == "fanza":
-        code = rf"(?:{code}|{re.escape(prefix)}{number.zfill(5)})"
+        code = rf"(?:(?:\d{{1,3}})?{re.escape(prefix)}0*{int(number)}|{code})"
     product = {}
     for script in re.findall(r"""<script\b[^>]*type=["']application/ld\+json["'][^>]*>(.*?)</script>""",
                              page, re.I | re.S):
@@ -1791,7 +1826,15 @@ def _detail_record(sid: str, key: str, url: str, page: str) -> ScrapedRawRecord 
         cover = ""
     plot = str(product.get("description") or first(
         r"""<(?:div|p)\b[^>]*(?:class|id|itemprop)=["'][^"']*\b(?:description|synopsis|plot|mg-b20)\b[^"']*["'][^>]*>(.*?)</(?:div|p)>"""
-    ) or meta.get("og:description") or meta.get("description") or "")
+    ) or "")
+    if not plot:
+        seo = str(meta.get("og:description") or meta.get("description") or "")
+        if not re.search(r"免费在线|免费看|在线观看|AirAV|JavTen|FC2Hub|磁力|在线播放", seo, re.I):
+            remainder = seo.replace(title, "")
+            for tag in _names(re.split(r"[,、，]", str(meta.get("keywords") or ""))):
+                remainder = remainder.replace(tag, "")
+            if len(re.sub(r"[\W_]+", "", remainder)) >= 24:
+                plot = seo
     if len(plot) > 12000 or risky_plot(plot, title, key):
         plot = ""
     tags = _names(product.get("genre")) or links("tags?|genre|category")
@@ -1849,9 +1892,13 @@ class FanzaAdapter(BaseScraperAdapter):
             return None
         prefix, number = canonical_key.lower().split("-")
         base = self.source_config()["domains"][0].rstrip("/")
-        url = f"{base}/digital/videoa/-/detail/=/cid={prefix}{number.zfill(5)}/"
+        cid = f"{prefix}{number.zfill(5)}"
+        url = f"{base}/digital/videoa/-/detail/=/cid={cid}/"
         with self._build_client(url, timeout=4.0, headers={"Accept-Language": "ja"}) as client:
             resp = self._check_response(client.get(url, follow_redirects=False))
+            if resp.status_code == 404 and prefix in {"abw", "abp", "abf", "chn", "sga", "abs", "bgn", "yrh", "tre", "ppt"}:
+                url = f"{base}/digital/videoa/-/detail/=/cid=118{cid}/"
+                resp = self._check_response(client.get(url, follow_redirects=False))
         page = self._page_text(resp)
         if resp.is_redirect or resp.status_code == 451 or re.search(
                 r"not available in your (?:area|country|region)|ご利用いただけない地域|地域からはご利用|geoblock",
