@@ -356,7 +356,7 @@ Longtime favorites like Emby, Jellyfin, Stash, Jvedio, Amane, MDCx, and JavSP �
 ---
 
 <p align="center">
-  AVera 自有代码采用 <a href="LICENSE">MIT 许可</a>　·　
+  AVera 自有代码采用 <a href="LICENSE">PolyForm Noncommercial 1.0.0 许可</a>（个人非商业免费使用，禁止倒卖与商业化）　·　
   <a href="https://dogmicats.github.io/AVera/guide.html">上手教程</a>　·　
   <a href="https://dogmicats.github.io/AVera/help.html">常见问题</a>　·　
   <a href="https://dogmicats.github.io/AVera/help.html#privacy">隐私与反馈</a>　·　

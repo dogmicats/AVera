@@ -523,6 +523,53 @@ def build_m35_router() -> APIRouter:
         assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         return ctx.discovery.set_rating(canonical_key, 0, user_id=principal.user_id, previous_score=previous_score)
 
+    @router.get("/satisfaction/{canonical_key}")
+    def v1_get_satisfaction(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        return ctx.search_stats_tier.get_satisfaction(canonical_key, user_id=principal.user_id)
+
+    @router.post("/satisfaction/{canonical_key}")
+    async def v1_post_satisfaction(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        body: dict[str, Any] = {}
+        try:
+            raw = await request.body()
+            if raw:
+                body = await request.json()
+        except Exception:
+            body = {}
+        try:
+            return ctx.search_stats_tier.record_satisfaction(
+                canonical_key,
+                user_id=principal.user_id,
+                position_sec=float(body.get("position_sec") or 0.0),
+                duration_sec=float(body.get("duration_sec") or 0.0),
+                source_id=int(body.get("source_id") or 0),
+                local_hour=int(body["local_hour"]) if body.get("local_hour") is not None else -1,
+                marked_date=str(body.get("marked_date") or ""),
+                note=str(body.get("note") or ""),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.delete("/satisfaction/{canonical_key}/latest")
+    def v1_undo_latest_satisfaction(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        return ctx.search_stats_tier.undo_satisfaction(canonical_key, user_id=principal.user_id)
+
+    @router.delete("/satisfaction/events/{event_id}")
+    def v1_undo_satisfaction_event(event_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.undo_satisfaction(event_id=event_id, user_id=principal.user_id)
+
+    @router.delete("/satisfaction/{canonical_key}")
+    def v1_clear_item_satisfaction(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        return ctx.search_stats_tier.clear_satisfaction(canonical_key, user_id=principal.user_id)
+
+    @router.delete("/satisfaction")
+    def v1_clear_all_satisfaction(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.clear_satisfaction(user_id=principal.user_id)
+
     @router.get("/daily")
     def v1_get_daily(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         return ctx.discovery.get_daily_config(user_id=principal.user_id)
@@ -1152,6 +1199,25 @@ def build_m35_router() -> APIRouter:
     @router.get("/stats/conflict")
     def v1_stats_conflict(from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         return ctx.search_stats_tier.stats_conflict(date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+
+    @router.get("/stats/satisfaction")
+    def v1_stats_satisfaction(
+        from_: str = Query(default="", alias="from"),
+        to: str = "",
+        year: int = 0,
+        limit: int = 12,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        allowed = resolve_allowed_library_keys(ctx, principal)
+        return ctx.search_stats_tier.stats_satisfaction(
+            date_from=from_,
+            date_to=to,
+            year=year,
+            limit=limit,
+            user_id=principal.user_id,
+            allowed_library_keys=allowed,
+        )
 
     @router.post("/stats/rebuild")
     def v1_stats_rebuild(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
