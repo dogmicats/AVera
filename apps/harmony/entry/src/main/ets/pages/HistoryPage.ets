@@ -254,6 +254,20 @@ struct HistoryPage {
     setPageFullScreen(getContext(this), true);
   }
 
+  @Builder
+  private deleteSwipeAction(itemId: number) {
+    Text('删除')
+      .fontSize(13)
+      .fontColor('#FFFFFF')
+      .width(72)
+      .height('100%')
+      .textAlign(TextAlign.Center)
+      .backgroundColor(Theme.DANGER)
+      .onClick(() => {
+        this.remove(itemId);
+      })
+  }
+
   build() {
     Navigation(this.navStack) {
       Stack({ alignContent: Alignment.Bottom }) {
@@ -439,16 +453,7 @@ struct HistoryPage {
                   .swipeAction({
                     end: {
                       builder: () => {
-                        Text('删除')
-                          .fontSize(13)
-                          .fontColor('#FFFFFF')
-                          .width(72)
-                          .height('100%')
-                          .textAlign(TextAlign.Center)
-                          .backgroundColor(Theme.DANGER)
-                          .onClick(() => {
-                            this.remove(item.id);
-                          })
+                        this.deleteSwipeAction(item.id);
                       }
                     }
                   })

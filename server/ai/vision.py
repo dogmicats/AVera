@@ -728,7 +728,7 @@ class VisionIntelligenceService:
         self._coverage = TTLCache(30, 8)
         self._wardrobe_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wardrobe")
         self.actor_photos = None
-        self._vc_summary_cache: tuple[float, int | None, list[dict[str, Any]]] | None = None
+        self._vc_summary_cache = TTLCache(120, 32)
         self._auto_backfill_kicked = False
         self._vision_start_lock = threading.Lock()
         self._gallery_reviewing = False
@@ -1150,7 +1150,7 @@ class VisionIntelligenceService:
                 attributes,
             )
 
-        self._vc_summary_cache = None
+        self._vc_summary_cache.clear()
         return {
             "ok": True,
             "canonical_key": canonical_key,
@@ -1176,11 +1176,17 @@ class VisionIntelligenceService:
     def list_visual_channels(self, *, user_id: int | None = None, with_previews: bool = True,
                              allowed_library_keys: set[str] | None = None,
                              group_item_ids: set[int] | None = None) -> list[dict[str, Any]]:
-        now = time.monotonic()
-        cache = self._vc_summary_cache
-        if user_id is None and allowed_library_keys is None and group_item_ids is None and with_previews and cache and cache[0] > now and cache[1] is None:
-            return cache[2]
+        key = (user_id, None if allowed_library_keys is None else tuple(sorted(allowed_library_keys)),
+               None if group_item_ids is None else tuple(sorted(group_item_ids)), with_previews)
+        version = self.db.version("visual_channels", "catalog_items", "catalog_sources", "still_attrs",
+                                  "media_palettes", "personal_hidden_metadata", "smart_groups", "group_members",
+                                  "personal_works")
+        return self._vc_summary_cache.get_or_create(
+            key, lambda: self._load_visual_channels(user_id=user_id, with_previews=with_previews,
+                                                    allowed_library_keys=allowed_library_keys,
+                                                    group_item_ids=group_item_ids), version=version)
 
+    def _load_visual_channels(self, *, user_id, with_previews, allowed_library_keys, group_item_ids):
         scope, owner = self._channel_scope(user_id)
         preset_by_slug = {c["id"]: c for c in PRESET_VISUAL_CHANNELS}
         with self.db.user_db() as uconn:
@@ -1321,8 +1327,6 @@ class VisionIntelligenceService:
                     d["cover"] = chosen[0] if chosen else ""
             except Exception:
                 pass
-            if user_id is None and allowed_library_keys is None:
-                self._vc_summary_cache = (now + 300.0, user_id, out)
         return out
 
     def create_custom_channel(self, name: str, prompt: str, color_hint: str = "#D95382", *, user_id: int) -> dict[str, Any]:
@@ -1339,7 +1343,7 @@ class VisionIntelligenceService:
                 (user_id, slug, nm, pr, now),
             )
             cid = int(cur.lastrowid)
-        self._vc_summary_cache = None
+        self._vc_summary_cache.clear()
         return {
             "ok": True, "id": cid, "slug": slug, "name": nm, "prompt": pr, "prompt_text": pr,
             "color_hint": color_hint or "#D95382", "is_preset": 0, "is_builtin": 0,
@@ -1372,7 +1376,7 @@ class VisionIntelligenceService:
                 raise ValueError("内置视觉频道不可删除")
             uconn.execute("DELETE FROM visual_channels WHERE id=? AND user_id=? AND is_preset=0",
                           (row["id"], user_id))
-        self._vc_summary_cache = None
+        self._vc_summary_cache.clear()
         return {"ok": True, "deleted_id": int(row["id"])}
 
     def _resolve_channel_spec(self, prompt_or_channel: str, *, user_id=None, required=False) -> tuple[str, list[str], str, set[str], set[str]]:

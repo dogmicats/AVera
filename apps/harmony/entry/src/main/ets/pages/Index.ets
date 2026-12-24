@@ -16,13 +16,11 @@ import { ProfileTab } from './ProfileTab';
 import { AppConfig } from '../common/AppConfig';
 import { UpdateWatch } from '../common/UpdateWatch';
 import { ActorsTab } from '../ext/actors/ActorsTab';
-import { ShortsView, prefetchShorts } from '../view/ShortsView';
+import { ShortsView } from '../view/ShortsView';
 import { GlowOrb, ParticleField, setFxLow } from '../view/Fx';
 import { Motion, HOME_BOOT_CACHE_KEY } from '../common/Motion';
 import { SwipeSession } from '../common/SwipeSession';
 import { cacheReadStale } from '../common/PageCache';
-import { httpGet } from '../common/Http';
-import { fetchAiConfig } from '../common/ChaptersApi';
 
 @Entry
 @Component
@@ -110,6 +108,8 @@ struct Index {
   @State discoverRefresh: number = 0;
   @State libRefresh: number = 0;
   @State actorsRefresh: number = 0;
+  /** 仅懒挂载已访问过的 Tab：冷启绝不提前挂载片库/发现/演员/我的并发出 20+ 并发重请求。 */
+  @State tabMounted: boolean[] = [true, false, false, false, false];
   /** 实测每个 Tab 居中盒子的屏幕 X 起点，确保共享玻璃光环像素级严丝合缝。 */
   @State tabLefts: number[] = [-1, -1, -1, -1, -1];
   /**
@@ -275,20 +275,8 @@ struct Index {
       this.connecting = false;
       this.failBanner = '';
       this.refreshTabs();
-      // 刷一刷预取（2.6.2.15）：负一屏是「跟手叠层」，拖动时才挂载 ShortsView，
-      // 不预取的话首次进来要等一次冷查询（5.7s）→ 固定闪「正在取片段」。
-      // **必须放在 connect() 之后**：`Store.I.ready` 要等 loadConfig 回来才为 true，
-      // 提前调会直接空跑（`prefetchShorts` 见 !ready 就返回）。
-      prefetchShorts();
-      // 静默预探大模型 API 配置状态，并预取个性化推荐搜索词，确保首帧打开搜索页即呈现灰色占位推荐词
-      fetchAiConfig().then((cfg) => {
-        const mode: string = (cfg.llm_configured && !cfg.paused) ? 'smart' : 'classic';
-        httpGet(`${Store.I.user}/api/user/search/recommendations?mode=${mode}`, Store.I.token, 8000)
-          .then((raw: string) => {
-            AppStorage.setOrCreate<string>('amaneSearchRecJson', raw);
-          })
-          .catch(() => {});
-      }).catch(() => {});
+      // 不再在冷启首帧后台预取刷一刷（会并发触发 /api/user/shorts 与大量章节缩略图 ffmpeg），
+      // 也不再请求已废弃的 /api/user/search/recommendations，按需进入对应页再加载。
       // 连接就绪后静默回传上次的崩溃栈；失败会保留本地文件，不影响启动
       const ctx = getContext(this) as common.UIAbilityContext;
       uploadCrashLog(ctx).catch(() => {});
@@ -321,9 +309,15 @@ struct Index {
 
   private refreshTabs(): void {
     this.homeRefresh++;
-    this.libRefresh++;
-    this.discoverRefresh++;
-    this.actorsRefresh++;
+    if (this.tabMounted[1]) {
+      this.libRefresh++;
+    }
+    if (this.tabMounted[this.discoverIndex]) {
+      this.discoverRefresh++;
+    }
+    if (AppConfig.ENABLE_ACTORS && this.tabMounted[this.actorIndex]) {
+      this.actorsRefresh++;
+    }
   }
 
   onPageShow(): void {
@@ -632,13 +626,17 @@ struct Index {
       .backgroundColor(Theme.BG)
 
       TabContent() {
-        LibraryTab({ refreshKey: this.libRefresh })
+        if (this.tabMounted[1]) {
+          LibraryTab({ refreshKey: this.libRefresh })
+        }
       }
       .tabBar(this.TabBarItem(1, '片库', $r('app.media.ic_tab_lib')))
       .backgroundColor(Theme.BG)
 
       TabContent() {
-        DiscoverTab({ refreshKey: this.discoverRefresh })
+        if (this.tabMounted[this.discoverIndex]) {
+          DiscoverTab({ refreshKey: this.discoverRefresh })
+        }
       }
       .tabBar(this.TabBarItem(this.discoverIndex, '发现', $r('sys.symbol.wand_and_stars'), true))
       .backgroundColor(Theme.BG)
@@ -646,14 +644,18 @@ struct Index {
       // 公开扩展 actors：演员网格。关掉 ENABLE_ACTORS 时后面的 Tab index 会自动前移
       if (AppConfig.ENABLE_ACTORS) {
         TabContent() {
-          ActorsTab({ refreshKey: this.actorsRefresh })
+          if (this.tabMounted[this.actorIndex]) {
+            ActorsTab({ refreshKey: this.actorsRefresh })
+          }
         }
         .tabBar(this.TabBarItem(this.actorIndex, '演员', $r('app.media.ic_tab_actor')))
         .backgroundColor(Theme.BG)
       }
 
       TabContent() {
-        ProfileTab({ refreshKey: this.homeRefresh })
+        if (this.tabMounted[this.profileIndex]) {
+          ProfileTab({ refreshKey: this.homeRefresh })
+        }
       }
       .tabBar(this.TabBarItem(this.profileIndex, '我的', $r('app.media.ic_tab_me')))
       .backgroundColor(Theme.BG)
@@ -731,8 +733,18 @@ struct Index {
         this.flowArmed = true;
       }
       this.currentTab = index;
+      const firstMount: boolean = index >= 0 && index < this.tabMounted.length && !this.tabMounted[index];
+      if (firstMount) {
+        const nextMounted: boolean[] = this.tabMounted.slice();
+        nextMounted[index] = true;
+        this.tabMounted = nextMounted;
+      }
       // 换 tab 一律把底栏放出来：新页面的滚动位置是新的，留着收起会显得「导航不见了」
       NavBarWatch.reset();
+      if (firstMount) {
+        // 首次挂载由目标 Tab 自身 aboutToAppear 发起唯一一次加载，不再叠加 refreshKey 双发请求
+        return;
+      }
       if (index === 0) {
         // 切回首页仅触发轻量静默同步（带节流），不再同时双发 homeRefresh + homeResume 重洗 Hero
         this.homeResume++;
