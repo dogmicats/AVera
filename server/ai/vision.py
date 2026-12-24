@@ -915,10 +915,10 @@ class VisionIntelligenceService:
     # Still Indexing & Visual Channel Recall
     # ------------------------------------------------------------------
 
-    def text_embeddings(self, texts: list[str]) -> tuple[str, list[list[float]]]:
+    def text_embeddings(self, texts: list[str], *, local_only: bool = False) -> tuple[str, list[list[float]]]:
         """Keep all clauses in one encoder space. A broken external service can fall back locally."""
         cfg = self.get_ml_config(include_secret=False)
-        if cfg["enabled"]:
+        if cfg["enabled"] and not local_only:
             queries = [self.embed_text_via_ml(text) for text in texts]
             if queries and all(queries):
                 return still_index.external_name(cfg["model"]), queries
@@ -1115,10 +1115,11 @@ class VisionIntelligenceService:
                 (user_id,))
 
     def list_visual_channels(self, *, user_id: int | None = None, with_previews: bool = True,
-                             allowed_library_keys: set[str] | None = None) -> list[dict[str, Any]]:
+                             allowed_library_keys: set[str] | None = None,
+                             group_item_ids: set[int] | None = None) -> list[dict[str, Any]]:
         now = time.monotonic()
         cache = self._vc_summary_cache
-        if user_id is None and allowed_library_keys is None and with_previews and cache and cache[0] > now and cache[1] is None:
+        if user_id is None and allowed_library_keys is None and group_item_ids is None and with_previews and cache and cache[0] > now and cache[1] is None:
             return cache[2]
 
         scope, owner = self._channel_scope(user_id)
@@ -1131,7 +1132,7 @@ class VisionIntelligenceService:
             attr_cnt = int(uconn.execute("SELECT COUNT(*) FROM still_attrs WHERE canonical_key != '_dims'").fetchone()[0])
 
         # Gentle one-shot background warmup for local stills if visual index is still cold
-        if (with_previews and allowed_library_keys is None and not self._auto_backfill_kicked and attr_cnt < 24
+        if (with_previews and allowed_library_keys is None and group_item_ids is None and not self._auto_backfill_kicked and attr_cnt < 24
                 and self.get_vision_engine_settings()["idle_warmup"]):
             self._auto_backfill_kicked = True
             try:
@@ -1174,10 +1175,13 @@ class VisionIntelligenceService:
                 from server.media.scene_art import still_refs
                 where = ""
                 args = ()
+                if group_item_ids is not None:
+                    where += "AND ci.id IN (SELECT value FROM json_each(?)) "
+                    args = (json.dumps(list(group_item_ids)),)
                 if allowed_library_keys is not None:
-                    where = ("AND EXISTS(SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id AND "
+                    where += ("AND EXISTS(SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id AND "
                              "cs.library_key IN (SELECT value FROM json_each(?))) ")
-                    args = (json.dumps(list(allowed_library_keys)),)
+                    args = (*args, json.dumps(list(allowed_library_keys)))
                 if user_id is not None:
                     hidden = self.hidden_gallery_items(user_id)
                     if hidden:
@@ -1349,7 +1353,7 @@ class VisionIntelligenceService:
 
     def query_visual_channel(
         self, prompt_or_channel: str, *, limit: int = 24, allowed_library_keys: set[str] | None = None,
-        user_id: int | None = None, require_channel: bool = False,
+        user_id: int | None = None, require_channel: bool = False, group_item_ids: set[int] | None = None,
     ) -> dict[str, Any]:
         """Visual channel recall: fuses per-still visual style tags/features, ML cosine (when enabled), and film cues."""
         ch_name, keywords, target_mood, target_vtags, target_styles = self._resolve_channel_spec(
@@ -1378,6 +1382,8 @@ class VisionIntelligenceService:
                 "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, poster_path, fanart_path, extrafanart_json "
                 "FROM catalog_items ORDER BY updated_at DESC"
             ).fetchall()
+            if group_item_ids is not None:
+                items = [r for r in items if int(r["id"]) in group_item_ids]
             if allowed_library_keys is not None:
                 allowed_ids = {
                     int(s["item_id"]) for s in cconn.execute("SELECT item_id, library_key FROM catalog_sources")

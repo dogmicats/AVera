@@ -1094,6 +1094,39 @@ export async function runManualScrape(payload: {
   });
 }
 
+export interface QuickAddCatalogItem {
+  item_id: number;
+  canonical_key: string;
+  number: string;
+  title?: string;
+  poster?: string;
+  status: 'created' | 'existing' | string;
+  scraped?: boolean;
+  scrape_note?: string;
+  wanted?: boolean;
+  sources_hit?: string[];
+}
+
+export interface QuickAddCatalogResponse {
+  ok: boolean;
+  created: number;
+  existing: number;
+  items: QuickAddCatalogItem[];
+}
+
+export async function quickAddNumbersV1(payload: {
+  number?: string;
+  numbers?: string[];
+  scrape_now?: boolean;
+  add_wanted?: boolean;
+}): Promise<QuickAddCatalogResponse> {
+  return transport.request('/api/v1/catalog/quick-add', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 90000,
+  });
+}
+
 export async function rescrapeItemV1(
   itemId: number,
   payload: { number?: string; learn_affix?: boolean; use_cache?: boolean },

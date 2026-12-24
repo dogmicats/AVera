@@ -64,6 +64,7 @@ import {
   fetchAnalyzedFilmsV1,
   fetchCreatorDiscoverV1,
   fetchLocalDramasV1,
+  fetchSmartGroupsV1,
   fetchVirtualFacets,
   type CreatorDiscoverProfile,
 } from '@/api/averaV1';
@@ -155,6 +156,18 @@ export const DiscoverPage: React.FC = () => {
   const activePinChapter = Number(searchParams.get('chidx') || 0);
   const activeChannelId = Number(searchParams.get('ch') || 0);
   const classicGallery = searchParams.get('classic') === '1';
+  const groupKey = searchParams.get('group')?.trim() || '';
+  const { data: smartGroups = [] } = useQuery({
+    queryKey: ['smart-groups'],
+    queryFn: fetchSmartGroupsV1,
+    enabled: Boolean(groupKey) && !transport.isDemoMode(),
+  });
+  const activeGroup = smartGroups.find((g) => g.group_key === groupKey);
+  const clearGroupScope = () => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('group');
+    setSearchParams(next, { replace: true });
+  };
   const [plotHeroOrigin, setPlotHeroOrigin] = useState<PlotHeroOrigin | null>(null);
   const setActivePlotTagId = (id: number, pinMid = 0, pinChapter = 0) => {
     const next = new URLSearchParams(searchParams);
@@ -360,7 +373,7 @@ export const DiscoverPage: React.FC = () => {
   });
 
   const shouldProbeGallery =
-    view === 'gallery' && !classicGallery && activeChannelId === 0 && galleryConnected && Boolean(gallerySession);
+    view === 'gallery' && !groupKey && !classicGallery && activeChannelId === 0 && galleryConnected && Boolean(gallerySession);
   const galleryStatus = useQuery({
     queryKey: ['gallery-status', gallerySession],
     queryFn: () => transport.request<{ available?: boolean }>('/api/v1/gallery/status'),
@@ -373,21 +386,21 @@ export const DiscoverPage: React.FC = () => {
   const useClassicGallery = view === 'gallery' && !useNewGallery && !galleryStatusPending;
 
   const { data: channelsRes } = useQuery({
-    queryKey: ['visual-channels', authUser?.id ?? authUser?.user_id],
-    queryFn: fetchVisualChannels,
+    queryKey: ['visual-channels', authUser?.id ?? authUser?.user_id, groupKey],
+    queryFn: () => fetchVisualChannels(groupKey || undefined),
     enabled: view === 'hub' || useClassicGallery,
   });
 
   const { data: channelPool = [], isError: channelError, isFetching: channelLoading, refetch: reloadChannel } = useQuery({
-    queryKey: ['visual-channel-stills', authUser?.id ?? authUser?.user_id, activeChannelId],
-    queryFn: () => fetchVisualChannelStills(activeChannelId),
+    queryKey: ['visual-channel-stills', authUser?.id ?? authUser?.user_id, activeChannelId, groupKey],
+    queryFn: () => fetchVisualChannelStills(activeChannelId, groupKey || undefined),
     enabled: useClassicGallery && activeChannelId > 0,
   });
 
   const viewer = authUser?.id ?? authUser?.user_id;
   const effectivePlotSort: PlotTagSort = view === 'plot' ? plotSort : hubPlotMode;
   const tagsQuery = useInfiniteQuery({
-    queryKey: ['plot-tags-paged', viewer, view === 'plot' ? plotSearch : '', effectivePlotSort, plotSeed],
+    queryKey: ['plot-tags-paged', viewer, view === 'plot' ? plotSearch : '', effectivePlotSort, plotSeed, groupKey],
     initialPageParam: 0,
     queryFn: ({ pageParam }) =>
       fetchPlotTagsPage(view === 'plot' ? plotSearch : '', {
@@ -395,6 +408,7 @@ export const DiscoverPage: React.FC = () => {
         limit: 120,
         sort: effectivePlotSort,
         seed: plotSeed,
+        groupKey: groupKey || undefined,
       }),
     getNextPageParam: p => p.has_more && p.items.length ? p.offset + p.items.length : undefined,
     placeholderData: (prev) => prev,
@@ -402,12 +416,13 @@ export const DiscoverPage: React.FC = () => {
   });
   const plotTags = useMemo(() => tagsQuery.data?.pages.flatMap(p => p.items) ?? [], [tagsQuery.data]);
   const filmsQuery = useInfiniteQuery({
-    queryKey: ['plot-tag-media-paged', viewer, activePlotTagId, activePinMid, activePinChapter],
+    queryKey: ['plot-tag-media-paged', viewer, activePlotTagId, activePinMid, activePinChapter, groupKey],
     initialPageParam: 1,
     queryFn: ({ pageParam }) =>
       fetchPlotTagMedia(activePlotTagId, pageParam, {
         pinMid: activePinMid,
         pinChapter: activePinChapter,
+        groupKey: groupKey || undefined,
       }),
     getNextPageParam: (p, pages) => p.items.length && pages.length * 40 < p.total ? pages.length + 1 : undefined,
     enabled: view === 'plot' && activePlotTagId > 0,
@@ -1624,13 +1639,24 @@ export const DiscoverPage: React.FC = () => {
          * =================================================================== */
         <div className="space-y-6" data-testid={`discover-subview-${view}`}>
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <GlassCapsule size="sm" onClick={() => switchView('hub')}>
                 <ArrowLeft className="w-3.5 h-3.5" /> 返回发现
               </GlassCapsule>
               <h1 className="text-xl font-bold text-white tracking-tight">
                 {VIEW_TITLES[view]}
               </h1>
+              {groupKey && (view === 'plot' || view === 'gallery') ? (
+                <button
+                  type="button"
+                  onClick={clearGroupScope}
+                  title="点击清除分组范围，切回全库视角"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)] hover:brightness-110 cursor-pointer"
+                >
+                  <span>分组：{activeGroup ? `${activeGroup.icon || ''} ${activeGroup.name}`.trim() : groupKey}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              ) : null}
             </div>
 
             <div className="flex items-center gap-2">

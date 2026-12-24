@@ -15,8 +15,10 @@ import {
   ChevronUp,
   BookmarkPlus,
   Columns3,
+  Compass,
   Eye,
   Grid2x2,
+  Image as ImageIcon,
   LayoutGrid,
   List,
   Lock,
@@ -27,6 +29,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Star,
+  Tag,
   Trash2,
   Users,
   X,
@@ -41,7 +44,8 @@ import {
   fetchSmartGroupsV1,
   fetchTopFacetSuggestionsPage,
   previewSmartGroupV1,
-  runManualScrape,
+  quickAddNumbersV1,
+  type QuickAddCatalogItem,
 } from '@/api/averaV1';
 import { browsePageKey } from '@/api/warmRoutes';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
@@ -240,17 +244,37 @@ export const LibraryPage: React.FC = () => {
   const [expandedLibraries, setExpandedLibraries] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
   const [manageGroupsOpen, setManageGroupsOpen] = useState(false);
+  const [groupExploreOpen, setGroupExploreOpen] = useState(false);
+  const groupExploreRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!groupExploreOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (groupExploreRef.current && !groupExploreRef.current.contains(e.target as Node)) {
+        setGroupExploreOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setGroupExploreOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [groupExploreOpen]);
+  useEffect(() => { setGroupExploreOpen(false); }, [activeGroupKey]);
+
   const [quickScrapeOpen, setQuickScrapeOpen] = useState(false);
   const [quickScrapeInput, setQuickScrapeInput] = useState('');
+  const [quickScrapeNow, setQuickScrapeNow] = useState(true);
+  const [quickAddWanted, setQuickAddWanted] = useState(false);
   const [quickScrapeBusy, setQuickScrapeBusy] = useState(false);
   const [quickScrapeResult, setQuickScrapeResult] = useState<{
     ok: boolean;
-    number: string;
-    title?: string;
-    studio?: string;
-    actors?: string[];
-    item_id?: number;
-    sources_hit?: string[];
+    created: number;
+    existing: number;
+    items: QuickAddCatalogItem[];
     error?: string;
   } | null>(null);
   const quickScrapeRef = useRef<HTMLDivElement | null>(null);
@@ -279,34 +303,39 @@ export const LibraryPage: React.FC = () => {
     setQuickScrapeBusy(true);
     setQuickScrapeResult(null);
     try {
-      const r = await runManualScrape({ number: raw, use_cache: false, persist: true });
-      const merged = (r.merged || {}) as Record<string, unknown>;
-      const itemId = typeof r.item_id === 'number' && r.item_id > 0 ? r.item_id : undefined;
-      const hits = Array.isArray(r.sources_hit)
-        ? (r.sources_hit as string[])
-        : Object.values((merged.field_sources as Record<string, string>) || {});
-      const uniqueHits = Array.from(new Set(hits.filter(Boolean)));
-      const ok = Boolean(r.ok && (merged.title || merged.studio || itemId || uniqueHits.length > 0));
+      const r = await quickAddNumbersV1({
+        number: raw,
+        scrape_now: quickScrapeNow,
+        add_wanted: quickAddWanted,
+      });
+      const resItems = Array.isArray(r.items) ? r.items : [];
+      const ok = Boolean(r.ok && resItems.length > 0);
       setQuickScrapeResult({
         ok,
-        number: String(merged.number || raw).toUpperCase(),
-        title: String(merged.title || ''),
-        studio: String(merged.studio || ''),
-        actors: Array.isArray(merged.actors) ? (merged.actors as string[]) : [],
-        item_id: itemId,
-        sources_hit: uniqueHits,
-        error: ok ? undefined : String(r.reason_human || r.error || '暂未在已启用的资料源中查到该番号'),
+        created: Number(r.created || 0),
+        existing: Number(r.existing || 0),
+        items: resItems,
+        error: ok ? undefined : '未解析出有效番号，请检查输入格式',
       });
       if (ok) {
         void qc.invalidateQueries({ queryKey: ['browse'] });
         void qc.invalidateQueries({ queryKey: ['client-config'] });
-        pushToast(`已刮削并入库 ${String(merged.number || raw).toUpperCase()}`, 'accent');
+        void qc.invalidateQueries({ queryKey: ['v1-pool-summary'] });
+        const summary =
+          resItems.length === 1
+            ? resItems[0].status === 'existing'
+              ? `${resItems[0].number} 库内已存在`
+              : `已建档入库 ${resItems[0].number}`
+            : `已处理 ${resItems.length} 个番号（新建 ${r.created} · 已有 ${r.existing}）`;
+        pushToast(summary, 'accent');
       }
     } catch (err) {
       setQuickScrapeResult({
         ok: false,
-        number: raw.toUpperCase(),
-        error: err instanceof Error ? err.message : '刮削失败，请检查资料源网络设置',
+        created: 0,
+        existing: 0,
+        items: [],
+        error: err instanceof Error ? err.message : '建档入库失败，请检查网络连接',
       });
     } finally {
       setQuickScrapeBusy(false);
@@ -1373,6 +1402,69 @@ export const LibraryPage: React.FC = () => {
                   : `${total} ${seriesCollapse ? '个系列' : browseQuery.seriesCollapse ? '项' : '部'}`}
               </span>
             ) : null}
+            {activeGroup ? (
+              <div ref={groupExploreRef} className="relative">
+                <GlassCapsule
+                  size="sm"
+                  active={groupExploreOpen}
+                  aria-expanded={groupExploreOpen}
+                  onClick={() => setGroupExploreOpen((v) => !v)}
+                  title="仅在此分组范围内查看演员、剧情桥段、视觉画廊或导演与分类"
+                >
+                  <Compass className="w-3.5 h-3.5 text-[var(--ink)]" />
+                  <span>探索此分组</span>
+                  <ChevronDown className={`w-3 h-3 transition-transform ${groupExploreOpen ? 'rotate-180' : ''}`} />
+                </GlassCapsule>
+                {groupExploreOpen ? (
+                  <div className="absolute left-0 mt-2 w-52 p-1.5 rounded-2xl bg-[var(--bg-raised)] backdrop-blur-2xl border border-[var(--stroke-hi)] edge-light z-50 shadow-2xl space-y-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGroupExploreOpen(false);
+                        navigate(`/actors?group=${encodeURIComponent(activeGroup.group_key)}`);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-white/90 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer text-left"
+                    >
+                      <Users className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+                      <span>分组内的演员</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGroupExploreOpen(false);
+                        navigate(`/discover?tab=plot&group=${encodeURIComponent(activeGroup.group_key)}`);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-white/90 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer text-left"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+                      <span>分组内的剧情桥段</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGroupExploreOpen(false);
+                        navigate(`/discover?tab=gallery&group=${encodeURIComponent(activeGroup.group_key)}`);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-white/90 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer text-left"
+                    >
+                      <ImageIcon className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+                      <span>分组内的视觉画廊</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGroupExploreOpen(false);
+                        navigate(`/facets?kind=director&group=${encodeURIComponent(activeGroup.group_key)}`);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-white/90 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer text-left"
+                    >
+                      <Tag className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+                      <span>分组内的导演与分类</span>
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             {canShowPicks ? (
               <div className="flex flex-wrap items-center gap-1.5">
                 <div
@@ -1711,91 +1803,126 @@ export const LibraryPage: React.FC = () => {
                   }
                   setQuickScrapeOpen((v) => !v);
                 }}
-                title="输入番号直接联网刮削元数据与封面并入库"
+                title="手动输入单个或多个全新番号，直接建档刮削入库"
               >
-                <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />
-                <span>按番号刮削</span>
+                <Plus className="w-3.5 h-3.5 text-[var(--ink)]" />
+                <span>加番号</span>
               </GlassCapsule>
               {quickScrapeOpen ? (
-                <div className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] p-4 rounded-2xl bg-[var(--bg-raised)] backdrop-blur-2xl border border-[var(--stroke-hi)] edge-light z-50 space-y-3 shadow-2xl">
+                <div className="absolute right-0 mt-2 w-96 max-w-[calc(100vw-2rem)] p-4 rounded-2xl bg-[var(--bg-raised)] backdrop-blur-2xl border border-[var(--stroke-hi)] edge-light z-50 space-y-3 shadow-2xl">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-white">输入番号直接刮削入库</span>
+                    <span className="text-xs font-semibold text-white">手动添加番号直接入库</span>
                     <button
                       type="button"
-                      aria-label="关闭按番号刮削"
+                      aria-label="关闭添加番号"
                       onClick={() => setQuickScrapeOpen(false)}
                       className="text-[var(--text-dim)] hover:text-white cursor-pointer"
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      autoFocus
-                      value={quickScrapeInput}
-                      onChange={(e) => setQuickScrapeInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && !e.repeat) {
-                          void runQuickScrape();
-                        }
-                      }}
-                      placeholder="输入番号，如 PPPD-130"
-                      className="min-w-0 flex-1 px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--stroke-hi)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--accent)] font-mono uppercase"
-                    />
+                  <textarea
+                    autoFocus
+                    rows={2}
+                    value={quickScrapeInput}
+                    onChange={(e) => setQuickScrapeInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        void runQuickScrape();
+                      }
+                    }}
+                    placeholder="输入单个或多个番号（逗号、空格或换行分隔，最多 20 个）&#10;例如：SONE-123, PPPD-130"
+                    className="w-full px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--stroke-hi)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--accent)] font-mono uppercase resize-none"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--text-dim)]">
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={quickScrapeNow}
+                          onChange={(e) => setQuickScrapeNow(e.target.checked)}
+                          className="accent-[var(--accent)]"
+                        />
+                        <span>立即联网刮削</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={quickAddWanted}
+                          onChange={(e) => setQuickAddWanted(e.target.checked)}
+                          className="accent-[var(--accent)]"
+                        />
+                        <span>同时加入想看</span>
+                      </label>
+                    </div>
                     <PrimaryCta
                       size="sm"
                       disabled={quickScrapeBusy || !quickScrapeInput.trim()}
                       onClick={() => void runQuickScrape()}
                     >
-                      {quickScrapeBusy ? '刮削中…' : '刮削'}
+                      {quickScrapeBusy ? '入库中…' : '建档入库'}
                     </PrimaryCta>
                   </div>
                   <p className="text-[11px] text-[var(--text-dim)] leading-relaxed">
-                    直接联网查取封面、标题、演员与简介并写入片库，无需先有本地文件。
+                    无需本地视频文件即可提前建档与查取封面简介；日后同名视频入库会自动合并到同一条目。
                   </p>
                   {quickScrapeResult ? (
                     <div
-                      className={`rounded-xl border p-3 space-y-2 text-xs ${
+                      className={`rounded-xl border p-3 space-y-2 text-xs max-h-56 overflow-y-auto ${
                         quickScrapeResult.ok
                           ? 'border-[var(--stroke-hi)] bg-[var(--card)]'
                           : 'border-rose-500/30 bg-rose-500/10'
                       }`}
                     >
                       {quickScrapeResult.ok ? (
-                        <>
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono font-bold text-[var(--ink)]">{quickScrapeResult.number}</span>
-                            {quickScrapeResult.sources_hit?.length ? (
-                              <span className="text-[10px] text-[var(--text-dim)]">
-                                命中 {quickScrapeResult.sources_hit.length} 个资料源
-                              </span>
-                            ) : null}
+                        <div className="space-y-2">
+                          <div className="text-[11px] text-[var(--text-dim)]">
+                            新建 {quickScrapeResult.created} 部 · 库内已有 {quickScrapeResult.existing} 部
                           </div>
-                          {quickScrapeResult.title ? (
-                            <div className="text-[var(--text-primary)] font-medium line-clamp-2">{quickScrapeResult.title}</div>
-                          ) : null}
-                          {(quickScrapeResult.actors?.length || quickScrapeResult.studio) ? (
-                            <div className="text-[11px] text-[var(--text-dim)] truncate">
-                              {[quickScrapeResult.actors?.slice(0, 3).join(' · '), quickScrapeResult.studio].filter(Boolean).join(' · ')}
+                          {quickScrapeResult.items.map((it) => (
+                            <div
+                              key={`${it.canonical_key}-${it.item_id}`}
+                              className="flex items-center justify-between gap-2 p-2 rounded-lg bg-white/[0.04] border border-white/[0.06]"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-mono font-bold text-[var(--ink)]">{it.number}</span>
+                                  <span className={`px-1.5 py-0.2 rounded text-[10px] ${
+                                    it.status === 'existing'
+                                      ? 'bg-white/10 text-[var(--text-dim)]'
+                                      : 'bg-emerald-500/15 text-emerald-300'
+                                  }`}>
+                                    {it.status === 'existing' ? '已存在' : '已建档'}
+                                  </span>
+                                  {it.scraped ? (
+                                    <span className="text-[10px] text-emerald-300/90">已补资料</span>
+                                  ) : it.scrape_note ? (
+                                    <span className="text-[10px] text-amber-300/90 truncate">{it.scrape_note}</span>
+                                  ) : null}
+                                </div>
+                                {it.title && it.title !== it.number ? (
+                                  <div className="text-[11px] text-white/85 truncate mt-0.5">{it.title}</div>
+                                ) : null}
+                              </div>
+                              {it.item_id > 0 ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setQuickScrapeOpen(false);
+                                    navigate(`/item/${it.item_id}`);
+                                  }}
+                                  className="shrink-0 px-2.5 py-1 rounded-full text-[11px] bg-[var(--soft)] text-[var(--ink)] hover:brightness-110 cursor-pointer"
+                                >
+                                  查看 →
+                                </button>
+                              ) : null}
                             </div>
-                          ) : null}
-                          {quickScrapeResult.item_id ? (
-                            <div className="pt-1 flex justify-end">
-                              <PrimaryCta
-                                size="sm"
-                                onClick={() => {
-                                  setQuickScrapeOpen(false);
-                                  navigate(`/item/${quickScrapeResult.item_id}`);
-                                }}
-                              >
-                                查看作品详情 →
-                              </PrimaryCta>
-                            </div>
-                          ) : null}
-                        </>
+                          ))}
+                        </div>
                       ) : (
                         <div className="text-rose-200 leading-relaxed">
-                          {quickScrapeResult.error || '未能刮削到资料，请确认番号是否正确或稍后重试。'}
+                          {quickScrapeResult.error || '未能入库，请确认番号是否正确或稍后重试。'}
                         </div>
                       )}
                     </div>

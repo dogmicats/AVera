@@ -5068,6 +5068,7 @@ class SubtitlePlotService:
         seed: int = 0,
         sign_fn: Any = None,
         allowed_library_keys: set[str] | None = None,
+        group_canonical_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         sort_aliases = {
             "": "discover",
@@ -5089,7 +5090,7 @@ class SubtitlePlotService:
             cached = self._plot_tags_summary_cache
             visibility = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
             version = self.db.version("catalog_items", "media_plot_tags", "plot_tags", "media_chapters", "catalog_sources")
-            version = (version, visibility)
+            version = (version, visibility, None if group_canonical_keys is None else tuple(sorted(group_canonical_keys)))
             if not cached or time.monotonic() >= cached[0] or cached[2] != version:
                 # Don't read the catalog on a fresh install with no bindings.
                 with self.db.user_db() as uconn:
@@ -5108,6 +5109,8 @@ class SubtitlePlotService:
                                     "FROM catalog_items" + where, visibility or ()
                                 )
                             }
+                            if group_canonical_keys is not None:
+                                art_by_ck = {ck: art for ck, art in art_by_ck.items() if ck in group_canonical_keys}
                     tag_status = {
                         str(r["name"]): str(r["status"] or "candidate")
                         for r in uconn.execute("SELECT name, status FROM plot_tags").fetchall()
@@ -5461,6 +5464,7 @@ class SubtitlePlotService:
         pin_chapter: int = 0,
         sign_fn: Any = None,
         allowed_library_keys: set[str] | None = None,
+        group_canonical_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         """Return PlotTagMediaResp (`tag` object, best jumpable `scenes`, and deduplicated real film `items`)."""
         from server.domains.discovery import stable_facet_id
@@ -5531,6 +5535,9 @@ class SubtitlePlotService:
 
         if not tagged_cks:
             return {"ok": True, "tag": tag_obj, "scenes": [], "items": [], "total": 0}
+
+        if group_canonical_keys is not None:
+            tagged_cks = [ck for ck in tagged_cks if ck in group_canonical_keys]
 
         # Resolve ONLY real catalog_items (strictly drop LEGACY-ID-* ghosts!)
         meta_map: dict[str, dict[str, Any]] = {}

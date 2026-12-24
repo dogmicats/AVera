@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
-import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowDownWideNarrow, ArrowUpNarrowWide, Heart, Search, SlidersHorizontal, Star, Users, X } from 'lucide-react';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
+import { ArrowDownWideNarrow, ArrowUpNarrowWide, Heart, Layers, Search, SlidersHorizontal, Star, Users, X } from 'lucide-react';
 import { transport } from '@/adapters/transport';
+import { fetchSmartGroupsV1 } from '@/api/averaV1';
 import { defaultActors } from '@/api/warmRoutes';
 import { fetchActors } from '@/api/client';
 import { AmbientBackdrop, EmptyGlassState, GlassCapsule, SkeletonBlock } from '@/components/ui/GlassKit';
@@ -78,6 +79,18 @@ export const ActorsPage: React.FC = () => {
   const returnKey = useMemo(() => ['actors-return', scope, entry], [scope, entry]);
   const [saved] = useState(() => nav === 'POP' && scope ? qc.getQueryData<ActorReturn>(returnKey) : undefined);
   const [searchParams, setSearchParams] = useSearchParams();
+  const groupKey = searchParams.get('group')?.trim() || '';
+  const { data: smartGroups = [] } = useQuery({
+    queryKey: ['smart-groups'],
+    queryFn: fetchSmartGroupsV1,
+    enabled: Boolean(groupKey) && !transport.isDemoMode(),
+  });
+  const activeGroup = smartGroups.find((g) => g.group_key === groupKey);
+  const clearGroupScope = () => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('group');
+    setSearchParams(next, { replace: true });
+  };
   const [q, setQ] = useState(() => searchParams.get('q') || '');
   const [debouncedQ, setDebouncedQ] = useState(() => searchParams.get('q') || '');
   const [gender, setGender] = useState<'female' | 'male' | 'all'>(() => {
@@ -140,6 +153,7 @@ export const ActorsPage: React.FC = () => {
   // 同步核心筛选至 URL，确保从演员详情后退无损恢复状态
   useEffect(() => {
     const next = new URLSearchParams();
+    if (groupKey) next.set('group', groupKey);
     if (debouncedQ) next.set('q', debouncedQ);
     if (contentType !== defaultActors.contentType) next.set('ct', contentType);
     if (gender !== defaultActors.gender) next.set('gender', gender);
@@ -149,7 +163,7 @@ export const ActorsPage: React.FC = () => {
     if (next.toString() !== searchParams.toString()) {
       setSearchParams(next, { replace: true });
     }
-  }, [debouncedQ, contentType, gender, favOnly, sort, order, searchParams, setSearchParams]);
+  }, [groupKey, debouncedQ, contentType, gender, favOnly, sort, order, searchParams, setSearchParams]);
 
   const activeFilterCount =
     (rating ? 1 : 0) +
@@ -179,8 +193,9 @@ export const ActorsPage: React.FC = () => {
       cupMin: cb?.min,
       cupMax: cb?.max,
       birthplace: debouncedBirthplace || undefined,
+      groupKey: groupKey || undefined,
     };
-  }, [debouncedQ, gender, contentType, favOnly, sort, order, rating, hasImageOnly, ageBand, heightBand, cupBand, debouncedBirthplace]);
+  }, [debouncedQ, gender, contentType, favOnly, sort, order, rating, hasImageOnly, ageBand, heightBand, cupBand, debouncedBirthplace, groupKey]);
 
   const PAGE_SIZE = 60;
   const { data, isLoading, isError, refetch, fetchNextPage, hasNextPage, isFetchingNextPage } = useInfiniteQuery({
@@ -226,9 +241,21 @@ export const ActorsPage: React.FC = () => {
       {/* 顶部两层清晰布局：第一层标题+大类，第二层搜索与快捷过滤 */}
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-baseline gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="text-2xl font-bold text-white tracking-tight">演员</h1>
             <span className="text-xs text-[var(--text-dim)] tabular-nums">{total} 位</span>
+            {groupKey ? (
+              <button
+                type="button"
+                onClick={clearGroupScope}
+                title="点击清除分组范围，切回全库演员"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)] hover:brightness-110 cursor-pointer"
+              >
+                <Layers className="w-3 h-3" />
+                <span>分组：{activeGroup ? `${activeGroup.icon || ''} ${activeGroup.name}`.trim() : groupKey}</span>
+                <X className="w-3 h-3" />
+              </button>
+            ) : null}
           </div>
           <div className="flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle">
             {ACTOR_CT_TABS.map((ct) => (

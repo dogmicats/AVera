@@ -191,6 +191,9 @@ def _still_words(data):
     # "tags" and "mood" are inherited movie metadata on older records.
     words = still_index.picture_labels(data)
     words.extend(still_index.picture_outfits(data))
+    for key in ("picture_description", "visual_description", "caption"):
+        if isinstance(data.get(key), str):
+            words.append(data[key])
     for k in ("style_tags", "visual_tags"):
         tags = data.get(k)
         if isinstance(tags, str):
@@ -243,11 +246,11 @@ class Retrieval:
             spec["notice"] = "请加上想看的演员、情节或一个具体条件。"
             found, total, partial = [], 0, 0
         else:
-            key = (scope, query, tuple(sorted(drops or ())), tuple(groups), anti, ordered, limit, bool(vision))
+            key = (scope, query, tuple(sorted(drops or ())), tuple(groups), anti, ordered, limit, bool(vision), llm is None)
             version = stamp + self.db.version("favorites", "history", "media_chapters", "still_attrs",
                                             "media_palettes", "plot_tags", "still_embeddings", "app_settings")
             found, total, partial = self._hits.get_or_create(
-                key, lambda: self._find(snap, index, spec, groups, ordered, anti, limit, user_id, vision),
+                key, lambda: self._find(snap, index, spec, groups, ordered, anti, limit, user_id, vision, True),
                 version=version,
             )
 
@@ -263,7 +266,8 @@ class Retrieval:
                 "marks": compute_marks(src.get("vtags", ()), bool(src.get("has_sub"))),
                 "release_date": row["release_date"], "score": row["_score"], "versions": src.get("count", 0),
                 "mood": spec.get("mood") or "rose", "matched_chapter": chapter,
-                "match_reasons": why, "match_tier": "exact", "rrf_score": rrf,
+                "match_reasons": why, "reasons": why,
+                "match_tier": "cross_evidence" if any(r.startswith("剧照 ·") for r in why) else "exact", "rrf_score": rrf,
             }
             films.append(film)
             if chapter:
@@ -284,16 +288,17 @@ class Retrieval:
                 "films": films, "movies": films, "stills": stills, "scenes": scenes,
                 "total": total, "strict_hits": total, "partial_count": partial, "notice": spec["notice"]}
 
-    def _find(self, snap, idx, spec, groups, ordered, anti, limit, user_id, vision):
+    def _find(self, snap, idx, spec, groups, ordered, anti, limit, user_id, vision, local_only):
         works = eligible(self.db, idx, snap, spec, user_id)
         if not works:
             return [], 0, 0
         # Only a complete match at one location earns a jump or a frame.
-        meta, chapters, stills = {}, {}, {}
+        meta, chapters, stills, fused = {}, {}, {}, {}
         partial = set()
         if groups:
-            self._collect(works, groups, ordered, anti, meta, chapters, stills, partial, vision)
-        exact = (set(meta) | set(chapters) | set(stills)) if groups else works.keys()
+            strict_scene = any(term in spec.get("raw", "") for term in ("剧情", "场景", "那段", "片段", "那一幕", "同一幕"))
+            self._collect(works, groups, ordered, anti, meta, chapters, stills, partial, vision, local_only, fused, strict_scene)
+        exact = (set(meta) | set(chapters) | set(stills) | set(fused)) if groups else works.keys()
         if not exact:
             return [], 0, len(partial)
         # Reciprocal rank fusion across independent evidence sources.
@@ -304,24 +309,27 @@ class Retrieval:
         for ck in chapters:
             scores[ck] += .02
         rank_score = spec["constraints"].get("sort_by_score")
-        ordered_keys = sorted(exact, key=lambda k: (works[k]["_score"] if rank_score else 0, scores.get(k, 0),
+        ordered_keys = sorted(exact, key=lambda k: (k not in fused or k in meta or k in chapters or k in stills,
+                                                   works[k]["_score"] if rank_score else 0, scores.get(k, 0),
                                                    works[k]["release_date"] or "", works[k]["id"]), reverse=True)
         result = []
         for ck in ordered_keys[:limit]:
             reasons = []
             if groups:
-                reasons.extend((chapters.get(ck) or stills.get(ck) or meta[ck])[1])
+                reasons.extend((chapters.get(ck) or stills.get(ck) or meta.get(ck) or fused[ck])[1])
             else:
                 reasons.extend(c["label"] for c in spec["chip_objs"] if c["kind"] != "exclude")
             result.append((ck, reasons[:5], chapters.get(ck, (0, (), None))[2],
                            stills.get(ck, (0, (), ""))[2], round(scores[ck], 5)))
         return result, len(ordered_keys), len(partial.difference(exact))
 
-    def _collect(self, works, groups, ordered, anti, meta, chapters, stills, partial, vision):
+    def _collect(self, works, groups, ordered, anti, meta, chapters, stills, partial, vision, local_only, fused, strict_scene):
         want_frame = any(g.scope == "frame" for g in groups)
-        want_scene = any(g.scope == "scene" for g in groups)
+        want_scene = any(g.scope == "scene" for g in groups) and (strict_scene or len(groups) == 1)
         moods = [g for g in groups if g.scope == "mood"]
         count = len(groups)
+        textual = defaultdict(dict)
+        visual = defaultdict(list)
         words = tuple(dict.fromkeys(t for g in groups for t in g.terms))
         forms = spellings(words)
         probes = forms or words
@@ -336,8 +344,12 @@ class Retrieval:
                                     row["studio"] or "", row["director"] or "", *row["_tags"], palettes.get(ck, "")])
                 hits = evidence(summary, groups, ordered, anti) if not forms or _possible(summary, forms) else ()
                 place = "影片资料"
+                if hits and len(hits) < count:
+                    textual[ck].update({label: (place, term) for label, term in hits})
                 if len(hits) != count and row.get("plot") and (not forms or _possible(row["plot"], forms)):
                     plot = evidence(row["plot"], groups, ordered, anti)
+                    if plot and len(plot) < count:
+                        textual[ck].update({label: ("剧情简介", term) for label, term in plot})
                     if len(plot) > len(hits):
                         hits = plot
                         place = "剧情简介"
@@ -345,6 +357,7 @@ class Retrieval:
                     meta[ck] = (sum(t == norm_query(label) for label, t in hits), _reasons(place, hits))
                 elif hits:
                     partial.add(ck)
+                    textual[ck].update({label: (place, term) for label, term in hits})
 
         # No chapter can prove that several attributes occur in the same
         # picture. No photograph can establish dialogue or sequence.
@@ -356,6 +369,9 @@ class Retrieval:
                         hits = evidence(summary, groups, ordered, anti)
                         if len(hits) == count:
                             meta[ck] = (0, _reasons("剧情概述", hits))
+                        elif hits:
+                            partial.add(ck)
+                            textual[ck].update({label: ("剧情概述", term) for label, term in hits})
                     if not _possible(raw, probes):
                         continue
                     for ch in _decode(raw, []):
@@ -369,6 +385,7 @@ class Retrieval:
                             break
                         if hits:
                             partial.add(ck)
+                            textual[ck].update({label: ("剧情章节", term) for label, term in hits})
 
         if not want_scene and not ordered:
             choices = {}
@@ -388,6 +405,7 @@ class Retrieval:
                         pending[ck].append((score, _reasons("同一张剧照", hits), ref, data.get("url")))
                     elif hits:
                         partial.add(ck)
+                        visual[ck].append((hits, ref, data.get("url")))
             refs = _references(self.db, pending)
             for ck, hits in pending.items():
                 for score, reasons, ref, legacy in sorted(hits, key=lambda m: -m[0]):
@@ -395,9 +413,21 @@ class Retrieval:
                     if actual:
                         choices[ck] = (score, reasons, actual)
                         break
-            if vision and want_frame and not choices and not anti:
-                _match_vectors(vision, works, groups, choices)
+            if vision and (want_frame or (not meta and not chapters)) and not choices and not anti:
+                _match_vectors(vision, works, groups, choices, local_only=local_only or not want_frame)
             stills.update(choices)
+            if not want_frame and not want_scene and not moods and not ordered:
+                refs = _references(self.db, visual)
+                for ck, pictures in visual.items():
+                    for hits, ref, legacy in pictures:
+                        actual = still_index.resolve(ref, {"url": legacy}, refs.get(ck))
+                        combined = set(textual[ck]) | {label for label, _ in hits}
+                        if actual and len(combined) == count and textual[ck]:
+                            written = [f"{where} · {label}" for label, (where, _) in textual[ck].items()]
+                            pictured = _reasons("剧照", hits)
+                            reasons = written[:1] + pictured[:1] + written[1:] + pictured[1:]
+                            fused[ck] = (0, reasons, actual)
+                            break
 
 
 def _possible(blob, terms):
@@ -408,11 +438,13 @@ def _possible(blob, terms):
     return any(t in blob for t in terms)
 
 
-def _match_vectors(vision, works, groups, choices):
+def _match_vectors(vision, works, groups, choices, *, local_only=False):
     """Optional local vision extension. Score each required concept on the very same still."""
     if len(groups) > 3 or not works:
         return
-    model, vectors = vision.text_embeddings([g.label for g in groups])
+    labels = [g.label for g in groups]
+    model, vectors = (vision.text_embeddings(labels, local_only=True) if local_only
+                      else vision.text_embeddings(labels))
     if not vectors:
         return
     refs = _references(vision.db, works)

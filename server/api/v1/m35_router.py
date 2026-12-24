@@ -175,6 +175,7 @@ def build_m35_router() -> APIRouter:
     @router.get("/facets/{kind}")
     def v1_list_facets(
         kind: str,
+        group_key: str = "",
         sort_by: str = "",
         sort: str = "",
         order: str = "desc",
@@ -192,6 +193,8 @@ def build_m35_router() -> APIRouter:
         fav_flag = True if favorite.lower() in ("1", "true") else (False if favorite.lower() in ("0", "false") else None)
         eff_sort = (sort_by or sort or "count").strip()
         eff_search = (search or q or "").strip()
+        from server.domains.group_scope import resolve_group_scope
+        group_ids, _ = resolve_group_scope(ctx, principal, group_key)
         try:
             return ctx.discovery.list_facets(
                 kind,
@@ -207,6 +210,7 @@ def build_m35_router() -> APIRouter:
                 user_id=principal.user_id,
                 sign_fn=_sign_fn(ctx),
                 allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+                group_item_ids=group_ids,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -316,6 +320,7 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/actors")
     def v1_list_actors(
+        group_key: str = "",
         offset: int = 0,
         limit: int = 30,
         sort_by: str = "",
@@ -346,8 +351,11 @@ def build_m35_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        from server.domains.group_scope import resolve_group_scope
+        group_ids, _ = resolve_group_scope(ctx, principal, group_key)
         return ctx.discovery.list_actors(
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+            group_item_ids=group_ids,
             offset=offset, limit=limit, sort_by=(sort_by or sort or "count"), order=order, search=(search or q),
             has_image=has_image, has_person=has_person, birthday_min=birthday_min, birthday_max=birthday_max,
             height_min=height_min, height_max=height_max, bust_min=bust_min, bust_max=bust_max,

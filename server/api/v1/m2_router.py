@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Literal
+import asyncio
+import re
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
@@ -38,6 +40,13 @@ class ScrapeRequest(BaseModel):
     use_cache: bool = True
     persist: bool = True
     only_sources: list[str] | None = None
+
+
+class QuickAddRequest(BaseModel):
+    number: str = ""
+    numbers: list[str] = Field(default_factory=list)
+    scrape_now: bool = True
+    add_wanted: bool = False
 
 
 class SelectedFields(BaseModel):
@@ -230,6 +239,64 @@ def update_llm_config(ctx: AppContext, payload: LLMConfigPayload) -> dict[str, A
 
 def build_m2_router() -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["v1-m2-scraper"])
+
+    @router.post("/catalog/quick-add")
+    async def quick_add(payload: QuickAddRequest, admin: AuthPrincipal = Depends(require_admin),
+                        ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        from server.db.canonical import normalize_number
+        from server.providers.base import upsert_catalog_item
+        from server.ingest.work_index import unopened_revision
+
+        numbers = []
+        for part in re.split(r"[,，;；\s]+", " ".join([payload.number, *payload.numbers])):
+            number = normalize_number(part)
+            if number and re.search(r"[A-Z]", number) and re.search(r"\d", number) and number not in numbers:
+                numbers.append(number)
+        if not numbers or len(numbers) > 20:
+            raise HTTPException(400, "请输入 1 至 20 个有效番号")
+        items = []
+        for number in numbers:
+            with ctx.db.catalog_db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT id, canonical_key, number, title, poster_path FROM catalog_items "
+                                   "WHERE canonical_key=? OR upper(number)=? ORDER BY id LIMIT 1", (number, number)).fetchone()
+                status = "existing" if row else "created"
+                if not row:
+                    iid = upsert_catalog_item(conn, canonical_key=number, number=number, title=number, content_type="jav")
+                    row = conn.execute("SELECT id, canonical_key, number, title, poster_path FROM catalog_items WHERE id=?", (iid,)).fetchone()
+                iid, key = int(row["id"]), str(row["canonical_key"])
+                sparse = (not row["title"] or row["title"] == row["number"]) and not row["poster_path"]
+            scraped, note, wanted = False, "", False
+            if payload.scrape_now and sparse:
+                try:
+                    result = await asyncio.wait_for(asyncio.to_thread(ctx.scraper.scrape_number, key), timeout=20)
+                    scraped = bool(result.get("ok"))
+                    if not scraped:
+                        note = str(result.get("reason_human") or result.get("error") or "未找到资料")
+                except asyncio.TimeoutError:
+                    note = "刮削仍在后台进行，请稍后刷新"
+                except Exception:
+                    note = "刮削暂不可用，请稍后重试"
+            if payload.add_wanted:
+                try:
+                    with ctx.db.user_db() as conn:
+                        existing = conn.execute("SELECT id, decision FROM subscription_pool_items WHERE user_id=? AND canonical_key=?", (admin.user_id, key)).fetchone()
+                    if existing:
+                        result = ctx.pool.decide(int(existing["id"]), "want", user_id=admin.user_id)
+                    else:
+                        result = ctx.pool.decide(0, "want", user_id=admin.user_id, library=(iid, key),
+                                                 revision=unopened_revision(admin.user_id, iid, key))
+                    wanted = bool(result.get("ok"))
+                except Exception:
+                    wanted = False
+            with ctx.db.catalog_db() as conn:
+                row = conn.execute("SELECT canonical_key, number, title, poster_path FROM catalog_items WHERE id=?", (iid,)).fetchone()
+            items.append({"item_id": iid, "canonical_key": key, "number": str(row["number"] or number),
+                          "title": str(row["title"] or number), "poster": str(row["poster_path"] or ""),
+                          "status": status, "scraped": scraped, "scrape_note": note, "wanted": wanted})
+            _refresh_catalog(ctx, [key])
+        created = sum(item["status"] == "created" for item in items)
+        return {"ok": True, "created": created, "existing": len(items) - created, "items": items}
 
     # --- Scraper Engine, Circuit Breaker & Hot-Reload Rule Packs ---
 

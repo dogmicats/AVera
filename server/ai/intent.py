@@ -189,6 +189,20 @@ class Planner:
                 notes = "AI 暂未就绪，已保留本地匹配。"
         elif llm and not clauses:
             notes = "这些条件可以直接查片库，未使用模型。"
+        # Keep explicitly requested scenes and model-refined phrases intact.
+        if not used:
+            expanded = []
+            for g in clauses:
+                label = norm_query(g.label)
+                if g.id.startswith("free:") and g.scope == "any" and re.fullmatch(r"[\u4e00-\u9fff]{4,}", label):
+                    parts = [p for p in re.split(r"[的了在和与里中后前]", label) if p]
+                    if len(parts) == 1 and parts[0] == label:
+                        parts = [label[i:i + 2] for i in range(len(label) - 1)]
+                    if len(parts) > 1:
+                        expanded.extend(Clause(g.id, p, (p,), "any") for p in parts)
+                        continue
+                expanded.append(g)
+            clauses = expanded
         # Existing clients expect the original summary fields and chip IDs.
         spec.update(raw=q, min_year=cons.get("year_min"), unwatched=bool(cons.get("unwatched")),
                     required_marks=cons.get("marks", []), keywords=[g.label for g in clauses],

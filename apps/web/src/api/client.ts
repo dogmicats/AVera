@@ -1153,6 +1153,7 @@ export async function fetchActors(params: {
   cupMin?: string;
   cupMax?: string;
   birthplace?: string;
+  groupKey?: string;
   limit?: number;
   offset?: number;
 }): Promise<{ items: ActorItem[]; total: number }> {
@@ -1186,6 +1187,7 @@ export async function fetchActors(params: {
   if (params.cupMin) sp.set('cup_min', params.cupMin);
   if (params.cupMax) sp.set('cup_max', params.cupMax);
   if (params.birthplace?.trim()) sp.set('birthplace', params.birthplace.trim());
+  if (params.groupKey?.trim()) sp.set('group_key', params.groupKey.trim());
   const res = await transport.request<{ items?: ActorItem[]; total?: number }>(`/api/user/actors?${sp.toString()}`);
   return { items: Array.isArray(res.items) ? res.items : [], total: res.total ?? 0 };
 }
@@ -1464,7 +1466,7 @@ export async function fetchActorCoActors(id: number): Promise<ActorItem[]> {
 export async function fetchFacetsPage(
   kind: string,
   q = '',
-  opts: { sort?: string; order?: string; favorite?: boolean; limit?: number; offset?: number } = {},
+  opts: { sort?: string; order?: string; favorite?: boolean; groupKey?: string; limit?: number; offset?: number } = {},
 ): Promise<{ items: FacetItem[]; total: number; offset: number; limit: number; has_more: boolean }> {
   const lim = opts.limit ?? 120;
   const off = opts.offset ?? 0;
@@ -1482,6 +1484,7 @@ export async function fetchFacetsPage(
   });
   if (q.trim()) sp.set('search', q.trim());
   if (opts.favorite && kind !== 'user_tag') sp.set('favorite', 'true');
+  if (opts.groupKey?.trim()) sp.set('group_key', opts.groupKey.trim());
   const res = await transport.request<{ items?: FacetItem[]; total?: number }>(`/api/user/facets/${kind}?${sp.toString()}`);
   const items = Array.isArray(res.items) ? res.items : [];
   const total = typeof res.total === 'number' ? res.total : off + items.length;
@@ -1509,7 +1512,7 @@ export type PlotTagSort = 'discover' | 'fresh' | 'hidden' | 'random' | 'popular'
 
 export async function fetchPlotTagsPage(
   q = '',
-  opts: { limit?: number; offset?: number; sort?: PlotTagSort; seed?: number } = {},
+  opts: { limit?: number; offset?: number; sort?: PlotTagSort; seed?: number; groupKey?: string } = {},
 ): Promise<{ items: PlotTagItem[]; total: number; offset: number; limit: number; has_more: boolean; sort: PlotTagSort; seed: number }> {
   const lim = opts.limit ?? 120;
   const off = opts.offset ?? 0;
@@ -1523,6 +1526,7 @@ export async function fetchPlotTagsPage(
   const sp = new URLSearchParams({ limit: String(lim), offset: String(off), sort });
   if (seed > 0) sp.set('seed', String(seed));
   if (q.trim()) sp.set('q', q.trim());
+  if (opts.groupKey?.trim()) sp.set('group_key', opts.groupKey.trim());
   const res = await transport.request<{ items?: PlotTagItem[]; total?: number; has_more?: boolean; sort?: PlotTagSort; seed?: number }>(
     `/api/user/plot-tags?${sp.toString()}`,
   );
@@ -1573,7 +1577,7 @@ export async function addCustomPlotTag(
 export async function fetchPlotTagMedia(
   tagId: number,
   page = 1,
-  opts: { pinMid?: number; pinChapter?: number } = {},
+  opts: { pinMid?: number; pinChapter?: number; groupKey?: string } = {},
 ): Promise<PlotTagMediaResp> {
   if (demo()) {
     const tag = DEMO_PLOT_TAGS.find((t) => t.id === tagId) ?? DEMO_PLOT_TAGS[0];
@@ -1606,13 +1610,15 @@ export async function fetchPlotTagMedia(
       sp.set('pin_chapter', String(opts.pinChapter));
     }
   }
+  if (opts.groupKey?.trim()) sp.set('group_key', opts.groupKey.trim());
   return transport.request<PlotTagMediaResp>(`/api/user/plot-tags/${tagId}/media?${sp.toString()}`);
 }
 
-export async function fetchVisualChannels(): Promise<{ items: VisualChannel[]; indexed_movies?: number; warming?: boolean }> {
+export async function fetchVisualChannels(groupKey?: string): Promise<{ items: VisualChannel[]; indexed_movies?: number; warming?: boolean }> {
   if (demo()) return { items: DEMO_VISUAL_CHANNELS, indexed_movies: 420, warming: false };
+  const qs = groupKey?.trim() ? `?group_key=${encodeURIComponent(groupKey.trim())}` : '';
   const res = await transport.request<{ items?: VisualChannel[]; indexed_movies?: number; warming?: boolean }>(
-    '/api/user/visual-channels',
+    `/api/user/visual-channels${qs}`,
   );
   return { items: Array.isArray(res.items) ? res.items : [], indexed_movies: res.indexed_movies, warming: res.warming };
 }
@@ -1630,9 +1636,11 @@ export async function deleteVisualChannel(channelId: number): Promise<void> {
   await transport.request(`/api/user/visual-channels/${channelId}`, { method: 'DELETE' });
 }
 
-export async function fetchVisualChannelStills(channelId: number): Promise<StillItem[]> {
+export async function fetchVisualChannelStills(channelId: number, groupKey?: string): Promise<StillItem[]> {
   if (demo()) return DEMO_STILLS;
-  const res = await transport.request<{ items?: StillItem[] }>(`/api/user/visual-channels/${channelId}/stills?limit=60`);
+  const sp = new URLSearchParams({ limit: '60' });
+  if (groupKey?.trim()) sp.set('group_key', groupKey.trim());
+  const res = await transport.request<{ items?: StillItem[] }>(`/api/user/visual-channels/${channelId}/stills?${sp.toString()}`);
   return Array.isArray(res.items) ? res.items : [];
 }
 
@@ -1740,6 +1748,7 @@ export async function runSmartSearch(q: string, dropChips: string[] = [], interp
       title: String(m.title || number || ''),
       poster,
       fanart,
+      ai_reason: typeof m.ai_reason === 'string' && m.ai_reason.trim() ? m.ai_reason.trim() : undefined,
     };
   });
 
@@ -1781,6 +1790,7 @@ export async function runSmartSearch(q: string, dropChips: string[] = [], interp
     total: Number(raw.total ?? movies.length),
     notice: typeof raw.notice === 'string' ? raw.notice : undefined,
     partial_count: Number(raw.partial_count || 0),
+    ai_reranked: Boolean(raw.ai_reranked ?? parsed?.ai_reranked ?? false),
     parsed,
     chips,
     movies,

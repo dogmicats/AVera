@@ -537,6 +537,15 @@ export struct HeroBanner {
           onFailure: (url: string) => this.markLiveFailed(item, url)
         })
       }
+
+      // 影院边缘柔化过渡：消去与信息区之间的生硬直角切线
+      Column()
+        .width('100%')
+        .height('100%')
+        .linearGradient(this.isWide()
+          ? { angle: 90, colors: [['#CC0B0A10', 0.0], ['#330B0A10', 0.16], ['#000B0A10', 0.34]] }
+          : { angle: 180, colors: [['#000B0A10', 0.56], ['#880B0A10', 0.84], ['#E60B0A10', 1.0]] })
+        .hitTestBehavior(HitTestMode.None)
     }
     .width(this.isWide() ? this.wideMediaW() : '100%')
     .height(this.isWide() ? this.wideMediaH() : this.phoneMediaH())
@@ -837,7 +846,11 @@ export struct HeroBanner {
     }
     .width(this.isWide() ? this.wideInfoW() : '100%')
     .height(this.isWide() ? this.wideMediaH() : PHONE_INFO_H)
-    .backgroundColor(Theme.CARD)
+    .backgroundColor(Color.Transparent)
+    .linearGradient({
+      angle: 180,
+      colors: [['#D60B0A10', 0.0], ['#EB0B0A10', 1.0]]
+    })
     .clip(true)
     .border(this.infoBorder())
     .onTouch((ev: TouchEvent) => {
@@ -851,31 +864,40 @@ export struct HeroBanner {
         Swiper(this.swiperCtrl) {
           ForEach(this.items, (item: MediaItem, index: number) => {
             Column() {
-              if (this.isWide()) {
-                Row() {
-                  this.InfoPanel(item, index)
-                  this.MediaStage(item, index)
+              Stack({ alignContent: Alignment.TopStart }) {
+                // 全幅环境色光柔焦铺底：彻底消去纯色死空白块，保持前景图比例不被粗暴裁切
+                if (this.staticStageSrc(item).length > 0) {
+                  Image(this.staticStageSrc(item))
+                    .width('100%')
+                    .height('100%')
+                    .objectFit(ImageFit.Cover)
+                    .blur(46)
+                    .opacity(0.45)
                 }
-                .width('100%')
-                .height(this.wideMediaH())
-                .borderRadius(Theme.R_CARD)
-                .clip(true)
-                .backgroundColor(Theme.CARD)
-                .border({ width: 0.75, color: Theme.alphaOf(Theme.TEXT, 0.14) })
-                .shadow({ radius: 22, color: Theme.alphaOf(Theme.BG, 0.55), offsetX: 0, offsetY: 8 })
-              } else {
-                Column() {
-                  this.MediaStage(item, index)
-                  this.InfoPanel(item, index)
+
+                if (this.isWide()) {
+                  Row() {
+                    this.InfoPanel(item, index)
+                    this.MediaStage(item, index)
+                  }
+                  .width('100%')
+                  .height(this.wideMediaH())
+                } else {
+                  Column() {
+                    this.MediaStage(item, index)
+                    this.InfoPanel(item, index)
+                  }
+                  .width('100%')
+                  .height(this.slideHeight())
                 }
-                .width('100%')
-                .height(this.slideHeight())
-                .borderRadius(Theme.R_CARD)
-                .clip(true)
-                .backgroundColor(Theme.CARD)
-                .border({ width: 0.75, color: Theme.alphaOf(Theme.TEXT, 0.14) })
-                .shadow({ radius: 22, color: Theme.alphaOf(Theme.BG, 0.55), offsetX: 0, offsetY: 8 })
               }
+              .width('100%')
+              .height(this.isWide() ? this.wideMediaH() : this.slideHeight())
+              .borderRadius(Theme.R_CARD)
+              .clip(true)
+              .backgroundColor('#0B0A10')
+              .border({ width: 0.75, color: Theme.alphaOf(Theme.TEXT, 0.14) })
+              .shadow({ radius: 22, color: Theme.alphaOf(Theme.BG, 0.55), offsetX: 0, offsetY: 8 })
             }
             .width('100%')
             .height(this.slideHeight())
