@@ -102,7 +102,6 @@ export struct FacetsTab {
   private tipTimer: number = -1;
   private kinds: ChipOption[] = [
     { key: 'tag', label: '标签' },
-    { key: 'plot', label: '剧情' },
     { key: 'series', label: '系列' },
     { key: 'director', label: '导演' },
     { key: 'studio', label: '制片商' },

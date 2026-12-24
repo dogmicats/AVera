@@ -28,6 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { GalleryMaintenance } from './GalleryMaintenance';
+import { GalleryDialog } from '@/components/overlays/GalleryDialog';
 import { transport } from '@/adapters/transport';
 import {
   ConditionBar,
@@ -1016,6 +1017,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   const [actorsLoading, setActorsLoading] = useState(false);
   const [actorsLoadingMore, setActorsLoadingMore] = useState(false);
   const [actorsError, setActorsError] = useState<string | null>(null);
+  const [maintenanceOpen, setMaintenanceOpen] = useState(false);
   const actorsReqSeqRef = useRef(0);
   const [activeCard, setActiveCard] = useState<ActiveCardMeta | null>(
     initialSnapshot?.activeCard ?? null,
@@ -1926,146 +1928,177 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
     '';
 
   return (
-    <section className="space-y-2.5 min-w-0">
-      {/* 紧凑顶栏：窄屏首屏直接露主图，搜索、新建与旧版入口直达 */}
-      <header className="space-y-1.5">
-        <div className="flex items-center justify-between gap-2 min-w-0">
-          <div className="flex items-center gap-2 min-w-0">
-            {showingResults ? (
+    <section className="space-y-4 min-w-0">
+      {/* 统一高级玻璃顶栏：一行收束标题/分类/搜索/新建/密度/更多，彻底告别杂乱多层 */}
+      <header className="glass-card edge-light-subtle rounded-2xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 min-w-0">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+          {showingResults ? (
+            <>
               <button
                 type="button"
                 onClick={handleReturnOverview}
                 aria-label="返回画廊分区"
-                className="inline-flex items-center gap-1 rounded-full glass-bar edge-light-subtle px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--soft)] shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-full bg-white/[0.06] hover:bg-[var(--soft)] border border-white/[0.1] px-2.5 py-1 text-xs text-[var(--text-primary)] shrink-0 cursor-pointer transition-colors"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
                 <span>返回</span>
               </button>
-            ) : null}
-            {showingResults && activeCard ? (
-              <h2 className="text-base sm:text-lg font-bold text-[var(--text-primary)] tracking-tight truncate">
-                {activeCard.name}
-              </h2>
-            ) : null}
-            {incognito ? (
-              <span className="rounded-full bg-[var(--card)] border border-[var(--gold)]/50 px-2 py-0.5 text-[10px] text-[var(--gold)] shrink-0">
-                无痕
-              </span>
-            ) : null}
-          </div>
-
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              aria-label="搜索画面或完整词表"
-              aria-expanded={topPanel === 'search'}
-              onClick={() => setTopPanel((p) => (p === 'search' ? 'none' : 'search'))}
-              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs border transition-colors cursor-pointer ${
-                topPanel === 'search'
-                  ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-medium'
-                  : 'glass-bar edge-light-subtle border-[var(--stroke)] text-[var(--text-primary)]'
-              }`}
-            >
-              <Search className="w-3.5 h-3.5" />
-              <span>搜索</span>
-            </button>
-
-            <button
-              type="button"
-              aria-label="用一句话或参考图创建"
-              aria-expanded={topPanel === 'create'}
-              onClick={() => setTopPanel((p) => (p === 'create' ? 'none' : 'create'))}
-              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs border transition-colors cursor-pointer ${
-                topPanel === 'create'
-                  ? 'bg-[var(--accent)] border-transparent text-[var(--on-accent)] font-semibold'
-                  : 'glass-bar edge-light-subtle border-[var(--stroke)] text-[var(--text-primary)]'
-              }`}
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">新建</span>
-            </button>
-
-            <div ref={headerMenuOpen ? headerMenuRef : undefined} className="relative">
-              <button
-                type="button"
-                aria-label="更多入口与偏好控制"
-                aria-expanded={headerMenuOpen}
-                onClick={() => setHeaderMenuOpen((v) => !v)}
-                className="inline-flex items-center justify-center w-7 h-7 rounded-full glass-bar edge-light-subtle border border-[var(--stroke)] text-[var(--text-dim)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                <MoreHorizontal className="w-4 h-4" />
-              </button>
-
-              {headerMenuOpen ? (
-                <div className="absolute right-0 top-full mt-1.5 z-40 w-44 rounded-xl bg-[var(--bg-raised)] border border-[var(--stroke-hi)] p-1.5 shadow-xl space-y-0.5 text-xs text-[var(--text-primary)]">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setHeaderMenuOpen(false);
-                      onSavedStills();
-                    }}
-                    className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-[var(--soft)] inline-flex items-center gap-2 cursor-pointer"
-                  >
-                    <Heart className="w-3.5 h-3.5 text-[var(--ink)]" /> 剧照收藏
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setHeaderMenuOpen(false);
-                      onLegacy();
-                    }}
-                    className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-[var(--soft)] inline-flex items-center gap-2 cursor-pointer"
-                  >
-                    <Layers className="w-3.5 h-3.5 text-[var(--text-dim)]" /> 旧版视觉频道
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setHeaderMenuOpen(false);
-                      setPrefsOpen(true);
-                    }}
-                    className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-[var(--soft)] inline-flex items-center gap-2 cursor-pointer"
-                  >
-                    <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--text-dim)]" /> 偏好与记录
-                  </button>
-                </div>
+              {activeCard ? (
+                <h2 className="text-base sm:text-lg font-bold text-white tracking-tight truncate">
+                  {activeCard.name}
+                </h2>
               ) : null}
+            </>
+          ) : (
+            <div className="flex items-center gap-3 min-w-0 flex-1">
+              <h1 className="text-lg sm:text-xl font-bold text-white tracking-tight shrink-0">视觉画廊</h1>
+              <span className="hidden sm:inline-block h-4 w-px bg-white/10 shrink-0" aria-hidden="true" />
+              <nav ref={tabsRef} aria-label="视觉画廊分类" className="flex items-center gap-1 overflow-x-auto no-scrollbar py-0.5 min-w-0">
+                {response?.tabs && response.tabs.length > 0 ? (
+                  response.tabs.map((tab) => {
+                    const active = !showingResults && view === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        aria-current={active ? 'page' : undefined}
+                        type="button"
+                        onClick={() => handleSelectTab(tab.id)}
+                        className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-all cursor-pointer ${
+                          active
+                            ? 'bg-[var(--soft)] border border-[rgba(var(--ink-rgb),0.45)] text-[var(--ink)] shadow-[0_2px_10px_rgba(var(--accent-rgb),0.18)]'
+                            : 'border border-transparent text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06]'
+                        }`}
+                      >
+                        {tab.name}
+                      </button>
+                    );
+                  })
+                ) : loading ? (
+                  <div className="flex items-center gap-1.5">
+                    {[0, 1, 2, 3, 4].map((idx) => (
+                      <span
+                        key={idx}
+                        className="h-6 w-12 rounded-full bg-white/[0.06] animate-pulse"
+                      />
+                    ))}
+                  </div>
+                ) : null}
+              </nav>
             </div>
-          </div>
+          )}
         </div>
 
-        {/* 横向滑动一级分类：严格由后端 tabs 驱动，窄屏直接给首屏留图 */}
-        <nav ref={tabsRef} aria-label="视觉画廊分类" className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-          {response?.tabs && response.tabs.length > 0 ? (
-            response.tabs.map((tab) => {
-              const active = !showingResults && view === tab.id;
-              return (
+        <div className="flex items-center gap-1.5 shrink-0">
+          {!showingResults && visibleSections.length > 0 ? (
+            <div
+              role="group"
+              aria-label="主题卡片大小"
+              className="hidden xl:flex items-center gap-0.5 rounded-full bg-white/[0.04] border border-white/[0.08] p-0.5 text-[11px] mr-1"
+            >
+              {([['large', '大图'], ['auto', '自适应'], ['compact', '紧凑']] as const).map(([id, name]) => (
                 <button
-                  key={tab.id}
-                  aria-current={active ? 'page' : undefined}
+                  key={id}
                   type="button"
-                  onClick={() => handleSelectTab(tab.id)}
-                  className={`shrink-0 rounded-full px-3 py-1 text-xs border transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-semibold'
-                      : 'bg-[var(--card)] border-[var(--stroke)] text-[var(--text-dim)] hover:text-[var(--text-primary)]'
-                  }`}
+                  aria-pressed={density === id}
+                  onClick={() => setDensity(id)}
+                  className="px-2.5 py-0.5 rounded-full cursor-pointer text-[var(--text-dim)] hover:text-white aria-pressed:bg-[var(--soft)] aria-pressed:text-[var(--ink)] aria-pressed:font-medium transition-colors"
                 >
-                  {tab.name}
+                  {name}
                 </button>
-              );
-            })
-          ) : loading ? (
-            <div className="flex items-center gap-1.5">
-              {[0, 1, 2, 3].map((idx) => (
-                <span
-                  key={idx}
-                  className="h-7 w-14 rounded-full bg-[var(--card)] border border-[var(--stroke)] animate-pulse"
-                />
               ))}
             </div>
           ) : null}
-        </nav>
+
+          <button
+            type="button"
+            aria-label="搜索画面或完整词表"
+            aria-expanded={topPanel === 'search'}
+            onClick={() => setTopPanel((p) => (p === 'search' ? 'none' : 'search'))}
+            className={`inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-xs border transition-colors cursor-pointer ${
+              topPanel === 'search'
+                ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-medium'
+                : 'bg-white/[0.05] hover:bg-white/[0.09] border-white/[0.1] text-white/90'
+            }`}
+          >
+            <Search className="w-3.5 h-3.5" />
+            <span>搜索</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label="用一句话或参考图创建"
+            aria-expanded={topPanel === 'create'}
+            onClick={() => setTopPanel((p) => (p === 'create' ? 'none' : 'create'))}
+            className={`inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-xs border transition-colors cursor-pointer ${
+              topPanel === 'create'
+                ? 'bg-[var(--accent)] border-transparent text-[var(--on-accent)] font-semibold'
+                : 'bg-white/[0.05] hover:bg-white/[0.09] border-white/[0.1] text-white/90'
+            }`}
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">新建</span>
+          </button>
+
+          <div ref={headerMenuOpen ? headerMenuRef : undefined} className="relative">
+            <button
+              type="button"
+              aria-label="更多入口与偏好控制"
+              aria-expanded={headerMenuOpen}
+              onClick={() => setHeaderMenuOpen((v) => !v)}
+              className="inline-flex items-center justify-center w-8 h-8 rounded-full bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-[var(--text-dim)] hover:text-white cursor-pointer transition-colors"
+            >
+              <MoreHorizontal className="w-4 h-4" />
+            </button>
+
+            {headerMenuOpen ? (
+              <div className="absolute right-0 top-full mt-1.5 z-40 w-48 rounded-xl bg-[var(--bg-raised)] border border-[var(--stroke-hi)] p-1.5 shadow-2xl space-y-0.5 text-xs text-[var(--text-primary)]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHeaderMenuOpen(false);
+                    onSavedStills();
+                  }}
+                  className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[var(--soft)] inline-flex items-center gap-2 cursor-pointer"
+                >
+                  <Heart className="w-3.5 h-3.5 text-[var(--ink)]" /> 剧照收藏
+                </button>
+                {response?.can_review && !incognito ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHeaderMenuOpen(false);
+                      setMaintenanceOpen(true);
+                    }}
+                    className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[var(--soft)] inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 text-[var(--ink)]" /> 主题补齐与校正
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHeaderMenuOpen(false);
+                    setPrefsOpen(true);
+                  }}
+                  className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[var(--soft)] inline-flex items-center gap-2 cursor-pointer"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--text-dim)]" /> 偏好与记录
+                </button>
+                <div className="my-1 border-t border-white/[0.08]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHeaderMenuOpen(false);
+                    onLegacy();
+                  }}
+                  className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[var(--soft)] inline-flex items-center gap-2 text-[var(--text-dim)] hover:text-white cursor-pointer"
+                >
+                  <Layers className="w-3.5 h-3.5" /> 旧版视觉频道
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
       </header>
 
       {/* 搜索或＋创建面板 */}
@@ -2302,46 +2335,44 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
             </div>
           ) : null}
 
-          {visibleSections.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 text-xs">
-              {view === 'featured' && coverage && coverage.works > 0 && (
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[var(--text-dim)]">
-                  <span>可浏览 {coverage.works} 部 · {coverage.themed} 部有主题</span>
-                  {response?.can_review && !incognito && (
-                    <details className="basis-full order-last max-w-xl">
-                      <summary className="cursor-pointer py-1">补充与校正主题</summary>
-                      <GalleryMaintenance key={session} refresh={() => {
-                        void runBrowse({nextView:view,nextQuery:query,nextFocus:focus,
-                          offset:0,limit:PAGE_SIZE,append:false,nextMode:mode});
-                      }} />
-                      <p className="leading-relaxed">优先补未归类的剧照，再校正旧版自动标签。每次最多 192 张，只用本机已有索引，不重新编码。人工标记保留。</p>
-                      <button type="button" disabled={reviewing || loading} onClick={() => void reviewExisting()}
-                        className="my-1 rounded-full px-3 py-1.5 bg-[var(--soft)] text-[var(--ink)] disabled:opacity-50">
-                        {reviewing ? '核对中…' : '核对一批'}
-                      </button>
-                      <p className="mt-1 leading-relaxed">没有索引的作品可单独补图。仅在本机分析，每部一张，每次最多 16 部。已有索引的作品跳过。</p>
-                      <button type="button" disabled={reviewing || loading} onClick={() => void reviewExisting(true)}
-                        className="my-1 rounded-full px-3 py-1.5 bg-[var(--soft)] text-[var(--ink)] disabled:opacity-50">
-                        分析新作品首图
-                      </button>
-                      <p role="status" className="leading-relaxed">{reviewText}</p>
-                    </details>
-                  )}
-                  <button type="button" onClick={() => showCollection('all-stills')}
-                    className="py-1 text-[var(--ink)] hover:underline cursor-pointer">全部剧照</button>
-                  {coverage.unthemed > 0 && (
-                    <button type="button" onClick={() => showCollection('without-theme')}
-                      className="py-1 hover:text-[var(--ink)] hover:underline cursor-pointer">
-                      未归类 {coverage.unthemed} 张
-                    </button>
-                  )}
-                </div>
-              )}
-              <div role="group" aria-label="主题卡片大小"
-                className="hidden lg:flex items-center ml-auto gap-1 rounded-full border border-[var(--stroke)] p-0.5">
+          {visibleSections.length > 0 && view === 'featured' && coverage && coverage.works > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[var(--text-dim)]">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="tabular-nums">
+                  已收录 <strong className="text-white/90 font-semibold">{coverage.works.toLocaleString()}</strong> 部 ·{' '}
+                  <strong className="text-white/90 font-semibold">{coverage.themed.toLocaleString()}</strong> 部已归类
+                </span>
+                <span className="text-white/20">·</span>
+                <button
+                  type="button"
+                  onClick={() => showCollection('all-stills')}
+                  className="rounded-full bg-white/[0.05] hover:bg-[var(--soft)] border border-white/[0.08] px-2.5 py-0.5 text-[11px] text-[var(--ink)] transition-colors cursor-pointer"
+                >
+                  浏览全部剧照
+                </button>
+                {coverage.unthemed > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => showCollection('without-theme')}
+                    className="rounded-full bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] px-2.5 py-0.5 text-[11px] text-[var(--text-dim)] hover:text-white tabular-nums transition-colors cursor-pointer"
+                  >
+                    未归类 {coverage.unthemed.toLocaleString()} 张
+                  </button>
+                ) : null}
+              </div>
+              <div
+                role="group"
+                aria-label="主题卡片大小"
+                className="hidden lg:flex xl:hidden items-center gap-0.5 rounded-full border border-white/[0.08] bg-white/[0.03] p-0.5 text-[11px]"
+              >
                 {([['large', '大图'], ['auto', '自适应'], ['compact', '紧凑']] as const).map(([id, name]) => (
-                  <button key={id} type="button" aria-pressed={density === id} onClick={() => setDensity(id)}
-                    className="px-2.5 py-1 rounded-full cursor-pointer text-[var(--text-dim)] hover:text-[var(--text-primary)] aria-pressed:bg-[var(--soft)] aria-pressed:text-[var(--ink)]">
+                  <button
+                    key={id}
+                    type="button"
+                    aria-pressed={density === id}
+                    onClick={() => setDensity(id)}
+                    className="px-2 py-0.5 rounded-full cursor-pointer text-[var(--text-dim)] hover:text-white aria-pressed:bg-[var(--soft)] aria-pressed:text-[var(--ink)]"
+                  >
                     {name}
                   </button>
                 ))}
@@ -2901,6 +2932,60 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
         onUndoTerm={handleUndoTerm}
         onResetTerm={handleResetTerm}
       />
+
+      {maintenanceOpen && response?.can_review && !incognito ? (
+        <GalleryDialog title="主题补齐与校正" onClose={() => setMaintenanceOpen(false)}>
+          <div className="space-y-4 text-xs text-[var(--text-dim)]">
+            <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] p-3.5 space-y-2">
+              <div className="text-sm font-semibold text-white">后台自动补齐主题</div>
+              <GalleryMaintenance
+                key={session}
+                refresh={() => {
+                  void runBrowse({
+                    nextView: view,
+                    nextQuery: query,
+                    nextFocus: focus,
+                    offset: 0,
+                    limit: PAGE_SIZE,
+                    append: false,
+                    nextMode: mode,
+                  });
+                }}
+              />
+            </div>
+
+            <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] p-3.5 space-y-2.5">
+              <div className="text-sm font-semibold text-white">手动立即核对一批</div>
+              <p className="leading-relaxed">
+                优先补齐未归类剧照，再校正旧版自动标签（每次最多 192 张，直接复用已有索引，保留人工标记）。
+              </p>
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  disabled={reviewing || loading}
+                  onClick={() => void reviewExisting()}
+                  className="rounded-full px-3.5 py-1.5 bg-[var(--soft)] hover:brightness-110 border border-[rgba(var(--ink-rgb),0.4)] text-[var(--ink)] font-medium disabled:opacity-50 cursor-pointer"
+                >
+                  {reviewing ? '核对中…' : '核对一批（192 张）'}
+                </button>
+                <button
+                  type="button"
+                  disabled={reviewing || loading}
+                  onClick={() => void reviewExisting(true)}
+                  className="rounded-full px-3.5 py-1.5 bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.12] text-white font-medium disabled:opacity-50 cursor-pointer"
+                >
+                  分析新作品首图（最多 16 部）
+                </button>
+              </div>
+              {reviewText ? (
+                <p role="status" className="text-[var(--ink)] leading-relaxed pt-1">
+                  {reviewText}
+                </p>
+              ) : null}
+            </div>
+          </div>
+        </GalleryDialog>
+      ) : null}
 
       <PhotoActionModal
         photo={activePhoto}

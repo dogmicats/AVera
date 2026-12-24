@@ -16,6 +16,11 @@ def day(value):
         return ""
 
 
+def _date_conflict(dates):
+    days = [dt.date.fromisoformat(valid) for d in dates if (valid := day(d))]
+    return bool(days and min(days).year != max(days).year and (max(days) - min(days)).days > 60)
+
+
 def capture(batches, offline, conflicts=()):
     from server.ai.search_and_curate import _norm_number, detect_noise
     version = ""
@@ -120,7 +125,7 @@ def hold_for_review(conn, uid, actor, incoming, owned, baseline):
     for code, dates in years.items():
         if baseline and min(dates) < baseline <= max(dates):
             flagged.add(code)
-        elif len({d[:4] for d in dates}) > 1:
+        elif _date_conflict(dates):
             # Preserve an existing reminder only when every date falls after the baseline.
             # A year conflict cannot authorise pool admission or automatic delivery.
             if baseline and min(dates) >= baseline and max(dates) <= dt.date.today().isoformat():
@@ -142,8 +147,24 @@ def _library_number(number, canonical, normalize):
 
 def project(rows, local, choices, excluded, baseline, *, work_keys=None, library_keys=(), details=True):
     """Pure read model. Mixed years or ambiguous local matches are reviewable, never automatic credits."""
+    from server.ai.search_and_curate import _norm_number, base_work_number, detect_noise
+    rows = list(rows)
+    codes = {row[0] for row in rows}
+    originals = defaultdict(set)
+    for code in codes:
+        normalized = _norm_number(code)
+        if base_work_number(code) == normalized:
+            originals[normalized].add(code)
+    # Merge editions only when the explicitly named original is present. A lone
+    # edition retains its historical folded status and display number.
+    editions = defaultdict(dict)
     works = defaultdict(dict)
     for code, site, title, released, folded, version in rows:
+        base = base_work_number(code)
+        if base != _norm_number(code) and len(originals[base]) == 1:
+            original = next(iter(originals[base]))
+            editions[original][site] = (released, version)
+            continue
         works[code][site] = (title, released, folded, version)
     # Leading zero variants may be aliases or different issues. Never credit one for the other.
     uncertain = _ambiguous_codes(set(works) | set(local))
@@ -154,10 +175,15 @@ def project(rows, local, choices, excluded, baseline, *, work_keys=None, library
     today = dt.date.today().isoformat()
     for code, sources in works.items():
         if details:
-            for site, (_, released, _, version) in sources.items():
+            combined_sites = set(sources) | set(editions.get(code, {}))
+            for site in combined_sites:
+                if site in sources:
+                    _, released, _, version = sources[site]
+                else:
+                    released, version = editions[code][site]
                 fact = sites.setdefault(site, dict(count=0, unique=0, latest="", version=""))
                 fact["count"] += 1
-                fact["unique"] += int(len(sources) == 1)
+                fact["unique"] += int(len(combined_sites) == 1)
                 fact["latest"] = max(fact["latest"], released)
                 fact["version"] = max(fact["version"], version)
         dates = {r[1] for r in sources.values() if r[1]}
@@ -168,10 +194,10 @@ def project(rows, local, choices, excluded, baseline, *, work_keys=None, library
             state = "ignored"
         elif any(r[2] == -1 for r in sources.values()):
             state = "review"
-        elif len(hits) > 1 or (not hits and code in uncertain) or len({d[:4] for d in dates}) > 1:
+        elif len(hits) > 1 or (not hits and code in uncertain) or _date_conflict(dates):
             state = "review"
         elif choice == "folded_compilation" or (choice not in ("promoted_regular", "legit", "wanted", "new")
-                                                and any(r[2] for r in sources.values())):
+                                                and (all(r[2] for r in sources.values()) or any(detect_noise(code, r[0]) for r in sources.values()))):
             state = "folded"
         elif hits:
             state = "owned"
@@ -189,7 +215,7 @@ def project(rows, local, choices, excluded, baseline, *, work_keys=None, library
                                        released=released, state=state, sources=items.get(identity, {}).get("sources", []),
                                        owned=len(hits) == 1)
         if details:
-            items[identity]["sources"] = sorted(set(items[identity]["sources"]).union(sources))
+            items[identity]["sources"] = sorted(set(items[identity]["sources"]).union(sources, editions.get(code, ())))
     for site, fact in sites.items():
         fact["behind"] = site not in ("library", "alert") and bool(
             fact["latest"] and baseline and fact["latest"] < baseline)
@@ -235,6 +261,15 @@ def projections(db, uid, names, detail=None, *, transaction=None):
         if detail is not None:
             rows.setdefault(detail, [])
         targets = json.dumps(list(rows))
+        aliases = {}
+        for name, raw in conn.execute(
+                "SELECT target_value,aliases_json FROM radar_subscriptions WHERE user_id=? AND kind='actor' "
+                "AND target_value IN (SELECT value FROM json_each(?))", (uid, targets)):
+            try:
+                value = json.loads(raw or "[]")
+                aliases[name] = [x for x in value if isinstance(x, str)] if isinstance(value, list) else []
+            except (TypeError, ValueError):
+                aliases[name] = []
         subs = {name: (mode, day(baseline) or day(created)) for name, mode, baseline, created in conn.execute(
             "SELECT value,coalesce(s.mode,'full_backfill'),s.baseline_date,coalesce(s.created_at,f.created_at) "
             "FROM json_each(?) LEFT JOIN radar_subscriptions s ON s.user_id=? AND s.kind='actor' AND s.target_value=value "
@@ -257,13 +292,31 @@ def projections(db, uid, names, detail=None, *, transaction=None):
     local_identity = {}
     library_keys = set()
     with db.catalog_db() as c:
-        for name, *item in c.execute(
-                "WITH matched AS (SELECT n.value AS name,min(a.id) AS aid FROM json_each(?) n "
-                "JOIN actors a ON a.canonical_name=n.value COLLATE NOCASE GROUP BY n.value HAVING count(*)=1) "
-                "SELECT m.name,ci.number,ci.canonical_key,ci.title,ci.release_date,ci.runtime_sec FROM matched m "
-                "JOIN item_actors ia ON ia.actor_id=m.aid JOIN catalog_items ci ON ci.id=ia.item_id "
-                f"WHERE {visible_sql}", (targets, *args)):
-            linked[name].append(item)
+        from server.db.text_norm import norm_query
+        actor_names = defaultdict(set)
+        for aid, canonical, raw in c.execute("SELECT id,canonical_name,aliases_json FROM actors"):
+            try:
+                alternatives = json.loads(raw or "[]")
+            except (TypeError, ValueError):
+                alternatives = []
+            if not isinstance(alternatives, list):
+                alternatives = []
+            for value in [canonical, *alternatives]:
+                if isinstance(value, str) and norm_query(value):
+                    actor_names[norm_query(value)].add(aid)
+        matches = {}
+        for name in rows:
+            candidates = set()
+            for value in [name, *aliases.get(name, [])]:
+                candidates.update(actor_names.get(norm_query(value), ()))
+            if len(candidates) == 1:
+                matches[name] = next(iter(candidates))
+        for name, aid in matches.items():
+            for item in c.execute(
+                    "SELECT ci.number,ci.canonical_key,ci.title,ci.release_date,ci.runtime_sec "
+                    "FROM item_actors ia JOIN catalog_items ci ON ci.id=ia.item_id "
+                    f"WHERE ia.actor_id=? AND {visible_sql}", (aid, *args)):
+                linked[name].append(tuple(item))
         if any(rows.values()) or alerts or linked:
             for iid, num, ck in c.execute(
                     f"SELECT ci.id,ci.number,ci.canonical_key FROM catalog_items ci WHERE {visible_sql}", args):

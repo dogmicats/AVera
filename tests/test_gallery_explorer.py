@@ -630,3 +630,27 @@ def test_missing_geometry_does_not_open_the_archive_or_invent_dimensions(api, mo
     assert len(set(opened)) == 1
     action(c,"mark",term="glasses",photo=p["id"],value=True)
     assert get(c,q=has("glasses"))["total"] == 1
+
+
+def test_hot_gallery_reuses_index_and_authorized_picture(api, monkeypatch):
+    client, ctx = api
+    sample(ctx, "CACHE-101", ["office"])
+    original_hits, original_load = library.hits, library._load
+    calls = {"hits": 0, "load": 0}
+    def hits(*args, **kwargs):
+        calls["hits"] += 1
+        return original_hits(*args, **kwargs)
+    def load(*args, **kwargs):
+        calls["load"] += 1
+        return original_load(*args, **kwargs)
+    monkeypatch.setattr(library, "hits", hits)
+    monkeypatch.setattr(library, "_load", load)
+    first = get(client, q=has("office"))
+    second = get(client, q=has("office"))
+    assert first["photos"] == second["photos"]
+    assert calls == {"hits": 1, "load": 1}
+    assert client.get(first["photos"][0]["url"]).status_code == 200
+    assert calls == {"hits": 1, "load": 1}
+    library.invalidate_cache(ctx)
+    get(client, q=has("office"))
+    assert calls == {"hits": 2, "load": 2}

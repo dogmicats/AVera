@@ -1,10 +1,12 @@
 """Queries over permitted stills. A card and its detail share exactly the same predicate."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
 from dataclasses import replace
 from datetime import datetime
 import hashlib
+import json
+import threading
 from itertools import islice
 import time
 
@@ -17,6 +19,8 @@ from .terms import ACTIVE_ONLY, ALL_PICTURES, CLASSICS, FIXED, GROUPS, PARENTS, 
 
 _LAYOUT = curation.LAYOUT
 _MIN_WORKS = 2
+_INDEX_LOCK = threading.RLock()
+_INDEX_CACHE = OrderedDict()
 
 
 def _epoch(value):
@@ -89,20 +93,38 @@ class Gallery:
         self.membership = library._scope(ctx, user), ctx.db.version(*library._MEMBERSHIP)
         self.photos = library.visible(ctx, user, membership=self.membership)
         self.state, self.likes = _profile(ctx, user)
-        self.hits = library.hits(self.photos, self.state["marks"], self.state["corrections"])
-        # Count only this account's current, visible observations. A layout
-        # or a missing classifier response is not a semantic theme.
-        self.unthemed = {h.id for h in self.hits if not any(
-            bundle - ACTIVE_ONLY - _LAYOUT for bundle in h.tags.bundles())}
+        personal_sig = json.dumps([self.state["marks"], self.state["corrections"]], sort_keys=True, ensure_ascii=False)
+        versions = (self.membership[1], ctx.db.version("still_attrs", "still_embeddings"))
+        cache_key = (id(self.photos), user.user_id, personal_sig, str(versions))
+        with _INDEX_LOCK:
+            index = _INDEX_CACHE.get(cache_key)
+            if index is None or index[0] is not self.photos:
+                hits = library.hits(self.photos, self.state["marks"], self.state["corrections"])
+                unthemed = {h.id for h in hits if not any(
+                    bundle - ACTIVE_ONLY - _LAYOUT for bundle in h.tags.bundles())}
+                by_id = {h.id: h for h in hits}
+                singles, pairs = aggregate(hits, Query())
+                postings = defaultdict(list)
+                for hit in hits:
+                    for t in frozenset().union(*hit.tags.bundles()):
+                        postings[t].append(hit)
+                stamp = hashlib.sha256()
+                for pid in sorted(self.photos):
+                    stamp.update(pid.encode("ascii"))
+                stamp.update(str(versions[0]).encode("ascii"))
+                stamp.update(str(versions[1]).encode("ascii"))
+                for key in ("marks", "corrections"):
+                    stamp.update(str(self.state[key]).encode())
+                index = (self.photos, hits, by_id, unthemed, singles, pairs, postings,
+                         curation.initial_batch(self.photos), stamp.hexdigest()[:24])
+                _INDEX_CACHE[cache_key] = index
+                if len(_INDEX_CACHE) > 8:
+                    _INDEX_CACHE.popitem(last=False)
+            _INDEX_CACHE.move_to_end(cache_key)
+        (_, self.hits, self.by_id, self.unthemed, self.singles, self.pairs,
+         self.postings, self.initial_batch, self._revision) = index
         self.covers = curation.Covers(self.photos)
-        self.initial_batch = curation.initial_batch(self.photos)
-        self.by_id = {h.id: h for h in self.hits}
         self.neighbours = Neighbours(ctx, self.photos, self.hits)
-        self.singles, self.pairs = aggregate(self.hits, Query())
-        self.postings = defaultdict(list)
-        for hit in self.hits:
-            for t in frozenset().union(*hit.tags.bundles()):
-                self.postings[t].append(hit)
         self.personalized = self.state["prefs"]["personalized"] and not incognito
         self.reduced = frozenset(self.state["reduced"]) if self.personalized else frozenset()
         self._affinity = None
@@ -114,14 +136,7 @@ class Gallery:
         self._unavailable = set()
 
     def revision(self):
-        stamp = hashlib.sha256()
-        for pid in sorted(self.photos):
-            stamp.update(pid.encode("ascii"))
-        stamp.update(str(self.membership[1]).encode("ascii"))
-        stamp.update(str(self.ctx.db.version("still_attrs","still_embeddings")).encode("ascii"))
-        for key in ("marks", "corrections"):
-            stamp.update(str(self.state[key]).encode())
-        return stamp.hexdigest()[:24]
+        return self._revision
 
     def _current(self, hit):
         p = self.photos[hit.id]

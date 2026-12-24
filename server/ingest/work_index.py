@@ -134,7 +134,9 @@ def radar_conflicts(c, uid, only=""):
         "LEFT JOIN radar_subscriptions s ON s.user_id=r.user_id AND s.kind='actor' AND s.target_value=r.target "
         "WHERE r.user_id=? AND p.decision IN ('pending','new','upgrade_available')" + clause +
         " GROUP BY r.target,r.number HAVING min(r.folded)<0 OR "
-        "min(substr(nullif(r.released,''),1,4))<>max(substr(nullif(r.released,''),1,4)) OR "
+        "(min(substr(nullif(r.released,''),1,4))<>max(substr(nullif(r.released,''),1,4)) "
+        "AND (julianday(max(r.released))-julianday(min(nullif(r.released,''))) > 60 "
+        "OR julianday(max(r.released)) IS NULL OR julianday(min(nullif(r.released,''))) IS NULL)) OR "
         "(min(nullif(r.released,''))<s.baseline_date AND max(r.released)>=s.baseline_date)",
         (uid, only) if only else (uid,))}
 
