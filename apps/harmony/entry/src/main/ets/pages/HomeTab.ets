@@ -14,9 +14,9 @@ import { Theme } from '../common/Theme';
 import { TonightLauncher } from '../view/Tonight';
 import { Personalize } from '../common/Personalize';
 import { markScroll } from '../view/Fx';
-import { HomeData, HomeRow, LibraryInfo, MediaItem, BrowseParams, DetailParams, PlayerParams } from '../common/Types';
+import { DailyDeck, HomeData, HomeRow, LibraryInfo, MediaItem, BrowseParams, DetailParams, PlayerParams } from '../common/Types';
 import { CardPayload, KEY_CARD, payloadOf } from '../common/CardCache';
-import { safeHome } from '../common/Safe';
+import { safeDailyDecks, safeHome, safeItems } from '../common/Safe';
 import { AppConfig } from '../common/AppConfig';
 import { SwipeSession } from '../common/SwipeSession';
 import { Reason, ReasonPack, ReasonLine } from '../common/Reason';
@@ -52,6 +52,40 @@ interface HomeVisualChannelsResp {
 interface VisualNavParams {
   channelId?: number;
 }
+
+interface DailyDecksResp {
+  ok?: boolean;
+  mode?: string;
+  batch?: number;
+  decks?: DailyDeck[];
+  recommend?: MediaItem[];
+}
+
+interface DailyDeckSavePayload {
+  title: string;
+  subtitle: string;
+  save_mode: string;
+  save_rules: Record<string, Object>;
+  item_ids: number[];
+}
+
+interface DailyDeckSaveResp {
+  ok?: boolean;
+  message?: string;
+  auto_updating?: boolean;
+}
+
+interface DailyModePill {
+  id: string;
+  label: string;
+}
+
+const DAILY_MODE_PILLS: DailyModePill[] = [
+  { id: 'all', label: '综合' },
+  { id: 'plot', label: '剧情' },
+  { id: 'visual', label: '视觉' },
+  { id: 'explore', label: '破圈' }
+];
 
 
 /**
@@ -537,6 +571,14 @@ export struct HomeTab {
   @State reasonOn: boolean = true;
   /** Phase 2a：每日推荐区「影片 | 桥段」两段轻量切换。 */
   @State dailyMode: string = 'film';
+  @State dailyCurateMode: string = 'all';
+  @State dailyCurateBatch: number = 0;
+  @State dailyCurateBusy: boolean = false;
+  @State dailyDecks: DailyDeck[] = [];
+  @State activeDailyDeck: DailyDeck | null = null;
+  @State dailyDeckSheetOpen: boolean = false;
+  @State savingDeckId: string = '';
+  @State savedDeckIds: Record<string, boolean> = {};
   @State featuredTropes: PlotTagItem[] = [];
   /** Phase 4：全库「画廊」首页直达横带。 */
   @State visualChannels: HomeVisualChannel[] = [];
@@ -1205,6 +1247,7 @@ export struct HomeTab {
    * 改名不会让已存的顺序失效。偏好里没有的新库会自动追加到末尾并打开。
    */
   private buildSections(): void {
+    this.dailyDecks = this.home.daily_decks !== undefined ? this.home.daily_decks : [];
     const avail: HomeSection[] = [];
     const keys: string[] = [];
     // 方案 A 首页精简：甄选已原生融入顶栏系统玻璃，剧照图鉴与剧情桥段并入「发现舱」单排 Tab，
@@ -1216,7 +1259,7 @@ export struct HomeTab {
       });
       keys.push('continue');
     }
-    if (this.home.banners.length > 0 || this.home.recommend.length > 0 ||
+    if (this.home.banners.length > 0 || this.home.recommend.length > 0 || this.dailyDecks.length > 0 ||
       (this.visualChannels.length > 0 && this.visualPoolReady) || this.featuredTropes.length > 0) {
       avail.push({
         key: 'banner', kind: 'banner', title: '每日推荐',
@@ -1697,6 +1740,206 @@ export struct HomeTab {
     .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, top: 4, bottom: 6 })
   }
 
+  private async switchDailyCurate(nextMode: string, nextBatch: number): Promise<void> {
+    if (this.dailyCurateBusy || Store.I.user.length === 0) {
+      return;
+    }
+    this.dailyCurateBusy = true;
+    try {
+      const parts: string[] = [];
+      if (nextMode !== 'all') {
+        parts.push(`mode=${encodeURIComponent(nextMode)}`);
+      }
+      if (nextBatch > 0) {
+        parts.push(`batch=${nextBatch}`);
+      }
+      const qs: string = parts.length > 0 ? `?${parts.join('&')}` : '';
+      const raw: string = await httpGet(`${Store.I.user}/api/v1/daily/decks${qs}`, Store.I.token);
+      const resp: DailyDecksResp = JSON.parse(raw) as DailyDecksResp;
+      const nextDecks: DailyDeck[] = safeDailyDecks(resp.decks);
+      const nextRecs: MediaItem[] = resp.recommend !== undefined ? safeItems(resp.recommend) : [];
+      this.dailyCurateMode = nextMode;
+      this.dailyCurateBatch = nextBatch;
+      this.home.daily_decks = nextDecks;
+      this.home.daily_mode = nextMode;
+      this.dailyDecks = nextDecks;
+      if (nextRecs.length > 0) {
+        this.home.recommend = nextRecs;
+        this.home.banners = [];
+      }
+      this.buildSections();
+    } catch (_err) {
+      promptAction.showToast({ message: '切换推荐失败，请稍后重试' });
+    } finally {
+      this.dailyCurateBusy = false;
+    }
+  }
+
+  private async saveDailyDeck(deck: DailyDeck): Promise<void> {
+    if (this.savingDeckId.length > 0 || Store.I.user.length === 0) {
+      return;
+    }
+    this.savingDeckId = deck.id;
+    try {
+      const ids: number[] = [];
+      for (let i = 0; i < deck.items.length; i++) {
+        if (deck.items[i].id > 0) {
+          ids.push(deck.items[i].id);
+        }
+      }
+      const payload: DailyDeckSavePayload = {
+        title: deck.title,
+        subtitle: deck.subtitle,
+        save_mode: deck.save_mode.length > 0 ? deck.save_mode : 'auto',
+        save_rules: deck.save_rules,
+        item_ids: ids
+      };
+      const raw: string = await httpPost(`${Store.I.user}/api/v1/daily/decks/save`, Store.I.token, JSON.stringify(payload));
+      const resp: DailyDeckSaveResp = JSON.parse(raw) as DailyDeckSaveResp;
+      const nextSaved: Record<string, boolean> = {};
+      const keys: string[] = Object.keys(this.savedDeckIds);
+      for (let i = 0; i < keys.length; i++) {
+        nextSaved[keys[i]] = this.savedDeckIds[keys[i]];
+      }
+      nextSaved[deck.id] = true;
+      this.savedDeckIds = nextSaved;
+      const msg: string = (resp.message !== undefined && resp.message.length > 0)
+        ? resp.message : (resp.auto_updating ? '已存入「我的片单」（新片入库自动更新）' : '已存入「我的片单」');
+      promptAction.showToast({ message: msg });
+    } catch (_err) {
+      promptAction.showToast({ message: '保存片单失败，请稍后重试' });
+    } finally {
+      this.savingDeckId = '';
+    }
+  }
+
+  @Builder
+  private DailyDeckSheetBuilder() {
+    if (this.activeDailyDeck !== null) {
+      Column({ space: 10 }) {
+        Column({ space: 4 }) {
+          Row({ space: 8 }) {
+            Text(this.activeDailyDeck.badge.length > 0 ? this.activeDailyDeck.badge : '今日策划片单')
+              .fontSize(10.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.ACCENT_INK)
+              .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+              .backgroundColor(Theme.accentAlpha(0.2))
+              .border({ width: 0.5, color: Theme.inkAlpha(0.4) })
+              .borderRadius(99)
+            Text(`共 ${this.activeDailyDeck.items.length} 部`)
+              .fontSize(11.5)
+              .fontColor(Theme.TEXT_DIM)
+            if (this.activeDailyDeck.save_mode === 'dynamic') {
+              Text('· 收藏后自动更新')
+                .fontSize(11)
+                .fontColor('#6EE7B7')
+            }
+          }
+          Text(this.activeDailyDeck.title)
+            .fontSize(18)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#FFFFFF')
+            .maxLines(2)
+          if (this.activeDailyDeck.subtitle.length > 0) {
+            Text(this.activeDailyDeck.subtitle)
+              .fontSize(12)
+              .fontColor(Theme.TEXT_DIM)
+              .maxLines(2)
+          }
+          Row({ space: 8 }) {
+            if (this.activeDailyDeck.items.length > 0) {
+              Text('随机挑一部开看')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+                .padding({ left: 14, right: 14, top: 7, bottom: 7 })
+                .backgroundColor(Theme.ACCENT)
+                .borderRadius(99)
+                .onClick(() => {
+                  const deck: DailyDeck | null = this.activeDailyDeck;
+                  if (deck !== null && deck.items.length > 0) {
+                    const pick: MediaItem = deck.items[Math.floor(Math.random() * deck.items.length)];
+                    this.dailyDeckSheetOpen = false;
+                    this.openDetail(pick);
+                  }
+                })
+            }
+            Text(this.savedDeckIds[this.activeDailyDeck.id] ? '已存入我的片单' : (this.savingDeckId === this.activeDailyDeck.id ? '保存中…' : '存为我的片单'))
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.savedDeckIds[this.activeDailyDeck.id] ? '#6EE7B7' : '#FFFFFF')
+              .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+              .backgroundColor('#1EFFFFFF')
+              .border({ width: 0.6, color: '#33FFFFFF' })
+              .borderRadius(99)
+              .onClick(() => {
+                if (this.activeDailyDeck !== null) {
+                  this.saveDailyDeck(this.activeDailyDeck);
+                }
+              })
+          }
+          .margin({ top: 6 })
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding({ left: 16, right: 16, top: 12 })
+
+        List({ space: 8 }) {
+          ForEach(this.activeDailyDeck.items, (item: MediaItem) => {
+            ListItem() {
+              Row({ space: 10 }) {
+                Image(Store.I.img(item.poster.length > 0 ? item.poster : item.fanart))
+                  .width(52)
+                  .height(74)
+                  .borderRadius(8)
+                  .objectFit(ImageFit.Cover)
+                  .backgroundColor('#1AFFFFFF')
+                Column({ space: 3 }) {
+                  Text(item.number.length > 0 ? item.number : item.title)
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(Theme.ACCENT_INK)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(item.title)
+                    .fontSize(12.5)
+                    .fontColor('#FFFFFF')
+                    .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  if (item.reason_text !== undefined && item.reason_text.length > 0) {
+                    Text(item.reason_text)
+                      .fontSize(11)
+                      .fontColor(Theme.TEXT_DIM)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+              }
+              .width('100%')
+              .padding(8)
+              .backgroundColor('#12FFFFFF')
+              .border({ width: 0.5, color: '#22FFFFFF' })
+              .borderRadius(12)
+              .onClick(() => {
+                this.dailyDeckSheetOpen = false;
+                this.openDetail(item);
+              })
+            }
+          }, (item: MediaItem) => `dd-item-${item.id}`)
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .padding({ left: 16, right: 16, bottom: 24 })
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor('#141019')
+    }
+  }
+
   /** #5 每日推荐沉浸卡片入口：带上每部片的推荐理由一起送进卡片栈。 */
   private openDailySwipe(s: HomeSection): void {
     if (s.items.length === 0) {
@@ -2083,26 +2326,101 @@ export struct HomeTab {
                         }
                       })
                     } else {
-                      BannerRow({
-                        hideHeader: true,
-                        title: s.title,
-                        subtitle: s.subtitle,
-                        items: s.items,
-                        lines: this.reasonOn ? this.reasonPack.lines : [],
-                        whyLabel: this.reasonOn ? '推荐理由' : '',
-                        onWhy: () => {
-                          router.pushUrl({ url: 'pages/ReasonsPage' });
-                        },
-                        swipeLabel: '快选',
-                        onSwipe: () => {
-                          this.openDailySwipe(s);
-                        },
-                        onTap: (item: MediaItem) => {
-                          this.openDetail(item);
-                        },
-                        onMore: () => {
-                          router.pushUrl({ url: 'pages/ReasonsPage' });
+                      Column({ space: 10 }) {
+                        // 4 枚轻情景快切 + 换一批
+                        Scroll() {
+                          Row({ space: 6 }) {
+                            ForEach(DAILY_MODE_PILLS, (pill: DailyModePill) => {
+                              Text(pill.label)
+                                .fontSize(11)
+                                .fontWeight(this.dailyCurateMode === pill.id ? FontWeight.Bold : FontWeight.Medium)
+                                .fontColor(this.dailyCurateMode === pill.id ? '#FFFFFF' : Theme.TEXT_DIM)
+                                .padding({ left: 10, right: 10, top: 4.5, bottom: 4.5 })
+                                .backgroundColor(this.dailyCurateMode === pill.id ? Theme.accentAlpha(0.32) : '#14FFFFFF')
+                                .border({ width: 0.5, color: this.dailyCurateMode === pill.id ? Theme.inkAlpha(0.55) : '#24FFFFFF' })
+                                .borderRadius(12)
+                                .onClick(() => {
+                                  this.switchDailyCurate(pill.id, 0);
+                                })
+                            }, (pill: DailyModePill) => `dmp-${pill.id}`)
+                            Text(this.dailyCurateBusy ? '切换中…' : '换一批')
+                              .fontSize(11)
+                              .fontWeight(FontWeight.Medium)
+                              .fontColor(Theme.ACCENT_INK)
+                              .padding({ left: 10, right: 10, top: 4.5, bottom: 4.5 })
+                              .backgroundColor('#14FFFFFF')
+                              .border({ width: 0.5, color: Theme.inkAlpha(0.36) })
+                              .borderRadius(12)
+                              .onClick(() => {
+                                this.switchDailyCurate(this.dailyCurateMode, (this.dailyCurateBatch + 1) % 1000);
+                              })
+                          }
+                          .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD })
                         }
+                        .scrollable(ScrollDirection.Horizontal)
+                        .scrollBar(BarState.Off)
+                        .width('100%')
+
+                        // 今日策划片单横排（复用 DeckReflectCard）
+                        if (this.dailyDecks.length > 0) {
+                          Scroll() {
+                            Row({ space: 12 }) {
+                              ForEach(this.dailyDecks, (dk: DailyDeck, idx: number) => {
+                                DeckReflectCard({
+                                  cardW: 236,
+                                  title: dk.title,
+                                  badge: `${dk.badge.length > 0 ? dk.badge + ' · ' : ''}${dk.count} 部`,
+                                  subline: dk.subtitle,
+                                  covers: dk.covers,
+                                  fallbackCover: dk.covers.length > 0 ? dk.covers[0] : '',
+                                  tick: this.deckTick,
+                                  stagger: idx,
+                                  onTap: () => {
+                                    this.activeDailyDeck = dk;
+                                    this.dailyDeckSheetOpen = true;
+                                  }
+                                })
+                              }, (dk: DailyDeck) => `hddeck-${dk.id}`)
+                            }
+                            .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, bottom: 4 })
+                          }
+                          .scrollable(ScrollDirection.Horizontal)
+                          .scrollBar(BarState.Off)
+                          .width('100%')
+                          .onTouch((ev: TouchEvent) => {
+                            if (ev.type === TouchType.Down || ev.type === TouchType.Move) {
+                              AppStorage.setOrCreate<number>('rowTouchAt', Date.now());
+                            }
+                          })
+                        }
+
+                        BannerRow({
+                          hideHeader: true,
+                          title: s.title,
+                          subtitle: s.subtitle,
+                          items: s.items,
+                          lines: this.reasonOn ? this.reasonPack.lines : [],
+                          whyLabel: this.reasonOn ? '推荐理由' : '',
+                          onWhy: () => {
+                            router.pushUrl({ url: 'pages/ReasonsPage' });
+                          },
+                          swipeLabel: '快选',
+                          onSwipe: () => {
+                            this.openDailySwipe(s);
+                          },
+                          onTap: (item: MediaItem) => {
+                            this.openDetail(item);
+                          },
+                          onMore: () => {
+                            router.pushUrl({ url: 'pages/ReasonsPage' });
+                          }
+                        })
+                      }
+                      .width('100%')
+                      .bindSheet($$this.dailyDeckSheetOpen, this.DailyDeckSheetBuilder(), {
+                        height: SheetSize.LARGE,
+                        dragBar: true,
+                        backgroundColor: '#141019'
                       })
                     }
                   }

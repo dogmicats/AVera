@@ -842,9 +842,8 @@ function Favorites({ active, onChange, movies, count, memoryFocusToken, onMemory
 }
 
 const creators = [
-  ['folder', '新建收藏夹', '收藏夹'],
-  ['smart', '智能片单', '智能片单'],
-  ['moment', '片段精选', '片段精选'],
+  ['playlist', '新建片单', '片单'],
+  ['moment', '新建片段精选', '片段精选'],
 ] as const;
 type Creator = typeof creators[number][0];
 const fieldClass = 'min-w-0 px-3 py-2 rounded-xl bg-[var(--soft)] border border-[var(--stroke)] focus:border-[var(--ink)]';
@@ -874,9 +873,9 @@ function Collections() {
   const { pushToast, authUser } = useApp();
   const owner = authUser?.local_scope ?? authUser?.user_id ?? authUser?.id;
   const [creator, setCreator] = useState<Creator | null>(null);
-  const [names, setNames] = useState({ folder: '', smart: '', moment: '' });
-  const [smartMinRating, setSmartMinRating] = useState(4);
-  const [smartMark, setSmartMark] = useState('中字');
+  const [names, setNames] = useState({ playlist: '', moment: '' });
+  const [smartMinRating, setSmartMinRating] = useState(0);
+  const [smartMark, setSmartMark] = useState('');
   const [editing, setEditing] = useState<number | null>(null);
   const [original, setOriginal] = useState<Record<string, unknown>>({});
   const [actor, setActor] = useState('');
@@ -891,21 +890,32 @@ function Collections() {
     min_rating: smartMinRating,
     marks: smartMark === '__existing' ? original.marks : smartMark ? [smartMark] : [],
   };
+  const hasAutoRules = Boolean(
+    editing !== null
+    || smartMinRating > 0
+    || (smartMark && smartMark !== '__existing')
+    || (smartMark === '__existing' && Array.isArray(original.marks) && original.marks.length > 0)
+    || actor.trim()
+    || tag.trim()
+    || Number(year || 0) > 0
+    || unwatched
+    || Object.keys(original).some((k) => !['actor', 'tag', 'min_year', 'unwatched', 'min_rating', 'marks'].includes(k) && Boolean(original[k])),
+  );
   const fingerprint = JSON.stringify([owner, rules]);
   const configure = (id: number | null, name = '', existing: Record<string, unknown> = {}) => {
     setEditing(id);
     setOriginal(existing);
-    setNames(prev => ({...prev, smart: name}));
+    setNames(prev => ({...prev, playlist: name}));
     setActor(String(existing.actor || ''));
     setTag(String(existing.tag || ''));
     setYear(String(existing.min_year || ''));
     setUnwatched(Boolean(existing.unwatched));
-    setSmartMinRating(id === null ? 4 : Number(existing.min_rating || 0));
+    setSmartMinRating(id === null ? 0 : Number(existing.min_rating || 0));
     const marks = existing.marks;
-    setSmartMark(id === null ? '中字' : !marks || (Array.isArray(marks) && !marks.length) ? ''
+    setSmartMark(id === null ? '' : !marks || (Array.isArray(marks) && !marks.length) ? ''
       : Array.isArray(marks) && marks.length === 1 && ['中字', '无码', '破解', 'LTX'].includes(marks[0]) ? marks[0] : '__existing');
     setPreview(undefined);
-    setCreator('smart');
+    setCreator('playlist');
     window.requestAnimationFrame(() => form.current?.scrollIntoView({ block: 'center' }));
   };
   const [saving, setSaving] = useState(false);
@@ -969,24 +979,34 @@ function Collections() {
     if (!name) return;
     setSaving(true);
     try {
-      if (creator === 'folder') {
-        await createCollection(name);
-        await folders.refetch();
-      } else if (creator === 'smart') {
-        if (editing !== null) {
-          await updateSmartCollection(editing, { name, rules });
-          void qc.invalidateQueries({queryKey: ['v1-smart-col-items', editing, owner]});
+      if (creator === 'playlist') {
+        if (hasAutoRules) {
+          if (editing !== null) {
+            await updateSmartCollection(editing, { name, rules });
+            void qc.invalidateQueries({ queryKey: ['v1-smart-col-items', editing, owner] });
+          } else {
+            await createSmartCollection(name, '按条件自动更新', rules);
+          }
+          await smart.refetch();
         } else {
-          await createSmartCollection(name, '规则动态刷新', rules);
+          await createCollection(name);
+          await folders.refetch();
         }
-        await smart.refetch();
       } else {
         await createMomentPlaylist(name, '高光片段连播');
         await moments.refetch();
       }
       setNames((prev) => ({ ...prev, [creator]: '' }));
       setCreator(null);
-      pushToast(`${creator === 'smart' && editing !== null ? '已更新' : '已创建'}「${name}」`, 'accent');
+      setEditing(null);
+      pushToast(
+        creator === 'playlist' && editing !== null
+          ? `已更新片单「${name}」`
+          : creator === 'playlist' && hasAutoRules
+            ? `已创建片单「${name}」（自动更新）`
+            : `已创建「${name}」`,
+        'accent',
+      );
     } catch {
       pushToast('创建失败，请检查名称和连接后重试', 'danger');
     } finally {
@@ -995,7 +1015,7 @@ function Collections() {
   };
 
   const remove = async (id: number, name: string) => {
-    if (!window.confirm(`确定删除收藏夹「${name}」吗？`)) return;
+    if (!window.confirm(`确定删除片单「${name}」吗？`)) return;
     try {
       await deleteCollection(id);
       await folders.refetch();
@@ -1003,6 +1023,8 @@ function Collections() {
       pushToast('删除失败，请检查连接后重试', 'danger');
     }
   };
+
+  const totalPlaylists = (folders.data?.length ?? 0) + (smart.data?.length ?? 0);
 
   return (
     <div className="space-y-6">
@@ -1013,7 +1035,7 @@ function Collections() {
             active={creator === key}
             aria-expanded={creator === key}
             disabled={saving}
-            onClick={() => creator === key ? setCreator(null) : key === 'smart' ? configure(null) : setCreator(key)}
+            onClick={() => creator === key ? setCreator(null) : key === 'playlist' ? configure(null) : setCreator(key)}
           >
             <Plus className={`size-4 transition-transform ${creator === key ? 'rotate-45' : ''}`} /> {label}
           </GlassCapsule>
@@ -1031,74 +1053,129 @@ function Collections() {
             placeholder={`${creators.find(([key]) => key === creator)?.[2]}名称`}
             className={`${fieldClass} flex-1 basis-48`}
           />
-          {creator === 'smart' && (
-            <>
-              <select
-                aria-label="最低星级"
-                disabled={saving}
-                value={smartMinRating}
-                onChange={(e) => setSmartMinRating(Number(e.target.value))}
-                className={fieldClass}
-              >
-                <option value={0}>不限星级</option>
-                {![0,4,5].includes(smartMinRating) && <option value={smartMinRating}>★{smartMinRating}+</option>}
-                <option value={4}>★4+</option>
-                <option value={5}>★5</option>
-              </select>
-              <select
-                aria-label="影片标记"
-                disabled={saving}
-                value={smartMark}
-                onChange={(e) => setSmartMark(e.target.value)}
-                className={fieldClass}
-              >
-                {smartMark === '__existing' && <option value="__existing">保留原标记 · {String(original.marks)}</option>}
-                <option value="">不限标记</option>
-                <option value="中字">中字</option>
-                <option value="无码">无码</option>
-                <option value="破解">破解</option>
-                <option value="LTX">LTX</option>
-              </select>
-              <details key={editing ?? 'new'} open={editing !== null} className="basis-full">
-                <summary className="cursor-pointer text-[var(--ink)]">更多条件 · 同时满足</summary>
-                <fieldset disabled={saving} className="mt-2 flex flex-wrap items-center gap-2">
-                  <input className={fieldClass} value={actor} onChange={e => setActor(e.target.value)} aria-label="演员全名" placeholder="演员全名" />
-                  <input className={fieldClass} value={tag} onChange={e => setTag(e.target.value)} aria-label="标签全名" placeholder="标签全名" />
-                  <input className={fieldClass} value={year} onChange={e => setYear(e.target.value)} aria-label="最早发行年份" placeholder="最早发行年份" type="number" min={1} max={9999} />
-                  <label className="flex items-center gap-2"><input type="checkbox" checked={unwatched} onChange={e => setUnwatched(e.target.checked)} />未看过</label>
-                </fieldset>
-              </details>
-              <button type="button" className="text-[var(--ink)]" disabled={checking || saving} onClick={async () => {
-                setChecking(true);
-                try {
-                  const result = await previewSmartCollection(rules);
-                  setPreview({key: fingerprint, text: `匹配 ${result.total} 部 · ${result.items.map(it => it.number || it.title).join('、') || '可放宽条件'}`});
-                } catch { setPreview({key: fingerprint, text: '无法预览，请检查条件后重试。'}); }
-                finally { setChecking(false); }
-              }}>{checking ? '正在核对…' : '预览匹配'}</button>
-              {preview?.key === fingerprint && <span className="break-all text-xs" role="status">{preview.text}</span>}
-            </>
+          {creator === 'playlist' && (
+            <details key={editing ?? 'new'} open={editing !== null} className="basis-full">
+              <summary className="cursor-pointer text-xs text-[var(--ink)]">
+                添加自动更新条件（可选 · 留空则手动往里加片）
+              </summary>
+              <fieldset disabled={saving} className="mt-2.5 flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="最低星级"
+                  value={smartMinRating}
+                  onChange={(e) => setSmartMinRating(Number(e.target.value))}
+                  className={fieldClass}
+                >
+                  <option value={0}>不限星级</option>
+                  {![0, 4, 5].includes(smartMinRating) && <option value={smartMinRating}>★{smartMinRating}+</option>}
+                  <option value={4}>★4+</option>
+                  <option value={5}>★5</option>
+                </select>
+                <select
+                  aria-label="影片标记"
+                  value={smartMark}
+                  onChange={(e) => setSmartMark(e.target.value)}
+                  className={fieldClass}
+                >
+                  {smartMark === '__existing' && <option value="__existing">保留原标记 · {String(original.marks)}</option>}
+                  <option value="">不限标记</option>
+                  <option value="中字">中字</option>
+                  <option value="无码">无码</option>
+                  <option value="破解">破解</option>
+                  <option value="LTX">LTX</option>
+                </select>
+                <input className={fieldClass} value={actor} onChange={e => setActor(e.target.value)} aria-label="演员全名" placeholder="演员全名" />
+                <input className={fieldClass} value={tag} onChange={e => setTag(e.target.value)} aria-label="标签全名" placeholder="标签全名" />
+                <input className={fieldClass} value={year} onChange={e => setYear(e.target.value)} aria-label="最早发行年份" placeholder="最早发行年份" type="number" min={1} max={9999} />
+                <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={unwatched} onChange={e => setUnwatched(e.target.checked)} />仅看未播</label>
+                {hasAutoRules && (
+                  <button type="button" className="text-xs text-[var(--ink)] cursor-pointer" disabled={checking || saving} onClick={async () => {
+                    setChecking(true);
+                    try {
+                      const result = await previewSmartCollection(rules);
+                      setPreview({ key: fingerprint, text: `匹配 ${result.total} 部 · ${result.items.map(it => it.number || it.title).join('、') || '可放宽条件'}` });
+                    } catch { setPreview({ key: fingerprint, text: '无法预览，请检查条件后重试。' }); }
+                    finally { setChecking(false); }
+                  }}>{checking ? '正在核对…' : '预览匹配'}</button>
+                )}
+              </fieldset>
+              {preview?.key === fingerprint && <div className="mt-1.5 break-all text-xs text-[var(--text-dim)]" role="status">{preview.text}</div>}
+            </details>
           )}
           <PrimaryCta size="sm" type="submit" disabled={saving || !names[creator].trim()}>
-            {saving ? '保存中…' : creator === 'smart' && editing !== null ? '保存修改' : '创建'}
+            {saving ? '保存中…' : creator === 'playlist' && editing !== null ? '保存修改' : '创建'}
           </PrimaryCta>
         </form>
       )}
 
-      <section>
+      <section className="space-y-3">
         <SectionHeader
-          title="收藏夹"
-          badge={folders.data?.length.toString()}
+          title="我的片单"
+          badge={String(totalPlaylists)}
+          subtitle="手动收藏与按条件自动更新的片单统一收纳在这里"
           action={
             <GlassCapsule size="sm" onClick={() => navigate('/library?collection=none')}>
               查看未归类收藏
             </GlassCapsule>
           }
         />
-        {queryNotice(folders) ?? (folders.data?.length ? (
+        {queryNotice(folders) ?? (totalPlaylists > 0 ? (
           <div className={cardGrid}>
-            {folders.data.map((c) => (
-              <div key={c.id} className="group glass-card relative flex items-center">
+            {(smart.data ?? []).map((sc, i) => {
+              const sid = Number(sc.id ?? i);
+              const active = openSmartId === sid;
+              return (
+                <div
+                  key={`auto-${sid}`}
+                  className={`group glass-card p-4 flex items-center gap-3 transition-colors ${active ? 'border-[var(--ink)] bg-[var(--soft)]' : ''}`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setOpenSmartId(active ? null : sid)}
+                    className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                  >
+                    <span className="grid size-12 shrink-0 place-items-center rounded-xl bg-[var(--soft)] text-[var(--gold)]">
+                      <Sparkles className="size-5" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-semibold truncate">{String(sc.name)}</span>
+                        <span className="shrink-0 px-1.5 py-0.5 rounded-full text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-400/25">
+                          自动更新
+                        </span>
+                      </div>
+                      <div className="text-xs text-[var(--text-dim)] truncate mt-0.5">
+                        {String(sc.matched_count ?? sc.match_count ?? sc.count ?? 0)} 部影片
+                        {sc.description ? ` · ${String(sc.description)}` : ''}
+                      </div>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    className="shrink-0 text-xs text-[var(--ink)] cursor-pointer"
+                    disabled={saving || !sc.rules}
+                    onClick={() => configure(sid, String(sc.name), sc.rules as Record<string, unknown>)}
+                  >
+                    条件
+                  </button>
+                  <button
+                    type="button"
+                    title="删除片单"
+                    onClick={async () => {
+                      if (!window.confirm(`确定删除片单「${String(sc.name)}」吗？`)) return;
+                      await deleteSmartCollection(sid);
+                      if (openSmartId === sid) setOpenSmartId(null);
+                      pushToast('已删除片单', 'info');
+                      await smart.refetch();
+                    }}
+                    className="p-1.5 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                </div>
+              );
+            })}
+            {(folders.data ?? []).map((c) => (
+              <div key={`col-${c.id}`} className="group glass-card relative flex items-center">
                 {renamingFolderId === c.id ? (
                   <form
                     onSubmit={async (e) => {
@@ -1106,7 +1183,7 @@ function Collections() {
                       if (!renamingFolderName.trim()) return;
                       await renameCollection(c.id, renamingFolderName.trim());
                       setRenamingFolderId(null);
-                      pushToast('收藏夹已重命名', 'accent');
+                      pushToast('片单已重命名', 'accent');
                       await folders.refetch();
                     }}
                     className="flex items-center gap-2 p-3 w-full"
@@ -1140,7 +1217,7 @@ function Collections() {
                     <div className="absolute right-2.5 flex items-center gap-0.5 [@media(hover:hover)]:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
                       <button
                         type="button"
-                        aria-label={`重命名收藏夹「${c.name}」`}
+                        aria-label={`重命名片单「${c.name}」`}
                         onClick={() => {
                           setRenamingFolderId(c.id);
                           setRenamingFolderName(c.name);
@@ -1151,7 +1228,7 @@ function Collections() {
                       </button>
                       <button
                         type="button"
-                        aria-label={`删除收藏夹「${c.name}」`}
+                        aria-label={`删除片单「${c.name}」`}
                         onClick={() => void remove(c.id, c.name)}
                         className="p-1.5 cursor-pointer text-[var(--text-dim)] hover:text-[var(--danger)]"
                       >
@@ -1163,56 +1240,7 @@ function Collections() {
               </div>
             ))}
           </div>
-        ) : <p className="text-xs text-[var(--text-dim)]">还没有收藏夹</p>)}
-      </section>
-
-      <section className="space-y-3">
-        <SectionHeader title="智能片单" badge={smart.data?.length.toString()} subtitle="点击展开查看命中影片" />
-        {queryNotice(smart) ?? (smart.data?.length ? (
-          <div className={cardGrid}>
-            {smart.data.map((sc, i) => {
-              const sid = Number(sc.id ?? i);
-              const active = openSmartId === sid;
-              return (
-                <div
-                  key={sid}
-                  className={`group glass-card p-4 flex items-center gap-3 transition-colors ${active ? 'border-[var(--ink)] bg-[var(--soft)]' : ''}`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setOpenSmartId(active ? null : sid)}
-                    className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
-                  >
-                    <Sparkles className="size-6 shrink-0 text-[var(--gold)]" />
-                    <div className="min-w-0 flex-1">
-                      <div className="font-semibold truncate">{String(sc.name)}</div>
-                      <div className="text-xs text-[var(--text-dim)] truncate">{String(sc.description || '按规则更新')}</div>
-                    </div>
-                    <span className="text-xs text-[var(--ink)] tabular-nums shrink-0">
-                      {String(sc.matched_count ?? sc.match_count ?? sc.count ?? 0)} 部
-                    </span>
-                  </button>
-                  <button type="button" className="shrink-0 text-xs text-[var(--ink)]" disabled={saving || !sc.rules}
-                    onClick={() => configure(sid, String(sc.name), sc.rules as Record<string, unknown>)}>编辑条件</button>
-                  <button
-                    type="button"
-                    title="删除智能片单"
-                    onClick={async () => {
-                      if (!window.confirm(`确定删除智能片单「${String(sc.name)}」吗？`)) return;
-                      await deleteSmartCollection(sid);
-                      if (openSmartId === sid) setOpenSmartId(null);
-                      pushToast('已删除智能片单', 'info');
-                      await smart.refetch();
-                    }}
-                    className="p-1.5 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
-                  >
-                    <Trash2 className="size-3.5" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        ) : <p className="text-xs text-[var(--text-dim)]">按星级和标记自动选片</p>)}
+        ) : <p className="text-xs text-[var(--text-dim)]">还没有片单；可以从首页「今日策划片单」一键收藏，或点击上方新建</p>)}
 
         {openSmartId != null ? (
           <div className="glass-card p-4 space-y-3">
@@ -1223,9 +1251,9 @@ function Collections() {
               </button>
             </div>
             {smartItems.isLoading ? (
-              <div className="text-xs text-[var(--text-dim)]">正在评估规则…</div>
+              <div className="text-xs text-[var(--text-dim)]">正在评估片单…</div>
             ) : (smartItems.data?.length ?? 0) === 0 ? (
-              <div className="text-xs text-[var(--text-faint)]">当前片库暂无符合该规则的影片。</div>
+              <div className="text-xs text-[var(--text-faint)]">当前片库暂无符合条件的影片。</div>
             ) : (
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
                 {(smartItems.data ?? []).slice(0, 24).map((raw, idx) => {

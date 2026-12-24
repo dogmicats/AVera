@@ -296,10 +296,27 @@ export interface LibraryStats {
   years: StatKV[];
 }
 
+export interface DailyDeck {
+  id: string;
+  kind: string;
+  badge: string;
+  title: string;
+  subtitle: string;
+  formula_tags: string[];
+  save_mode: string;
+  save_rules: Record<string, Object>;
+  count: number;
+  covers: string[];
+  items: MediaItem[];
+}
+
 export interface HomeData {
   hero: MediaItem[];
   continue: MediaItem[];
   recommend: MediaItem[];
+  /** 今日策划片单：按视觉画廊、剧情桥段、片源资产动态排列组合。 */
+  daily_decks?: DailyDeck[];
+  daily_mode?: string;
   /** 每日推荐桶幅：服务端已校验过的真横图（宽≥720、宽高比≥1.25），带 fanart_ratio。 */
   banners: MediaItem[];
   rows: HomeRow[];
