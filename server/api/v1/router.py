@@ -1043,6 +1043,17 @@ def build_v1_router() -> APIRouter:
             ctx.previews.observe(principal, payload, keys)
         return {"ok": True}
 
+    @router.get("/filter/facets")
+    def filter_facets(
+        response: Response,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "private, no-store"
+        return ctx.query_builder.filter_facets(
+            user_id=principal.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
+
     @router.get("/libraries")
     def list_libraries(
         role: str = Query(default="all", description="all | media | resource"),

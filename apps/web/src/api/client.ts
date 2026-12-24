@@ -195,6 +195,23 @@ export interface BrowseQueryParams {
   maleN?: number[];
   maleMin?: number;
   excludeDirector?: string;
+  excludeActorIds?: number[];
+  excludeTagNames?: string[];
+  stock?: '' | 'all' | 'owned' | 'missing' | 'online' | 'offline' | 'local' | 'no_local' | 'remote' | 'strm' | 'mixed';
+  sub?: '' | 'zh' | 'any' | 'none';
+  durationBucket?: '' | 'short' | 'medium' | 'long' | 'epic';
+  visualTerms?: string[];
+  visualMode?: 'and' | 'or';
+  excludeVisualTerms?: string[];
+  plotTags?: string[];
+  plotMode?: 'and' | 'or';
+  excludePlotTags?: string[];
+  hasStory?: boolean;
+  hasChapters?: boolean;
+  hasVisual?: boolean;
+  satisfied?: boolean;
+  minSatisfaction?: number;
+  hasPicks?: boolean;
   myRatingNone?: boolean;
   singleVersion?: boolean;
   criteria?: Record<string, string>;
@@ -280,6 +297,31 @@ export function browseParams(params: BrowseQueryParams): URLSearchParams {
   else if (params.myRatingNone) sp.set('myrating', 'none');
   if (params.singleVersion) sp.set('multi', '0');
   if (params.excludeDirector?.trim()) sp.set('exclude_director', params.excludeDirector.trim());
+  if (params.excludeActorIds && params.excludeActorIds.length > 0) sp.set('exclude_actor_id', params.excludeActorIds.join(','));
+  if (params.excludeTagNames && params.excludeTagNames.length > 0) sp.set('exclude_tag_names', params.excludeTagNames.join(','));
+  if (params.stock && params.stock !== 'all') sp.set('stock', params.stock);
+  if (params.sub) sp.set('sub', params.sub);
+  if (params.durationBucket) sp.set('duration_bucket', params.durationBucket);
+  if (params.visualTerms && params.visualTerms.length > 0) {
+    sp.set('visual_terms', params.visualTerms.join(','));
+    if (params.visualMode && params.visualMode !== 'and') sp.set('visual_mode', params.visualMode);
+  }
+  if (params.excludeVisualTerms && params.excludeVisualTerms.length > 0) {
+    sp.set('exclude_visual_terms', params.excludeVisualTerms.join(','));
+  }
+  if (params.plotTags && params.plotTags.length > 0) {
+    sp.set('plot_tags', params.plotTags.join(','));
+    if (params.plotMode && params.plotMode !== 'and') sp.set('plot_mode', params.plotMode);
+  }
+  if (params.excludePlotTags && params.excludePlotTags.length > 0) {
+    sp.set('exclude_plot_tags', params.excludePlotTags.join(','));
+  }
+  if (params.hasStory) sp.set('has_story', '1');
+  if (params.hasChapters) sp.set('has_chapters', '1');
+  if (params.hasVisual) sp.set('has_visual', '1');
+  if (params.minSatisfaction && params.minSatisfaction > 0) sp.set('min_satisfaction', String(params.minSatisfaction));
+  else if (params.satisfied) sp.set('satisfied', '1');
+  if (params.hasPicks) sp.set('has_picks', '1');
   if (params.minScore && params.minScore > 0) sp.set('min_score', String(params.minScore));
   if (params.yearFrom) sp.set('year_from', params.yearFrom);
   if (params.yearTo) sp.set('year_to', params.yearTo);
