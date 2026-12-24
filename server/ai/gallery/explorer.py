@@ -205,42 +205,21 @@ class Gallery:
         grouped = defaultdict(list)
         unattributed = 0
         for hit in hits:
-            if not self._displayable(hit, focused=bool(options.focus)):
-                continue
             photo = self.photos[hit.id]
-            if not library.confirm(self.ctx, self.photos, photo):
-                raise _ChangedProof(409, "\u753b\u9762\u5df2\u53d8\u5316\uff0c\u8bf7\u5237\u65b0\u518d\u770b\u3002")
             if not photo.solo_actor:
                 unattributed += 1
             else:
                 grouped[photo.solo_actor].append(hit)
-        with self.ctx.db.catalog_db() as conn:
-            actors = {r[1]: (r[0], r[2]) for r in conn.execute(
-                "SELECT id,canonical_name,avatar_path FROM actors")}
         with self.ctx.db.user_db() as conn:
             watched = {r[0] for r in conn.execute(
                 "SELECT canonical_key FROM history WHERE user_id=? UNION SELECT canonical_key FROM favorites WHERE user_id=?",
                 (self.user.user_id, self.user.user_id))}
-        items = []
+        ranked = []
         for name, group in grouped.items():
-            actor_id, avatar = actors.get(name, (0, ""))
-            group.sort(key=lambda h: (self.photos[h.id].iid, h.id))
-            picked, seen = [], set()
-            for hit in group:
-                iid = self.photos[hit.id].iid
-                if iid not in seen:
-                    picked.append(hit)
-                    seen.add(iid)
-                    if len(picked) == 3:
-                        break
-            if len(picked) < 3:
-                picked.extend(h for h in group if h not in picked and len(picked) < 3)
-            photos = [self.photo(h, q) for h in picked]
-            items.append(dict(actor_id=int(actor_id), name=name,
-                              avatar=self.ctx.vision._pub_url(str(avatar or "")),
-                              works=len({self.photos[h.id].iid for h in group}), photo_count=len(group),
-                              watched_works=len({self.photos[h.id].key for h in group} & watched),
-                              covers=[p["url"] for p in photos], photos=photos))
+            ranked.append(dict(name=name, group=group,
+                               works=len({self.photos[h.id].iid for h in group}),
+                               photo_count=len(group),
+                               watched_works=len({self.photos[h.id].key for h in group} & watched)))
         def key(item):
             base = (-item["works"], -item["photo_count"], item["name"])
             if options.sort == "favorite":
@@ -248,9 +227,41 @@ class Gallery:
             if options.sort == "fresh":
                 return (item["watched_works"] > 0, *base)
             return base
-        items.sort(key=key)
-        total = len(items)
-        page = items[options.offset:options.offset + options.limit]
+        ranked.sort(key=key)
+        total = len(ranked)
+        page_groups = ranked[options.offset:options.offset + options.limit]
+        actors = {}
+        if page_groups:
+            names = [item["name"] for item in page_groups]
+            with self.ctx.db.catalog_db() as conn:
+                actors = {r[1]: (r[0], r[2]) for r in conn.execute(
+                    "SELECT id,canonical_name,avatar_path FROM actors WHERE canonical_name IN ("
+                    + ",".join("?" for _ in names) + ")", names)}
+        page = []
+        for item in page_groups:
+            name, group = item.pop("name"), item.pop("group")
+            actor_id, avatar = actors.get(name, (0, ""))
+            group.sort(key=lambda h: (self.photos[h.id].iid, h.id))
+            picked, seen, deferred = [], set(), []
+            for hit in group:
+                iid = self.photos[hit.id].iid
+                if iid in seen:
+                    deferred.append(hit)
+                elif self._displayable(hit, focused=False):
+                    picked.append(hit)
+                    seen.add(iid)
+                    if len(picked) == 3:
+                        break
+            if len(picked) < 3:
+                for hit in deferred:
+                    if self._displayable(hit, focused=False):
+                        picked.append(hit)
+                        if len(picked) == 3:
+                            break
+            photos = [self.photo(h, q) for h in picked]
+            page.append(dict(actor_id=int(actor_id), name=name,
+                             avatar=self.ctx.vision._pub_url(str(avatar or "")), **item,
+                             covers=[p["url"] for p in photos], photos=photos))
         return dict(ok=True, sort=options.sort, total_actors=total,
                     unattributed_photos=unattributed, items=page,
                     has_more=options.offset + len(page) < total)
