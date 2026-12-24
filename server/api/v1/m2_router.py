@@ -33,6 +33,11 @@ class OfflineChange(BaseModel):
     action: Literal["download", "cancel", "auto_on", "auto_off", "remove"]
 
 
+class TrailerSetting(BaseModel):
+    model_config = {"extra": "forbid"}
+    enabled: bool = Field(strict=True)
+
+
 class ScrapeRequest(BaseModel):
     number: str
     file_path: str = ""
@@ -239,6 +244,21 @@ def update_llm_config(ctx: AppContext, payload: LLMConfigPayload) -> dict[str, A
 
 def build_m2_router() -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["v1-m2-scraper"])
+
+    @router.get("/settings/trailers")
+    def get_trailer_setting(admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        return {"enabled": ctx.trailers.enabled}
+
+    @router.put("/settings/trailers")
+    def put_trailer_setting(payload: TrailerSetting, admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        from server.db.connection import utc_now_iso
+        with ctx.db.user_db() as conn:
+            conn.execute("INSERT INTO app_settings(key,value_json,is_secret,updated_at) VALUES(?,?,0,?) "
+                         "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                         ("trailers_enabled", "true" if payload.enabled else "false", utc_now_iso()))
+        ctx.settings.trailers_enabled = payload.enabled
+        ctx.trailers.enabled = payload.enabled
+        return {"enabled": payload.enabled}
 
     @router.post("/catalog/quick-add")
     async def quick_add(payload: QuickAddRequest, admin: AuthPrincipal = Depends(require_admin),

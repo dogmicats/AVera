@@ -19,11 +19,11 @@ from server.scraper.source_checks import portrait_asset, risky_plot
 
 FIELDS = {name: name for name in ("title", "original_title", "plot", "studio", "series",
                                   "publisher", "director", "release_date", "runtime_sec")}
-FIELDS.update(actors="actors_json", tags="tags_json", extrafanart="extrafanart_json",
+FIELDS.update(actors="actors_json", tags="tags_json", extrafanart="extrafanart_json", trailer_urls="trailer_urls_json",
               poster="poster_path", fanart="fanart_path")
 IMAGES = {"poster": "output_path", "fanart": "raw_fanart_path"}
 ALIASES = {"release": "release_date", "runtime": "runtime_sec", "cover": "poster",
-           "wide": "fanart", "stills": "extrafanart", "poster_url": "poster", "fanart_url": "fanart",
+           "wide": "fanart", "stills": "extrafanart", "trailers": "trailer_urls", "poster_url": "poster", "fanart_url": "fanart",
            **{v: k for k, v in FIELDS.items()}}
 _lock = threading.Lock()
 
@@ -121,6 +121,7 @@ def select_source(engine, key, source, detail_url):
 
 
 def preview(ctx, uid, iid, fields, source="", detail_url=""):
+    fields = [ALIASES.get(field, field) for field in fields]
     if not fields or set(fields) - FIELDS.keys():
         raise HTTPException(422, "请重新选择要更新的资料。")
     with ctx.db.catalog_db() as conn:
@@ -143,6 +144,16 @@ def preview(ctx, uid, iid, fields, source="", detail_url=""):
     pictures, origin = {}, ""
     if merged and selected.intersection(IMAGES):
         pictures, origin = _preview_images(engine, key, merged, valid, selected)
+    still_values, still_origin = [], ""
+    if merged and "extrafanart" in selected:
+        for sid, urls in engine._collect_still_candidate_groups(merged, valid):
+            if engine.assets_dir and engine._transport is None:
+                usable = engine._localize_stills_webp(key, urls)
+            else:
+                usable = urls
+            if usable:
+                still_values, still_origin = usable, sid
+                break
     changes, lines = {}, []
     for k in dict.fromkeys(fields):
         current = _current(ctx, row, k)
@@ -152,7 +163,7 @@ def preview(ctx, uid, iid, fields, source="", detail_url=""):
             line.update(reason="已锁定或手动修改，保留原值")
             continue
         image = k in IMAGES
-        value = pictures.get(k) if image else getattr(merged, k, None)
+        value = pictures.get(k) if image else (still_values if k == "extrafanart" else getattr(merged, k, None))
         if k in ("title", "plot") and value and ctx.translator:
             value = ctx.translator.lookup_cache(value, k) or value
         if k == "title" and value == key:
@@ -168,6 +179,10 @@ def preview(ctx, uid, iid, fields, source="", detail_url=""):
                 reason = "来源没有可确认的本片简介，请尝试其他来源，保留原值"
             else:
                 reason = "没有可信新资料，保留原值"
+            if k == "plot" and errors:
+                blocked = [sid for sid in ("airav", "avbase", "fanza", "mgstage") if sid in errors and errors[sid] != "\u672a\u547d\u4e2d\u8be5\u756a\u53f7"]
+                if blocked:
+                    reason += " (" + "/".join(blocked) + " \u53d7\u9650)"
             line.update(reason=reason)
             continue
         if image:
@@ -181,7 +196,7 @@ def preview(ctx, uid, iid, fields, source="", detail_url=""):
                 line["samples"] = [ctx.public_image_url(u) for u in value[:6]]
         else:
             candidate = str(value)
-        source = origin if image else merged.field_sources.get(k, "")
+        source = origin if image else (still_origin if k == "extrafanart" else merged.field_sources.get(k, ""))
         if not source and not image:
             source = next((s for s, r in valid.items() if getattr(r, k, None) == value), "多来源整理")
         line.update(candidate=candidate, source=source)
@@ -204,6 +219,7 @@ def preview(ctx, uid, iid, fields, source="", detail_url=""):
 
 
 def commit(ctx, uid, iid, token, fields):
+    fields = [ALIASES.get(field, field) for field in fields]
     with _lock:
         store = _cache(ctx)
         entry = store.get(token)

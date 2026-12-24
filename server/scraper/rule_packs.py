@@ -87,6 +87,29 @@ class RulePackManager:
                     official = loaded["pack_name"] == builtin["pack_name"]
                     missing = set(_NEW_SOURCES).difference(sources)
                     changed = False
+                    if official:
+                        priorities = loaded["field_priority"]
+                        old_stills = ["fanza", "giga", "avbase", "r18dev", "javbus", "javdb", "jav321", "mgstage", "1pondo", "caribbeancom", "fc2_market", "metatube"]
+                        current_stills = priorities.get("extrafanart")
+                        if (isinstance(current_stills, list) and "javbus" in current_stills and "javdb" in current_stills
+                                and current_stills == [sid for sid in old_stills if sid in current_stills]):
+                            desired = builtin["field_priority"]["extrafanart"]
+                            ordered = [sid for sid in desired if sid in current_stills]
+                            if ordered != current_stills:
+                                priorities["extrafanart"] = ordered
+                                changed = True
+                        trailers = priorities.get("trailer_urls")
+                        if isinstance(trailers, list):
+                            for sid in ("jav321", "mgstage", "fanza"):
+                                if sid not in trailers:
+                                    desired = builtin["field_priority"]["trailer_urls"]
+                                    before = next((s for s in desired[desired.index(sid)+1:] if s in trailers), None)
+                                    trailers.insert(trailers.index(before) if before else len(trailers), sid)
+                                    changed = True
+                        mgstage = sources.get("mgstage", {})
+                        if mgstage.get("channel") == "site_proxy":
+                            mgstage["channel"] = "scraper_proxy"
+                            changed = True
                     current_aliases = loaded.setdefault("actor_aliases", {})
                     if isinstance(current_aliases, dict):
                         for key, values in builtin.get("actor_aliases", {}).items():
