@@ -36,12 +36,14 @@ struct ShortsSettingsPage {
   @State totalMb: number = 0;
   @State posterBg: boolean = true;
   @State glowHint: boolean = true;
+  @State allowCloud: boolean = false;
   @StorageProp('amaneTopInset') topInset: number = 30;
   private navStack: NavPathStack = new NavPathStack();
 
   aboutToAppear(): void {
     this.posterBg = Store.I.prefString('shorts_poster_bg', '1') !== '0';
     this.glowHint = Store.I.prefString('minus_glow', '1') !== '0';
+    this.allowCloud = Store.I.prefString('shorts_allow_cloud', '0') === '1';
     this.load();
   }
 
@@ -229,6 +231,32 @@ struct ShortsSettingsPage {
               SettingsRowDivider()
 
               Row({ space: 12 }) {
+                SettingsIconTile({ icon: $r('sys.symbol.cloud'), tileSize: 36, iconSize: 17 })
+                Column({ space: 2 }) {
+                  Text('包含云盘片源')
+                    .fontSize(14.5)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Theme.TEXT)
+                  Text('长片高光默认仅刷本地极速；开启后可连同网盘一起刷')
+                    .fontSize(11)
+                    .fontColor(Theme.TEXT_FAINT)
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.allowCloud })
+                  .selectedColor(Theme.ACCENT)
+                  .onChange((v: boolean) => {
+                    this.allowCloud = v;
+                    Store.I.prefSetString('shorts_allow_cloud', v ? '1' : '0');
+                    resetShortsCache();
+                  })
+              }
+              .width('100%')
+              .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+
+              SettingsRowDivider()
+
+              Row({ space: 12 }) {
                 SettingsIconTile({ icon: $r('sys.symbol.wand_and_stars'), tileSize: 36, iconSize: 17 })
                 Column({ space: 2 }) {
                   Text('负一屏边缘光晕')
@@ -356,7 +384,7 @@ struct ShortsSettingsPage {
                 .padding({ left: 4 })
             }
 
-            Text('优先取弹幕时刻与高分构图，与进度条预览共用上限（暂不含网盘片）。')
+            Text('优先取弹幕时刻与高分构图，与进度条预览共用上限；国产小片模式默认包含云盘小片。')
               .fontSize(10.5)
               .fontColor(Theme.TEXT_FAINT)
               .width('100%')

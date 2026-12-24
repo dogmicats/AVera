@@ -10,6 +10,7 @@ import '../theme/avera_tokens.dart';
 import '../widgets/ambient_backdrop.dart';
 import '../widgets/glass_kit.dart';
 import 'detail_page.dart';
+import 'shorts_page.dart';
 
 final RegExp _kDramaRawUriRe = RegExp(
   r'(https?|magnet|ed2k):',
@@ -996,6 +997,31 @@ class _MyDramasPageState extends State<MyDramasPage> {
                 ),
                 label: Text(primaryLabel),
               ),
+              if (drama.available > 0)
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: pal.soft,
+                    foregroundColor: pal.ink,
+                    side: BorderSide(
+                      color: pal.ink.withValues(alpha: 0.45),
+                      width: 0.75,
+                    ),
+                  ),
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => ShortsPage(
+                          initialMode: 'drama',
+                          initialDramaKey: drama.key,
+                          onClose: () => Navigator.of(context).pop(),
+                        ),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.bolt_rounded, size: 15),
+                  label: const Text('连刷全集'),
+                ),
               if (primaryVersion != null && drama.episodes.isNotEmpty)
                 OutlinedButton(
                   style: OutlinedButton.styleFrom(

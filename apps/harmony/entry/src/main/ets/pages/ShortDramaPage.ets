@@ -1541,6 +1541,21 @@ struct ShortDramaPage {
                         .fontSize(11).fontColor(Theme.TEXT_DIM)
                     }.alignItems(HorizontalAlign.Start).layoutWeight(1)
 
+                    Text('连刷')
+                      .fontSize(11.5)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Theme.ON_ACCENT)
+                      .padding({ left: 9, right: 9, top: 5, bottom: 5 })
+                      .backgroundColor(Theme.ACCENT)
+                      .borderRadius(9)
+                      .onClick(() => {
+                        const k: string = typeof hd['key'] === 'string' ? (hd['key'] as string) : '';
+                        router.pushUrl({
+                          url: 'pages/ShortsPage',
+                          params: { mode: 'drama', dramaKey: k }
+                        });
+                      })
+
                     Text(hd['following'] === true ? '已追' : '追更')
                       .fontSize(11.5)
                       .fontColor(hd['following'] === true ? Theme.ON_ACCENT : Theme.ACCENT_INK)
