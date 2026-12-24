@@ -106,8 +106,15 @@ class ShortsWaveEngine:
         group_item_ids: set[int] | None = None,
         content_type: str = "",
         allowed_library_keys: set[str] | None = None,
+        mode: str = "highlights",
+        creator_id: int = 0,
+        play_full: bool = False,
+        max_dur_sec: int = 0,
     ) -> dict[str, Any]:
         """Build an ordered Shorts clip stream with inline subtitle cues, signed media URLs & ambient palette."""
+        if mode == "cn_clips" and not content_type.strip() and not group_key.strip() and group_item_ids is None and not creator_id:
+            content_type = "cn_selfie,clip"
+        newest_first = mode == "cn_clips" and creator_id > 0 and seed == 0
         if allowed_library_keys is not None and len(allowed_library_keys) == 0:
             return {"ok": True, "items": [], "pace": pace, "show_heat_ui": False}
         if group_key.strip() and group_item_ids is None:
@@ -137,6 +144,13 @@ class ShortsWaveEngine:
             )
             if not allow_cloud:
                 src_sql += " AND is_strm = 0"
+            creator_ids = None
+            if creator_id > 0:
+                creator_ids = {int(r["item_id"]) for r in cconn.execute(
+                    "SELECT item_id FROM item_actors WHERE actor_id = ?", (creator_id,)
+                )}
+                if not creator_ids:
+                    return {"ok": True, "items": [], "pace": pace, "show_heat_ui": False}
             src_map: dict[int, dict[str, Any]] = {}
             lib_filter = {x.strip() for x in (plib or "").split(",") if x.strip()}
             if lib_filter:
@@ -144,6 +158,8 @@ class ShortsWaveEngine:
                                if str(r["id"]) in lib_filter}
             for s in cconn.execute(src_sql).fetchall():
                 iid_s = int(s["item_id"])
+                if creator_ids is not None and iid_s not in creator_ids:
+                    continue
                 if group_item_ids is not None and iid_s not in group_item_ids:
                     continue
                 if iid_s in home_hidden_ids:
@@ -203,6 +219,9 @@ class ShortsWaveEngine:
         filtered_items: list[dict[str, Any]] = []
         for it in all_items:
             ck = str(it["canonical_key"])
+            actual_duration = int(src_map[int(it["id"])].get("duration_sec") or it.get("runtime_sec") or 0)
+            if max_dur_sec > 0 and (actual_duration > max_dur_sec or (actual_duration <= 0 and mode != "cn_clips")):
+                continue
             if want_types and str(it.get("content_type") or "").strip().lower() not in want_types:
                 continue
             if want_tag:
@@ -254,7 +273,9 @@ class ShortsWaveEngine:
         # Exponential races sample without replacement. Reserve uniform draws even
         # when the heat schedule consumes only the first few clips in a pool.
         size = max(120, limit * 12)
-        if len(filtered_items) > size:
+        if newest_first:
+            items = sorted(filtered_items, key=lambda it: int(it["id"]), reverse=True)
+        elif len(filtered_items) > size:
             rng.shuffle(filtered_items)
             explore = (size * 3 + 9) // 10
             items = filtered_items[:explore] + heapq.nsmallest(
@@ -280,11 +301,19 @@ class ShortsWaveEngine:
                 continue
             vtags = json.loads(src["version_tags_json"] or "[]")
             hardsub = "中字" in vtags
-            runtime_sec = int(src.get("duration_sec") or it.get("runtime_sec") or 3600)
-            runtime_ms = max(180_000, runtime_sec * 1000)
+            runtime_sec = int(src.get("duration_sec") or it.get("runtime_sec") or 0)
+            is_full_play = (play_full or (mode == "cn_clips" and (runtime_sec == 0 or runtime_sec <= 300))
+                            or 0 < runtime_sec <= 180)
+            runtime_ms = max(clip_dur_ms, runtime_sec * 1000 if runtime_sec > 0 else 3600_000)
             chapters = chap_map.get(ck) or []
 
-            if chapters:
+            if is_full_play:
+                pools[3].append({
+                    "item": it, "runtime_sec": runtime_sec, "source_id": int(src["id"]),
+                    "start_ms": 0, "end_ms": runtime_sec * 1000 if runtime_sec > 0 else 0,
+                    "chapter_title": "", "hardsub": hardsub, "heat_internal": 3, "full_play": True,
+                })
+            elif chapters:
                 for ch in chapters:
                     if ch.get("kind") == "plot":
                         heat = 1 if int(ch.get("idx", 1)) == 1 else 2
@@ -324,13 +353,25 @@ class ShortsWaveEngine:
         for clips in pools.values():
             # Combine uniform and affinity probabilities within each heat level.
             mean = sum(weights[c["item"]["id"]] for c in clips) / max(1, len(clips))
-            clips.sort(key=lambda c: rng.expovariate(0.3 * mean + 0.7 * weights[c["item"]["id"]]), reverse=True)
+            if not newest_first:
+                clips.sort(key=lambda c: rng.expovariate(0.3 * mean + 0.7 * weights[c["item"]["id"]]), reverse=True)
+
+        ordered_clips = sorted((clip for clips in pools.values() for clip in clips),
+                               key=lambda clip: int(clip["item"]["id"]), reverse=True) if newest_first else []
 
         feed: list[dict[str, Any]] = []
         used_keys: set[tuple[str, int]] = set()
         for target_heat in schedule:
             chosen = None
-            for cand_h in (target_heat, 3, 4, 2, 1):
+            if newest_first:
+                while ordered_clips:
+                    cand = ordered_clips.pop(0)
+                    sig = (cand["item"]["canonical_key"], 0)
+                    if sig not in used_keys:
+                        used_keys.add(sig)
+                        chosen = cand
+                        break
+            for cand_h in (() if newest_first else (target_heat, 3, 4, 2, 1)):
                 while pools[cand_h]:
                     cand = pools[cand_h].pop()
                     sig = (cand["item"]["canonical_key"], cand["start_ms"] // max(1000, clip_dur_ms))
@@ -351,7 +392,7 @@ class ShortsWaveEngine:
             inline_cues: list[dict[str, Any]] = []
             if cues_raw and not chosen["hardsub"] and not analysis_only:
                 for c in cues_raw:
-                    if c.end_ms >= chosen["start_ms"] and c.start_ms <= chosen["end_ms"]:
+                    if c.end_ms >= chosen["start_ms"] and (chosen["end_ms"] == 0 or c.start_ms <= chosen["end_ms"]):
                         inline_cues.append({
                             "s": max(0, c.start_ms - chosen["start_ms"]),
                             "e": max(0, c.end_ms - chosen["start_ms"]),
@@ -367,12 +408,14 @@ class ShortsWaveEngine:
             media_urls = self.sign_media_fn(iid, sid) if callable(self.sign_media_fn) else {}
             start_ms = int(chosen["start_ms"])
             end_ms = int(chosen["end_ms"])
-            dur_ms_actual = max(1000, end_ms - start_ms)
+            dur_ms_actual = max(0, end_ms - start_ms)
             feed.append({
                 "id": iid,
                 "canonical_key": ck,
                 "number": it["number"],
                 "title": it["title"],
+                "content_type": str(it.get("content_type") or ""),
+                "full_play": bool(chosen.get("full_play", False)),
                 "actors": actors,
                 "actor": primary_actor,
                 "actor_id": aid,
