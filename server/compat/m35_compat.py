@@ -942,6 +942,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/facets/{kind}")
     def compat_facets(
         kind: str,
+        group_key: str = "",
         sort_by: str = "",
         sort: str = "",
         order: str = "desc",
@@ -957,12 +958,15 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         fav_flag = True if favorite.lower() in ("1", "true") else (False if favorite.lower() in ("0", "false") else None)
+        from server.domains.group_scope import resolve_group_scope
+        group_ids, _ = resolve_group_scope(ctx, principal, group_key)
         try:
             return ctx.discovery.list_facets(
                 kind, sort_by=(sort_by or sort or "count"), order=order, search=(search or q), favorite=fav_flag,
                 include_hidden=include_hidden, rating=rating, offset=offset, limit=limit, seed=seed,
                 user_id=principal.user_id, sign_fn=_sign_fn(ctx),
                 allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+                group_item_ids=group_ids,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1036,6 +1040,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/actors")
     def compat_actors(
         offset: int = 0, limit: int = 30, sort_by: str = "", sort: str = "", order: str = "desc",
+        group_key: str = "",
         search: str = "", q: str = "", gender: str = "", favorite: bool = False, rating: str = "",
         content_type: str = "", ct: str = "",
         has_image: bool | None = None, has_person: bool | None = None,
@@ -1047,8 +1052,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         cup_min: str = "", cup_max: str = "", birthplace: str = "",
         principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        from server.domains.group_scope import resolve_group_scope
+        group_ids, _ = resolve_group_scope(ctx, principal, group_key)
         return ctx.discovery.list_actors(
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+            group_item_ids=group_ids,
             offset=offset, limit=limit, sort_by=(sort_by or sort or "count"), order=order, search=(search or q),
             gender=gender, favorite=favorite, rating=rating, content_type=(content_type or ct),
             has_image=has_image, has_person=has_person, birthday_min=birthday_min, birthday_max=birthday_max,
@@ -2855,9 +2863,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         )
 
     @router.get("/ai/visual-channels")
-    def compat_ai_vchannels(response: Response, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_ai_vchannels(response: Response, group_key: str = "", _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         response.headers["Cache-Control"] = "private, no-store"
-        return {"ok": True, "items": ctx.vision.list_visual_channels(user_id=_u.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, _u))}
+        from server.domains.group_scope import resolve_group_scope
+        group_ids, _ = resolve_group_scope(ctx, _u, group_key)
+        return {"ok": True, "items": ctx.vision.list_visual_channels(user_id=_u.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, _u), group_item_ids=group_ids)}
 
     @router.get("/ai/contrast-blindbox")
     def compat_ai_blindbox(limit: int = 12, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -2869,13 +2879,17 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/ai/plot-tags")
     def compat_ai_plot_tags(
         limit: int = 80,
+        group_key: str = "",
         sort: str = "discover",
         seed: int = 0,
         _u: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        from server.domains.group_scope import resolve_group_scope
+        _, group_keys = resolve_group_scope(ctx, _u, group_key)
         return ctx.subtitles.list_plot_tags_summary(
             limit=limit,
+            group_canonical_keys=group_keys,
             sort=sort,
             seed=seed,
             sign_fn=_sign_fn(ctx),
@@ -2885,6 +2899,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/plot-tags")
     def compat_plot_tags_alias(
         q: str = "",
+        group_key: str = "",
         limit: int = 120,
         offset: int = 0,
         include_candidates: bool = False,
@@ -2893,6 +2908,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         _u: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        from server.domains.group_scope import resolve_group_scope
+        _, group_keys = resolve_group_scope(ctx, _u, group_key)
         res = ctx.subtitles.list_plot_tags_summary(
             limit=limit,
             offset=offset,
@@ -2901,6 +2918,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             sort=sort,
             seed=seed,
             allowed_library_keys=resolve_allowed_library_keys(ctx, _u), sign_fn=_sign_fn(ctx),
+            group_canonical_keys=group_keys,
         )
         items = list(res.get("items") or [])
         norm = [
@@ -3120,6 +3138,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/plot-tags/{tag_key}/media")
     def compat_plot_tag_media(
         tag_key: str,
+        group_key: str = "",
         page: int = 1,
         page_size: int = 40,
         limit: int = 0,
@@ -3130,12 +3149,15 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     ) -> dict[str, Any]:
         want = tag_key.strip()
         allowed = resolve_allowed_library_keys(ctx, _u)
+        from server.domains.group_scope import resolve_group_scope
+        _, group_keys = resolve_group_scope(ctx, _u, group_key)
         if want.isdecimal() and len(want) <= 10:
             fid = int(want)
             start = 0
             while True:
                 labels = ctx.subtitles.list_plot_tags_summary(
                     limit=500, offset=start, include_candidates=True, sort="popular", allowed_library_keys=allowed,
+                    group_canonical_keys=group_keys,
                 )
                 found = next((row["tag"] for row in labels["items"]
                               if stable_facet_id("plot_tag", row["tag"]) == fid), None)
@@ -3152,16 +3174,25 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             pin_mid=pin_mid, pin_chapter=pin_chapter,
             sign_fn=_sign_fn(ctx),
             allowed_library_keys=allowed,
+            group_canonical_keys=group_keys,
         )
 
     @router.get("/visual-channels")
-    def compat_visual_channels_list(response: Response, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_visual_channels_list(response: Response, group_key: str = "", _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         response.headers["Cache-Control"] = "private, no-store"
         allowed = resolve_allowed_library_keys(ctx, _u)
+        from server.domains.group_scope import resolve_group_scope
+        group_ids, group_keys = resolve_group_scope(ctx, _u, group_key)
         st = ctx.vision.vision_reader_status(allowed) if allowed is not None else ctx.vision.vision_status()
+        if group_keys is not None:
+            with ctx.db.user_db() as conn:
+                args = (_json.dumps(list(group_keys)),)
+                movies, attrs = conn.execute("SELECT COUNT(DISTINCT canonical_key),COUNT(*) FROM still_attrs WHERE canonical_key IN (SELECT value FROM json_each(?))", args).fetchone()
+                embeddings = conn.execute("SELECT COUNT(*) FROM still_embeddings WHERE canonical_key IN (SELECT value FROM json_each(?))", args).fetchone()[0]
+            st = {**st, "indexed_movies": movies, "indexed_attrs": attrs, "indexed_embeddings": embeddings}
         return {
             "ok": True,
-            "items": ctx.vision.list_visual_channels(user_id=_u.user_id, with_previews=True, allowed_library_keys=allowed),
+            "items": ctx.vision.list_visual_channels(user_id=_u.user_id, with_previews=True, allowed_library_keys=allowed, group_item_ids=group_ids),
             "indexed_movies": int(st.get("indexed_movies") or 0),
             "indexed_attrs": int(st.get("indexed_attrs") or 0),
             "indexed_embeddings": int(st.get("indexed_embeddings") or 0),
@@ -3193,12 +3224,14 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/visual-channels/{channel_id}/stills")
-    def compat_visual_channel_stills(response: Response, channel_id: str, limit: int = 36, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_visual_channel_stills(response: Response, channel_id: str, limit: int = 36, group_key: str = "", _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         response.headers["Cache-Control"] = "private, no-store"
+        from server.domains.group_scope import resolve_group_scope
+        group_ids, _ = resolve_group_scope(ctx, _u, group_key)
         try:
             return ctx.vision.query_visual_channel(
                 channel_id, limit=limit, user_id=_u.user_id, require_channel=True,
-                allowed_library_keys=resolve_allowed_library_keys(ctx, _u))
+                allowed_library_keys=resolve_allowed_library_keys(ctx, _u), group_item_ids=group_ids)
         except FileNotFoundError as exc:
             raise HTTPException(404, "视觉频道不存在") from exc
 

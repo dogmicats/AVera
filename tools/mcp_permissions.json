@@ -1078,6 +1078,7 @@
       "POST /api/v1/scraper/rules/reload",
       "POST /api/v1/scraper/rules/rollback",
       "POST /api/v1/scraper/run",
+      "POST /api/v1/catalog/quick-add",
       "POST /api/v1/scraper/sources/enable-new",
       "POST /api/v1/search/reindex",
       "POST /api/v1/short-dramas/catalog/episodes",

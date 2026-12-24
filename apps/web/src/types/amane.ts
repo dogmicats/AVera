@@ -21,6 +21,7 @@ export interface MediaItem {
   metadata_origin?: { via: string; title_source: string; sites: string[]; label: string };
   display_title?: string;
   match_reasons?: string[];
+  ai_reason?: string;
   cover_hint?: {
     creator: string;
     title: string;
@@ -889,9 +890,11 @@ export interface SmartSearchResponse {
   q: string;
   parsed?: {
     llm_decomposed?: boolean;
+    ai_reranked?: boolean;
     chip_objs?: SmartSearchChip[];
     summary?: string;
   };
+  ai_reranked?: boolean;
   chips?: SmartSearchChip[];
   movies: MediaItem[];
   stills: StillItem[];

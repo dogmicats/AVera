@@ -1380,7 +1380,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               _hasLiveCandidate(item, reducedMotion);
                           final liveFailed = _isLiveFailed(item, app);
                           final cardDecoration = BoxDecoration(
-                            color: pal.card,
+                            color: const Color(0xFF0B0A10),
                             borderRadius:
                                 BorderRadius.circular(AveraTokens.rCard),
                             border: Border.all(
@@ -1442,27 +1442,102 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 child: ClipRRect(
                                   borderRadius:
                                       BorderRadius.circular(AveraTokens.rCard),
-                                  child: isWide
-                                      ? Row(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.stretch,
-                                          children: [
-                                            infoPanel,
-                                            Container(
-                                              width: wideMediaW,
-                                              height: wideSlideH,
-                                              color: pal.cardHi,
-                                              alignment: Alignment.center,
-                                              child: mediaStage,
+                                  child: Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      if (item.fanartUrl.isNotEmpty || item.posterUrl.isNotEmpty)
+                                        Positioned.fill(
+                                          child: Opacity(
+                                            opacity: 0.42,
+                                            child: ImageFiltered(
+                                              imageFilter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+                                              child: AveraCachedImage(
+                                                url: app.api.resolveUrl(
+                                                  item.fanartUrl.isNotEmpty ? item.fanartUrl : item.posterUrl,
+                                                ),
+                                                fit: BoxFit.cover,
+                                              ),
                                             ),
-                                          ],
-                                        )
-                                      : Column(
-                                          children: [
-                                            mediaStage,
-                                            infoPanel,
-                                          ],
+                                          ),
                                         ),
+                                      Positioned.fill(
+                                        child: DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            gradient: LinearGradient(
+                                              begin: isWide ? Alignment.centerLeft : Alignment.topCenter,
+                                              end: isWide ? Alignment.centerRight : Alignment.bottomCenter,
+                                              colors: const [
+                                                Color(0xC20B0A10),
+                                                Color(0xE80B0A10),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      isWide
+                                          ? Row(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.stretch,
+                                              children: [
+                                                infoPanel,
+                                                SizedBox(
+                                                  width: wideMediaW,
+                                                  height: wideSlideH,
+                                                  child: Stack(
+                                                    fit: StackFit.expand,
+                                                    children: [
+                                                      mediaStage,
+                                                      IgnorePointer(
+                                                        child: DecoratedBox(
+                                                          decoration: const BoxDecoration(
+                                                            gradient: LinearGradient(
+                                                              begin: Alignment.centerLeft,
+                                                              end: Alignment.centerRight,
+                                                              stops: [0.0, 0.22, 0.4],
+                                                              colors: [
+                                                                Color(0xCC0B0A10),
+                                                                Color(0x400B0A10),
+                                                                Color(0x000B0A10),
+                                                              ],
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                              ],
+                                            )
+                                          : Column(
+                                              children: [
+                                                Stack(
+                                                  children: [
+                                                    mediaStage,
+                                                    Positioned.fill(
+                                                      child: IgnorePointer(
+                                                        child: DecoratedBox(
+                                                          decoration: const BoxDecoration(
+                                                            gradient: LinearGradient(
+                                                              begin: Alignment.topCenter,
+                                                              end: Alignment.bottomCenter,
+                                                              stops: [0.55, 0.85, 1.0],
+                                                              colors: [
+                                                                Color(0x000B0A10),
+                                                                Color(0x880B0A10),
+                                                                Color(0xE60B0A10),
+                                                              ],
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                                infoPanel,
+                                              ],
+                                            ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),

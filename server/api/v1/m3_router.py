@@ -644,12 +644,15 @@ def build_m3_router() -> APIRouter:
     @router.get("/ai/visual-channels")
     def list_visual_channels(
         response: Response,
+        group_key: str = "",
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = "private, no-store"
         allowed = resolve_allowed_library_keys(ctx, _user)
-        return {"ok": True, "items": ctx.vision.list_visual_channels(user_id=_user.user_id, allowed_library_keys=allowed)}
+        from server.domains.group_scope import resolve_group_scope
+        group_ids, _ = resolve_group_scope(ctx, _user, group_key)
+        return {"ok": True, "items": ctx.vision.list_visual_channels(user_id=_user.user_id, allowed_library_keys=allowed, group_item_ids=group_ids)}
 
     @router.post("/ai/visual-channels")
     def create_visual_channel(
@@ -666,13 +669,16 @@ def build_m3_router() -> APIRouter:
     def query_visual_channel(
         response: Response,
         q: str = Query(..., min_length=1),
+        group_key: str = "",
         limit: int = Query(default=24, ge=1, le=60),
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = "private, no-store"
+        from server.domains.group_scope import resolve_group_scope
+        group_ids, _ = resolve_group_scope(ctx, _user, group_key)
         return ctx.vision.query_visual_channel(
-            q, limit=limit, user_id=_user.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, _user)
+            q, limit=limit, user_id=_user.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, _user), group_item_ids=group_ids
         )
 
     @router.get("/ai/ml/config")
@@ -783,23 +789,31 @@ def build_m3_router() -> APIRouter:
 
     @router.get("/ai/plot-tags")
     def list_ai_plot_tags(
+        group_key: str = "",
         limit: int = Query(default=80, ge=1, le=200),
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        from server.domains.group_scope import resolve_group_scope
+        _, group_keys = resolve_group_scope(ctx, _user, group_key)
         return ctx.subtitles.list_plot_tags_summary(
             limit=limit, sign_fn=ctx.sign_media_urls, allowed_library_keys=resolve_allowed_library_keys(ctx, _user),
+            group_canonical_keys=group_keys,
         )
 
     @router.get("/ai/plot-tags/{tag}/scenes")
     def list_ai_plot_tag_scenes(
         tag: str,
+        group_key: str = "",
         limit: int = Query(default=40, ge=1, le=100),
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        from server.domains.group_scope import resolve_group_scope
+        _, group_keys = resolve_group_scope(ctx, _user, group_key)
         return ctx.subtitles.list_plot_tag_scenes(
             tag, limit=limit, sign_fn=ctx.sign_media_urls, allowed_library_keys=resolve_allowed_library_keys(ctx, _user),
+            group_canonical_keys=group_keys,
         )
 
     @router.get("/ai/vision/status")
