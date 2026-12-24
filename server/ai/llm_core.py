@@ -404,6 +404,9 @@ class LLMCore:
         # A saved profile can switch a proxy or service account even when
         # the visible endpoint and model are unchanged.
         self._no_thinking_endpoints.clear()
+        if not cfg.paused:
+            from server.ai.idle import clear_track_alert
+            clear_track_alert(self.db)
         return cfg
 
     def list_profiles(self) -> list[dict[str, Any]]:
@@ -494,6 +497,8 @@ class LLMCore:
         self._consecutive_errors = 0
         self._circuit_tripped = False
         self._trip_reason = ""
+        from server.ai.idle import clear_track_alert
+        clear_track_alert(self.db)
 
     def set_paused(self, paused: bool) -> None:
         self.cfg.paused = paused

@@ -837,6 +837,21 @@ def build_m2_router() -> APIRouter:
         ctx.llm.reset_breaker()
         return {"ok": True, "circuit_tripped": False}
 
+    @router.post("/llm/resume-idle")
+    def llm_resume_idle(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        from server.ai.idle import clear_track_alert, idle_stats
+
+        ctx.llm.reset_breaker()
+        if ctx.llm.cfg.paused:
+            ctx.llm.set_paused(False)
+        clear_track_alert(ctx.db)
+        res = (ctx.caretaker.trigger_idle_ai_backfill_now() if ctx.caretaker else
+               {"triggered": False, "busy": False, "idle_stats": idle_stats(ctx.db)})
+        return {"ok": True, "paused": ctx.llm.cfg.paused, "circuit_tripped": False, **res}
+
     @router.get("/translate/plan")
     def translate_plan(
         limit: int = Query(default=30, ge=1, le=200),

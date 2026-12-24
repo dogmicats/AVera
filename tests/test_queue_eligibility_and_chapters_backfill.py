@@ -468,3 +468,81 @@ def test_idle_chapter_exception_does_not_stop_translation(tmp_path):
     assert stats["track_status"]["translate"] == "ran"
     assert "private detail" not in json.dumps(stats)
     tr.backfill_batch.assert_called_once()
+
+
+def _save_idle_stats(db, **fields):
+    from server.ai.idle import STATS_KEY
+    stats = {"today_date": dt.date.today().isoformat(), "today_vision": 3,
+             "today_chapters": 4, "today_translate": 5, "last_chapters_at": "earlier",
+             **fields}
+    with db.user_db() as conn:
+        conn.execute("INSERT OR REPLACE INTO app_settings(key,value_json,updated_at) VALUES(?,?,?)",
+                     (STATS_KEY, json.dumps(stats), utc_now_iso()))
+
+
+def test_idle_legacy_fuse_never_applies_to_vision(tmp_path):
+    from server.ai.idle import idle_stats
+    db, *_ = _make_services(tmp_path)
+    _save_idle_stats(db, last_status="fuse_tripped")
+    assert idle_stats(db)["track_status"]["vision"] == "idle"
+    _save_idle_stats(db, last_status="fuse_tripped", track_status={"vision": "fuse_tripped"})
+    assert "vision" not in idle_stats(db)["track_status"]
+
+
+def test_clear_alert_and_breaker_preserve_idle_counts(tmp_path):
+    from server.ai.idle import clear_track_alert, idle_stats
+    db, llm, *_ = _make_services(tmp_path)
+    _save_idle_stats(db, last_status="fuse_tripped",
+                     track_status={"chapters": "fuse_tripped", "translate": "error", "vision": "error"},
+                     track_note={"chapters": "old", "translate": "old", "vision": "old"})
+    stats = clear_track_alert(db, ("chapters",))
+    assert stats["last_status"] == "fuse_tripped" and stats["track_status"]["translate"] == "error"
+    llm._circuit_tripped = True
+    llm.reset_breaker()
+    stats = idle_stats(db)
+    assert not llm._circuit_tripped
+    assert stats["track_status"] == {"chapters": "idle", "translate": "idle", "vision": "error"}
+    assert stats["last_status"] == "fuse_tripped" and stats["track_note"] == {"vision": "old"}
+    assert [stats[f"today_{t}"] for t in ("vision", "chapters", "translate")] == [3, 4, 5]
+    assert stats["last_chapters_at"] == "earlier"
+
+
+def test_resume_idle_endpoint_unpauses_and_triggers_tick(tmp_path):
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from server.ai.idle import idle_stats
+    from server.api.v1.m2_router import build_m2_router
+    from server.api.v1.router import get_ctx, require_admin
+
+    db, llm, _, _, _, caretaker = _make_services(tmp_path)
+    llm.set_paused(True)
+    llm._circuit_tripped = True
+    _save_idle_stats(db, last_status="fuse_tripped", track_status={"chapters": "fuse_tripped"})
+    ran = threading.Event()
+    caretaker.run_idle_ai_backfill_tick = ran.set
+    app = FastAPI()
+    app.include_router(build_m2_router())
+    app.dependency_overrides[get_ctx] = lambda: SimpleNamespace(llm=llm, db=db, caretaker=caretaker)
+    app.dependency_overrides[require_admin] = lambda: object()
+    response = TestClient(app).post("/api/v1/llm/resume-idle")
+    assert response.status_code == 200
+    assert response.json()["triggered"] and ran.wait(2)
+    assert not llm.cfg.paused and not llm._circuit_tripped
+    assert idle_stats(db)["last_status"] == "idle"
+    with caretaker._idle_lock:
+        assert caretaker.trigger_idle_ai_backfill_now()["busy"]
+
+
+def test_startup_clears_fuse_only_below_quota(tmp_path):
+    from server.ai.idle import idle_stats
+    db, llm, subs, vision, tr, caretaker = _make_services(tmp_path)
+    args = dict(db=db, rules=caretaker.rules, quality=caretaker.quality, translator=tr,
+                palettes=caretaker.palettes, subtitles=subs, vision=vision)
+    _save_idle_stats(db, last_status="fuse_tripped", track_status={"chapters": "fuse_tripped"})
+    llm.today_usage = MagicMock(return_value={"tok_total": 10, "token_limit": 10, "items_count": 0, "item_limit": 1})
+    CaretakerService(**args)
+    assert idle_stats(db)["last_status"] == "fuse_tripped"
+    llm.today_usage.return_value["tok_total"] = 9
+    CaretakerService(**args)
+    assert idle_stats(db)["last_status"] == "idle"
