@@ -1431,7 +1431,7 @@ export struct BrowseGrid {
                   this.reload();
                 })
             } else {
-              Text('在 amane 网页端入库后会自动出现在这里')
+              Text('在 AVera 网页端扫描入库后会自动出现在这里')
                 .fontSize(11)
                 .fontColor(Theme.TEXT_FAINT)
             }

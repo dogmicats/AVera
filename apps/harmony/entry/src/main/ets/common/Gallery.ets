@@ -51,7 +51,7 @@ export class Gallery {
       console.error('[amane] gallery saveBytes: 空内容，不写');
       return false;
     }
-    const name: string = title.length > 0 ? title : `Amane_${Date.now()}`;
+    const name: string = title.length > 0 ? title : `AVera_${Date.now()}`;
     try {
       const path: string = srcPath.length > 0
         ? srcPath

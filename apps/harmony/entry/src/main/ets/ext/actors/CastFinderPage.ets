@@ -1,7 +1,7 @@
 import { promptAction, router } from '@kit.ArkUI';
 import { setPageFullScreen } from '../../common/PageFullscreen';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { dropPageCache, httpGet } from '../../common/Http';
+import { dropPageCache, httpGet, httpGetCached } from '../../common/Http';
 import { createSmartGroup, SmartGroupCreateBody } from '../../common/SmartGroupsApi';
 import { Store } from '../../common/Store';
 import { Theme } from '../../common/Theme';
@@ -63,6 +63,7 @@ struct CastFinderPage {
   @State visualScenes: VisualTermFacet[] = [];
   @State plotFacetList: PlotTagFacet[] = [];
   @State facetCounts: FilterFacetCounts = {};
+  @State facetsLoading: boolean = true;
   @State savePlaylistOpen: boolean = false;
   @State savePlaylistName: string = '';
   @State savePlaylistPinned: boolean = true;
@@ -482,8 +483,9 @@ struct CastFinderPage {
   }
 
   private async loadFilterFacets(): Promise<void> {
+    this.facetsLoading = true;
     try {
-      const text: string = await httpGet(`${Store.I.user}/api/v1/filter/facets`, Store.I.token);
+      const text: string = await httpGetCached(`${Store.I.user}/api/v1/filter/facets`, Store.I.token, 120000);
       const parsed: FilterFacetsResp = JSON.parse(text) as FilterFacetsResp;
       if (parsed.visual !== undefined && parsed.visual !== null) {
         this.visualOutfits = parsed.visual.outfit !== undefined ? parsed.visual.outfit : [];
@@ -499,6 +501,8 @@ struct CastFinderPage {
       }
     } catch (_err) {
       // 忽略旧服务端 404
+    } finally {
+      this.facetsLoading = false;
     }
   }
 
@@ -1880,7 +1884,7 @@ struct CastFinderPage {
   @Builder
   FilterSheet() {
     BottomSheet({
-      title: '高级筛选',
+      title: this.loading ? '高级筛选 · 正在统计…' : (this.filterCount() > 0 ? `高级筛选 · 命中 ${this.total} 部` : '高级筛选'),
       actionLabel: '清空',
       onAction: () => {
         this.clearAll();
@@ -2100,6 +2104,13 @@ struct CastFinderPage {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
+      if (this.facetsLoading && this.currentVisualList().length === 0) {
+        Text('正在加载视觉造型词条…')
+          .fontSize(11)
+          .fontColor(Theme.TEXT_FAINT)
+          .padding({ top: 6, bottom: 6 })
+          .width('100%')
+      } else {
       Scroll() {
         Flex({ wrap: FlexWrap.Wrap }) {
           ForEach(this.currentVisualList(), (t: VisualTermFacet) => {
@@ -2128,6 +2139,7 @@ struct CastFinderPage {
       .scrollBar(BarState.Off)
       .constraintSize({ maxHeight: 150 })
       .width('100%')
+      }
     }
   }
 
@@ -2137,7 +2149,7 @@ struct CastFinderPage {
       title: '剧情桥段',
       value: (this.plotTags.length + this.excludePlotTags.length) > 0
         ? `包含 ${this.plotTags.length} · 排除 ${this.excludePlotTags.length}`
-        : `共 ${this.plotFacetList.length} 个`,
+        : (this.facetsLoading ? '加载中…' : `共 ${this.plotFacetList.length} 个`),
       active: (this.plotTags.length + this.excludePlotTags.length) > 0
     }) {
       Row({ space: 8 }) {
@@ -3206,9 +3218,9 @@ struct CastFinderPage {
 
   @StorageProp('amaneTopInset') topInset: number = 30;
 
-  /** 标题栏实际高度。46 第一行 + 42 第二行。 */
+  /** 标题栏实际高度（单行清爽 56vp，绝不与抽屉重叠打架）。 */
   private barH(): number {
-    return this.topInset + 88;
+    return this.topInset + 56;
   }
 
   private titleConfig(): NavigationCustomTitle {
@@ -3216,14 +3228,12 @@ struct CastFinderPage {
       builder: () => {
         this.TitleBar();
       },
-      height: 88 + this.topInset
+      height: 56 + this.topInset
     };
   }
 
   @Builder
   TitleBar() {
-    // 七十二改：原来压在内容上的 Header / Toolbar 两条一并搬进标题栏 ——
-    // 第一行「返回 + 标题 + 排序 + 筛选」，第二行「条件说明 + 抽卡开关」。
     Column({ space: 0 }) {
       Row({ space: 8 }) {
         GlassBack({
@@ -3242,7 +3252,7 @@ struct CastFinderPage {
           padH: 11,
           padV: 7,
           radius: 12,
-          maxW: 100,
+          maxW: 90,
           mat: true,
           onTap: () => {
             this.showSort = true;
@@ -3264,30 +3274,10 @@ struct CastFinderPage {
       .height(46)
       .alignItems(VerticalAlign.Center)
       .width('100%')
-
-      Row({ space: 6 }) {
-        Text(this.total > 0 ? `${this.total} 部符合条件` : '选人 + 人数条件，找共演作品')
-          .fontSize(11)
-          .fontColor(Theme.TEXT_FAINT)
-          .maxLines(1)
-          .layoutWeight(1)
-        if (AppConfig.ENABLE_GACHA) {
-          GachaSwitch({
-            mat: true,
-            on: this.gachaOn,
-            onToggle: (v: boolean) => {
-              this.gachaOn = v;
-            }
-          })
-        }
-      }
-      .height(42)
-      .alignItems(VerticalAlign.Center)
-      .width('100%')
     }
     .width('100%')
     .height('100%')
-    .padding({ left: 10, right: Theme.PAGE_PAD, top: this.topInset - 8 })
+    .padding({ left: 10, right: Theme.PAGE_PAD, top: this.topInset + 4 })
   }
 
   /** 真·全屏（七十二改）：窗口铺到系统栏后面；离开本页不关，见 common/PageFullscreen。 */

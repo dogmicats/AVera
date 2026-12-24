@@ -264,14 +264,14 @@ struct PreviewSettingsPage {
               .width('100%')
 
               if (!this.dirOk || !this.dirWritable) {
-                Text('容器内该目录不存在或不可写，请检查 compose volumes 映射。')
+                Text('目录不存在或不可写，请检查 NAS 文件夹映射设置。')
                   .fontSize(10.5)
                   .fontColor(Theme.DANGER)
                   .width('100%')
               }
 
               Row({ space: 8 }) {
-                Text('容器路径需映射至宿主机大容量盘')
+                Text('建议映射到 NAS 大容量硬盘')
                   .fontSize(10.5)
                   .fontColor(Theme.TEXT_FAINT)
                   .layoutWeight(1)

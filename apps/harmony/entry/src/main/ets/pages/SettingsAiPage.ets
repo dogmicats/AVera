@@ -1654,7 +1654,7 @@ struct SettingsAiPage {
                 }
                 .width('100%')
 
-                Text('单并发温和推进，受每日片数与 Token 预算上限保护。选择批次数量后可先估算再启动。')
+                Text('后台低速温和推进，受每日片数与费用上限保护。选择批次数量后可先估算再启动。')
                   .fontSize(11)
                   .fontColor(Theme.TEXT_DIM)
 
@@ -1832,7 +1832,7 @@ struct SettingsAiPage {
 
               // 3. 高级可选端点（ASR / 雷达代理）
               Column({ space: 6 }) {
-                Text('高级可选端点（留空则完全使用内置单容器能力）')
+                Text('可选外接扩展服务（留空即可直接使用内置本地能力）')
                   .fontSize(13)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(Theme.TEXT)

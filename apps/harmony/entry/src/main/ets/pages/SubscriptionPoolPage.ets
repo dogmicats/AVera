@@ -619,7 +619,7 @@ struct SubscriptionPoolPage {
         }
       }
       if (this.targetId === item.id) {
-        Text('同一份文件需满足全部条件。本地不含网盘或 STRM。只加入想看，文件入库后自动核对，不会开始下载。')
+        Text('同一份文件需满足全部条件。仅限本地硬盘文件（不含网盘）。只加入想看，文件入库后自动核对，不会自动下载。')
           .fontSize(12).fontColor(Theme.TEXT_DIM)
         Flex({ wrap: FlexWrap.Wrap }) {
           GlassCapsule({ label: '只等本地', active: this.localOnly, onTap: () => { this.localOnly = !this.localOnly; } })
@@ -1481,7 +1481,7 @@ struct SubscriptionPoolPage {
           .alignItems(VerticalAlign.Center)
 
           Row({ space: 6 }) {
-            Text('轮询间隔')
+            Text('自动检查频率')
               .fontSize(12)
               .fontColor(Theme.TEXT_DIM)
             Blank()

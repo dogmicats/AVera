@@ -75,7 +75,8 @@ export struct ActorsTab {
   @State sortBy: string = 'count';
   @State order: string = 'desc';
   @State onlyImage: boolean = true;
-  @State onlyPerson: boolean = false;
+  // 默认只看真人演员，避免动漫制作社团霸占演员墙前排（筛选抽屉内可切回「不限」）
+  @State onlyPerson: boolean = true;
   // 默认只看女演员：这是绝大多数时候的意图，省一次点击
   @State gender: string = 'female';
   @State showSort: boolean = false;
