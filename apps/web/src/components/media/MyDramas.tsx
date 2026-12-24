@@ -296,7 +296,12 @@ function ScopedMyDramas({ series }: { series: string }) {
                     {drama.note ? <p className="text-[11px] text-[var(--text-dim)] break-words">{drama.note}</p> : null}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    {series ? null : primary ? <button type="button" onClick={() => openPlay(drama.key, primary.v)} className="min-h-9 px-3.5 rounded-full bg-[var(--accent)] text-[var(--on-accent)] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer hover:opacity-90"><Play className="w-3.5 h-3.5 fill-current shrink-0" /><span className="truncate max-w-44">{primary.label}</span></button>
+                    {series ? null : primary ? (
+                      <>
+                        <button type="button" onClick={() => openPlay(drama.key, primary.v)} className="min-h-9 px-3.5 rounded-full bg-[var(--accent)] text-[var(--on-accent)] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer hover:opacity-90"><Play className="w-3.5 h-3.5 fill-current shrink-0" /><span className="truncate max-w-44">{primary.label}</span></button>
+                        <button type="button" onClick={() => navigate(`/shorts?mode=drama&drama=${encodeURIComponent(drama.key)}`)} className={`${PILL} bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-medium`} title="进入上下滑连刷模式顺序连播全集">连刷全集</button>
+                      </>
+                    )
                       : <button type="button" onClick={() => toggleOpen(drama.key)} className={`${PILL} bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-medium`}>{isOpen ? '在下方选集' : '展开选集'}</button>}
                     {!series.startsWith('catalog-') && <button type="button" disabled={Boolean(busyKey)} aria-pressed={drama.following} onClick={() => void requestLibrary('/api/v1/short-dramas/library/follow', { key: drama.key, enabled: !drama.following }, drama.key, '更新到库提醒失败，请稍后重试')} className={`${PILL} ${drama.following ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-medium' : 'bg-white/[0.04] border-[var(--stroke)] text-[var(--text-dim)] hover:text-white'}`}>{drama.following ? <Bell className="w-3.5 h-3.5" /> : <BellOff className="w-3.5 h-3.5" />} {busyKey === drama.key ? '处理中…' : '在看 · 到库提醒'}</button>}
                     {drama.unread > 0 ? <button type="button" disabled={Boolean(busyKey)} onClick={() => void requestLibrary('/api/v1/short-dramas/library/seen', { key: drama.key, revision: drama.revision }, drama.key, '标记提醒状态失败，请稍后重试')} className={`${PILL} border-[var(--stroke)] bg-white/[0.05] hover:bg-white/[0.10] text-[var(--text-primary)]`}><Check className="w-3.5 h-3.5 text-[var(--ink)]" /> 清除新集提醒</button> : null}

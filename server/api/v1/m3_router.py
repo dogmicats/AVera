@@ -569,12 +569,16 @@ def build_m3_router() -> APIRouter:
 
     @router.get("/shorts/feed")
     def shorts_feed(
-        limit: int = Query(default=10, ge=1, le=30),
+        limit: int = Query(default=10, ge=1, le=60),
         dur: int = Query(default=15, ge=5, le=60),
         pace: str = Query(default="balanced"),
         seed: int = Query(default=0),
         group_key: str = Query(default=""),
         content_type: str = Query(default=""),
+        mode: str = Query(default="highlights"),
+        creator_id: int = Query(default=0, ge=0),
+        play_full: bool = Query(default=False),
+        max_dur_sec: int = Query(default=0, ge=0),
         allow_cloud: bool = Query(default=False),
         pool: str = Query(default=""),
         plib: str = Query(default=""),
@@ -599,6 +603,10 @@ def build_m3_router() -> APIRouter:
             group_key=group_key,
             group_item_ids=group_ids,
             content_type=content_type,
+            mode=mode,
+            creator_id=creator_id,
+            play_full=play_full,
+            max_dur_sec=max_dur_sec,
             user_id=principal.user_id,
             allow_cloud=allow_cloud,
             pool=pool,

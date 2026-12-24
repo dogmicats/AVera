@@ -2131,9 +2131,13 @@ export async function setRadarItemState(number: string, actorId: number, state: 
 }
 
 export interface ShortsPoolFilter {
+  mode?: 'highlights' | 'cn_clips';
   allow_cloud?: boolean;
   group_key?: string;
   content_type?: string;
+  creator_id?: number;
+  play_full?: boolean;
+  max_dur_sec?: number;
   plib?: string[];
   pstate?: '' | 'unwatched' | 'fav' | 'watched';
   pactor?: string;
@@ -2149,9 +2153,13 @@ export async function fetchShorts(limit = 24, filter?: ShortsPoolFilter): Promis
   if (demo()) return DEMO_SHORTS;
   const sp = new URLSearchParams({ limit: String(limit) });
   if (filter) {
+    if (filter.mode && filter.mode !== 'highlights') sp.set('mode', filter.mode);
     if (filter.allow_cloud) sp.set('allow_cloud', 'true');
     if (filter.group_key?.trim()) sp.set('group_key', filter.group_key.trim());
     if (filter.content_type?.trim()) sp.set('content_type', filter.content_type.trim());
+    if (filter.creator_id && filter.creator_id > 0) sp.set('creator_id', String(filter.creator_id));
+    if (filter.play_full) sp.set('play_full', 'true');
+    if (filter.max_dur_sec && filter.max_dur_sec > 0) sp.set('max_dur_sec', String(filter.max_dur_sec));
     if (filter.plib && filter.plib.length > 0) sp.set('plib', filter.plib.join(','));
     if (filter.pstate) sp.set('pstate', filter.pstate);
     if (filter.pactor?.trim()) sp.set('pactor', filter.pactor.trim());
@@ -2188,6 +2196,8 @@ export async function fetchShorts(limit = 24, filter?: ShortsPoolFilter): Promis
     actor_id: typeof it.actor_id === 'number' ? it.actor_id : undefined,
     palette: it.palette as ShortsItem['palette'],
     cues: Array.isArray(it.cues) ? (it.cues as ShortsItem['cues']) : undefined,
+    full_play: Boolean(it.full_play),
+    content_type: typeof it.content_type === 'string' ? it.content_type : undefined,
   }));
 }
 

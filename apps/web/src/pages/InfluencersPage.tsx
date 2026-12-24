@@ -631,12 +631,24 @@ export const InfluencersPage: React.FC = () => {
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <PrimaryCta
                   size="sm"
+                  onClick={() =>
+                    navigate(
+                      `/shorts?mode=cn_clips&creator_id=${cr.id}&creator_name=${encodeURIComponent(cr.name)}`,
+                    )
+                  }
+                  title="像刷短视频一样连续刷这位博主的全部片段（5分钟内完整播放）"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" /> 连续刷短片
+                </PrimaryCta>
+                <GlassCapsule
+                  size="sm"
+                  active={subscribedIds.has(cr.id)}
                   disabled={busyKey === `sub-${cr.id}`}
                   onClick={() => void handleToggleSub(cr.id, cr.name)}
                 >
                   <Bell className="w-3.5 h-3.5" />
                   {subscribedIds.has(cr.id) ? '已关注' : '关注追新'}
-                </PrimaryCta>
+                </GlassCapsule>
                 {isAdmin ? (
                   <>
                     <GlassCapsule size="sm" onClick={() => void handleSniff(cr.id, cr.name)}>
