@@ -1065,7 +1065,7 @@ class LocalDirProvider:
             if has_sub:
                 media_info["zh_subtitle"] = ("中字" in vtags or "SUB" in vtags or
                                              has_zh_companion(file_path.stem, parent_snap.subtitle_stems))
-            if has_sub and "中字" not in vtags:
+            if has_sub and media_info["zh_subtitle"] and "中字" not in vtags:
                 vtags.append("中字")
 
             source_provider = "strm" if is_strm else ("local" if provider_name in ("local", "strm") else provider_name)

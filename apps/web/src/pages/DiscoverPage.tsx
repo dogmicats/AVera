@@ -1054,8 +1054,9 @@ export const DiscoverPage: React.FC = () => {
           </section>
 
           {/* ===============================================================
-           * 区块 2 · 剧情桥段（不再叠宣传大卡，直接让随机封面 + 台词做主角）
+           * 区块 2 · 剧情桥段（无模型且无历史成果时：成员自动收起不占位，管理员一步直达 AI 配置）
            * =============================================================== */}
+          {plotTags.length > 0 || !plotModelMissing || canConfigureAi ? (
           <section ref={chapter2Ref} className="space-y-4 scroll-mt-24" data-testid="discover-portal-plot">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-baseline gap-5">
@@ -1109,12 +1110,12 @@ export const DiscoverPage: React.FC = () => {
                 ) : null}
                 <button
                   type="button"
-                  onClick={() => switchView('plot')}
+                  onClick={() => (plotTags.length === 0 && plotModelMissing && canConfigureAi ? navigate('/admin?tab=ai') : switchView('plot'))}
                   className="inline-flex items-center gap-0.5 text-[var(--ink)] hover:underline cursor-pointer"
                 >
                   {plotTags.length > 0
                     ? `全部 ${tagsQuery.data?.pages[0]?.total ?? plotTags.length} 个`
-                    : plotModelMissing
+                    : plotModelMissing && canConfigureAi
                       ? '去配置 AI 模型'
                       : '查看剧情桥段'}
                   <ChevronRight className="w-3.5 h-3.5" />
@@ -1168,6 +1169,7 @@ export const DiscoverPage: React.FC = () => {
               </div>
             )}
           </section>
+          ) : null}
 
           {/* ===============================================================
            * 区块 3 · 视觉画廊特色大卡 + 暗金书腰故事书架 + 高光瞬间

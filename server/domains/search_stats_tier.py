@@ -2468,12 +2468,12 @@ class SearchStatsTierService:
         self.invalidate_storage_cache()
         return {"ok": True, "key": key, "mb": int(mb), "settings": budgets, "report": self.storage_report(force_refresh=True)}
 
-    def clean_storage(self, key: str, *, age_days: int | None = None) -> dict[str, Any]:
+    def clean_storage(self, key: str, *, age_days: int | None = None, confirm_delete_all: bool = False) -> dict[str, Any]:
         with self._storage_lock:
             self.invalidate_storage_cache()
-            return self._clean_storage(key, age_days=age_days)
+            return self._clean_storage(key, age_days=age_days, confirm_delete_all=confirm_delete_all)
 
-    def _clean_storage(self, key: str, *, age_days: int | None) -> dict[str, Any]:
+    def _clean_storage(self, key: str, *, age_days: int | None, confirm_delete_all: bool = False) -> dict[str, Any]:
         if key in ("db", "photos", "posters", "subtitles", "legacy_resources_posters", "ai_models"):
             raise PermissionError(f"{key} 为受保护数据目录，拒绝清理")
         if key not in ("play", "img", "img_proxy", "frames", "backup", "stale-play", "legacy_resources_cache",
@@ -2551,7 +2551,7 @@ class SearchStatsTierService:
             roots = list(storage.stale_backups(self.db.db_dir))
         elif key == "derived_media_cache":
             roots = [self.assets_dir / name for name in storage.DERIVED]
-        elif key == "backup_keep3":
+        elif key == "backup_keep3" or (key == "backup" and not confirm_delete_all):
             roots, extra["kept"] = storage.trim_zips(self.backups_dir)
         elif key in ("temp_cache", "clean_temp"):
             roots = [
@@ -2583,9 +2583,10 @@ class SearchStatsTierService:
             "ok": not failed, "failed": failed, **extra,
             "key": key,
             "freed_mb": round(freed_b / 1048576.0, 2),
+            "freed_bytes": freed_b,
             "files": removed,
             "removed": removed,
-            "mode": "keep_latest" if key == "backup_keep3" else "age" if cutoff_ts else "all",
+            "mode": "keep_latest" if key == "backup_keep3" or (key == "backup" and not confirm_delete_all) else "age" if cutoff_ts else "all",
             "report": self.storage_report(force_refresh=True),
         }
 

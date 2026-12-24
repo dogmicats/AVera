@@ -33,7 +33,7 @@ from server.db.text_norm import norm_query
 from server.domains.query_builder import BadFilterError, _best_score_of, visible_categories
 from server.media.classifier import catalog_content_type, get_all_content_type_meta
 from server.media.cloud_guard import configured_cloud_mount
-from server.providers.base import compute_marks, source_filename
+from server.providers.base import compute_marks, source_filename, source_edition_marks
 from server.rbac import assert_item_allowed, resolve_allowed_library_keys
 
 
@@ -102,21 +102,18 @@ _SQLITE_IN_BATCH = 500
 def _marks_map_for_ids(cconn: sqlite3.Connection, item_ids: list[int]) -> dict[int, list[str]]:
     if not item_ids:
         return {}
-    by_id_tags: dict[int, set[str]] = {}
-    by_id_sub: dict[int, bool] = {}
+    by_id_marks: dict[int, set[str]] = {}
     for i in range(0, len(item_ids), _SQLITE_IN_BATCH):
         chunk = item_ids[i : i + _SQLITE_IN_BATCH]
         ph = ",".join("?" * len(chunk))
         for s in cconn.execute(
-            f"SELECT item_id, version_tags_json, has_external_sub FROM catalog_sources WHERE item_id IN ({ph})",
+            f"SELECT item_id, provider, file_path, media_info_json, version_tags_json, has_external_sub FROM catalog_sources WHERE item_id IN ({ph})",
             tuple(chunk),
         ):
             iid = int(s["item_id"])
-            by_id_tags.setdefault(iid, set()).update(json.loads(s["version_tags_json"] or "[]"))
-            if s["has_external_sub"]:
-                by_id_sub[iid] = True
+            by_id_marks.setdefault(iid, set()).update(source_edition_marks(s))
     return {
-        iid: compute_marks(by_id_tags.get(iid, set()), has_external_sub=by_id_sub.get(iid, False))
+        iid: compute_marks(by_id_marks.get(iid, set()))
         for iid in item_ids
     }
 
@@ -843,7 +840,7 @@ def build_compat_router() -> APIRouter:
                     triage_reason = triage["reason_human"]
         ck = row["canonical_key"]
         raw_vtags = {t for s in srcs for t in json.loads(s["version_tags_json"] or "[]")}
-        marks = compute_marks(raw_vtags, has_external_sub=any(bool(s["has_external_sub"]) for s in srcs))
+        marks = compute_marks({mark for s in srcs for mark in source_edition_marks(s)})
         data = _item_card(row, ctx, marks=marks)
         is_non_std = bool(row["is_non_standard"]) or str(ck).startswith("NONSTD-")
         has_media_meta = bool(row["poster_path"] or row["fanart_path"] or row["plot"] or data.get("actors"))
@@ -1165,7 +1162,7 @@ def build_compat_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.backup.export_portable(user_id=principal.user_id)
+        return ctx.backup.export_portable(user_id=principal.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, principal))
 
     @router.post("/backup/import")
     async def compat_backup_import(
@@ -1207,6 +1204,8 @@ def build_compat_router() -> APIRouter:
             return ctx.backup.rollback_last_import(user_id=principal.user_id)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.get("/taste")
     def compat_taste(

@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import '../core/app_state.dart';
 import '../core/models.dart';
 import '../theme/avera_tokens.dart';
-import '../widgets/cached_img.dart';
+import '../widgets/glass_kit.dart';
 import 'detail_page.dart';
 
 /// 故事书架 & 未成书选稿台（与 Web 端 Scheme B 暗金书腰画册对齐）：
@@ -32,6 +32,8 @@ class _StoryBookshelfPageState extends State<StoryBookshelfPage> {
   bool _loading = true;
   bool _loadingMore = false;
   bool _hasMore = false;
+  String _error = '';
+  int _reqSeq = 0;
   final Set<int> _writingIds = <int>{};
   String _clipMode = 'curated'; // 'off' | 'curated' | 'chapter'
 
@@ -89,7 +91,11 @@ class _StoryBookshelfPageState extends State<StoryBookshelfPage> {
       setState(() => _loading = false);
       return;
     }
-    setState(() => _loading = true);
+    final seq = ++_reqSeq;
+    setState(() {
+      _loading = true;
+      _error = '';
+    });
     try {
       final qp = <String, String>{
         'limit': '36',
@@ -102,7 +108,7 @@ class _StoryBookshelfPageState extends State<StoryBookshelfPage> {
         if (_tab == 'unwritten' && _mood.isNotEmpty) 'mood': _mood,
       };
       final res = await app.api.getJson('/api/v1/ai/analyzed', query: qp);
-      if (!mounted) return;
+      if (!mounted || seq != _reqSeq) return;
       final list = ((res['items'] as List?) ?? const [])
           .whereType<Map>()
           .map((e) => Map<String, dynamic>.from(e))
@@ -123,13 +129,13 @@ class _StoryBookshelfPageState extends State<StoryBookshelfPage> {
         }
         _hasMore = list.length < total;
         _loading = false;
+        _error = '';
       });
     } catch (_) {
-      if (mounted) {
+      if (mounted && seq == _reqSeq) {
         setState(() {
-          _items = const [];
           _loading = false;
-          _hasMore = false;
+          _error = '加载故事书架失败，请检查网络连接后重试';
         });
       }
     }
@@ -138,6 +144,7 @@ class _StoryBookshelfPageState extends State<StoryBookshelfPage> {
   Future<void> _loadMore() async {
     if (_loading || _loadingMore || !_hasMore) return;
     final app = AveraAppScope.of(context);
+    final seq = _reqSeq;
     setState(() => _loadingMore = true);
     try {
       final qp = <String, String>{
@@ -151,20 +158,22 @@ class _StoryBookshelfPageState extends State<StoryBookshelfPage> {
         if (_tab == 'unwritten' && _mood.isNotEmpty) 'mood': _mood,
       };
       final res = await app.api.getJson('/api/v1/ai/analyzed', query: qp);
-      if (!mounted) return;
+      if (!mounted || seq != _reqSeq) return;
       final more = ((res['items'] as List?) ?? const [])
           .whereType<Map>()
           .map((e) => Map<String, dynamic>.from(e))
           .toList();
       final total = (res['total'] as num?)?.toInt() ?? (_items.length + more.length);
+      final seen = _items.map(_midOf).toSet();
+      final dedup = more.where((m) => seen.add(_midOf(m))).toList();
       setState(() {
-        _items = [..._items, ...more];
+        _items = [..._items, ...dedup];
         _total = total;
         _hasMore = _items.length < total && more.isNotEmpty;
         _loadingMore = false;
       });
     } catch (_) {
-      if (mounted) setState(() => _loadingMore = false);
+      if (mounted && seq == _reqSeq) setState(() => _loadingMore = false);
     }
   }
 
@@ -190,6 +199,9 @@ class _StoryBookshelfPageState extends State<StoryBookshelfPage> {
       final pending = res['pending'] == true;
       final ok = res['ok'] == true || pending;
       if (ok) {
+        if (!pending) {
+          setState(() => _writingIds.remove(mid));
+        }
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
@@ -199,6 +211,9 @@ class _StoryBookshelfPageState extends State<StoryBookshelfPage> {
             ),
           ),
         );
+        if (!pending) {
+          _reload();
+        }
       } else {
         setState(() => _writingIds.remove(mid));
         ScaffoldMessenger.of(context).showSnackBar(
@@ -234,18 +249,24 @@ class _StoryBookshelfPageState extends State<StoryBookshelfPage> {
 
   void _openDetail(Map<String, dynamic> it) {
     final mid = _midOf(it);
-    if (mid <= 0) return;
+    final ck = '${it['canonical_key'] ?? ''}'.trim();
+    final numStr = '${it['number'] ?? ''}'.trim();
+    final key = ck.isNotEmpty ? ck : numStr;
+    if (mid <= 0 || key.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('缺少作品标识，暂无法打开详情')));
+      return;
+    }
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => DetailPage(
-          itemId: mid,
-          seed: MediaItem(
+          canonicalKey: key,
+          previewItem: MediaItem(
             id: mid,
-            canonicalKey: '${it['canonical_key'] ?? ''}',
-            number: '${it['number'] ?? ''}',
+            canonicalKey: key,
+            number: numStr.isNotEmpty ? numStr : key,
             title: '${it['title'] ?? ''}',
-            posterUrl: '${it['poster'] ?? ''}',
-            fanartUrl: '${it['fanart'] ?? ''}',
+            poster: '${it['poster'] ?? ''}',
+            fanart: '${it['fanart'] ?? ''}',
           ),
         ),
       ),
@@ -376,7 +397,18 @@ class _StoryBookshelfPageState extends State<StoryBookshelfPage> {
           Expanded(
             child: _loading
                 ? const Center(child: CircularProgressIndicator(color: gold))
-                : _items.isEmpty
+                : _error.isNotEmpty
+                    ? Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(_error, style: const TextStyle(color: AveraTokens.textDim, fontSize: 13.5)),
+                            const SizedBox(height: 10),
+                            OutlinedButton(onPressed: _reload, child: const Text('重试')),
+                          ],
+                        ),
+                      )
+                    : _items.isEmpty
                     ? Center(
                         child: Column(
                           mainAxisSize: MainAxisSize.min,

@@ -801,6 +801,16 @@ export const DramasPage: React.FC = () => {
                 <SkeletonBlock key={i} className="aspect-[2/3] rounded-2xl" />
               ))}
             </div>
+          ) : libraryQuery.isError && !libraryQuery.data ? (
+            <EmptyGlassState
+              title="本地短剧列表暂时加载失败"
+              desc="服务器暂时不可用或网络异常，请重试（已有短剧目录不会丢失）。"
+              action={
+                <PrimaryCta size="sm" onClick={() => void libraryQuery.refetch()}>
+                  重新加载
+                </PrimaryCta>
+              }
+            />
           ) : filteredLibraryItems.length === 0 ? (
             <EmptyGlassState
               title={q.trim() ? '本地短剧里没有匹配的剧目' : '本地短剧库还是空的'}

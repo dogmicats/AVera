@@ -773,6 +773,7 @@ struct CreatorsPage {
   private tabEpoch: number = 0;
   private libSeq: number = 0;
   private discSeq: number = 0;
+  private feedSeq: number = 0;
   private worksSeq: number = 0;
   private sniffSeq: number = 0;
   private adminSeq: number = 0;
@@ -801,6 +802,7 @@ struct CreatorsPage {
     this.isAdmin = false; this.libItems = []; this.libLoading = false; this.libError = ''; this.libLoaded = false;
     this.subscribedIds = []; this.resetWorksState(true);
     this.discItems = []; this.subscribedDiscKeys = []; this.discLoading = false; this.discError = ''; this.discLoaded = false;
+    this.feedItems = []; this.feedLoading = false; this.feedLoaded = false; this.feedOffset = 0; this.feedTotal = 0; this.feedSeq++;
     this.closeSniff();
     this.expandedDiscKey = ''; this.busyKey = ''; this.feedbackText = '';
     if (!this.hasSession()) { this.loggedOut = true; return; }
@@ -849,11 +851,15 @@ struct CreatorsPage {
   }
   private async loadCnFeed(append: boolean = false): Promise<void> {
     if (!this.hasSession()) { return; }
+    const e: number = this.epoch;
+    const s: AccountSession = this.boundSession;
+    const seq: number = ++this.feedSeq;
     this.feedLoading = true;
     const offset: number = append ? this.feedOffset : 0;
     try {
       const url: string = `${Store.I.user}/api/v1/creators/cn-feed?scope=${this.feedScope}&length=${this.feedLength}&sort=latest&limit=36&offset=${offset}`;
       const raw: string = await httpGet(url, Store.I.token);
+      if (!this.reqAlive(e, s) || seq !== this.feedSeq) { return; }
       const obj: Record<string, Object> = jsonObj(raw);
       const arr: Object[] = Array.isArray(obj['items']) ? (obj['items'] as Object[]) : [];
       const parsed: Record<string, Object>[] = [];
@@ -867,9 +873,13 @@ struct CreatorsPage {
       this.feedTotal = Math.max(this.feedOffset, safeInt(obj['total']));
       this.feedLoaded = true;
     } catch (_err) {
-      this.feedbackText = '加载国产/网黄动态流失败，请稍后重试';
+      if (this.reqAlive(e, s) && seq === this.feedSeq) {
+        this.feedbackText = '加载国产/网黄动态流失败，请稍后重试';
+      }
     } finally {
-      this.feedLoading = false;
+      if (this.reqAlive(e, s) && seq === this.feedSeq) {
+        this.feedLoading = false;
+      }
     }
   }
 

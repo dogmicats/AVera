@@ -71,14 +71,58 @@ class _StorageUsagePageState extends State<StorageUsagePage> {
     }
   }
 
-  Future<void> _cleanKind(String key, String label) async {
-    if (_busyKey.isNotEmpty) return;
+  Future<void> _cleanKind(Map<String, dynamic> kind) async {
+    final rawKey = '${kind['key'] ?? ''}';
+    final label = '${kind['label'] ?? rawKey}';
+    if (_busyKey.isNotEmpty || rawKey.isEmpty) return;
+    final trimAction = '${kind['trim_action'] ?? ''}'.trim();
+    final isBackup = rawKey == 'backup' || trimAction.startsWith('backup');
+    final isRisky = isBackup || rawKey == 'legacy_backup' || kind['risk'] == 'high';
+    final sendKey = isBackup ? (trimAction.isNotEmpty ? trimAction : 'backup_keep3') : rawKey;
+
+    if (isRisky) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(isBackup ? '清理更早的历史备份' : '确认清理「$label」'),
+          content: Text(
+            isBackup
+                ? '将保留最近 3 份自动备份，仅移除更早的历史备份文件。该操作不可撤销，确定继续？'
+                : '清理「$label」属于不可逆操作，可能影响回退能力。确定继续？',
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+            FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('确认清理')),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+
     final app = AveraAppScope.of(context);
-    setState(() => _busyKey = key);
+    setState(() => _busyKey = rawKey);
     try {
-      await app.api.postJson('/api/user/storage/clean', body: {'key': key});
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已清理「$label」')));
+      final res = await app.api.postJson('/api/user/storage/clean', body: {'key': sendKey});
+      if (!mounted) return;
+      final ok = res['ok'] != false;
+      final removed = (res['removed'] as num?)?.toInt() ?? 0;
+      final failed = (res['failed'] as num?)?.toInt() ?? 0;
+      final kept = (res['kept'] as num?)?.toInt();
+      if (!ok || (failed > 0 && removed == 0)) {
+        final msg = '${res['error'] ?? res['message'] ?? '未能完成清理（失败 $failed 项）'}';
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+      } else {
+        final keptPart = kept != null ? '，保留 $kept 份' : '';
+        final failPart = failed > 0 ? '，另有 $failed 项失败' : '';
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              removed > 0
+                  ? '已清理「$label」$removed 项$keptPart$failPart'
+                  : '「$label」暂无可清理项$keptPart',
+            ),
+          ),
+        );
       }
       await _load();
     } catch (_) {
@@ -108,7 +152,7 @@ class _StorageUsagePageState extends State<StorageUsagePage> {
         children: [
           ListTile(
             title: Text(title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary)),
-            subtitle: Text('共 ${tables.length} 张表 · 合计 ${_fmtMb(totalMb)}',
+            subtitle: Text('占用前 ${tables.length} 张表 · 合计 ${_fmtMb(totalMb)}',
                 style: const TextStyle(fontSize: 11.5, color: AveraTokens.textDim)),
             trailing: Icon(expanded ? Icons.expand_less_rounded : Icons.expand_more_rounded, color: AveraTokens.textDim),
             onTap: onToggle,
@@ -150,12 +194,10 @@ class _StorageUsagePageState extends State<StorageUsagePage> {
   @override
   Widget build(BuildContext context) {
     final pal = AveraThemeScope.paletteOf(context);
-    final catDb = _dbBreakdown['catalog_db'] is Map
-        ? Map<String, dynamic>.from(_dbBreakdown['catalog_db'] as Map)
-        : null;
-    final usrDb = _dbBreakdown['user_db'] is Map
-        ? Map<String, dynamic>.from(_dbBreakdown['user_db'] as Map)
-        : null;
+    final rawCat = _dbBreakdown['catalog'] ?? _dbBreakdown['catalog_db'];
+    final rawUsr = _dbBreakdown['user'] ?? _dbBreakdown['user_db'];
+    final catDb = rawCat is Map ? Map<String, dynamic>.from(rawCat) : null;
+    final usrDb = rawUsr is Map ? Map<String, dynamic>.from(rawUsr) : null;
 
     return Scaffold(
       backgroundColor: AveraTokens.bgRoot,
@@ -164,7 +206,7 @@ class _StorageUsagePageState extends State<StorageUsagePage> {
           children: [
             NavHeader(
               title: '空间占用与数据表',
-              subtitle: '缓存安全清理与数据库 180 张表中文明细',
+              subtitle: '缓存清理与数据库主要表占用明细',
               trailing: IconButton(
                 icon: const Icon(Icons.refresh_rounded, size: 20, color: AveraTokens.textPrimary),
                 onPressed: _load,
@@ -245,10 +287,14 @@ class _StorageUsagePageState extends State<StorageUsagePage> {
                                       const SizedBox(height: 8),
                                       OutlinedButton.icon(
                                         icon: const Icon(Icons.cleaning_services_outlined, size: 15),
-                                        label: Text(_busyKey == '${k['key']}' ? '清理中…' : '安全清理'),
+                                        label: Text(
+                                          _busyKey == '${k['key']}'
+                                              ? '清理中…'
+                                              : ('${k['key']}' == 'backup' ? '仅保留最近 3 份' : '安全清理'),
+                                        ),
                                         onPressed: _busyKey.isNotEmpty
                                             ? null
-                                            : () => _cleanKind('${k['key']}', '${k['label'] ?? k['key']}'),
+                                            : () => _cleanKind(k),
                                       ),
                                     ],
                                   ],

@@ -98,18 +98,25 @@ class _SourceCorrectionSheetBodyState extends State<_SourceCorrectionSheetBody> 
     }
   }
 
+  int _previewSeq = 0;
+
   Future<void> _runPreview() async {
     final app = AveraAppScope.of(context);
+    final seq = ++_previewSeq;
     setState(() {
       _previewing = true;
       _error = '';
+      _choiceKind = '';
+      _choiceId = 0;
+      _choiceLabel = '';
+      _saveFolderRule = false;
     });
     try {
       final res = await app.api.postJson(
         '/api/v1/catalog/sources/${widget.sourceId}/correction-preview',
         body: {'term': _termCtrl.text.trim(), 'include_siblings': false},
       );
-      if (!mounted) return;
+      if (!mounted || seq != _previewSeq) return;
       final create = (res['can_create_creator'] as Map?) ?? const {};
       setState(() {
         final sv = '${res['source_version'] ?? ''}';
@@ -133,9 +140,11 @@ class _SourceCorrectionSheetBodyState extends State<_SourceCorrectionSheetBody> 
         _previewing = false;
       });
     } catch (_) {
-      if (mounted) {
+      if (mounted && seq == _previewSeq) {
         setState(() {
           _previewing = false;
+          _workCands = const [];
+          _creatorCands = const [];
           _error = '查询候选目标失败，请稍后重试';
         });
       }
@@ -143,7 +152,7 @@ class _SourceCorrectionSheetBodyState extends State<_SourceCorrectionSheetBody> 
   }
 
   Future<void> _apply() async {
-    if (_applying || _choiceKind.isEmpty || _sourceVersion.isEmpty) return;
+    if (_applying || _previewing || _choiceKind.isEmpty || _sourceVersion.isEmpty) return;
     final app = AveraAppScope.of(context);
     setState(() {
       _applying = true;

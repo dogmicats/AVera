@@ -1445,7 +1445,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                   child: Stack(
                                     fit: StackFit.expand,
                                     children: [
-                                      if (item.fanartUrl.isNotEmpty || item.posterUrl.isNotEmpty)
+                                      if (item.fanart.isNotEmpty || item.poster.isNotEmpty)
                                         Positioned.fill(
                                           child: Opacity(
                                             opacity: 0.42,
@@ -1453,7 +1453,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                               imageFilter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
                                               child: AveraCachedImage(
                                                 url: app.api.resolveUrl(
-                                                  item.fanartUrl.isNotEmpty ? item.fanartUrl : item.posterUrl,
+                                                  item.fanart.isNotEmpty ? item.fanart : item.poster,
                                                 ),
                                                 fit: BoxFit.cover,
                                               ),
@@ -3096,10 +3096,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               separatorBuilder: (_, __) => const SizedBox(width: 10),
               itemBuilder: (_, idx) {
                 final it = items[idx];
+                final key = it.canonicalKey.isNotEmpty ? it.canonicalKey : it.number;
+                final cover = it.poster.isNotEmpty ? it.poster : it.fanart;
                 return GestureDetector(
-                  onTap: () => Navigator.of(context).push(
-                    MaterialPageRoute<void>(builder: (_) => DetailPage(itemId: it.id, seed: it)),
-                  ),
+                  onTap: key.isEmpty
+                      ? null
+                      : () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => DetailPage(canonicalKey: key, previewItem: it),
+                            ),
+                          ),
                   child: SizedBox(
                     width: 114,
                     child: Column(
@@ -3109,7 +3115,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           child: ClipRRect(
                             borderRadius: BorderRadius.circular(10),
                             child: AveraCachedImage(
-                              url: app.api.resolveUrl(it.posterUrl.isNotEmpty ? it.posterUrl : it.fanartUrl),
+                              url: app.api.resolveUrl(cover),
                               fit: BoxFit.cover,
                             ),
                           ),

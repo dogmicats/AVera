@@ -125,7 +125,7 @@ def test_portable_export_merge_move_and_rollback_preserve_distinct_cuts(api):
     merged = bm.export_portable()
     assert merged["moment_playlists"] == original["moment_playlists"]
     assert merged["items"] == original["items"]
-    bm.import_portable({"items": []}, mode="replace", user_id=1)
+    bm.import_portable({"items": [], "moment_playlists": []}, mode="replace", user_id=1)
     empty = bm.export_portable()
     assert not empty["items"] and not empty["moment_playlists"]
     first = bm.latest_rollback_info(1)["file"]

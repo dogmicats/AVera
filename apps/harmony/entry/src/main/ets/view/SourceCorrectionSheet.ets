@@ -143,10 +143,18 @@ export struct SourceCorrectionSheet {
     }
   }
 
+  private previewSeq: number = 0;
+
   private async runPreview(): Promise<void> {
     if (this.sourceId <= 0) {
       return;
     }
+    const seq: number = ++this.previewSeq;
+    // 发起新一轮检索时立即清除上一轮选择，防止误提交旧目标
+    this.choiceKind = '';
+    this.choiceId = 0;
+    this.choiceLabel = '';
+    this.saveFolderRule = false;
     this.previewing = true;
     this.errorText = '';
     try {
@@ -159,6 +167,7 @@ export struct SourceCorrectionSheet {
         Store.I.token,
         JSON.stringify(body)
       );
+      if (seq !== this.previewSeq) { return; }
       const pv: CorrectionPreviewResp = JSON.parse(raw) as CorrectionPreviewResp;
       if (pv.source_version !== undefined && pv.source_version.length > 0) {
         this.sourceVersion = pv.source_version;
@@ -173,19 +182,24 @@ export struct SourceCorrectionSheet {
       this.canCreateName = pv.can_create_creator !== undefined && pv.can_create_creator.clean_name !== undefined
         ? pv.can_create_creator.clean_name : '';
       this.canSaveFolderRule = pv.can_save_folder_rule === true;
-      // 默认清除旧选态
       this.choiceKind = '';
       this.choiceId = 0;
       this.choiceLabel = '';
     } catch (_err) {
-      this.errorText = '查询候选目标失败，请稍后重试';
+      if (seq === this.previewSeq) {
+        this.workCandidates = [];
+        this.creatorCandidates = [];
+        this.errorText = '查询候选目标失败，请稍后重试';
+      }
     } finally {
-      this.previewing = false;
+      if (seq === this.previewSeq) {
+        this.previewing = false;
+      }
     }
   }
 
   private async submitApply(): Promise<void> {
-    if (this.applying || this.choiceKind.length === 0 || this.sourceVersion.length === 0) {
+    if (this.applying || this.previewing || this.choiceKind.length === 0 || this.sourceVersion.length === 0) {
       return;
     }
     this.applying = true;
