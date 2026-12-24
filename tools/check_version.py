@@ -12,6 +12,8 @@ Checks:
 from __future__ import annotations
 
 import re
+import json
+import argparse
 import sys
 from pathlib import Path
 
@@ -23,8 +25,8 @@ USER_FORBIDDEN_RE = re.compile(
 )
 
 
-def main() -> int:
-    root = Path(__file__).resolve().parent.parent
+def check_versions(root: Path, release_mode: bool = False) -> int:
+    root = Path(root)
     errors: list[str] = []
 
     version_file = root / "VERSION"
@@ -74,6 +76,53 @@ def main() -> int:
                 f"CHANGELOG.user.md leaks internal technical detail: {leak.group(0)!r} (Rule 6 / §5.3)"
             )
 
+    # Platform suffixes identify builds, while the three-part version is the
+    # compatibility contract shared by the manifest and each client.
+    def base(value, label):
+        match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", str(value))
+        if not match:
+            errors.append(f"{label}: invalid version {value!r}")
+            return None
+        return tuple(map(int, match.groups()))
+
+    manifest_path = root / "release-manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("clients"), dict):
+            raise ValueError("expected object with clients object")
+        channel = manifest.get("channel")
+        if channel not in ("dev", "rc", "release"):
+            errors.append(f"release-manifest.json: invalid channel {channel!r}")
+        server_base = base(manifest.get("server"), "manifest server")
+        min_base = base(manifest.get("min_server"), "manifest min_server")
+        actual_server = base(version, "VERSION")
+        if manifest.get("server") != version:
+            errors.append(f"manifest server {manifest.get('server')!r} != VERSION {version!r}")
+        if server_base and min_base and server_base < min_base:
+            errors.append(f"min_server {manifest['min_server']} > server {manifest['server']}")
+        paths = {"web": "apps/web/package.json", "desktop": "apps/desktop/src-tauri/tauri.conf.json", "mobile": "apps/mobile/pubspec.yaml", "harmony": "apps/harmony/AppScope/app.json5"}
+        for client, path in paths.items():
+            expected = base(manifest["clients"].get(client), f"manifest clients.{client}")
+            try:
+                raw = (root / path).read_text(encoding="utf-8")
+                if client in ("web", "desktop"):
+                    declared = json.loads(raw)["version"]
+                else:
+                    pattern = r'^\s*version:\s*["\']?([^\s"\']+)' if client == "mobile" else r'["\']versionName["\']\s*:\s*["\']([^"\']+)'
+                    match = re.search(pattern, raw, re.M)
+                    if not match:
+                        raise ValueError("version declaration missing")
+                    declared = match.group(1)
+                actual = base(declared, path)
+                if expected and actual and expected != actual:
+                    errors.append(f"{client}: {declared} in {path} != manifest {manifest['clients'][client]}")
+                if (release_mode or channel in ("rc", "release")) and actual and actual_server and actual[:2] != actual_server[:2]:
+                    errors.append(f"{client}: {declared} major.minor != server {version}")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                errors.append(f"{path}: {exc}")
+    except (OSError, ValueError, TypeError) as exc:
+        errors.append(f"release-manifest.json: {exc}")
+
     if errors:
         print("[AVera Version Gate] FAILED:", file=sys.stderr)
         for err in errors:
@@ -82,6 +131,13 @@ def main() -> int:
 
     print(f"[AVera Version Gate] OK (version={version})")
     return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--release", action="store_true")
+    args = parser.parse_args()
+    return check_versions(Path(__file__).resolve().parent.parent, release_mode=args.release)
 
 
 if __name__ == "__main__":
