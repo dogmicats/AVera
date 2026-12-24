@@ -397,11 +397,11 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
     }
     try {
       const entities = reqScope.filter((k) => k !== 'film');
-      const hits = !start && !useDescription && entities.length
+      const hits = !start && entities.length
         ? fetchSearchSuggest(trimmed, entities, 8).then((r) => r.items).catch(() => [])
         : Promise.resolve([]);
       let response: SmartSearchResponse;
-      if (useDescription) {
+      if (effectiveNext === 'ai' || (effectiveNext === 'spoken' && drops.length > 0)) {
         response = await runSmartSearch(trimmed, drops, effectiveNext === 'ai');
         if (seq !== searchSeqRef.current) return;
         if (!response.ok) throw new Error('search unavailable');
@@ -411,10 +411,44 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
           return;
         }
       } else {
-        const page = reqScopeHasFilm
-          ? await fetchBrowse({ q: trimmed, qmode: effectiveNext === 'any' ? 'or' : 'and', limit: searchPage, offset: start })
-          : { items: [], total: 0 };
-        response = { ok: true, q: trimmed, total: page.total, movies: page.items, stills: [] };
+        // 一步到位统一基座搜索：并行执行片名/番号/演员检索 + 本地剧情/剧照/语义检索（零 AI 额度），合并去重不漏结果
+        const browsePromise = reqScopeHasFilm
+          ? fetchBrowse({ q: trimmed, qmode: effectiveNext === 'any' ? 'or' : 'and', limit: searchPage, offset: start })
+              .catch(() => null)
+          : Promise.resolve({ items: [] as SmartSearchResponse['movies'], total: 0 });
+        const smartPromise = !start && reqScopeHasFilm
+          ? runSmartSearch(trimmed, drops, false).catch(() => null)
+          : Promise.resolve(null);
+        const [page, smart] = await Promise.all([browsePromise, smartPromise]);
+        if (seq !== searchSeqRef.current) return;
+        if (!page && !smart) throw new Error('search unavailable');
+        const seenIds = new Set<number>();
+        const mergedMovies: SmartSearchResponse['movies'] = [];
+        for (const m of page?.items ?? []) {
+          if (!seenIds.has(m.id)) {
+            seenIds.add(m.id);
+            mergedMovies.push(m);
+          }
+        }
+        for (const m of smart?.movies ?? []) {
+          if (!seenIds.has(m.id)) {
+            seenIds.add(m.id);
+            mergedMovies.push(m);
+          }
+        }
+        const mergedTotal = Math.max(page?.total ?? 0, smart?.total ?? 0, mergedMovies.length);
+        response = {
+          ok: true,
+          q: trimmed,
+          total: mergedTotal,
+          movies: mergedMovies,
+          stills: smart?.stills ?? [],
+          scenes: smart?.scenes ?? smart?.chapters ?? [],
+          chapters: smart?.chapters ?? [],
+          chips: smart?.chips ?? smart?.parsed?.chip_objs ?? [],
+          parsed: smart?.parsed,
+          notice: mergedMovies.length === 0 ? smart?.notice : undefined,
+        };
       }
       if (seq !== searchSeqRef.current) return;
       setMode(effectiveNext);
@@ -423,15 +457,16 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
       setResultScopeHasFilm(reqScopeHasFilm);
       setResult(response);
       resultsPane.current?.scrollTo(0, 0);
+      const hasStillsOrScenes = (response.stills?.length ?? 0) > 0 || (response.scenes?.length ?? 0) > 0;
       setActiveTab(
-        useDescription
+        hasStillsOrScenes
           ? (response.movies.length ? 'movies' : response.stills.length ? 'stills' : response.scenes?.length ? 'scenes' : 'movies')
           : 'movies',
       );
       // Entity suggestions are secondary and must not block an exact film.
       setEntityHits([]);
       setNearRows([]);
-      if (!useDescription) {
+      if (effectiveNext !== 'ai') {
         const snap: KeywordSnapshot = {
           query: trimmed,
           scopeKey: reqScopeKey,
@@ -569,11 +604,13 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
 
   const chips = result?.chips ?? result?.parsed?.chip_objs ?? [];
   const scenes = result?.scenes ?? result?.chapters ?? [];
+  const stillsCount = result?.stills?.length ?? 0;
   const resultUsedAi = Boolean(result?.ai_reranked || result?.parsed?.ai_reranked || result?.parsed?.llm_decomposed);
-  const showScenesTab = resultIsSpoken && Boolean(expCap?.plot_split || scenes.length > 0);
+  const showMultiResultTabs = Boolean(result && (resultIsSpoken || stillsCount > 0 || scenes.length > 0));
+  const showScenesTab = showMultiResultTabs && Boolean(expCap?.plot_split || scenes.length > 0);
   const total = result?.total ?? result?.movies.length ?? 0;
   const multipleWords = query.trim().split(/[\s，,、/]+/).filter(Boolean).length > 1;
-  const effectiveTab = !resultIsSpoken ? 'movies' : activeTab === 'scenes' && !showScenesTab ? 'movies' : activeTab;
+  const effectiveTab = !showMultiResultTabs ? 'movies' : activeTab === 'scenes' && !showScenesTab ? 'movies' : activeTab;
   const only = result && total === 1 && result.movies.length === 1 ? result.movies[0] : undefined;
   const onlyScene = only && scenes.find((sc) => sc.metadata_id === only.id);
   const canQuickAddCurrentQuery = Boolean(
@@ -581,6 +618,7 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
   );
   const showFewResultsAiHint = Boolean(
     result &&
+    canAiSearch &&
     mode === 'words' &&
     offset === 0 &&
     dropChips.length === 0 &&
@@ -591,40 +629,29 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
     <div className="p-3 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-dim)]">
       <span>
         {total === 0
-          ? '片名/标签未命中，可改用本地剧情与剧照语义搜（免费）'
-          : `常规匹配 ${total} 部，想从剧情桥段与剧照画面里深挖？`}
+          ? '本地片名、剧情与剧照均未命中，可试试让 AI 按语义拓展查找'
+          : `本地综合找到 ${total} 部，想让 AI 按语义进一步联想扩展？`}
       </span>
       <div className="flex flex-wrap items-center gap-2.5 shrink-0">
         <button
           type="button"
           disabled={loading}
-          onClick={() => void executeSearch(query, 'spoken', [], 0)}
-          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/[0.08] text-white border border-[var(--stroke-hi)] hover:bg-white/[0.14] font-medium cursor-pointer disabled:opacity-40"
+          onClick={runAiFromHint}
+          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.45)] hover:brightness-110 font-medium cursor-pointer disabled:opacity-40"
         >
-          <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />
-          本地搜剧情与剧照
+          <WandSparkles className="w-3.5 h-3.5" />
+          {loading && pendingMode === 'ai' ? 'AI 找片中…' : 'AI 深度找片'}
         </button>
-        {canAiSearch ? (
-          <button
-            type="button"
-            disabled={loading}
-            onClick={runAiFromHint}
-            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.45)] hover:brightness-110 font-medium cursor-pointer disabled:opacity-40"
-          >
-            <WandSparkles className="w-3.5 h-3.5" />
-            {loading && pendingMode === 'ai' ? 'AI 精排中…' : 'AI 意境精排'}
-          </button>
-        ) : null}
       </div>
     </div>
   ) : null;
   const offerAI = wandOn ? aiOn : canAiSearch;
   const wandAriaLabel = offerAI
-    ? (wandOn ? '关闭 AI 意境精排，回到本地检索' : '开启 AI 意境精排')
-    : (wandOn ? '关闭本地剧情/剧照检索，回到关键词检索' : '开启本地剧情与剧照检索');
+    ? (wandOn ? '关闭 AI 深度找片，回到本地综合搜索' : '开启 AI 深度找片')
+    : (wandOn ? '关闭扩展语义模式' : '开启扩展语义模式');
   const wandTooltip = offerAI
-    ? (wandOn ? '已开启 AI 意境精排（先本地找剧情与剧照，再由 AI 精选排序并附推荐理由）' : '开启 AI 意境精排（先本地查剧情+剧照+视觉向量，再由 AI 意境精选排序）')
-    : (wandOn ? '已开启本地剧情与剧照检索（本地分词+剧情+剧照+视觉向量，0 额度消耗）' : '开启本地剧情与剧照检索（本地分词+剧情+剧照+视觉向量，不消耗 AI 额度）');
+    ? (wandOn ? '已开启 AI 深度找片（由 AI 理解长句意境并附推荐理由）' : '开启 AI 深度找片（普通搜索已自动包含片名、剧情与剧照）')
+    : '普通搜索已自动涵盖片名、剧情与剧照，无需额外开启';
   const groupedSugs = SEARCH_KINDS.map((k) => ({
     ...k,
     items: sugs.filter((s) => s.kind === k.key),
@@ -693,7 +720,7 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
             ].join(' ')}
           >
             <WandSparkles className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden sm:inline">{offerAI ? 'AI 精排' : '剧情/剧照'}</span>
+            <span className="hidden sm:inline">{offerAI ? 'AI 找片' : '语义找片'}</span>
           </button>
           <PrimaryCta size="sm" type="submit" disabled={loading}>
             {loading && pendingMode === 'ai' ? '搜索中…' : '搜索'}
@@ -708,7 +735,7 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
             <div className="flex flex-wrap items-center gap-1.5">
               {chips.length > 0 || dropChips.length > 0 ? (
                 <>
-                  <span className="text-[11px] text-[var(--text-faint)]">{resultUsedAi ? 'AI 意境精排' : '本地多维匹配'}</span>
+                  <span className="text-[11px] text-[var(--text-faint)]">{resultUsedAi ? 'AI 深度找片' : '综合匹配'}</span>
                   {chips.map((c) => (
                     <button
                       key={c.id}
@@ -741,10 +768,10 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
               ) : (
                 <span className="text-[11px] text-[var(--text-dim)]">
                   {resultIsSpoken
-                    ? `${resultUsedAi ? 'AI 意境精排' : '本地剧情与剧照'} · ${total} 部`
+                    ? `${resultUsedAi ? 'AI 深度找片' : '本地综合匹配'} · ${total} 部`
                     : !resultScopeHasFilm
                       ? `本地检索 · ${entityHits.length} 项实体`
-                      : `${mode === 'any' ? '任一词符合' : multipleWords ? '全部关键词符合' : '本地检索'} · ${total} 部`}
+                      : `${mode === 'any' ? '任一词符合' : '综合搜索'} · ${total} 部`}
                 </span>
               )}
               {aiOn && !resultIsAi ? (
@@ -798,15 +825,17 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
                 {mode === 'any' ? '改回全部符合' : '放宽为任一词符合'}
               </button>
             ) : null}
-            {result && resultIsSpoken ? (
+            {showMultiResultTabs && result ? (
               <div className="flex flex-wrap items-center gap-1">
                 <GlassCapsule size="sm" active={effectiveTab === 'movies'} onClick={() => setActiveTab('movies')}>
                   <Film className="w-3.5 h-3.5" /> 影片 ({result.movies.length})
                 </GlassCapsule>
-                <GlassCapsule size="sm" active={effectiveTab === 'stills'} onClick={() => setActiveTab('stills')}>
-                  <ImageIcon className="w-3.5 h-3.5" /> 剧照 ({result.stills.length})
-                </GlassCapsule>
-                {showScenesTab ? (
+                {stillsCount > 0 ? (
+                  <GlassCapsule size="sm" active={effectiveTab === 'stills'} onClick={() => setActiveTab('stills')}>
+                    <ImageIcon className="w-3.5 h-3.5" /> 剧照 ({stillsCount})
+                  </GlassCapsule>
+                ) : null}
+                {showScenesTab && scenes.length > 0 ? (
                   <GlassCapsule size="sm" active={effectiveTab === 'scenes'} onClick={() => setActiveTab('scenes')}>
                     <Sparkles className="w-3.5 h-3.5" /> 桥段 ({scenes.length})
                   </GlassCapsule>

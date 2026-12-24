@@ -1996,8 +1996,6 @@ export const DetailPage: React.FC = () => {
                 {detail.favorite ? '已收藏' : '收藏'}
               </GlassCapsule>
 
-              {canonicalKey ? <SatisfactionButton canonicalKey={canonicalKey} size="md" /> : null}
-
               <GlassCapsule size="md" onClick={() => openTagModal(detail)}>
                 <FolderPlus className="w-4 h-4" /> 收藏夹
               </GlassCapsule>
@@ -2196,7 +2194,12 @@ export const DetailPage: React.FC = () => {
               </div>}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5 pt-1 text-xs">
+            <div className="flex flex-wrap items-center gap-3 pt-1.5 text-xs">
+              {canonicalKey ? (
+                <div className="inline-flex items-center">
+                  <SatisfactionButton canonicalKey={canonicalKey} size="md" />
+                </div>
+              ) : null}
               <div
                 aria-busy={isRatingSubmitting}
                 className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-black/45 border border-white/10"

@@ -46,6 +46,32 @@ def login_admin(client: TestClient) -> dict[str, str]:
     return {"Authorization": f"Bearer {res.json()['bearer_token']}"}
 
 
+def test_plot_tag_actor_alias_and_numeric_fallback(client, monkeypatch):
+    from server.domains.discovery import stable_facet_id
+
+    admin = login_admin(client)
+    ctx = client.app.state.ctx
+    with ctx.db.catalog_db() as conn:
+        actor_id = conn.execute("INSERT INTO actors(canonical_name,aliases_json,updated_at) VALUES(?,?,?)",
+                                ("Alice", json.dumps(["Alias Name"]), "now")).lastrowid
+        for key, name in (("PLOT-1", "Alice"), ("PLOT-2", "Bob")):
+            iid = conn.execute("INSERT INTO catalog_items(canonical_key,number,title,content_type,actors_json,created_at,updated_at) "
+                               "VALUES(?,?,?,?,?,'now','now')", (key, key, key, "jav", json.dumps([name]))).lastrowid
+            if name == "Alice":
+                conn.execute("INSERT INTO item_actors(item_id,actor_id) VALUES(?,?)", (iid, actor_id))
+    with ctx.db.user_db() as conn:
+        for key in ("PLOT-1", "PLOT-2"):
+            conn.execute("INSERT INTO media_plot_tags(canonical_key,tag_name,created_at) VALUES(?,?,?)", (key, "Example", "now"))
+    monkeypatch.setattr(ctx.subtitles, "list_plot_tags_summary", lambda **kwargs: {"items": [], "has_more": False})
+    fid = stable_facet_id("plot_tag", "Example")
+    response = client.get(f"/api/user/plot-tags/{fid}/media", headers=admin, params={"actor": " alias   name "})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["tag"]["count"] == 1
+    assert [x["canonical_key"] for x in result["items"]] == ["PLOT-1"]
+    assert all(x["metadata_id"] == result["items"][0]["id"] for x in result["scenes"])
+
+
 def test_plot_tag_synonym_consolidation_and_false_friends_guard(client: TestClient):
     ctx = client.app.state.ctx
 

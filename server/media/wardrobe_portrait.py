@@ -11,7 +11,7 @@ from PIL import Image, ImageOps
 from server.media import portrait_verify
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 
-VERSION = "wardrobe4"
+VERSION = "wardrobe5"
 
 
 def _digest(value: str) -> str:
@@ -211,6 +211,4 @@ def frame(image: Image.Image, refs, assets: Path) -> Image.Image:
     box = target_box(image, refs, assets)
     if box:
         return ImageOps.fit(image.crop(box), (420, 630), Image.Resampling.LANCZOS)
-    # Do not let object-fit:cover in any client turn uncertainty back into a wrong close-up.
-    matte = tuple(v // 3 for v in image.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0)))
-    return ImageOps.pad(image, (420, 630), method=Image.Resampling.LANCZOS, color=matte)
+    return ImageOps.fit(image, (420, 630), method=Image.Resampling.LANCZOS, centering=(0.5, 0.22))

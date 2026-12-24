@@ -739,7 +739,7 @@ def build_compat_router() -> APIRouter:
         with ctx._home_snapshot_lock:
             if len(cache) >= 128 and cache_key not in cache:
                 cache.pop(next(iter(cache), None), None)
-            cache[cache_key] = (time.monotonic() + 180, qp, snapshot, version)
+            cache[cache_key] = (time.monotonic() + 45, qp, snapshot, version)
         return snapshot
 
     @router.get("/browse")

@@ -6,12 +6,27 @@ import json
 from collections import Counter, defaultdict
 import hashlib
 import random
+import threading
+import weakref
 from typing import Any
 
+from server.cache import TTLCache
 from server.db.connection import utc_now_iso
 
+_visual_caches = weakref.WeakKeyDictionary()
+_visual_lock = threading.Lock()
 
 def load_visual_signals(db, user_id: int, candidate_cks) -> dict:
+    keys = frozenset(candidate_cks)
+    with _visual_lock:
+        cache = _visual_caches.get(db)
+        if cache is None:
+            cache = _visual_caches[db] = TTLCache(300, 32)
+    version = db.version("still_attrs", "still_likes", "favorites", "user_ratings", "history", "app_settings")
+    return cache.get_or_create((user_id, keys), lambda: _load_visual_signals(db, user_id, keys), version=version)
+
+
+def _load_visual_signals(db, user_id: int, candidate_cks) -> dict:
     """Read observed gallery concepts and owner-scoped positive signals."""
     from server.ai.gallery.terms import ACTIVE_ONLY, FIXED, GROUPS, TERMS
 
@@ -101,7 +116,7 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
             return False
         rows = list(unique.values())[:14]
         results.append({"id": kind, "kind": kind, "badge": "每日灵感", "title": title,
-                        "subtitle": f"为你挑选 {len(rows)} 部", "formula_tags": tags or [],
+                        "subtitle": "", "formula_tags": tags or [],
                         "save_mode": save_mode, "save_rules": rules or {}, "count": len(rows),
                         "items": [{"canonical_key": ck(r), "id": int(r["id"]), "deck_reason": title} for r in rows]})
         return True
@@ -124,37 +139,37 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
             showcases.append((min(len(by_actor), 12), weights[term], term, list(by_actor.values())[:12]))
     if showcases:
         _, _, term, rows = max(showcases, key=lambda x: (x[0], x[1], x[2]))
-        title = f"\u300c{TERMS[term].name}\u300d\u9020\u578b\u7fa4\u50cf \u00b7 {len(rows)} \u4f4d\u6f14\u5458\u5404 1 \u90e8"
+        title = f"{TERMS[term].name} · 造型精选"
         if add("style_showcase", title, rows, "dynamic", {"visual_terms": [term], "unwatched": True},
                [TERMS[term].name, "\u7fa4\u50cf", "\u672a\u770b"]):
-            results[-1]["badge"] = "\u9020\u578b\u7fa4\u50cf"
+            results[-1]["badge"] = "造型精选"
     for i, t in enumerate(terms):
-        if any(add("visual_combo", f"{TERMS[t].name} × {TERMS[u].name} · 未看精选", [r for r in candidates if has_term(r, t) and has_term(r, u)], "dynamic", {"visual_terms": [t, u], "unwatched": True}, [TERMS[t].name, TERMS[u].name]) for u in terms[i+1:] if TERMS[u].group != TERMS[t].group):
+        if any(add("visual_combo", f"{TERMS[t].name} · {TERMS[u].name}", [r for r in candidates if has_term(r, t) and has_term(r, u)], "dynamic", {"visual_terms": [t, u], "unwatched": True}, [TERMS[t].name, TERMS[u].name]) for u in terms[i+1:] if TERMS[u].group != TERMS[t].group):
             break
     if not any(d["kind"] == "visual_combo" for d in results):
         for t in terms:
-            if add("visual_combo", f"{TERMS[t].name} · 未看精选", [r for r in candidates if has_term(r, t)], "dynamic", {"visual_terms": [t], "unwatched": True}, [TERMS[t].name]): break
+            if add("visual_combo", f"{TERMS[t].name} 精选", [r for r in candidates if has_term(r, t)], "dynamic", {"visual_terms": [t], "unwatched": True}, [TERMS[t].name]): break
     liked = set(vis.get("liked_cks") or ()) | {k for k, v in ratings.items() if v == 5}
     reference = set().union(*(ck_terms.get(k, set()) for k in liked)) - reduced if liked else set()
     if reference:
         twin = [r for r in candidates if (ck_terms.get(ck(r), set()) - reduced) & reference]
         twin.sort(key=lambda r: (-len((ck_terms.get(ck(r), set()) - reduced) & reference) / len((ck_terms.get(ck(r), set()) - reduced) | reference), ck(r)))
-        add("visual_twin", "像你心动的那组画面 · 视觉同频", twin)
+        add("visual_twin", "相似画风推荐", twin)
     for t in terms:
-        if any(add("visual_plot", f"「{TERMS[t].name}」画面 × 「{p}」剧情", [r for r in candidates if has_term(r, t) and p in r.get("ptags", [])], "dynamic", {"visual_terms": [t], "plot_tags": [p], "unwatched": True}, [TERMS[t].name, p]) for p in plots): break
+        if any(add("visual_plot", f"{TERMS[t].name} · {p}", [r for r in candidates if has_term(r, t) and p in r.get("ptags", [])], "dynamic", {"visual_terms": [t], "plot_tags": [p], "unwatched": True}, [TERMS[t].name, p]) for p in plots): break
     for p in plots:
-        if add("plot_night", f"高能剧情夜 · 已拆解「{p}」精选", [r for r in candidates if p in r.get("ptags", []) and chapter_counts.get(ck(r), 0)], "dynamic", {"plot_tags": [p], "has_chapters": True, "unwatched": True}, [p]): break
-    add("story_cinema", "轻小说影院 · 已执笔成书精选", [r for r in all_rows if ck(r) in stories], "dynamic", {"has_story": True})
+        if add("plot_night", f"{p} 精选", [r for r in candidates if p in r.get("ptags", []) and chapter_counts.get(ck(r), 0)], "dynamic", {"plot_tags": [p], "has_chapters": True, "unwatched": True}, [p]): break
+    add("story_cinema", "已成书视觉小说", [r for r in all_rows if ck(r) in stories], "dynamic", {"has_story": True})
     for actor in user_ctx.get("birthday_actors") or []:
-        if add("birthday", f"本周寿星 · {actor} 作品巡礼", [r for r in all_rows if actor in r.get("actors", [])], "dynamic", {"actor": actor}): break
+        if add("birthday", f"{actor} 生日特辑", [r for r in all_rows if actor in r.get("actors", [])], "dynamic", {"actor": actor}): break
     people = set(user_ctx.get("followed_actors") or ()) | set((user_ctx.get("actor_w") or {}).keys())
-    if not add("people_universe", "双爱将同框 · 共演精选", [r for r in candidates if len(set(r.get("actors", [])) & people) >= 2]):
+    if not add("people_universe", "常看演员共演", [r for r in candidates if len(set(r.get("actors", [])) & people) >= 2]):
         for director, weight in sorted((user_ctx.get("director_w") or {}).items(), key=lambda x: -x[1]):
-            if weight > 0 and add("people_universe", f"同导演宇宙 · {director} 遗珠", [r for r in candidates if r.get("director") == director], "dynamic", {"director": director, "unwatched": True}): break
+            if weight > 0 and add("people_universe", f"{director} 作品精选", [r for r in candidates if r.get("director") == director], "dynamic", {"director": director, "unwatched": True}): break
     later = user_ctx.get("watch_later_dates") or {}
-    add("watch_later_ready", "想看清单已就位 · 备好中字与高配", [r for r in candidates if ck(r) in later and (ck(r) in subs or ready.intersection(versions.get(ck(r), ())))])
+    add("watch_later_ready", "稍后再看 · 高清已就位", [r for r in candidates if ck(r) in later and (ck(r) in subs or ready.intersection(versions.get(ck(r), ())))])
     high = {"破解", "无码", "LTX"}
-    add("high_spec", "中字 × 破解高清 · 尚未开封精选", [r for r in candidates if ck(r) in subs and high.intersection(versions.get(ck(r), ()))], "dynamic", {"has_sub": True, "version_tags": list(sorted(high)), "unwatched": True})
+    add("high_spec", "中字破解未看", [r for r in candidates if ck(r) in subs and high.intersection(versions.get(ck(r), ()))], "dynamic", {"has_sub": True, "version_tags": list(sorted(high)), "unwatched": True})
     as_of = dt.date.fromisoformat(str(day))
     hist = {r["canonical_key"]: r for r in user_ctx.get("hist_rows", [])}
     def rewatch(r):
@@ -167,13 +182,13 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
             old = (as_of - dt.date.fromisoformat(str(h["played_at"])[:10])).days >= 45
             return old or (not h["finished"] and .15 <= progress <= .60)
         except (ValueError, TypeError, KeyError): return False
-    add("rewatch", "久违重温 · 你的高分私藏回响", [r for r in all_rows if rewatch(r)])
+    add("rewatch", "高分值得重温", [r for r in all_rows if rewatch(r)])
     for studio, weight in sorted((user_ctx.get("studio_w") or {}).items(), key=lambda x: -x[1]):
         if weight <= 0: continue
         years = sorted({int(str(r.get("release_date") or "")[:4]) for r in candidates if r.get("studio") == studio and str(r.get("release_date") or "")[:4].isdigit()}, reverse=True)
-        if any(add("era_capsule", f"{y-3}–{y} 黄金期 · {studio} 未看遗珠", [r for r in candidates if r.get("studio") == studio and str(y-3) <= str(r.get("release_date") or "")[:4] <= str(y)], "dynamic", {"studio": studio, "year_from": y-3, "year_to": y, "unwatched": True}) for y in years): break
+        if any(add("era_capsule", f"{studio} 经典未看", [r for r in candidates if r.get("studio") == studio and str(y-3) <= str(r.get("release_date") or "")[:4] <= str(y)], "dynamic", {"studio": studio, "year_from": y-3, "year_to": y, "unwatched": True}) for y in years): break
     known = set(user_ctx.get("watched_actors") or ())
-    add("explore_gem", "盲盒破圈 · 尚未邂逅的高分宝藏", [r for r in candidates if float(r.get("rating_val") or 0) >= 7 and r.get("actors") and not set(r["actors"]) & known])
+    add("explore_gem", "高分冷门推荐", [r for r in candidates if float(r.get("rating_val") or 0) >= 7 and r.get("actors") and not set(r["actors"]) & known])
     priority = {"visual": {"style_showcase", "visual_combo", "visual_twin", "visual_plot"}, "plot": {"plot_night", "visual_plot", "story_cinema"}, "explore": {"style_showcase", "explore_gem", "birthday", "era_capsule"}}.get(mode, set())
     rng = random.Random(int(hashlib.sha256(f"{day}:{user_id}:{mode}:b{batch}:decks".encode()).hexdigest(), 16))
     rng.shuffle(results)

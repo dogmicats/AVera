@@ -17,7 +17,7 @@ from pathlib import Path
 from server.db.connection import DatabaseManager
 
 _CLOUD_HINT_RE = re.compile(
-    r"(网盘|云盘|clouddrive|cd2|rclone|alist|115|pikpak|quark|aliyundrive|media2)",
+    r"(网盘|云盘|迅雷|xunlei|thunder|clouddrive|cd2|rclone|openlist|webdav|alist|115|pikpak|quark|aliyundrive|media2)",
     re.I,
 )
 

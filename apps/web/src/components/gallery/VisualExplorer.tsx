@@ -961,6 +961,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   initialView,
   initialResultView,
   initialTerms,
+  initialLabel,
   onDetail,
   onActor,
   onViewer,
@@ -1018,9 +1019,13 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   const [actorsLoadingMore, setActorsLoadingMore] = useState(false);
   const [actorsError, setActorsError] = useState<string | null>(null);
   const [maintenanceOpen, setMaintenanceOpen] = useState(false);
+  const [showActorConditionBar, setShowActorConditionBar] = useState(false);
   const actorsReqSeqRef = useRef(0);
   const [activeCard, setActiveCard] = useState<ActiveCardMeta | null>(
-    initialSnapshot?.activeCard ?? null,
+    initialSnapshot?.activeCard ??
+      (initialLabel?.trim()
+        ? { id: 'initial-theme', name: initialLabel.trim(), personal: false, pinned: false, hidden: false }
+        : null),
   );
   const [editingChannelId, setEditingChannelId] = useState<string | null>(
     initialSnapshot?.editingChannelId ?? null,
@@ -2168,8 +2173,8 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
         </div>
       ) : null}
 
-      {/* 已选条件条与冲突修复 */}
-      {showingResults ? (
+      {/* 已选条件条与冲突修复（按演员看造型墙且已有明确中文主题名时默认收纳，避免暴露底层多词语法） */}
+      {showingResults && (effectiveResultView !== 'actors' || !activeCard?.name || showActorConditionBar) ? (
         <ConditionBar
           query={query}
           termMap={termMap}
