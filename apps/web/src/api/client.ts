@@ -2130,9 +2130,39 @@ export async function setRadarItemState(number: string, actorId: number, state: 
   if (res.ok === false || res.updated === 0) throw new Error(res.error || '条目未更新，请刷新雷达后重试');
 }
 
-export async function fetchShorts(limit = 24): Promise<ShortsItem[]> {
+export interface ShortsPoolFilter {
+  allow_cloud?: boolean;
+  group_key?: string;
+  content_type?: string;
+  plib?: string[];
+  pstate?: '' | 'unwatched' | 'fav' | 'watched';
+  pactor?: string;
+  ptag?: string;
+  pyear_from?: string;
+  pyear_to?: string;
+  pmin_score?: number;
+  dur?: number;
+  seed?: number;
+}
+
+export async function fetchShorts(limit = 24, filter?: ShortsPoolFilter): Promise<ShortsItem[]> {
   if (demo()) return DEMO_SHORTS;
-  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>(`/api/user/shorts?limit=${limit}`);
+  const sp = new URLSearchParams({ limit: String(limit) });
+  if (filter) {
+    if (filter.allow_cloud) sp.set('allow_cloud', 'true');
+    if (filter.group_key?.trim()) sp.set('group_key', filter.group_key.trim());
+    if (filter.content_type?.trim()) sp.set('content_type', filter.content_type.trim());
+    if (filter.plib && filter.plib.length > 0) sp.set('plib', filter.plib.join(','));
+    if (filter.pstate) sp.set('pstate', filter.pstate);
+    if (filter.pactor?.trim()) sp.set('pactor', filter.pactor.trim());
+    if (filter.ptag?.trim()) sp.set('ptag', filter.ptag.trim());
+    if (filter.pyear_from && /^\d{4}$/.test(filter.pyear_from.trim())) sp.set('pyear_from', filter.pyear_from.trim());
+    if (filter.pyear_to && /^\d{4}$/.test(filter.pyear_to.trim())) sp.set('pyear_to', filter.pyear_to.trim());
+    if (filter.pmin_score && filter.pmin_score > 0) sp.set('pmin_score', String(filter.pmin_score));
+    if (filter.dur && filter.dur >= 5) sp.set('dur', String(filter.dur));
+    if (filter.seed && filter.seed > 0) sp.set('seed', String(filter.seed));
+  }
+  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>(`/api/user/shorts?${sp.toString()}`);
   const list = Array.isArray(res.items) ? res.items : [];
   return list.map((it) => ({
     meta_id: Number(it.meta_id ?? it.item_id ?? it.id ?? 0),

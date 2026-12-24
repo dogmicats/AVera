@@ -285,6 +285,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     def compat_shorts(
         limit: int = Query(default=20, ge=1, le=60),
         dur: int = Query(default=15, ge=5, le=60000),
+        seed: int = Query(default=0),
+        group_key: str = Query(default=""),
+        content_type: str = Query(default=""),
         allow_cloud: bool = Query(default=False),
         pool: str = Query(default=""),
         plib: str = Query(default=""),
@@ -299,9 +302,17 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     ) -> dict[str, Any]:
         # Legacy clients use seconds (5..60); if ms >= 1000 is passed, auto-convert to seconds (P0-7)
         dur_sec = max(5, min(60, int(round(dur / 1000.0)) if dur >= 1000 else int(dur)))
+        group_ids = None
+        if group_key.strip():
+            from server.domains.group_scope import resolve_group_scope
+            group_ids, _ = resolve_group_scope(ctx, principal, group_key)
         feed = ctx.shorts.build_feed(
             limit=limit,
             dur_sec=dur_sec,
+            seed=seed,
+            group_key=group_key,
+            group_item_ids=group_ids,
+            content_type=content_type,
             user_id=principal.user_id,
             allow_cloud=allow_cloud,
             pool=pool,
