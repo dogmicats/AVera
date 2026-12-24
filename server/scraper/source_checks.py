@@ -60,12 +60,103 @@ class Synopsis(HTMLParser):
             self.stack[-1][1].append(data.strip())
 
 
-def jav321_plot(html, title, key):
-    parser = Synopsis()
+class _Jav321Main(HTMLParser):
+    """Collect only full-width rows from the first movie panel body."""
+    def __init__(self):
+        super().__init__()
+        self.depth = 0
+        self.panel = None
+        self.finished = False
+        self.capture = None
+        self.ignored = 0
+        self.blocks = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = (attrs.get("class") or "").split()
+        if tag == "div":
+            self.depth += 1
+            if self.panel is None and not self.finished and "panel-body" in classes:
+                self.panel = self.depth
+            elif self.panel is not None and "col-md-12" in classes and self.depth == self.panel + 2:
+                self.capture = self.depth
+                self.blocks.append([])
+        if self.capture is not None and tag in ("script", "video", "ins", "style"):
+            self.ignored += 1
+
+    def handle_endtag(self, tag):
+        if self.capture is not None and tag in ("script", "video", "ins", "style") and self.ignored:
+            self.ignored -= 1
+        if tag == "div":
+            if self.capture == self.depth:
+                self.capture = None
+            if self.panel == self.depth:
+                self.panel = None
+                self.finished = True
+            self.depth -= 1
+
+    def handle_data(self, text):
+        if self.capture is not None and not self.ignored:
+            self.blocks[-1].append(text)
+
+
+class _FirstPanel(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.depth = 0
+        self.panel = None
+        self.finished = False
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "div":
+            self.depth += 1
+            if not self.finished and self.panel is None and "panel-body" in (dict(attrs).get("class") or "").split():
+                self.panel = self.depth
+        if self.panel is not None:
+            self.parts.append(self.get_starttag_text())
+
+    def handle_startendtag(self, tag, attrs):
+        if self.panel is not None:
+            self.parts.append(self.get_starttag_text())
+
+    def handle_endtag(self, tag):
+        if self.panel is not None:
+            self.parts.append(f"</{tag}>")
+        if tag == "div":
+            if self.panel == self.depth:
+                self.panel = None
+                self.finished = True
+            self.depth -= 1
+
+    def handle_data(self, data):
+        if self.panel is not None:
+            self.parts.append(data)
+
+    def handle_entityref(self, name):
+        if self.panel is not None:
+            self.parts.append(f"&{name};")
+
+
+def jav321_main_html(html):
+    parser = _FirstPanel()
     parser.feed(html)
-    parser.close()
-    blocks = [" ".join(filter(None, block)) for block in parser.blocks]
-    return next((v for v in blocks if len(v) >= 18 and not risky_plot(v, title, key)), "")
+    return "".join(parser.parts)
+
+
+def jav321_plot(html, title, key):
+    main = jav321_main_html(html)
+    parser = _Jav321Main()
+    parser.feed(main)
+    blocks = [" ".join(" ".join(b).split()) for b in parser.blocks]
+    labelled = Synopsis()
+    labelled.feed(main or html)
+    blocks.extend(" ".join(filter(None, b)) for b in labelled.blocks)
+    for value in blocks:
+        value = re.split(r"\u203b\s*\u914d\u4fe1\u65b9\u6cd5\u306b\u3088\u3063\u3066|\u7279\u96c6\s*[\uff1a:]", value, maxsplit=1)[0].strip()
+        if len(value) >= 18 and not risky_plot(value, title, key):
+            return value
+    return ""
 
 
 

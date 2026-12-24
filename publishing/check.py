@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 import re
@@ -16,6 +17,11 @@ SITE = ROOT / "showcase"
 PAGES = ("index", "features", "experience", "guide", "help", "release", "404")
 # Approval applies to individual files. Do not bulk-update these values on a directory.
 ART = {
+    # Stills from the reviewed cuts and a muted, reduced-resolution README rendition.
+    "premiere.webp": "0dc64ba262593ac70b17446ad0d779d64acce31abc8e22c76f90032468fd9572",
+    "trailer.webp": "c9e9c7e955793b26c8a7624e81e08d0a7154fd3919231f6e529f80cb7a5ef9cf",
+    "avera-preview.webp": "197852db7b68879182ff95a18e3dfecf50c3917ca9563514cdd563a88ab91988",
+    "joint-filter.webp": "2450662e6d6d7124f0d9d872d34c8c3e535530238d54a523f2bd4d187a9af256",
     "avera.png": "2a50273741529ff695025fac22015a53585b221491f00e5791cff88d4ea44110",
     "debut.webp": "a0f425114f62948f8caadbc5560f82a0f85467ba075c4601df4b50397f996f1b",
     "glance.webp": "137f020ad1f3dbb524f4a3632c482213861ec64a76849ef2710f1e26973f5a90",
@@ -110,15 +116,18 @@ ART = {
     "sub-translate.png": "89caa076b0b10ac501e36ad7a80d36f609253b17fd7f595b16415e300ec805a9",
     "admin-overview.png": "7b9eb771005bd3207cc7bd602403564b530147bd59778a5fcf241b38ae43bc14",
 }
-# Reviewed, non-explicit IPX-643 excerpts. Publication rights are a separate launch check.
+# Reviewed product films and non-explicit IPX-643 excerpts. Publication rights are a separate launch check.
 CLIPS = {
+    "avera-full.mp4": "99ee5f6c613bc58039e67f4a4655ed5163b2181333778c59e2378f520e88ef09",
+    "avera-30s.mp4": "505ce57de4cc4a5df1d6e4960efac84303c8caf072c4ec641cd1a341b3d8871f",
     "home.mp4": "a38ad50cc01eb73cddfca7b6f2ab01fe52efaf9506c7d51c90138a7decedc2cb",
     "call.mp4": "156cb29c0fcdabcdf80e961e173daece183ffd8ef69df87ba7f75e14f474fc4e",
     "promise.mp4": "80bb983dc06915deb8061799074a6720eb1a490d8cec399137c2a109f1626bbc",
 }
 FILES = {f"{name}.html" for name in PAGES} | {
     f"assets/{name}" for name in (*ART, *CLIPS, "site.js", "site.css", "chapters.css",
-                                  "folio.js", "folio.css", "shelf.css", "tokens.css")
+                                  "folio.js", "folio.css", "shelf.css", "tokens.css",
+                                  "premiere.js", "premiere.css")
 }
 MARKDOWN = ("README.md", "publishing/START.md", "publishing/RELEASE.md",
             "publishing/COMMUNITY.md", "publishing/NOTICES.md", "publishing/LAUNCH.md",
@@ -158,12 +167,12 @@ class Page(HTMLParser):
         if "srcset" in values:
             require(tag == "source" and re.fullmatch(r"assets/[a-z-]+[.]png", values["srcset"]),
                     f"{self.name}: expected one local responsive image")
-        for key in ("src", "href", "poster", "srcset"):
+        for key in ("src", "href", "poster", "srcset", "data-cover"):
             if key not in values:
                 continue
             ref = values[key]
             require(bool(ref), f"{self.name}: empty reference")
-            if tag != "a":
+            if tag != "a" or key == "data-cover":
                 require(not urlsplit(ref).scheme and not ref.startswith("/"),
                         f"{self.name}: expected a local asset")
             self.refs.append(ref)
@@ -188,6 +197,9 @@ def check_site() -> None:
         require(hashlib.sha256(raw).hexdigest() == expected, f"review new asset first: {name}")
         require(not any(x in raw for x in (b"Exif\x00\x00", b"eXIf", b"iTXt", b"zTXt", b"tEXt",
                                           b"http://ns.adobe.com/xap/")), f"check metadata: {name}")
+        if name == "avera-preview.webp":
+            require(raw.startswith(b"RIFF") and raw[8:12] == b"WEBP" and b"ANIM" in raw[:64]
+                    and len(raw) < 8_000_000, "review the inline trailer")
         if name == "social.jpg":
             require(len(raw) < 1_000_000, "GitHub preview exceeds the size limit")
     for name, expected in CLIPS.items():
@@ -195,7 +207,8 @@ def check_site() -> None:
         require(hashlib.sha256(raw).hexdigest() == expected, f"review new film first: {name}")
         require(raw[4:8] == b"ftyp" and 0 < raw.find(b"moov") < raw.find(b"mdat"),
                 f"invalid or non-streamable clip: {name}")
-        require(len(raw) < 4_000_000, f"review clip size: {name}")
+        limit = {"avera-full.mp4": 50_000_000, "avera-30s.mp4": 10_000_000}.get(name, 4_000_000)
+        require(len(raw) < limit, f"review clip size: {name}")
     text = {file: (SITE / file).read_text(encoding="utf-8")
             for file in FILES if file.endswith((".html", ".js", ".css"))}
     for name, content in text.items():
@@ -208,7 +221,9 @@ def check_site() -> None:
     require(text["assets/tokens.css"] == (ROOT / "packages/design-tokens/generated/tokens.css").read_text(
         encoding="utf-8"), "copy the current token export, do not edit it")
     license_text = (ROOT / "LICENSE").read_text(encoding="utf-8").strip()
-    require(bool(license_text) and license_text in text["release.html"],
+    # The URL inside the license is necessarily escaped in the HTML source.
+    blocks = re.findall(r'<pre class="license"[^>]*>(.*?)</pre>', text["release.html"], re.DOTALL)
+    require(bool(license_text) and len(blocks) == 1 and unescape(blocks[0]).strip() == license_text,
             "review the project license in the website")
     docs = {}
     for name in PAGES:
@@ -231,7 +246,7 @@ def check_site() -> None:
             if u.fragment:
                 require(target in docs and unquote(u.fragment) in docs[target].ids,
                         f"{name}: unresolved fragment in {target}")
-    print(f"Site: {len(PAGES)} pages, {len(ART)} reviewed images, {len(CLIPS)} reviewed excerpts, "
+    print(f"Site: {len(PAGES)} pages, {len(ART)} reviewed images, {len(CLIPS)} reviewed videos, "
           f"{sum(len(p.refs) for p in docs.values())} references, "
           f"{sum((SITE / n).stat().st_size for n in FILES):,} bytes")
 
@@ -243,7 +258,7 @@ def check_markdown() -> None:
     for doc in MARKDOWN:
         src = ROOT / doc
         body = src.read_text(encoding="utf-8")
-        refs = re.findall(r'\]\(([^)\s]+)\)|(?:src|href)="([^"]+)"', body)
+        refs = re.findall(r'\]\(([^)\s]+)\)|(?:src|srcset|href)="([^"]+)"', body)
         for md, html in refs:
             u = urlsplit(md or html)
             if u.scheme or u.netloc:

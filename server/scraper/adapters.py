@@ -152,10 +152,31 @@ def _abs_url(base: str, raw: str) -> str:
     if not s:
         return ""
     if s.startswith("//"):
-        return "https:" + s
+        host = s[2:].split("/", 1)[0]
+        return "https:" + s if "." in host else urljoin(base.rstrip("/") + "/", s.lstrip("/"))
     if s.startswith("http://") or s.startswith("https://"):
         return s
     return urljoin(base.rstrip("/") + "/", s)
+
+
+def _trailer_urls(value):
+    """Collect valid URLs without coercing structured values into strings."""
+    found = []
+    def visit(item):
+        if isinstance(item, str):
+            text = html_lib.unescape(item.replace("\\/", "/"))
+            urls = re.findall(r"https?://[^\s\"'<>\\]+?\.mp4(?:\?[^\s\"'<>\\]*)?", text, re.I)
+            if re.fullmatch(r"https?://[^\s\"'<>\\]+", text, re.I):
+                urls.append(text)
+            for url in urls:
+                if url not in found:
+                    found.append(url)
+        elif isinstance(item, dict):
+            for v in item.values(): visit(v)
+        elif isinstance(item, (list, tuple)):
+            for v in item: visit(v)
+    visit(value)
+    return found
 
 
 def _short_code_padding_variants(code: str) -> list[str]:
@@ -745,7 +766,7 @@ class Jav321Adapter(BaseScraperAdapter):
         # Cover image inside col-md-3
         cover_m = re.search(r'<div class="col-md-3">[\s\S]*?<img[^>]*src="([^"]+)"', html, re.I)
         cover = _abs_url(base, cover_m.group(1)) if cover_m else ""
-        from server.scraper.source_checks import cover_variant, jav321_plot, portrait_asset
+        from server.scraper.source_checks import cover_variant, jav321_main_html, jav321_plot, portrait_asset
         if portrait_asset(cover):
             cover = ""
         stills = list(dict.fromkeys(
@@ -753,6 +774,8 @@ class Jav321Adapter(BaseScraperAdapter):
             for u in re.findall(r'<a\b[^>]*href=["\']/?snapshot/[^"\']*["\'][^>]*>\s*<img\b[^>]*src=["\']([^"\']+)', html, re.I)
             if u and _abs_url(base, u) != cover and not portrait_asset(u)
         ))
+        if any("cap_e_" in u.lower() for u in stills):
+            stills = [u for u in stills if "pb_e_" not in u.lower()]
         plot = structured_plot(html, title, canonical_key) or jav321_plot(html, title, canonical_key)
 
         return ScrapedRawRecord(
@@ -772,6 +795,7 @@ class Jav321Adapter(BaseScraperAdapter):
             fanart_url=cover_variant(cover),
             verified_synopsis=bool(plot),
             extrafanart=stills[:12],
+            trailer_urls=_trailer_urls(jav321_main_html(html)),
             community_score=float(score_m.group(1)) if score_m else 0.0,
             source_url=str(resp.url),
         )
@@ -875,7 +899,7 @@ class AVBaseAdapter(BaseScraperAdapter):
             poster_url=next((useful_image(p) for p in ordered if useful_image(p)), ""),
             fanart_url=next((useful_image(p) for p in ordered if useful_image(p)), ""),
             extrafanart=stills,
-            trailer_urls=[str(product["sample_movie_url"])] if product.get("sample_movie_url") else [],
+            trailer_urls=_trailer_urls([p.get("sample_movie_url") for p in ordered]),
             source_url=source_url,
         )
 
@@ -897,6 +921,9 @@ class JavTrailersAdapter(BaseScraperAdapter):
         slug = f"{m.group(1).lower()}{m.group(2).zfill(5)}" if m else canonical_key.lower().replace("-", "")
         url = f"{base}/video/{slug}"
         resp = self._get(url)
+        if resp.status_code == 404 and m and m.group(1).lower() in {"abw", "abp", "abf", "chn", "sga", "abs", "bgn", "yrh", "tre", "ppt"}:
+            url = f"{base}/video/118{slug}"
+            resp = self._get(url)
         if resp.status_code == 404:
             return None
         html = self._page_text(resp)
@@ -904,7 +931,7 @@ class JavTrailersAdapter(BaseScraperAdapter):
         if not h1_m:
             return None
         cover_m = re.search(r'property="og:image"[^>]*content="([^"]+)"', html, re.I)
-        trailers = re.findall(r'https?://[^"\'\s]+\.mp4[^"\'\s]*', html)
+        trailers = _trailer_urls(html)
         return ScrapedRawRecord(
             source_id=self.source_id,
             canonical_key=canonical_key,
@@ -967,6 +994,7 @@ class MGStageAdapter(BaseScraperAdapter):
             poster_url=_abs_url(base, cover_m.group(1)) if cover_m else "",
             fanart_url=_abs_url(base, cover_m.group(1)) if cover_m else "",
             extrafanart=[_abs_url(base, u) for u in stills[:12]],
+            trailer_urls=_trailer_urls(html),
             source_url=self._source_url(url),
         )
 
@@ -1854,6 +1882,20 @@ def _detail_record(sid: str, key: str, url: str, page: str) -> ScrapedRawRecord 
     )
     if sid == "fanza":
         record.original_title = title
+        videos = []
+        for script in re.findall(r"""<script\b[^>]*type=["']application/ld\+json["'][^>]*>(.*?)</script>""", page, re.I | re.S):
+            try:
+                root = json.loads(script)
+                nodes = root.get("@graph", [root]) if isinstance(root, dict) else root
+                for obj in nodes if isinstance(nodes, list) else ():
+                    if not isinstance(obj, dict) or obj.get("@type") != "VideoObject":
+                        continue
+                    ids = [str(obj[k]).strip() for k in ("sku", "productID", "identifier") if obj.get(k)]
+                    if not ids or all(re.fullmatch(code, value, re.I) for value in ids):
+                        videos.append(obj.get("contentUrl"))
+            except (ValueError, TypeError, RecursionError):
+                pass
+        record.trailer_urls = _trailer_urls([product.get("contentUrl"), videos, page])
         record.poster_url = record.fanart_url = cover_variant(cover)
         minutes = first(r"(\d+)\s*分", labelled("収録時間|再生時間"))
         duration = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", str(product.get("duration")))

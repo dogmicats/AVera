@@ -963,6 +963,13 @@ class ShortClip {
     this.hardsub = false,
     this.cues = const [],
     this.palette = const ItemPalette(),
+    this.fileKey = '',
+    this.fullPlay = false,
+    this.contentType = '',
+    this.episodeLabel = '',
+    this.dramaKey = '',
+    this.dramaTitle = '',
+    this.finished = false,
   });
 
   final int id;
@@ -986,15 +993,24 @@ class ShortClip {
   final bool hardsub;
   final List<ShortCue> cues;
   final ItemPalette palette;
+  final String fileKey;
+  final bool fullPlay;
+  final String contentType;
+  final String episodeLabel;
+  final String dramaKey;
+  final String dramaTitle;
+  final bool finished;
 
   double get startSec => startMs / 1000.0;
-  double get durationSec => durationMs > 0 ? durationMs / 1000.0 : 15.0;
+  double get durationSec => durationMs > 0 ? durationMs / 1000.0 : (fullPlay ? 0.0 : 15.0);
 
   factory ShortClip.fromJson(Map<String, dynamic> json) {
     final sMs = (json['start_ms'] as num?)?.toInt() ??
         (((json['start_sec'] as num?)?.toInt() ?? 0) * 1000);
-    final dMs = (json['duration_ms'] as num?)?.toInt() ??
-        (((json['duration_sec'] as num?)?.toInt() ?? 15) * 1000);
+    final rawDurMs = (json['duration_ms'] as num?)?.toInt();
+    final rawDurSec = (json['duration_sec'] as num?)?.toInt();
+    final isFull = json['full_play'] == true;
+    final dMs = rawDurMs ?? (rawDurSec != null ? rawDurSec * 1000 : (isFull ? 0 : 15000));
     final rawCues = (json['cues'] as List?) ?? const [];
     return ShortClip(
       id: (json['id'] as num?)?.toInt() ?? 0,
@@ -1007,7 +1023,7 @@ class ShortClip {
       sourceId: (json['source_id'] as num?)?.toInt() ?? 0,
       startMs: sMs,
       endMs: (json['end_ms'] as num?)?.toInt() ?? (sMs + dMs),
-      durationMs: dMs > 0 ? dMs : 15000,
+      durationMs: isFull ? (dMs > 0 ? dMs : 0) : (dMs > 0 ? dMs : 15000),
       runtimeSec: (json['runtime_sec'] as num?)?.toInt() ?? 0,
       playDirect: '${json['play_direct'] ?? ''}',
       playRemux: '${json['play_remux'] ?? ''}',
@@ -1020,6 +1036,13 @@ class ShortClip {
           .map(ShortCue.fromJson)
           .toList(),
       palette: ItemPalette.fromJson(json['palette'] as Map<String, dynamic>?),
+      fileKey: '${json['file_key'] ?? ''}',
+      fullPlay: isFull,
+      contentType: '${json['content_type'] ?? ''}',
+      episodeLabel: '${json['episode_label'] ?? ''}',
+      dramaKey: '${json['drama_key'] ?? ''}',
+      dramaTitle: '${json['drama_title'] ?? ''}',
+      finished: json['finished'] == true,
     );
   }
 }

@@ -612,6 +612,19 @@ class ScraperEngine:
             except (ValueError, OSError, KeyError):
                 return None
 
+    def _collect_still_candidate_groups(self, merged, records):
+        from server.scraper.cropper import is_placeholder_url
+        chain = list(dict.fromkeys([*(self.rules.active.get("field_priority", {}).get("extrafanart") or []), *records]))
+        groups = []
+        for sid in chain:
+            record = records.get(sid)
+            if not record or record.source_id != sid or record.canonical_key != merged.canonical_key or record.number not in ("", merged.canonical_key):
+                continue
+            urls = list(dict.fromkeys(u for u in record.extrafanart if isinstance(u, str) and u.startswith(("http://", "https://")) and not is_placeholder_url(u, self.rules.active.get("placeholder_image_patterns") or [])))
+            if urls:
+                groups.append((sid, urls))
+        return groups
+
     def _localize_stills_webp(self, canonical_key: str, still_urls: list[str]) -> list[str]:
         """Download ALL deduplicated stills from the single best source as crisp local WebP (0ms offline + CLIP ready)."""
         if not self.assets_dir or self._transport is not None or not still_urls:
@@ -757,6 +770,17 @@ class ScraperEngine:
                 diagnostics={"raw_input": raw_number, "file_path": file_path},
             )
 
+        legacy_plot = ""
+        if persist and not use_cache:
+            with self.db.catalog_db() as conn:
+                cached = conn.execute("SELECT payload_json FROM scrape_raw_cache WHERE source_id='jav321' AND canonical_key=?", (ck,)).fetchone()
+                if cached:
+                    try:
+                        payload = json.loads(cached[0])
+                        if not payload.get("verified_synopsis"):
+                            legacy_plot = payload.get("plot") or ""
+                    except (ValueError, TypeError, AttributeError):
+                        pass
         t_start = time.perf_counter()
         hint_sources = self._detect_hint_sources(library_key=library_key, file_path=file_path)
         records, errors, telemetry = self.fetch_sources_with_telemetry(
@@ -865,6 +889,19 @@ class ScraperEngine:
                     scores=merged.scores,
                     trailer_urls=merged.trailer_urls,
                 )
+                if not use_cache and not merged.plot:
+                    from server.scraper.source_checks import risky_plot
+                    from server.providers.base import refresh_item_index
+                    existing = conn.execute("SELECT plot,title,locked_fields_json FROM catalog_items WHERE id=?", (item_id,)).fetchone()
+                    try:
+                        locks = json.loads(existing[2] or "[]")
+                        old_plot = existing[0] or ""
+                        if (isinstance(locks, list) and "plot" not in locks and old_plot and
+                                (risky_plot(old_plot, merged.title or existing[1] or "", ck) or (legacy_plot and old_plot == legacy_plot))):
+                            conn.execute("UPDATE catalog_items SET plot='', updated_at=? WHERE id=?", (now, item_id))
+                            refresh_item_index(conn, item_id, None, set(), now)
+                    except (ValueError, TypeError):
+                        pass
                 from server.scraper.actor_aliases import learn
                 learn(conn, item_id, merged, records, now)
                 still_row = conn.execute("SELECT extrafanart_json FROM catalog_items WHERE id=?", (item_id,)).fetchone()
@@ -892,14 +929,17 @@ class ScraperEngine:
                         (ck, now, file_path),
                     )
             # Localize ALL single-best-source stills to crisp local WebP asynchronously (keeps Tier 0 < 3s!)
-            if self.assets_dir and self._transport is None and merged.extrafanart and item_id > 0:
+            still_groups = self._collect_still_candidate_groups(merged, records)
+            if self.assets_dir and self._transport is None and still_groups and item_id > 0:
                 import threading
 
-                stills_snapshot = list(merged.extrafanart)
-
-                def _bg_localize_stills(c_key: str, iid: int, urls: list[str]) -> None:
+                def _bg_localize_stills(c_key: str, iid: int, groups) -> None:
                     try:
-                        loc = self._localize_stills_webp(c_key, urls)
+                        loc = []
+                        for _source, urls in groups:
+                            loc = self._localize_stills_webp(c_key, urls)
+                            if loc:
+                                break
                         if loc:
                             with self.db.catalog_db() as c2:
                                 c2.execute("BEGIN IMMEDIATE")
@@ -917,7 +957,7 @@ class ScraperEngine:
 
                 threading.Thread(
                     target=_bg_localize_stills,
-                    args=(ck, item_id, stills_snapshot),
+                    args=(ck, item_id, still_groups),
                     name=f"avera-still-webp-{ck}",
                     daemon=True,
                 ).start()

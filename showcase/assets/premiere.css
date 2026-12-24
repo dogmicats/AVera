@@ -1,0 +1,188 @@
+/* The original banner and five photographic panels still frame the film. */
+.page-index .overview { padding:clamp(21px,2.2vw,35px) 0; border:0 }
+.overview .overview-board { max-width:515px; aspect-ratio:1.42 }
+.overview .overview-player { top:1%; width:86% }
+.overview .overview-novel { bottom:3% }
+.overview .overview-search { width:67%; right:4%; bottom:2% }
+.page-index .overview h1 { font-size:clamp(44px,4vw,62px); line-height:1.17; margin:10px 0 15px }
+.page-index .overview-lede { line-height:1.78; text-wrap:pretty }
+.page-index .overview .actions { margin-top:19px }
+
+.premiere {
+  display:grid;
+  grid-template-columns:minmax(0,1fr) minmax(275px,26.2%);
+  align-items:center;
+  position:relative;
+  margin-bottom:clamp(36px,4vw,68px);
+  border:1px solid var(--stroke-hi);
+  border-radius:calc(var(--r-card) + 5px);
+  background:radial-gradient(ellipse 45% 100% at 88% 0%,rgba(var(--accent-rgb),.08),transparent 85%),var(--bg-raised);
+  box-shadow:0 14px 58px color-mix(in srgb,var(--accent-soft) 28%,transparent);
+  overflow:hidden;
+}
+.screen-box { width:100%; aspect-ratio:16/9; background:var(--bg-root); position:relative }
+.screen-box video { display:block; width:100%; height:100%; object-fit:contain }
+.screen-box video:focus-visible,.start-film:focus-visible { outline:3px solid var(--pink); outline-offset:-5px }
+.start-film {
+  position:absolute;
+  inset:0;
+  width:100%;
+  display:flex;
+  align-items:center;
+  gap:clamp(9px,1vw,16px);
+  padding:0 clamp(21px,3vw,48px);
+  background:linear-gradient(to top,color-mix(in srgb,var(--bg-root) 92%,transparent),transparent 48%);
+}
+.play-disc {
+  display:grid;
+  place-items:center;
+  flex-shrink:0;
+  width:clamp(55px,5vw,78px);
+  aspect-ratio:1;
+  border-radius:50%;
+  background:var(--pink);
+  color:var(--bg-root);
+  box-shadow:0 4px 42px rgba(var(--accent-rgb),.35),0 0 0 8px rgba(var(--accent-rgb),.12);
+}
+.play-prompt { display:flex; align-items:center; gap:11px; position:relative; top:32% }
+@media (min-width:520px) {
+  .start-film { padding:0; background:linear-gradient(80deg,color-mix(in srgb,var(--bg-root) 62%,transparent),transparent 42%) }
+  .play-prompt { top:3%; width:28%; display:grid; justify-items:center; gap:5px }
+  .play-prompt .play-disc { margin-bottom:14px }
+}
+@media (min-width:901px) and (max-height:800px) {
+  .page-index .overview { padding:18px 0 }
+  .overview .overview-board { max-width:450px }
+  .page-index .overview h1 { font-size:47px }
+}
+@media (max-width:519px) and (max-height:715px) {
+  .page-index .overview .overview-board { width:min(76%,245px) }
+  .page-index #hero-overview { padding:15px 0 }
+  .page-index .overview .overview-grid { gap:12px }
+}
+.play-name { font-weight:650; font-size:clamp(17px,1.35vw,22px); letter-spacing:.035em; text-shadow:0 1px 8px var(--bg-root) }
+.play-duration { color:var(--tab-idle); font:14px/1.4 ui-monospace,Consolas,monospace }
+.film-guide { min-width:0; padding:clamp(18px,2vw,31px); display:flex; flex-direction:column; gap:clamp(12px,1.25vw,18px) }
+.film-intro .kicker { font-size:12px; letter-spacing:.14em }
+.film-intro h2,.launch h2,.afterword h2 { font:640 clamp(25px,2.1vw,33px)/1.3 var(--serif); margin:6px 0 0 }
+.editions { display:flex; padding:3px; background:var(--bg-root); border:1px solid var(--stroke); border-radius:var(--r-pill) }
+.editions a { flex:1; display:grid; place-items:center; min-height:35px; border-radius:var(--r-pill); font-size:14px; font-weight:540; color:var(--tab-idle) }
+.editions a[aria-current] { background:var(--card-hi); color:var(--pink); box-shadow:inset 0 0 0 1px rgba(var(--accent-rgb),.19) }
+.cues { display:grid; margin-inline:-6px }
+.cues button { display:flex; gap:14px; align-items:center; min-height:clamp(32px,2.56vw,39px); padding:0 6px; border-radius:6px; text-align:left; color:var(--tab-idle); font-size:clamp(13px,1.04vw,15.5px); line-height:1.45 }
+.cues span { font:13px/1.4 ui-monospace,Consolas,monospace; color:var(--text-dim) }
+.cues [aria-current],.cues [aria-current] span { color:var(--pink) }
+.cues [aria-current]::after { content:""; width:6px; aspect-ratio:1; margin-left:auto; border-radius:50%; background:currentColor }
+.film-error { grid-column:1/-1; text-align:center; padding:14px; border-top:1px solid var(--stroke) }
+.film-error a { color:var(--pink); text-decoration:underline }
+@media (hover:hover) {
+  .cues button:hover,.editions a:hover { background:var(--card-hi); color:var(--text-primary) }
+  .start-film:hover .play-disc { background:var(--text-primary) }
+  .sample-book summary:hover,.page-index .link:hover { color:var(--text-primary) }
+}
+@media (prefers-reduced-motion:no-preference) {
+  .play-disc { transition:transform .22s,background-color .22s }
+  .start-film:hover .play-disc { transform:scale(1.06) }
+}
+
+/* Compact cards and the opt-in reader. */
+.former-links { position:relative }
+.former-links span { position:absolute; top:0 }
+.page-index .link { display:inline-flex; align-items:center; gap:9px; font-size:15px; color:var(--pink); font-weight:550; min-height:42px; white-space:nowrap }
+.page-index .pitch .actions { margin-top:13px; gap:18px }
+.hero .pitch .lede { max-width:26em }
+.sample-book { border-block-start:1px solid var(--stroke); padding:0 0 12px }
+.sample-book summary { cursor:pointer; color:var(--pink); font-weight:600; padding:20px 0 8px; line-height:1.65 }
+.sample-book summary span { font-weight:400; color:var(--text-dim); font-size:14px; margin-left:13px }
+.sample-book[open] { padding-bottom:36px }
+.sample-book .chapter-block { margin-top:21px; padding-top:0; border:0 }
+.afterword { display:grid; align-items:center; grid-template-columns:1fr auto; gap:26px; padding:38px clamp(24px,4.5vw,72px); margin:44px auto; border-radius:var(--r-card); border:1px solid var(--stroke); background:radial-gradient(ellipse 62% 135% at 70% 90%,rgba(var(--accent-rgb),.10),transparent 72%),var(--bg-raised) }
+.afterword h2 { margin:10px 0 14px }
+.afterword p:not(.kicker) { color:var(--tab-idle); font-size:16px }
+.afterword em { color:var(--pink); white-space:nowrap }
+.afterword .link { margin-top:11px }
+.afterword .magnify { max-width:300px; border:1px solid var(--stroke-hi); border-radius:var(--r-img); overflow:hidden }
+.launch { border-top:1px solid var(--stroke); padding:38px 0 54px }
+.launch-heading { display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:24px }
+.launch .entry-pair { margin:0 }
+
+@media (min-width:681px) {
+  .hero .scene { min-height:clamp(338px,26vw,430px); padding:31px 0 40px }
+}
+@media (min-width:901px) and (max-width:1260px) {
+  .film-guide { gap:9px; padding:13px 20px }
+  .film-intro .kicker { display:none }
+  .film-intro h2 { margin:0; font-size:24px }
+  .cues button { min-height:clamp(27px,2.6vw,33px) }
+}
+@media (max-width:1050px) {
+  .page-index .overview-grid { grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px }
+  .page-index .overview-lede { font-size:14.5px }
+  .overview .overview-board { max-width:430px }
+  .afterword .magnify { max-width:248px }
+}
+@media (max-width:900px) {
+  .premiere { grid-template-columns:minmax(0,1fr) }
+  .film-guide { display:grid; align-items:center; grid-template-columns:1fr minmax(175px,36%); padding:20px 25px; gap:15px }
+  .cue-lists { grid-column:1/-1 }
+  .cues { grid-template-columns:1fr 1fr; grid-auto-flow:column; grid-template-rows:repeat(4,auto); column-gap:14px }
+  .cues button { min-height:39px; gap:10px; font-size:14px }
+  .film-intro .kicker { display:none }
+  .film-intro h2 { font-size:23px; margin:0 }
+  .play-disc { width:64px }
+  .afterword { margin:30px auto; gap:20px; padding:25px }
+  .afterword .magnify { max-width:205px }
+  .afterword p:not(.kicker) { font-size:15px }
+}
+@media (max-width:735px) {
+  .page-index .overview { padding:22px 0 }
+  .page-index .overview-grid { grid-template-columns:1fr; justify-items:center; gap:18px }
+  .page-index .overview-copy { max-width:none; width:100% }
+  .page-index .overview h1 { font-size:clamp(28px,7.4vw,41px); line-height:1.31; margin:6px 0 9px; letter-spacing:.015em }
+  .page-index .overview h1 br { display:none }
+  .page-index .overview h1 em { margin-left:.15em; white-space:nowrap }
+  .page-index .overview .actions { margin-top:14px; gap:10px }
+  .page-index .overview .btn { padding-inline:15px; font-size:14px; min-height:42px }
+  .overview .overview-board { width:min(100%,385px); justify-self:center }
+  .overview .overview-player { width:86%; right:1% }
+  .overview .overview-search { right:2% }
+  .premiere { margin-bottom:26px; border-radius:var(--r-card) }
+  .film-guide { padding:14px; gap:10px; grid-template-columns:1fr 146px }
+  .film-intro h2 { font-size:clamp(16px,4.65vw,22px) }
+  .cues { column-gap:4px; border-top:1px solid var(--stroke); padding-top:8px }
+  .cues button { display:grid; grid-template-columns:1fr; gap:1px; min-height:54px; padding:6px 7px; font-size:13px }
+  .cues span { font-size:11px }
+  .cues [aria-current]::after { display:none }
+  .editions a { font-size:12.5px; min-height:32px }
+  .start-film { gap:10px; padding:0 19px }
+  .play-disc { width:41px; box-shadow:0 0 0 4px rgba(var(--accent-rgb),.18) }
+  .play-disc svg { width:18px }
+  .play-name { font-size:14px }
+  .play-duration { font-size:12px }
+  .sample-book summary span { display:block; margin:4px 0 0 20px }
+  .afterword { grid-template-columns:1fr }
+  .afterword .magnify { max-width:270px; width:100%; justify-self:center }
+  .launch { padding:26px 0 34px }
+  .launch-heading { gap:4px; margin-bottom:12px }
+}
+@media (max-width:380px) {
+  .page-index .overview-lede { font-size:clamp(12px,3.76vw,13px) }
+  .page-index .overview .btn { padding-inline:11px; gap:7px; font-size:13px }
+  .page-index .overview h1 { font-size:7.1vw }
+  .film-guide { gap:7px; padding:11px; grid-template-columns:1fr 128px }
+  .cues button { font-size:12px }
+  .afterword h2 { font-size:22px }
+  .afterword { padding:20px 16px }
+}
+@media (min-width:600px) and (max-width:735px) {
+  .page-index .overview-grid { grid-template-columns:minmax(0,1.19fr) minmax(0,1fr); gap:9px }
+  .page-index .overview h1 { font-size:36px }
+  .page-index .overview h1 br { display:initial }
+  .page-index .overview h1 em { margin-left:0 }
+  .page-index .overview .btn { padding-inline:12px; font-size:13px }
+  .page-index .overview-lede { font-size:13px }
+}
+@media print {
+  .start-film,.cue-lists,.editions { display:none }
+  .page-index .module-panel[hidden] { display:block !important }
+}

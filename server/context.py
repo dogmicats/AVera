@@ -97,6 +97,16 @@ class AppContext:
 
         self.db = DatabaseManager(settings.db_dir, settings.backups_dir)
         self.schema_versions = self.db.init_and_migrate()
+        # Only an explicit boolean preference overrides the configured default.
+        with self.db.user_db() as conn:
+            saved_trailers = conn.execute("SELECT value_json FROM app_settings WHERE key='trailers_enabled'").fetchone()
+        if saved_trailers:
+            try:
+                enabled = json.loads(saved_trailers[0])
+                if isinstance(enabled, bool):
+                    settings.trailers_enabled = enabled
+            except (ValueError, TypeError):
+                pass
 
         self.auth = AuthService(self.db, cookie_secure=settings.cookie_secure)
         if settings.admin_password_init:

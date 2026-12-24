@@ -1,8 +1,8 @@
-# AVera 图文编辑与配图
+# AVera 展示素材与取景记录
 
 **AVera · AI 时代的私人影音库**
 
-用 AVera 本身的页面介绍功能。一张图说不清的操作，就把入口和结果放在一起。界面、台词、数量和时间点按实拍核对。单部作品沿用 IPX-643，整理、检索、推荐和挑片用整个片库。
+用 AVera 的真实界面介绍操作。核对每个镜头里的作品、文案和时间点。两部宣传片都以 ABW-265 为例。首页可点击的小说试读和导览中的台词示范沿用 IPX-643，两本书各自对应自己的原片。
 
 ## 后续改稿的八项检查
 
@@ -20,13 +20,27 @@
 | 位置 | 读者关心的事 | 内容与下一步 |
 | --- | --- | --- |
 | GitHub About 与分享图 | AVera 管什么？ | 写清 AI 时代、自托管和按作品建档。分享图使用播放器、视觉小说和全库搜索实拍。 |
-| [README](../README.md) | 为什么按作品建库？ | 先交代 AVera 的名字和定位，再看作品档案、挑片、观看、个人偏好和 AI 助手能做的事。 |
-| [首页](../showcase/index.html) | 我的收藏可以怎么玩？ | 总览用产品定位和一段完整简介说明 AVera 是什么、怎样管理收藏。下方五个模块各有独立入口，[AI Native](../showcase/index.html#ai-native) 在五段之外。 |
+| [README](../README.md) | 为什么按作品建库？ | 30 秒短片下接同一部作品等 4K 中字版的例子，再看联合筛选、小说、片种、MCP 和迁移。 |
+| [首页](../showcase/index.html) | 我的收藏可以怎么玩？ | 横幅下放[完整影片](../showcase/index.html#film)。可按章跳播，切换[短版](../showcase/index.html#trailer)。五张核心功能卡通往导览，另保留 [MCP](../showcase/index.html#ai-native) 和安装入口。 |
 | [功能导览](../showcase/features.html) | 这个功能在哪儿？ | 各节给出入口、操作结果和产品截图。[连接 AI 助手](../showcase/features.html#mcp) 单列在五段之后。 |
 | [视觉小说](../showcase/index.html#novel) | 点插图能看到哪一段？ | 第一章原页、全文和三段原片。 |
 | [上手教程](../showcase/guide.html) | 怎么接入已有目录？ | 选 Windows 或 NAS，接入影片目录，核对初次扫描结果。 |
 | [常见问题](../showcase/help.html) | 为什么没出现预期结果？ | 按症状查原因，并给出对应设置和操作入口。 |
 | [首发说明](RELEASE.md) | 哪些功能值得试？ | 亮点配实拍。提供安装包时再补系统、架构、校验与回退信息。 |
+
+## 官网与仓库中的影片
+
+| 位置 | 本地文件 | 实际内容 |
+| --- | --- | --- |
+| 仓库首屏 | [静音动图](../showcase/assets/avera-preview.webp) · [静态封面](../showcase/assets/trailer.webp) | 864 × 486，完整 30 秒循环。请求减少动态效果时优先展示静帧。点击查看有声 MP4。 |
+| 仓库和首页短版 | [30 秒有声版](../showcase/assets/avera-30s.mp4) | 900 帧。从文件和海报墙出发，拆开 ABW-265，按造型与桥段筛选，再从《未接来电》点 05:35 的插图回到原片，收在功能全景。 |
+| 首页默认版本 | [完整版](../showcase/assets/avera-full.mp4) · [播放封面](../showcase/assets/premiere.webp) | 6,924 帧，230.8 秒，显示 03:51。封面取自 01:01 的展开镜头。沿用确认过的长片剪辑。 |
+
+两部 MP4 都为 1920 × 1080、每秒 30 帧、H.264 视频和双声道 AAC 音频，画面内含中文字幕。播放器按点击取片，站内无第三方播放服务。动图只在 README 使用。剪辑工程、原始录屏、混音分轨与片库留在站外。
+
+片头 Emby 与后面的 AVera 属于不同界面。实机取自受控展示库。海报展开、造型与桥段并列、功能胶囊是影片动效，实际筛选界面见[实拍](../showcase/assets/joint-filter.webp)。示例命中数对应当时的展示库。
+
+媒体摘要与导出清单只用于核对文件。公开前另核对素材来源、授权和平台要求，包括两版影片中的封面、演员照片、对白、原声、配乐、字体和第三方界面。不得用可撤销的网页遮罩代替文件脱敏。
 
 ## 实拍与使用范围
 
@@ -46,7 +60,7 @@
 | 挑片 · 关键词 | [全库搜索](../showcase/assets/search.png)（[窄屏](../showcase/assets/search-mobile.png)） · [全部关键词符合](../showcase/assets/search-words.png)（[窄屏](../showcase/assets/search-words-mobile.png)） · [任一词符合](../showcase/assets/search-any.png)（[窄屏](../showcase/assets/search-any-mobile.png)） | 「桃乃木 IPX」同时命中 54 部，放宽到任一词命中 337 部。 |
 | 挑片 · 自然语言 | [按描述找](../showcase/assets/search-speech.png)（[窄屏](../showcase/assets/search-speech-mobile.png)） · [移除中字](../showcase/assets/search-relaxed.png)（[窄屏](../showcase/assets/search-relaxed-mobile.png)） | 演员、2021 年、中字三项命中 6 部。去掉中字后为 9 部，恢复条件后回到 6 部。 |
 | 挑片 · 筛选 | [片库](../showcase/assets/library.png) · [年份与评分](../showcase/assets/filters.png) · [更多筛选](../showcase/assets/more-filters.png)（[窄屏](../showcase/assets/filters-mobile.png)） | 按观看状态、年份、字幕、片长和评分组合筛选。 |
-| 挑片 · 分组 | [分组全景](../showcase/assets/group.png) · [分组条件](../showcase/assets/group-detail.png) | 放大查看实际条件。临时年份筛选与保存分组单独验。 |
+| 挑片 · 片单 | [联合筛选](../showcase/assets/joint-filter.webp) · 旧版[分组全景](../showcase/assets/group.png)和[分组条件](../showcase/assets/group-detail.png) | 新实拍里从「OL装」和「职场上下级」筛到 ABW-265。早期分组图保留取景记录，当前操作见「保存为我的片单」。 |
 | 挑片 · 图与文 | [找类似画面](../showcase/assets/similar-choice.png) · [跨片结果](../showcase/assets/similar-results.png) · [剧情桥段](../showcase/assets/plot.png) · [搜「养育」](../showcase/assets/dialogue.png)（[窄屏](../showcase/assets/dialogue-mobile.png)） | 相似画面来自其他影片。代表台词指向 IPX-643 的 00:14。 |
 | 挑片 · 发现 | [每日推荐](../showcase/assets/daily-title.png) · [推荐理由](../showcase/assets/daily-proof.png) · [划卡盲盒](../showcase/assets/blind-actor.png) · [刷一刷](../showcase/assets/shorts.png) · [今晚候选](../showcase/assets/tonight-samples.png)（[窄屏](../showcase/assets/tonight-mobile.png)） | 推荐、盲盒、刷短片和并排取样各有真实入口。 |
 | 看片 | [影片详情](../showcase/assets/record.png) · [选版本](../showcase/assets/pick-version.png)（[窄屏](../showcase/assets/version-mobile.png)） · [播放器](../showcase/assets/play-14.png) · [完整小说第一章](../showcase/assets/novel.png) · [同屏伴读小说](../showcase/assets/companion-novel.png) | 按找到的台词选版本并开播。小说第一幅插图起点为 00:11；同屏伴读在 00:15 同步高亮《十日之约》第一章。 |
@@ -74,7 +88,7 @@
 ## 上线前复核素材
 
 - [图标](../showcase/assets/avera.png)取自项目桌面端蔷薇丝带 A 图标，保留原始比例。[站点色板](../showcase/assets/tokens.css)由设计令牌的生成结果直接复制。
-- [分享卡片](../showcase/assets/social.jpg)沿用首页的三张真实界面，配上 AVera 图标和「AI 时代的私人影音库」。1280 × 640，背景不透明，符合 [GitHub 分享图建议](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview)。
+- [分享卡片](../showcase/assets/social.jpg)保留拍摄时的播放器、小说与搜索框实拍。首页横幅第三张现已改用剧情章节。分享图配上 AVera 图标和「AI 时代的私人影音库」。1280 × 640，背景不透明，符合 [GitHub 分享图建议](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview)。
 - 每幅实拍先在本机保护身份信息。遇到真实影片封面、剧照、字幕、演员头像、个人笔记、账号、访问地址、二维码、目录和记录，先核对展示权利，再决定是否能公开。无法确认时只展示不涉及这些内容的界面区域。禁止在前端用可撤销的遮罩盖住原图后把原图上传。素材不得携带 EXIF、文本块或私人缩略图。
 - 封面、项目描述、议题和 Release 使用功能说明与非露骨素材。以 [GitHub 内容政策](https://docs.github.com/en/site-policy/acceptable-use-policies/github-sexually-obscene-content)及 [Pages 使用限制](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits)复核公开材料。注明成年用途并不能替代内容检查。
 
