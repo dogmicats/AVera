@@ -29,6 +29,7 @@ from server.ai.vision import VisionIntelligenceService
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.discovery import ConcurrentMemoryEdit, decode_base64_image
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
+from server.media import scene_art
 from server.media.streaming import CloudBlockCache
 from server.domains.source_parts import order_parts, part_fields
 from server.providers.base import source_filename
@@ -1640,7 +1641,8 @@ class MediaExperienceDomainService:
                     )
                 }
 
-        where = ["ci.extrafanart_json != ''", "ci.extrafanart_json != '[]'", "ci.extrafanart_json != '{}'"]
+        where = ["ci.extrafanart_json != ''", "ci.extrafanart_json != '[]'", "ci.extrafanart_json != '{}'",
+                 "COALESCE(ci.content_type, '') != 'clip'"]
         params: list[Any] = []
         joins = ""
         from server.ingest.inventory import inventory_scope
@@ -1726,28 +1728,31 @@ class MediaExperienceDomainService:
                 continue
             if scope == "actor" and not scope_id and scope_name and scope_name not in json.loads(r["actors_json"] or "[]"):
                 continue
-            urls = self._extract_extrafanart_urls(str(r["extrafanart_json"] or "[]"))
+            urls = [u for u in self._extract_extrafanart_urls(str(r["extrafanart_json"] or "[]"))
+                    if scene_art.valid_ref(u)]
             if urls:
                 random.shuffle(urls)
                 lanes.append((int(r["id"]), ck, str(r["number"] or ck), urls))
             if len(lanes) >= want:
                 break
 
-        items: list[dict[str, Any]] = []
+        preferred: list[dict[str, Any]] = []
+        unknown: list[dict[str, Any]] = []
+        fallback: list[dict[str, Any]] = []
         for round_no in range(4):
             for iid, ck, num, urls in lanes:
-                if len(items) >= lim:
-                    break
                 if round_no < len(urls):
                     u = urls[round_no]
                     dims = self.vision.probe_image_dims(u, allow_remote=False)
-                    ratio = round(dims[0] / float(dims[1]), 3) if (dims and dims[1] > 0) else 0.0
-                    items.append({
+                    known = bool(dims and dims[0] > 0 and dims[1] > 0)
+                    ratio = round(dims[0] / float(dims[1]), 3) if known else 0.0
+                    bucket = (unknown if not known else fallback if
+                              dims[1] > dims[0] * 1.05 or dims[0] < 320 or dims[1] < 180 else preferred)
+                    bucket.append({
                         "id": iid, "canonical_key": ck, "number": num,
                         "url": self._pub_url(u), "ratio": ratio,
                     })
-            if len(items) >= lim:
-                break
+        items = (preferred + unknown + fallback)[:lim]
         return {"scope": scope, "id": scope_id, "items": items, "candidates": len(lanes)}
 
     def list_liked_stills(

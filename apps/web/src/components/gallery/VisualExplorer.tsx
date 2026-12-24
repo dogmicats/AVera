@@ -23,6 +23,8 @@ import {
   ThumbsUp,
   Trash2,
   Undo2,
+  UserRound,
+  Users,
   X,
 } from 'lucide-react';
 import { GalleryMaintenance } from './GalleryMaintenance';
@@ -49,6 +51,7 @@ import {
   cloneSelection,
   computeFeedbackDiff,
   createVisitEventId,
+  fetchGalleryActors,
   findConflicts,
   formatSelectionParts,
   getSingleActiveTermId,
@@ -77,6 +80,9 @@ import {
   type Card,
   type ExplorerSnapshot,
   type FeedbackDiff,
+  type GalleryActorCard,
+  type GalleryActorSort,
+  type GalleryActorsResponse,
   type GalleryPreferences,
   type GalleryView,
   type ManageRequest,
@@ -951,7 +957,11 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   restore,
   columns,
   incognito,
+  initialView,
+  initialResultView,
+  initialTerms,
   onDetail,
+  onActor,
   onViewer,
   onSimilar,
   onLegacy,
@@ -970,14 +980,43 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
     [stateKey],
   );
 
-  const [view, setView] = useState<GalleryView>(initialSnapshot?.view ?? 'featured');
-  const [query, setQuery] = useState<Selection>(
-    initialSnapshot ? cloneSelection(initialSnapshot.query) : EMPTY_SELECTION,
+  const cleanedInitialTerms = useMemo(
+    () => (initialTerms ?? []).map((t) => t.trim()).filter(Boolean),
+    [initialTerms],
   );
+
+  const [view, setView] = useState<GalleryView>(
+    initialSnapshot?.view ?? (initialView && isGalleryView(initialView) ? initialView : 'featured'),
+  );
+  const [query, setQuery] = useState<Selection>(() => {
+    if (initialSnapshot) return cloneSelection(initialSnapshot.query);
+    if (cleanedInitialTerms.length > 0) {
+      return normalizeSelection({ ...EMPTY_SELECTION, groups: [cleanedInitialTerms] });
+    }
+    return EMPTY_SELECTION;
+  });
   const [focus, setFocus] = useState<string | undefined>(initialSnapshot?.focus);
-  const [mode, setMode] = useState<'overview' | 'results'>(
-    initialSnapshot?.mode ?? (initialSnapshot && hasSelection(initialSnapshot.query) ? 'results' : 'overview'),
+  const [mode, setMode] = useState<'overview' | 'results'>(() => {
+    if (initialSnapshot?.mode) return initialSnapshot.mode;
+    if (initialSnapshot && hasSelection(initialSnapshot.query)) return 'results';
+    if (cleanedInitialTerms.length > 0) return 'results';
+    return 'overview';
+  });
+  const [resultView, setResultView] = useState<'actors' | 'photos'>(() => {
+    if (initialSnapshot?.resultView) return initialSnapshot.resultView;
+    if (initialResultView) return initialResultView;
+    if (cleanedInitialTerms.length > 0) return 'actors';
+    return 'photos';
+  });
+  const [actorSort, setActorSort] = useState<GalleryActorSort>(
+    initialSnapshot?.actorSort ?? 'works',
   );
+  const [actorsResp, setActorsResp] = useState<GalleryActorsResponse | null>(null);
+  const [actorCards, setActorCards] = useState<GalleryActorCard[]>([]);
+  const [actorsLoading, setActorsLoading] = useState(false);
+  const [actorsLoadingMore, setActorsLoadingMore] = useState(false);
+  const [actorsError, setActorsError] = useState<string | null>(null);
+  const actorsReqSeqRef = useRef(0);
   const [activeCard, setActiveCard] = useState<ActiveCardMeta | null>(
     initialSnapshot?.activeCard ?? null,
   );
@@ -1074,6 +1113,8 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
         anchor: anchorRef.current,
         revision: revisionRef.current ?? undefined,
         mode: override?.mode ?? mode,
+        resultView: override?.resultView ?? resultView,
+        actorSort: override?.actorSort ?? actorSort,
         activeCard: override && 'activeCard' in override ? override.activeCard ?? null : activeCard,
         editingChannelId:
           override && 'editingChannelId' in override
@@ -1082,7 +1123,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
       };
       queryClient.setQueryData<ExplorerSnapshot>(stateKey, next);
     },
-    [queryClient, stateKey, view, query, focus, mode, activeCard, editingChannelId, density],
+    [queryClient, stateKey, view, query, focus, mode, resultView, actorSort, activeCard, editingChannelId, density],
   );
 
   useEffect(() => {
@@ -1437,6 +1478,8 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
       });
       setEditingChannelId(null);
       setFeedbackDiff(null);
+      const preferActors = view === 'outfit' || view === 'look' || view === 'state';
+      setResultView(preferActors && !nextQuery.actor ? 'actors' : 'photos');
       setMode('results');
       if (typeof window !== 'undefined') {
         window.scrollTo({ top: 0, behavior: 'auto' });
@@ -1819,10 +1862,62 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
     setActiveCard(null);
     setEditingChannelId(null);
     stepHistoryRef.current = [];
+    setResultView('photos');
     updateQueryWithHistory(() => ({ ...EMPTY_SELECTION, groups: [[term]] }));
     window.scrollTo({ top: 0 });
   };
   const showingResults = mode === 'results' || hasSelection(query);
+  const canUseActorWall = showingResults && !browsingCollection && !query.actor;
+  const effectiveResultView: 'actors' | 'photos' = canUseActorWall ? resultView : 'photos';
+
+  const loadActorWall = useCallback(
+    async (offset: number, append: boolean) => {
+      const seq = ++actorsReqSeqRef.current;
+      if (append) setActorsLoadingMore(true);
+      else setActorsLoading(true);
+      setActorsError(null);
+      try {
+        const res = await fetchGalleryActors({
+          query: normalizeSelection(query),
+          sort: actorSort,
+          offset,
+          limit: 24,
+          incognito,
+        });
+        if (seq !== actorsReqSeqRef.current) return;
+        setActorsResp(res);
+        setActorCards((prev) => {
+          if (!append) return res.items;
+          const seen = new Set(prev.map((x) => `${x.actor_id}:${x.name}`));
+          const merged = [...prev];
+          for (const item of res.items) {
+            const k = `${item.actor_id}:${item.name}`;
+            if (!seen.has(k)) {
+              seen.add(k);
+              merged.push(item);
+            }
+          }
+          return merged;
+        });
+      } catch {
+        if (seq !== actorsReqSeqRef.current) return;
+        setActorsError('演员造型墙暂时无法加载，请重试或切换「全部剧照」。');
+      } finally {
+        if (seq === actorsReqSeqRef.current) {
+          setActorsLoading(false);
+          setActorsLoadingMore(false);
+        }
+      }
+    },
+    [view, query, actorSort, incognito],
+  );
+
+  useEffect(() => {
+    if (effectiveResultView !== 'actors') return;
+    void loadActorWall(0, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveResultView, view, normalizedQueryKey, actorSort, incognito]);
+
   const canShowEmpty = Boolean(response) && !errorMessage;
   const suggestedSaveName =
     (editingChannelId && activeCard?.name) ||
@@ -2345,18 +2440,293 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
         </div>
       ) : (
         <div className="space-y-3">
-          {response && !loading && (!errorMessage || photos.length > 0) ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-dim)]">
-              <span className="tabular-nums">
-                {response.works} 部作品 · {response.total} 张画面
-              </span>
-              {response.message && response.total > 0 && !missingFocusNotice && !feedbackDiff ? (
+          {canUseActorWall || (response && !loading && (!errorMessage || photos.length > 0)) ? (
+            <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2.5">
+                {canUseActorWall ? (
+                  <div
+                    role="tablist"
+                    aria-label="结果展示方式"
+                    className="inline-flex items-center p-0.5 rounded-full bg-[var(--card)] border border-[var(--stroke)]"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={effectiveResultView === 'actors'}
+                      onClick={() => setResultView('actors')}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs transition-all cursor-pointer ${
+                        effectiveResultView === 'actors'
+                          ? 'bg-[var(--soft)] text-[var(--ink)] font-semibold shadow-sm'
+                          : 'text-[var(--text-dim)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <Users className="w-3.5 h-3.5" />
+                      按演员看（造型墙）
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={effectiveResultView === 'photos'}
+                      onClick={() => setResultView('photos')}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs transition-all cursor-pointer ${
+                        effectiveResultView === 'photos'
+                          ? 'bg-[var(--soft)] text-[var(--ink)] font-semibold shadow-sm'
+                          : 'text-[var(--text-dim)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <Image className="w-3.5 h-3.5" />
+                      全部剧照
+                    </button>
+                  </div>
+                ) : null}
+
+                {effectiveResultView === 'actors' ? (
+                  actorsResp && !actorsLoading ? (
+                    <span className="text-[var(--text-dim)] tabular-nums">
+                      共 {actorsResp.total_actors} 位演员有同款造型
+                    </span>
+                  ) : null
+                ) : response && !loading && (!errorMessage || photos.length > 0) ? (
+                  <span className="text-[var(--text-dim)] tabular-nums">
+                    {response.works} 部作品 · {response.total} 张画面
+                  </span>
+                ) : null}
+              </div>
+
+              {effectiveResultView === 'actors' ? (
+                <div className="inline-flex items-center gap-1 rounded-full bg-[var(--card)] border border-[var(--stroke)] p-0.5">
+                  {(
+                    [
+                      ['works', '作品最多'],
+                      ['favorite', '我常看'],
+                      ['fresh', '新面孔优先'],
+                    ] as const
+                  ).map(([sortKey, label]) => (
+                    <button
+                      key={sortKey}
+                      type="button"
+                      onClick={() => setActorSort(sortKey)}
+                      className={`rounded-full px-2.5 py-1 text-[11px] transition-colors cursor-pointer ${
+                        actorSort === sortKey
+                          ? 'bg-[var(--soft)] text-[var(--ink)] font-semibold'
+                          : 'text-[var(--text-dim)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              ) : response?.message && response.total > 0 && !missingFocusNotice && !feedbackDiff ? (
                 <span className="text-[var(--text-faint)]">{response.message}</span>
               ) : null}
             </div>
           ) : null}
 
-          {loading && photos.length === 0 ? (
+          {effectiveResultView === 'actors' ? (
+            actorsError ? (
+              <div className="glass-card rounded-2xl p-6 text-center space-y-3 text-xs">
+                <div className="text-[var(--gold)]">{actorsError}</div>
+                <div className="flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void loadActorWall(0, false)}
+                    className="rounded-full bg-[var(--accent)] text-[var(--on-accent)] px-3.5 py-1.5 font-semibold cursor-pointer"
+                  >
+                    重试
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setResultView('photos')}
+                    className="rounded-full bg-[var(--card)] border border-[var(--stroke)] text-[var(--text-primary)] px-3.5 py-1.5 cursor-pointer"
+                  >
+                    切回全部剧照
+                  </button>
+                </div>
+              </div>
+            ) : actorsLoading && actorCards.length === 0 ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+                {[0, 1, 2, 3, 4, 5, 6, 7].map((idx) => (
+                  <div
+                    key={idx}
+                    className="rounded-2xl bg-[var(--card)] border border-[var(--stroke)] aspect-[16/12] animate-pulse"
+                  />
+                ))}
+              </div>
+            ) : actorCards.length > 0 ? (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+                  {actorCards.map((card) => {
+                    const covers = card.covers ?? [];
+                    return (
+                      <article
+                        key={`${card.actor_id}-${card.name}`}
+                        className="group glass-card edge-light-subtle rounded-2xl overflow-hidden flex flex-col border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] transition-all"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setResultView('photos');
+                            updateQueryWithHistory(
+                              (prev) => normalizeSelection({ ...prev, actor: card.name }),
+                              { enterResults: true },
+                            );
+                          }}
+                          className="relative aspect-[16/10] w-full overflow-hidden bg-[var(--bg-root)] cursor-pointer text-left"
+                          aria-label={`查看 ${card.name} 的同款造型剧照`}
+                        >
+                          {covers.length >= 3 ? (
+                            <div className="grid grid-cols-3 grid-rows-2 gap-0.5 w-full h-full">
+                              <img
+                                src={transport.resolveMediaUrl(covers[0])}
+                                alt={card.name}
+                                loading="lazy"
+                                className="col-span-2 row-span-2 w-full h-full object-cover object-[50%_20%] group-hover:scale-[1.03] transition-transform duration-500"
+                              />
+                              <img
+                                src={transport.resolveMediaUrl(covers[1])}
+                                alt=""
+                                loading="lazy"
+                                className="col-span-1 row-span-1 w-full h-full object-cover object-[50%_20%]"
+                              />
+                              <img
+                                src={transport.resolveMediaUrl(covers[2])}
+                                alt=""
+                                loading="lazy"
+                                className="col-span-1 row-span-1 w-full h-full object-cover object-[50%_20%]"
+                              />
+                            </div>
+                          ) : covers.length === 2 ? (
+                            <div className="grid grid-cols-2 gap-0.5 w-full h-full">
+                              {covers.map((c, idx) => (
+                                <img
+                                  key={`${c}-${idx}`}
+                                  src={transport.resolveMediaUrl(c)}
+                                  alt={card.name}
+                                  loading="lazy"
+                                  className="w-full h-full object-cover object-[50%_20%] group-hover:scale-[1.03] transition-transform duration-500"
+                                />
+                              ))}
+                            </div>
+                          ) : covers.length === 1 ? (
+                            <img
+                              src={transport.resolveMediaUrl(covers[0])}
+                              alt={card.name}
+                              loading="lazy"
+                              className="w-full h-full object-cover object-[50%_20%] group-hover:scale-[1.03] transition-transform duration-500"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center bg-[var(--card)] text-[var(--text-dim)] text-xs">
+                              暂无造型图
+                            </div>
+                          )}
+                          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-black/75 to-transparent" />
+                          <span className="absolute bottom-2 right-2 rounded-full bg-black/65 backdrop-blur-md border border-white/15 px-2 py-0.5 text-[10px] text-white tabular-nums">
+                            {card.works} 部 · {card.photo_count} 张
+                          </span>
+                        </button>
+
+                        <div className="px-3 py-2.5 flex items-center justify-between gap-2 min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setResultView('photos');
+                              updateQueryWithHistory(
+                                (prev) => normalizeSelection({ ...prev, actor: card.name }),
+                                { enterResults: true },
+                              );
+                            }}
+                            className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                          >
+                            {card.avatar ? (
+                              <img
+                                src={transport.resolveMediaUrl(card.avatar)}
+                                alt={card.name}
+                                loading="lazy"
+                                className="w-7 h-7 rounded-full object-cover object-top border border-white/15 shrink-0"
+                              />
+                            ) : (
+                              <span className="w-7 h-7 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-[11px] font-bold text-white/75 shrink-0">
+                                {card.name.slice(0, 1)}
+                              </span>
+                            )}
+                            <div className="min-w-0">
+                              <div className="text-sm font-semibold text-[var(--text-primary)] group-hover:text-[var(--ink)] truncate transition-colors">
+                                {card.name}
+                              </div>
+                              <div className="text-[11px] text-[var(--text-dim)] truncate">
+                                点开看她的同款剧照
+                              </div>
+                            </div>
+                          </button>
+                          {card.actor_id > 0 && onActor ? (
+                            <button
+                              type="button"
+                              title={`进入 ${card.name} 详情页`}
+                              onClick={() => {
+                                persistSnapshot();
+                                onActor(card.actor_id);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-full bg-[var(--card)] border border-[var(--stroke)] hover:bg-[var(--soft)] hover:text-[var(--ink)] px-2.5 py-1 text-[11px] text-[var(--text-dim)] shrink-0 cursor-pointer transition-colors"
+                            >
+                              <UserRound className="w-3 h-3" />
+                              主页
+                            </button>
+                          ) : null}
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+
+                {actorsResp?.has_more ? (
+                  <div className="flex justify-center pt-1">
+                    <button
+                      type="button"
+                      disabled={actorsLoadingMore}
+                      onClick={() => void loadActorWall(actorCards.length, true)}
+                      className="rounded-full glass-bar edge-light-subtle px-5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--soft)] disabled:opacity-50 cursor-pointer tabular-nums"
+                    >
+                      {actorsLoadingMore
+                        ? '加载中…'
+                        : `加载更多演员（已显示 ${actorCards.length} / ${actorsResp.total_actors}）`}
+                    </button>
+                  </div>
+                ) : null}
+
+                {actorsResp && actorsResp.unattributed_photos > 0 ? (
+                  <div className="flex items-center justify-center pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setResultView('photos')}
+                      className="text-xs text-[var(--text-dim)] hover:text-[var(--ink)] transition-colors cursor-pointer"
+                    >
+                      另有 {actorsResp.unattributed_photos} 张多人同框或未归属单人的画面，点此在「全部剧照」查看 ›
+                    </button>
+                  </div>
+                ) : null}
+              </>
+            ) : (
+              <div className="glass-card edge-light-subtle rounded-2xl p-6 text-center space-y-3">
+                <div className="text-sm font-medium text-[var(--text-primary)]">
+                  当前条件下暂无归属到单人的演员造型卡
+                </div>
+                <p className="text-xs text-[var(--text-dim)]">
+                  {actorsResp && actorsResp.unattributed_photos > 0
+                    ? `有 ${actorsResp.unattributed_photos} 张多人同框或未标注单人演员的符合画面，可切到「全部剧照」查看。`
+                    : '可以放宽条件，或切换到「全部剧照」查看完整结果。'}
+                </p>
+                <div className="flex justify-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setResultView('photos')}
+                    className="rounded-full bg-[var(--accent)] text-[var(--on-accent)] px-4 py-1.5 font-semibold cursor-pointer"
+                  >
+                    切换全部剧照
+                  </button>
+                </div>
+              </div>
+            )
+          ) : loading && photos.length === 0 ? (
             <div className={`grid gap-2.5 ${photoGridClass(columns)}`}>
               {[0, 1, 2, 3, 4, 5, 6, 7].map((idx) => (
                 <div

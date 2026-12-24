@@ -105,6 +105,29 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
                         "save_mode": save_mode, "save_rules": rules or {}, "count": len(rows),
                         "items": [{"canonical_key": ck(r), "id": int(r["id"]), "deck_reason": title} for r in rows]})
         return True
+    # Attribute a showcase only when the catalog identifies a single actress.
+    with db.catalog_db() as conn:
+        actress_names = {str(name) for name, gender in conn.execute(
+            "SELECT canonical_name, gender FROM actors")
+            if str(gender or "").strip().lower() not in ("male", "m", "\u7537")}
+    showcases = []
+    for term in terms:
+        info = TERMS[term]
+        if not info.person or info.group not in ("outfit", "look", "state"):
+            continue
+        by_actor = {}
+        for row in sorted(candidates, key=lambda r: (-float(r.get("rating_val") or 0), ck(r))):
+            names = list(dict.fromkeys(a for a in row.get("actors", []) if a))
+            if len(names) == 1 and names[0] in actress_names and has_term(row, term):
+                by_actor.setdefault(names[0], row)
+        if len(by_actor) >= 4:
+            showcases.append((min(len(by_actor), 12), weights[term], term, list(by_actor.values())[:12]))
+    if showcases:
+        _, _, term, rows = max(showcases, key=lambda x: (x[0], x[1], x[2]))
+        title = f"\u300c{TERMS[term].name}\u300d\u9020\u578b\u7fa4\u50cf \u00b7 {len(rows)} \u4f4d\u6f14\u5458\u5404 1 \u90e8"
+        if add("style_showcase", title, rows, "dynamic", {"visual_terms": [term], "unwatched": True},
+               [TERMS[term].name, "\u7fa4\u50cf", "\u672a\u770b"]):
+            results[-1]["badge"] = "\u9020\u578b\u7fa4\u50cf"
     for i, t in enumerate(terms):
         if any(add("visual_combo", f"{TERMS[t].name} × {TERMS[u].name} · 未看精选", [r for r in candidates if has_term(r, t) and has_term(r, u)], "dynamic", {"visual_terms": [t, u], "unwatched": True}, [TERMS[t].name, TERMS[u].name]) for u in terms[i+1:] if TERMS[u].group != TERMS[t].group):
             break
@@ -151,10 +174,11 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
         if any(add("era_capsule", f"{y-3}–{y} 黄金期 · {studio} 未看遗珠", [r for r in candidates if r.get("studio") == studio and str(y-3) <= str(r.get("release_date") or "")[:4] <= str(y)], "dynamic", {"studio": studio, "year_from": y-3, "year_to": y, "unwatched": True}) for y in years): break
     known = set(user_ctx.get("watched_actors") or ())
     add("explore_gem", "盲盒破圈 · 尚未邂逅的高分宝藏", [r for r in candidates if float(r.get("rating_val") or 0) >= 7 and r.get("actors") and not set(r["actors"]) & known])
-    priority = {"visual": {"visual_combo", "visual_twin", "visual_plot"}, "plot": {"plot_night", "visual_plot", "story_cinema"}, "explore": {"explore_gem", "birthday", "era_capsule"}}.get(mode, set())
+    priority = {"visual": {"style_showcase", "visual_combo", "visual_twin", "visual_plot"}, "plot": {"plot_night", "visual_plot", "story_cinema"}, "explore": {"style_showcase", "explore_gem", "birthday", "era_capsule"}}.get(mode, set())
     rng = random.Random(int(hashlib.sha256(f"{day}:{user_id}:{mode}:b{batch}:decks".encode()).hexdigest(), 16))
     rng.shuffle(results)
-    results.sort(key=lambda d: d["kind"] not in priority)
+    results.sort(key=lambda d: (d["kind"] not in priority,
+                                not (mode in ("visual", "all", "explore") and d["kind"] == "style_showcase")))
     selected = []
     for deck in results:
         keys = {x["canonical_key"] for x in deck["items"]}

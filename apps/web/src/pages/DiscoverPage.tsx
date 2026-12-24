@@ -99,7 +99,7 @@ type DiscoverView =
   | 'dramas';
 
 const VIEW_TITLES: Record<Exclude<DiscoverView, 'hub'>, string> = {
-  plot: '剧情桥段',
+  plot: '故事书架',
   analyzed: '故事书架',
   gallery: '视觉画廊',
   gacha: '剧照抽卡墙',
@@ -152,10 +152,22 @@ export const DiscoverPage: React.FC = () => {
   const [browseDrama, setBrowseDrama] = useState(false);
   const [view, setView] = useState<DiscoverView>(() => resolveView(searchParams.get('tab') || searchParams.get('view')));
   const activePlotTagId = Number(searchParams.get('tag') || 0);
+  const activePlotActor = (searchParams.get('actor') || '').trim();
   const activePinMid = Number(searchParams.get('pin') || 0);
   const activePinChapter = Number(searchParams.get('chidx') || 0);
   const activeChannelId = Number(searchParams.get('ch') || 0);
   const classicGallery = searchParams.get('classic') === '1';
+  const galleryDeepView = (searchParams.get('gv') || '').trim();
+  const galleryDeepMode = searchParams.get('gmode') === 'actors' ? 'actors' : undefined;
+  const galleryDeepTerms = useMemo(
+    () =>
+      (searchParams.get('gterms') || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    [searchParams],
+  );
+  const galleryDeepKey = `${galleryDeepView}:${galleryDeepMode || ''}:${galleryDeepTerms.join(',')}`;
   const groupKey = searchParams.get('group')?.trim() || '';
   const { data: smartGroups = [] } = useQuery({
     queryKey: ['smart-groups'],
@@ -181,10 +193,18 @@ export const DiscoverPage: React.FC = () => {
       next.delete('tag');
       next.delete('pin');
       next.delete('chidx');
+      next.delete('actor');
       setPlotHeroOrigin(null);
     }
     if (next.get('tab') !== 'plot' && id > 0) next.set('tab', 'plot');
     setSearchParams(next);
+  };
+  const setActivePlotActor = (actorName: string) => {
+    const next = new URLSearchParams(searchParams);
+    const trimmed = actorName.trim();
+    if (trimmed) next.set('actor', trimmed);
+    else next.delete('actor');
+    setSearchParams(next, { replace: true });
   };
   const openPlotTag = (tag: PlotTagItem, el?: HTMLElement | null) => {
     const origin = capturePlotCardOrigin(el ?? null, tag);
@@ -416,13 +436,14 @@ export const DiscoverPage: React.FC = () => {
   });
   const plotTags = useMemo(() => tagsQuery.data?.pages.flatMap(p => p.items) ?? [], [tagsQuery.data]);
   const filmsQuery = useInfiniteQuery({
-    queryKey: ['plot-tag-media-paged', viewer, activePlotTagId, activePinMid, activePinChapter, groupKey],
+    queryKey: ['plot-tag-media-paged', viewer, activePlotTagId, activePinMid, activePinChapter, groupKey, activePlotActor],
     initialPageParam: 1,
     queryFn: ({ pageParam }) =>
       fetchPlotTagMedia(activePlotTagId, pageParam, {
         pinMid: activePinMid,
         pinChapter: activePinChapter,
         groupKey: groupKey || undefined,
+        actor: activePlotActor || undefined,
       }),
     getNextPageParam: (p, pages) => p.items.length && pages.length * 40 < p.total ? pages.length + 1 : undefined,
     enabled: view === 'plot' && activePlotTagId > 0,
@@ -479,7 +500,7 @@ export const DiscoverPage: React.FC = () => {
   const { data: storyBooksRes } = useQuery({
     queryKey: ['discover-story-bookshelf', authUser?.id ?? authUser?.user_id],
     queryFn: () => fetchAnalyzedFilmsV1({ story_only: true, limit: 24, include_counts: true }),
-    enabled: view === 'hub' && !transport.isDemoMode(),
+    enabled: (view === 'hub' || view === 'plot' || view === 'analyzed') && !transport.isDemoMode(),
     staleTime: 60_000,
   });
 
@@ -734,14 +755,72 @@ export const DiscoverPage: React.FC = () => {
        * =================================================================== */}
       {view === 'hub' ? (
         <div className="space-y-11" data-testid="discover-editorial-hub">
-          {/* 极简页头：只留「发现」与一句轻引导，把首屏黄金空间完全交给画面 */}
-          <header className="flex flex-wrap items-baseline justify-between gap-2 pt-1">
-            <div className="flex flex-wrap items-baseline gap-3">
-              <h1 className="text-2xl md:text-[28px] font-bold text-white tracking-tight">发现</h1>
-              <p className="text-xs text-[var(--text-dim)]">
-                凭画面、台词、故事与热榜，随手逛片库
-              </p>
+          {/* 极简页头 + 零滚动全玩法直达条 */}
+          <header className="space-y-3.5 pt-1">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div className="flex flex-wrap items-baseline gap-3">
+                <h1 className="text-2xl md:text-[28px] font-bold text-white tracking-tight">发现</h1>
+                <p className="text-xs text-[var(--text-dim)]">
+                  凭画面、造型、剧情与书架，随手逛片库
+                </p>
+              </div>
             </div>
+
+            <nav
+              aria-label="发现玩法直达"
+              className="flex items-center gap-2 overflow-x-auto pb-1 -mx-1 px-1 no-scrollbar"
+            >
+              {(
+                [
+                  {
+                    key: 'gallery',
+                    label: '视觉画廊 · 造型墙',
+                    icon: <Layers className="w-3.5 h-3.5 text-[var(--ink)]" />,
+                    onClick: () => switchView('gallery'),
+                  },
+                  {
+                    key: 'plot',
+                    label: '剧情桥段',
+                    icon: <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />,
+                    onClick: () => switchView('plot'),
+                  },
+                  {
+                    key: 'analyzed',
+                    label: storyTotal > 0 ? `视觉小说书架 · ${storyTotal}` : '视觉小说书架',
+                    icon: <BookOpen className="w-3.5 h-3.5 text-[var(--gold)]" />,
+                    onClick: () => switchView('analyzed'),
+                  },
+                  {
+                    key: 'swipe',
+                    label: '全屏划卡盲盒',
+                    icon: <Flame className="w-3.5 h-3.5 text-rose-400" />,
+                    onClick: () => switchView('swipe'),
+                  },
+                  {
+                    key: 'gacha',
+                    label: '剧照墙',
+                    icon: <ImageIcon className="w-3.5 h-3.5 text-sky-300" />,
+                    onClick: () => switchView('gacha'),
+                  },
+                  {
+                    key: 'clips',
+                    label: clipPicks.length > 0 ? `高光瞬间 · ${clipPicks.length}` : '高光瞬间',
+                    icon: <Clapperboard className="w-3.5 h-3.5 text-amber-300" />,
+                    onClick: () => switchView('clips'),
+                  },
+                ] as const
+              ).map((entryItem) => (
+                <button
+                  key={entryItem.key}
+                  type="button"
+                  onClick={entryItem.onClick}
+                  className="shrink-0 inline-flex items-center gap-1.5 rounded-full bg-white/[0.045] hover:bg-white/[0.09] border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.45)] px-3.5 py-1.5 text-xs font-medium text-white/90 hover:text-white transition-all cursor-pointer"
+                >
+                  {entryItem.icon}
+                  <span>{entryItem.label}</span>
+                </button>
+              ))}
+            </nav>
           </header>
 
           {/* ===============================================================
@@ -804,6 +883,16 @@ export const DiscoverPage: React.FC = () => {
                       >
                         <img
                           src={transport.resolveMediaUrl(heroStill.url)}
+                          onLoad={(e) => {
+                            const img = e.currentTarget;
+                            if (
+                              img.naturalWidth < 300 ||
+                              img.naturalHeight < 170 ||
+                              img.naturalHeight > img.naturalWidth * 1.12
+                            ) {
+                              rejectArt(heroStill.url);
+                            }
+                          }}
                           onError={() => rejectArt(heroStill.url)}
                           alt=""
                           className="absolute inset-0 w-full h-full object-cover object-[50%_20%] group-hover:scale-[1.04] transition-transform duration-500"
@@ -869,6 +958,16 @@ export const DiscoverPage: React.FC = () => {
                         >
                           <img
                             src={transport.resolveMediaUrl(s.url)}
+                            onLoad={(e) => {
+                              const img = e.currentTarget;
+                              if (
+                                img.naturalWidth < 300 ||
+                                img.naturalHeight < 170 ||
+                                img.naturalHeight > img.naturalWidth * 1.12
+                              ) {
+                                rejectArt(s.url);
+                              }
+                            }}
                             onError={() => rejectArt(s.url)}
                             alt=""
                             loading="lazy"
@@ -1695,32 +1794,106 @@ export const DiscoverPage: React.FC = () => {
                   </GlassCapsule>
                 </>
               ) : null}
-              {view === 'plot' || view === 'analyzed' ? (
-                <div className="flex items-center gap-5 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => switchView('plot')}
-                    className={`relative pb-1 cursor-pointer transition-colors ${
-                      view === 'plot' ? 'text-white font-semibold' : 'text-[var(--text-dim)] hover:text-white/90'
-                    }`}
-                  >
-                    剧情桥段
-                    {view === 'plot' ? <span className="absolute inset-x-0 -bottom-0.5 h-[2px] rounded-full bg-[var(--ink)]" /> : null}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => switchView('analyzed')}
-                    className={`relative pb-1 cursor-pointer transition-colors ${
-                      view === 'analyzed' ? 'text-white font-semibold' : 'text-[var(--text-dim)] hover:text-white/90'
-                    }`}
-                  >
-                    故事书架
-                    {view === 'analyzed' ? <span className="absolute inset-x-0 -bottom-0.5 h-[2px] rounded-full bg-[var(--gold)]" /> : null}
-                  </button>
-                </div>
-              ) : null}
+              {view === 'plot' || view === 'analyzed' ? null : null}
             </div>
           </div>
+
+          {/* 故事书架一体双舞台切换器：剧情桥段 ↔ 视觉小说书架 */}
+          {view === 'plot' || view === 'analyzed' ? (
+            <div
+              role="tablist"
+              aria-label="故事书架模式切换"
+              className="relative grid grid-cols-2 gap-1.5 p-1.5 rounded-2xl bg-white/[0.035] border border-white/[0.08] backdrop-blur-xl shadow-[0_8px_30px_rgba(0,0,0,0.28)]"
+            >
+              <div
+                aria-hidden="true"
+                className={`pointer-events-none absolute top-1.5 bottom-1.5 w-[calc(50%-0.5rem)] rounded-xl transition-transform duration-300 ease-out border ${
+                  view === 'plot'
+                    ? 'translate-x-0 bg-gradient-to-br from-[rgba(var(--accent-rgb),0.26)] via-[rgba(var(--accent-rgb),0.12)] to-white/[0.04] border-[rgba(var(--ink-rgb),0.48)] shadow-[0_6px_22px_rgba(var(--accent-rgb),0.18)]'
+                    : 'translate-x-[calc(100%+0.375rem)] bg-gradient-to-br from-[rgba(245,196,105,0.22)] via-[rgba(245,196,105,0.09)] to-white/[0.04] border-[rgba(245,196,105,0.45)] shadow-[0_6px_22px_rgba(245,196,105,0.14)]'
+                }`}
+              />
+              <button
+                type="button"
+                role="tab"
+                aria-selected={view === 'plot'}
+                onClick={() => switchView('plot')}
+                className={`relative z-10 flex items-center justify-between gap-2.5 px-4 py-3 rounded-xl text-left transition-colors duration-200 cursor-pointer ${
+                  view === 'plot' ? 'text-white' : 'text-[var(--text-dim)] hover:text-white/90'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <span
+                    className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 transition-all duration-300 ${
+                      view === 'plot'
+                        ? 'bg-[rgba(var(--accent-rgb),0.28)] text-[var(--ink)] scale-105'
+                        : 'bg-white/[0.05] text-[var(--text-dim)]'
+                    }`}
+                  >
+                    <Sparkles className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold tracking-tight flex items-center gap-2">
+                      <span>剧情桥段</span>
+                      {tagsQuery.data?.pages[0]?.total ? (
+                        <span className="rounded-full bg-black/30 px-2 py-0.5 text-[10px] font-semibold tabular-nums text-[var(--ink)]">
+                          {tagsQuery.data.pages[0].total}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="text-[11px] text-[var(--text-dim)] truncate">
+                      按剧情标签筛选，直达对应高能片段
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight
+                  className={`w-4 h-4 shrink-0 transition-transform duration-300 hidden sm:block ${
+                    view === 'plot' ? 'text-[var(--ink)] translate-x-0.5' : 'text-white/20'
+                  }`}
+                />
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={view === 'analyzed'}
+                onClick={() => switchView('analyzed')}
+                className={`relative z-10 flex items-center justify-between gap-2.5 px-4 py-3 rounded-xl text-left transition-colors duration-200 cursor-pointer ${
+                  view === 'analyzed' ? 'text-white' : 'text-[var(--text-dim)] hover:text-white/90'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <span
+                    className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 transition-all duration-300 ${
+                      view === 'analyzed'
+                        ? 'bg-[rgba(245,196,105,0.22)] text-[var(--gold)] scale-105'
+                        : 'bg-white/[0.05] text-[var(--text-dim)]'
+                    }`}
+                  >
+                    <BookOpen className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold tracking-tight flex items-center gap-2">
+                      <span>视觉小说书架</span>
+                      {storyTotal > 0 ? (
+                        <span className="rounded-full bg-black/30 px-2 py-0.5 text-[10px] font-semibold tabular-nums text-[var(--gold)]">
+                          {storyTotal} 本
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="text-[11px] text-[var(--text-dim)] truncate">
+                      完整改编成册的图文轻小说，沉浸翻阅
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight
+                  className={`w-4 h-4 shrink-0 transition-transform duration-300 hidden sm:block ${
+                    view === 'analyzed' ? 'text-[var(--gold)] translate-x-0.5' : 'text-white/20'
+                  }`}
+                />
+              </button>
+            </div>
+          ) : null}
 
           {/* Sub 1: AI 剧情桥段 */}
           {view === 'plot' && !activePlotTagId ? (
@@ -1816,6 +1989,79 @@ export const DiscoverPage: React.FC = () => {
                       )
                     ) : (
                       <>
+                        {(plotTagDetail.top_actors && plotTagDetail.top_actors.length > 0) || activePlotActor ? (
+                          <section className="space-y-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <SectionHeader title="常演该桥段的演员" />
+                              {activePlotActor ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setActivePlotActor('')}
+                                  className="text-xs text-[var(--ink)] hover:underline cursor-pointer"
+                                >
+                                  清除演员筛选
+                                </button>
+                              ) : null}
+                            </div>
+                            <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
+                              <button
+                                type="button"
+                                onClick={() => setActivePlotActor('')}
+                                className={`shrink-0 rounded-full px-3 py-1.5 text-xs border transition-colors cursor-pointer ${
+                                  !activePlotActor
+                                    ? 'bg-[var(--soft)] border-[rgba(var(--ink-rgb),0.5)] text-[var(--ink)] font-semibold'
+                                    : 'bg-white/[0.04] border-white/[0.08] text-[var(--text-dim)] hover:text-white'
+                                }`}
+                              >
+                                全部演员
+                              </button>
+                              {(plotTagDetail.top_actors ?? []).map((act) => {
+                                const isActive = activePlotActor === act.name;
+                                return (
+                                  <div
+                                    key={`${act.actor_id}-${act.name}`}
+                                    className={`shrink-0 inline-flex items-center gap-1.5 rounded-full pl-1.5 pr-2.5 py-1 border transition-all ${
+                                      isActive
+                                        ? 'bg-[var(--soft)] border-[rgba(var(--ink-rgb),0.55)] text-[var(--ink)]'
+                                        : 'bg-white/[0.04] border-white/[0.08] text-white/85 hover:border-white/25'
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => setActivePlotActor(isActive ? '' : act.name)}
+                                      className="inline-flex items-center gap-2 text-xs cursor-pointer"
+                                    >
+                                      {act.avatar ? (
+                                        <img
+                                          src={transport.resolveMediaUrl(act.avatar)}
+                                          alt={act.name}
+                                          className="w-6 h-6 rounded-full object-cover object-top"
+                                        />
+                                      ) : (
+                                        <span className="w-6 h-6 rounded-full bg-white/10 flex items-center justify-center text-[10px] font-bold">
+                                          {act.name.slice(0, 1)}
+                                        </span>
+                                      )}
+                                      <span className={isActive ? 'font-semibold' : ''}>{act.name}</span>
+                                      <span className="text-[11px] opacity-65 tabular-nums">{act.count} 部</span>
+                                    </button>
+                                    {act.actor_id > 0 ? (
+                                      <button
+                                        type="button"
+                                        title={`进入 ${act.name} 详情页`}
+                                        onClick={() => navigate(`/actor/${act.actor_id}`)}
+                                        className="ml-0.5 text-[11px] opacity-60 hover:opacity-100 hover:text-[var(--ink)] cursor-pointer"
+                                      >
+                                        <ArrowUpRight className="w-3.5 h-3.5" />
+                                      </button>
+                                    ) : null}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </section>
+                        ) : null}
+
                         {plotTagDetail.scenes && plotTagDetail.scenes.length > 0 ? (
                           <section>
                             <SectionHeader title="直达桥段片段" />
@@ -1953,7 +2199,11 @@ export const DiscoverPage: React.FC = () => {
             )
           ) : null}
 
-          {view === 'analyzed' ? <AnalyzedFilmsPanel /> : null}
+          {view === 'analyzed' ? (
+            <div key="stage-analyzed" className="plot-hero-rise">
+              <AnalyzedFilmsPanel />
+            </div>
+          ) : null}
 
           {/* Sub 2: 视觉画廊 */}
           {view === 'gallery' ? (
@@ -1963,13 +2213,28 @@ export const DiscoverPage: React.FC = () => {
               </div>
             ) : useNewGallery ? (
               <VisualExplorer
-                key={`${gallerySession}:${entry}:${effectiveIncognito ? 'priv' : 'std'}`}
+                key={`${gallerySession}:${entry}:${effectiveIncognito ? 'priv' : 'std'}:${galleryDeepKey}`}
                 session={gallerySession}
                 entry={entry}
-                restore={galleryRestore}
+                restore={galleryRestore && !galleryDeepTerms.length && !galleryDeepMode}
                 columns={Math.max(2, Math.min(6, Number(cloudPrefs.still_columns || 3)))}
                 incognito={effectiveIncognito}
+                initialView={
+                  galleryDeepView === 'outfit' ||
+                  galleryDeepView === 'look' ||
+                  galleryDeepView === 'state' ||
+                  galleryDeepView === 'scene' ||
+                  galleryDeepView === 'action' ||
+                  galleryDeepView === 'angle' ||
+                  galleryDeepView === 'featured' ||
+                  galleryDeepView === 'mine'
+                    ? galleryDeepView
+                    : undefined
+                }
+                initialResultView={galleryDeepMode}
+                initialTerms={galleryDeepTerms.length > 0 ? galleryDeepTerms : undefined}
                 onDetail={(metadataId) => navigate(`/item/${metadataId}`)}
+                onActor={(actorId) => navigate(`/actor/${actorId}`)}
                 onViewer={(viewerPhotos: GalleryPhoto[], index: number) =>
                   openLightbox(
                     viewerPhotos.map((p) => ({

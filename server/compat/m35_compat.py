@@ -1157,6 +1157,20 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         return ctx.vision.build_actor_wardrobe(aid, user_id=principal.user_id,
                                               allowed_library_keys=resolve_allowed_library_keys(ctx, principal))
 
+    @router.get("/actors/{aid}/wardrobe/peers")
+    def compat_wardrobe_peers(aid: int, group: str = "outfit", term_ids: str = "", name: str = "",
+                              limit: int = 16, principal: AuthPrincipal = Depends(require_user),
+                              ctx: AppContext = Depends(get_ctx)):
+        return ctx.vision.find_wardrobe_peers(aid, group=group,
+            term_ids=tuple(t.strip() for t in term_ids.split(",") if t.strip()), name=name,
+            user_id=principal.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, principal), limit=limit)
+
+    @router.get("/actors/{aid}/plot-tags")
+    def compat_actor_plot_tags(aid: int, limit: int = 12, principal: AuthPrincipal = Depends(require_user),
+                               ctx: AppContext = Depends(get_ctx)):
+        return ctx.subtitles.list_actor_plot_tags(aid, limit=limit,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal))
+
     @router.get("/actors/{aid}/contrast-box")
     def compat_actor_contrast_box(
         aid: int,
@@ -3140,6 +3154,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     def compat_plot_tag_media(
         tag_key: str,
         group_key: str = "",
+        actor: str = "",
         page: int = 1,
         page_size: int = 40,
         limit: int = 0,
@@ -3171,7 +3186,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         eff_lim = max(1, min(100, int(limit or page_size or 40)))
         eff_off = max(0, (max(1, int(page or 1)) - 1) * eff_lim)
         return ctx.subtitles.list_plot_tag_scenes(
-            want, limit=eff_lim, offset=eff_off,
+            want, limit=eff_lim, offset=eff_off, actor=actor,
             pin_mid=pin_mid, pin_chapter=pin_chapter,
             sign_fn=_sign_fn(ctx),
             allowed_library_keys=allowed,
