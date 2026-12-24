@@ -1,5 +1,12 @@
 # GitHub 首发和教程站 · 发布与展示
 
+### 首发短片《今晚，看什么？》 · 19 镜留稿
+
+发布／展示，文档快车道。范围仅[导演分镜](../../../publishing/TRAILER_STORYBOARD.md)、[镜头表](../../../publishing/TRAILER_SHOTS.csv)、[实拍可行性](../../../publishing/TRAILER_PRODUCTION.md)和本条。核对镜号、时间、引用与现有入口即停。未进私人库、未选片或制作成片。下一步有实拍授权后先核主片与备选，再试穿墙和片尾。
+
+- intent　「镜头02里的传统影音库可以直接借用emby的界面」「一定要结合真实软件+真实库，让观众真正看到我们的软件是什么样子怎么使用的」。
+- declined　不接受生成替身、假界面或全屏打码。场景仍待定，办公室仅为样例。仅以实录呈现操作，三维用作广告转场。Neon 本机 CLI 校验未过，无独立回执，未发布。
+
 - **归属**　2026-12-14 23:29 HKT，Codex 发布／展示。从 main 的 8d35884 接手，复查到 de87a6a。用户要在公开前核对准备项，做图文并茂的 GitHub 首页、Release 和 github.io 教程展示站。补充要求为产品画面取自 NAS 真片环境。
 - **本次任务**　核实可用范围，检查公开材料和仓库元数据，制作可离线查看的发布文案及静态站，申请独立复核。无任何远端写入。实拍只浏览已授权的 NAS Web，避开个人信息、私人记录和不适合公开的媒体。创意主图单列来源，绝不替换实拍中的内容。
 - **计划路径**　本登记、`README.md`、`publishing/{LAUNCH.md,RELEASE.md,ART.md,pages.yml.example,check.py}`、`showcase/{index.html,features.html,guide.html,help.html,release.html,404.html}`、`showcase/assets/{site.css,site.js,tokens.css,avera.png,rain.webp,social.jpg,library.png,filters.png,details.png,tonight.png,radar.png}`。实拍按可用与授权范围取舍，后续补项先记入本行。私有工作材料放在本机忽略区，不进入发布包。
