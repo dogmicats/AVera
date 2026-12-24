@@ -14,9 +14,15 @@ interface CorrectionSourceInfo {
   item_stamp: string;
 }
 
+interface CurrentCreatorInfo {
+  id: number;
+  name: string;
+}
+
 interface CorrectionContextResp {
   ok?: boolean;
   source?: CorrectionSourceInfo;
+  current_creators?: CurrentCreatorInfo[];
   suggested_term?: string;
   detail?: string;
 }
@@ -96,6 +102,8 @@ export struct SourceCorrectionSheet {
   @State canCreateName: string = '';
   @State canSaveFolderRule: boolean = false;
   @State saveFolderRule: boolean = false;
+  @State currentCreators: CurrentCreatorInfo[] = [];
+  @State replaceCreatorId: number = 0; // 0 = 追加新署名，>0 = 精准替换该错误署名
 
   // 选中态：'work' | 'creator' | 'new_creator' | ''
   @State choiceKind: string = '';
@@ -134,6 +142,13 @@ export struct SourceCorrectionSheet {
         this.sourceVersion = data.source.version || '';
         this.itemStamp = data.source.item_stamp || '';
       }
+      if (Array.isArray(data.current_creators)) {
+        this.currentCreators = data.current_creators;
+        this.replaceCreatorId = data.current_creators.length === 1 ? data.current_creators[0].id : 0;
+      } else {
+        this.currentCreators = [];
+        this.replaceCreatorId = 0;
+      }
       this.term = data.suggested_term || '';
       this.loading = false;
       await this.runPreview();
@@ -162,6 +177,9 @@ export struct SourceCorrectionSheet {
         'term': this.term.trim(),
         'include_siblings': false
       };
+      if (this.replaceCreatorId > 0) {
+        body['replace_creator_id'] = this.replaceCreatorId;
+      }
       const raw: string = await httpPost(
         `${Store.I.user}/api/v1/catalog/sources/${this.sourceId}/correction-preview`,
         Store.I.token,
@@ -215,8 +233,14 @@ export struct SourceCorrectionSheet {
         payload['target_item_id'] = this.choiceId;
       } else if (this.choiceKind === 'creator') {
         payload['target_creator_id'] = this.choiceId;
+        if (this.replaceCreatorId > 0) {
+          payload['replace_creator_id'] = this.replaceCreatorId;
+        }
       } else if (this.choiceKind === 'new_creator') {
         payload['create_creator_name'] = this.canCreateName;
+        if (this.replaceCreatorId > 0) {
+          payload['replace_creator_id'] = this.replaceCreatorId;
+        }
       }
       const raw: string = await httpPost(
         `${Store.I.user}/api/v1/catalog/sources/${this.sourceId}/correction-apply`,
@@ -472,6 +496,46 @@ export struct SourceCorrectionSheet {
                   .fontColor(Theme.TEXT_DIM)
                   .width('100%')
                   .margin({ top: 4 })
+                if (this.currentCreators.length >= 2) {
+                  Column({ space: 6 }) {
+                    Text('多人署名处理方式（选一个替换错误署名，或仅追加）：')
+                      .fontSize(11)
+                      .fontColor(Theme.TEXT_FAINT)
+                      .width('100%')
+                    Flex({ wrap: FlexWrap.Wrap }) {
+                      ForEach(this.currentCreators, (cc: CurrentCreatorInfo) => {
+                        Text(`替换「${cc.name}」`)
+                          .fontSize(11)
+                          .fontColor(this.replaceCreatorId === cc.id ? Theme.ON_ACCENT : Theme.TEXT)
+                          .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                          .backgroundColor(this.replaceCreatorId === cc.id ? Theme.ACCENT : Theme.BG_RAISED)
+                          .borderRadius(8)
+                          .margin({ right: 6, bottom: 4 })
+                          .onClick(() => {
+                            this.replaceCreatorId = cc.id;
+                            this.runPreview();
+                          })
+                      }, (cc: CurrentCreatorInfo) => `rc-${cc.id}-${this.replaceCreatorId}`)
+                      Text('仅追加新署名')
+                        .fontSize(11)
+                        .fontColor(this.replaceCreatorId === 0 ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+                        .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                        .backgroundColor(this.replaceCreatorId === 0 ? Theme.ACCENT : Theme.BG_RAISED)
+                        .borderRadius(8)
+                        .margin({ bottom: 4 })
+                        .onClick(() => {
+                          this.replaceCreatorId = 0;
+                          this.runPreview();
+                        })
+                    }
+                    .width('100%')
+                  }
+                  .width('100%')
+                  .padding(8)
+                  .backgroundColor(Theme.CARD)
+                  .borderRadius(10)
+                  .border({ width: 0.5, color: Theme.STROKE })
+                }
                 ForEach(this.creatorCandidates.slice(0, 6), (c: CreatorCandidate) => {
                   Row({ space: 8 }) {
                     Column({ space: 2 }) {

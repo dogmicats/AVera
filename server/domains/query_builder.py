@@ -12,6 +12,7 @@ import datetime as dt
 import json
 import re
 import sqlite3
+import threading
 from collections import Counter
 from contextlib import nullcontext
 from typing import Any, Callable
@@ -264,7 +265,7 @@ class UnifiedQueryBuilder:
         )
 
     def _catalog_snapshot(self, excluded_directors: tuple[str, ...] = (), allowed: set[str] | None = None,
-                          *, owner: int | None = None) -> dict[str, Any]:
+                          *, owner: int | None = None, lazy: bool = False) -> dict[str, Any]:
         version = self.db.version("catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
                                   "source_observations", "catalog_metadata_changes", "local_copy_proofs",
                                   "personal_works", "personal_cast", "users")
@@ -273,17 +274,17 @@ class UnifiedQueryBuilder:
         def load():
             if owner is not None:
                 with self.db.catalog_for_user(owner) as reader:
-                    return self._load_snapshot(connection=reader, allowed=allowed)
-            return self._load_snapshot(allowed=allowed)
+                    return self._load_snapshot(connection=reader, allowed=allowed, lazy=lazy)
+            return self._load_snapshot(allowed=allowed, lazy=lazy)
 
-        snap = self._snapshots.get_or_create((scope, owner), load, version=version, shared=True)
+        snap = self._snapshots.get_or_create((scope, owner, lazy), load, version=version, shared=True)
         if not excluded_directors:
             return snap
         excluded = set(excluded_directors)
         return {**snap, "rows": [r for r in snap["rows"] if excluded.isdisjoint(r["_directors"])]}
 
     def _load_snapshot(self, *, connection=None, focus: int | None = None,
-                       allowed: set[str] | None = None) -> dict[str, Any]:
+                       allowed: set[str] | None = None, lazy: bool = False) -> dict[str, Any]:
         cloud_keys, roots = get_cloud_mount_scope(self.db)
         arg = (focus,) if focus is not None else ()
         only = " WHERE item_id=?" if arg else ""
@@ -300,6 +301,8 @@ class UnifiedQueryBuilder:
                         vcfg = {}
                     virtual_libs.append((str(lr["library_key"]), vcfg))
 
+            # Virtual library rules can inspect any item metadata.
+            lazy = lazy and not virtual_libs
             actor_rows = cconn.execute("SELECT id, canonical_name, gender, birthday, aliases_json, bio_json FROM actors").fetchall()
             actor_by_id = {int(r["id"]): dict(r) for r in actor_rows}
             actor_by_name = {str(r["canonical_name"]): r for r in actor_by_id.values()}
@@ -357,11 +360,17 @@ class UnifiedQueryBuilder:
                 slot["max_duration"] = max(slot["max_duration"], int(s["duration_sec"] or 0))
                 if s["is_online"]:
                     slot["online"] = True
-                accumulate_source_tags(slot, s, location=(lk_s, rp_s), kind=kind)
+                if not lazy:
+                    accumulate_source_tags(slot, s, location=(lk_s, rp_s), kind=kind)
                 if allowed is None or lk_s in allowed:
-                    slot.setdefault("files", []).append(measurements.measure(s, kind, names.get(lk_s, ""), rp_s, allowed))
+                    if lazy:
+                        slot.setdefault("_raw_files", []).append((s, kind, names.get(lk_s, ""), rp_s))
+                    else:
+                        slot.setdefault("files", []).append(measurements.measure(s, kind, names.get(lk_s, ""), rp_s, allowed))
 
             for iid, slot in src_info.items():
+                if lazy:
+                    continue
                 files = slot.pop("files", ())
                 slot["editions"] = file_facts.editions(files)
                 slot["first_source_at"] = min((e["fact"]["first_at"] for e in files if e["fact"]["first_at"]), default="")
@@ -381,7 +390,15 @@ class UnifiedQueryBuilder:
                 "FROM catalog_items" + (" WHERE id=?" if arg else ""), arg,
             )]
 
-        for r in rows:
+        hydration_lock = threading.RLock()
+
+        def hydrate_row(r):
+            with hydration_lock:
+                _hydrate_row(r)
+
+        def _hydrate_row(r):
+            if "_actors" in r:
+                return
             for field in ("actors", "tags"):
                 try:
                     values = json.loads(r.pop(field + "_json") or "[]")
@@ -413,6 +430,26 @@ class UnifiedQueryBuilder:
             r["_male"] = male
             r["_ages"] = {gender: tuple(values) for gender, values in ages.items()}
 
+        if not lazy:
+            for r in rows:
+                hydrate_row(r)
+
+        def hydrate_sources(slot):
+            with hydration_lock:
+                _hydrate_sources(slot)
+
+        def _hydrate_sources(slot):
+            if "_raw_files" not in slot:
+                return
+            for row, kind, _name, rel in slot["_raw_files"]:
+                accumulate_source_tags(slot, row, location=(str(row["library_key"] or ""), rel), kind=kind)
+            files = [measurements.measure(row, kind, name, rel, allowed)
+                     for row, kind, name, rel in slot["_raw_files"]]
+            slot.pop("_raw_files")
+            slot["editions"] = file_facts.editions(files)
+            slot["first_source_at"] = min((e["fact"]["first_at"] for e in files if e["fact"]["first_at"]), default="")
+            slot["latest_source_at"] = max((e["fact"]["added_at"] for e in files), default="")
+
         # Attach matching custom/virtual Media Library keys onto each item's `libs` set
         if virtual_libs:
             empty_slot: dict[str, Any] = {
@@ -435,6 +472,7 @@ class UnifiedQueryBuilder:
                 lib_item_counts[lk] = lib_item_counts.get(lk, 0) + 1
 
         snap = {
+            "lazy": lazy, "hydrate_row": hydrate_row, "hydrate_sources": hydrate_sources,
             "metadata_changes": measurements.metadata,
             "lib_id_to_key": lib_id_to_key,
             "lib_item_counts": lib_item_counts,
@@ -904,7 +942,12 @@ class UnifiedQueryBuilder:
         # 2. Load catalog base pool + source stats + actor metadata in bulk (fast & avoids N+1!)
         excluded = exclude_director or str(params.get("exclude_director") or "")
         directors = tuple(dict.fromkeys(name.strip() for name in excluded.split(",") if name.strip()))
-        snap = snapshot or self._catalog_snapshot(directors, allowed_library_keys, owner=user_id)
+        simple_keys = {"limit", "offset", "sort", "sort_by", "order"}
+        lazy = (snapshot is None and not directors and card_style != "membership"
+                and sort_key in {"recent", "created_at", "updated_at", "release", "number", "title", "runtime", "random", "versions", "file_count", "myrating", "rated_at"}
+                and not any(k not in simple_keys and v not in (None, "", False) for k, v in params.items()))
+        snap = snapshot or self._catalog_snapshot(directors, allowed_library_keys, owner=user_id, lazy=lazy)
+        lazy = snap.get("lazy", False)
         lib_id_to_key = snap["lib_id_to_key"]
         src_info = snap["src_info"]
         item_actor_ids = snap["item_actor_ids"]
@@ -1196,7 +1239,7 @@ class UnifiedQueryBuilder:
                     if str(params.get("prefix_exact")) == "1" and _number_family(number) != prefix_raw:
                         continue
 
-                actors, tags, score_val = r["_actors"], r["_tags"], r["_score"]
+                actors, tags, score_val = ((), (), 0.0) if lazy else (r["_actors"], r["_tags"], r["_score"])
 
                 if facet_kind and facet_name:
                     in_override = ck in facet_override_cks
@@ -1276,9 +1319,9 @@ class UnifiedQueryBuilder:
                     continue
 
                 total_cast = len(actors)
-                m_cnt = r["_male"]
+                m_cnt = 0 if lazy else r["_male"]
                 f_cnt = total_cast - m_cnt
-                ages_gender = r["_ages"][cast_age_gender]
+                ages_gender = () if lazy else r["_ages"][cast_age_gender]
 
                 if female_n and f_cnt not in female_n:
                     continue
@@ -1302,7 +1345,7 @@ class UnifiedQueryBuilder:
                     if not any(lo_a <= a <= hi_a for a in ages_gender):
                         continue
 
-                selected = file_facts.choose(
+                selected = None if lazy else file_facts.choose(
                     sinfo, facts_limits, "file_duration" if sort_key == "length" else sort_key,
                     marks=req_marks_filter, sub=sub_raw, stock=stock,
                     online=online_only, libs=req_lib_keys, folders=folder_scopes_parsed,
@@ -1489,6 +1532,19 @@ class UnifiedQueryBuilder:
 
         total = len(matched)
         page = matched[offset : offset + limit]
+
+        if lazy:
+            for e in page:
+                r, sinfo = e["row"], e["sinfo"]
+                snap["hydrate_row"](r)
+                snap["hydrate_sources"](sinfo)
+                e["actors"], e["tags"], e["score"] = r["_actors"], r["_tags"], r["_score"]
+                e["male_count"] = r["_male"]
+                e["cast_total"] = len(r["_actors"])
+                e["female_count"] = e["cast_total"] - e["male_count"]
+                e["fact"] = file_facts.choose(sinfo, facts_limits, sort_key, marks=req_marks_filter,
+                    sub=sub_raw, stock=stock, online=online_only, libs=req_lib_keys, folders=folder_scopes_parsed)
+                e["dates"].update(first_source_at=sinfo.get("first_source_at", ""), latest_source_at=sinfo.get("latest_source_at", ""))
 
         # 6. Enrich page cards with overrides, cover_override, temp_cover, marks, collections, history progress (P1-8)
         page_cks = [str(e["row"]["canonical_key"]) for e in page]

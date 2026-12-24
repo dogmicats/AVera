@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
 import '../core/app_state.dart';
 import '../core/models.dart';
 import '../theme/avera_tokens.dart';
@@ -948,11 +950,12 @@ class _BookshelfStoryReaderPageState extends State<_BookshelfStoryReaderPage> {
                     final pg = _pages[pIdx];
                     final frames = ((pg['frames'] as List?) ?? const []).map((e) => '$e').where((e) => e.isNotEmpty).toList();
                     final heroFrame = frames.isNotEmpty ? frames.first : '${pg['thumb'] ?? ''}';
-                    final hasClip = _clipMode != 'off' &&
-                        ((_clipMode == 'curated' && '${pg['clip'] ?? ''}'.isNotEmpty) ||
-                            (_clipMode == 'chapter' &&
-                                ('${pg['clip'] ?? ''}'.isNotEmpty ||
-                                    ((pg['frame_clips'] as List?)?.isNotEmpty ?? false))));
+                    final frameClips = ((pg['frame_clips'] as List?) ?? const []).map((e) => '$e').where((e) => e.isNotEmpty).toList();
+                    final rawClipUrl = _clipMode == 'off'
+                        ? ''
+                        : (_clipMode == 'curated'
+                            ? '${pg['clip'] ?? ''}'.trim()
+                            : (frameClips.isNotEmpty ? frameClips.first : '${pg['clip'] ?? ''}'.trim()));
                     return Padding(
                       padding: const EdgeInsets.only(bottom: 28),
                       child: Column(
@@ -973,28 +976,10 @@ class _BookshelfStoryReaderPageState extends State<_BookshelfStoryReaderPage> {
                               borderRadius: BorderRadius.circular(12),
                               child: AspectRatio(
                                 aspectRatio: 16 / 9,
-                                child: Stack(
-                                  fit: StackFit.expand,
-                                  children: [
-                                    AveraCachedImage(url: app.api.resolveUrl(heroFrame), fit: BoxFit.cover),
-                                    if (hasClip)
-                                      Positioned(
-                                        right: 8,
-                                        bottom: 8,
-                                        child: Container(
-                                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                                          decoration: BoxDecoration(
-                                            color: const Color(0xB30B0B12),
-                                            borderRadius: BorderRadius.circular(8),
-                                            border: Border.all(color: gold.withValues(alpha: 0.5), width: 0.6),
-                                          ),
-                                          child: Text(
-                                            _clipMode == 'curated' ? '精选呼吸 · MP4' : '每章主图 · MP4',
-                                            style: const TextStyle(fontSize: 10, color: gold),
-                                          ),
-                                        ),
-                                      ),
-                                  ],
+                                child: _SilentClipPreview(
+                                  posterUrl: app.api.resolveUrl(heroFrame),
+                                  clipUrl: rawClipUrl.isNotEmpty ? app.api.resolveUrl(rawClipUrl) : '',
+                                  modeLabel: _clipMode == 'curated' ? '精选呼吸' : '每章主图',
                                 ),
                               ),
                             ),
@@ -1014,6 +999,132 @@ class _BookshelfStoryReaderPageState extends State<_BookshelfStoryReaderPage> {
                     );
                   },
                 ),
+    );
+  }
+}
+
+/// 无声循环短动图（H.264 MP4）预览组件：
+/// - clipUrl 为空时仅渲染静态高清封面（0 视频请求）；
+/// - 开启时使用 media_kit 静音循环播放并保留单章静帧切换，加载失败或离屏时自动回退静帧并释放解码器。
+class _SilentClipPreview extends StatefulWidget {
+  const _SilentClipPreview({
+    required this.posterUrl,
+    required this.clipUrl,
+    required this.modeLabel,
+  });
+
+  final String posterUrl;
+  final String clipUrl;
+  final String modeLabel;
+
+  @override
+  State<_SilentClipPreview> createState() => _SilentClipPreviewState();
+}
+
+class _SilentClipPreviewState extends State<_SilentClipPreview> {
+  Player? _player;
+  VideoController? _controller;
+  bool _playing = true;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncPlayer();
+  }
+
+  @override
+  void didUpdateWidget(covariant _SilentClipPreview oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.clipUrl != widget.clipUrl) {
+      _disposePlayer();
+      _failed = false;
+      _playing = true;
+      _syncPlayer();
+    }
+  }
+
+  void _syncPlayer() {
+    if (widget.clipUrl.isEmpty || !_playing || _failed) return;
+    try {
+      final p = Player(configuration: const PlayerConfiguration(muted: true));
+      final c = VideoController(p);
+      p.setVolume(0);
+      p.setPlaylistMode(PlaylistMode.single);
+      p.stream.error.listen((_) {
+        if (mounted) {
+          _disposePlayer();
+          setState(() => _failed = true);
+        }
+      });
+      p.open(Media(widget.clipUrl), play: true);
+      _player = p;
+      _controller = c;
+    } catch (_) {
+      _failed = true;
+    }
+  }
+
+  void _disposePlayer() {
+    final p = _player;
+    _player = null;
+    _controller = null;
+    if (p != null) {
+      unawaited(p.dispose());
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposePlayer();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const gold = Color(0xFFE6BC7B);
+    final hasClip = widget.clipUrl.isNotEmpty && !_failed;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        AveraCachedImage(url: widget.posterUrl, fit: BoxFit.cover),
+        if (hasClip && _playing && _controller != null)
+          Video(
+            controller: _controller!,
+            controls: NoVideoControls,
+            fit: BoxFit.cover,
+            fill: Colors.transparent,
+          ),
+        if (hasClip)
+          Positioned(
+            right: 8,
+            bottom: 8,
+            child: GestureDetector(
+              onTap: () {
+                setState(() {
+                  _playing = !_playing;
+                  if (_playing) {
+                    _syncPlayer();
+                  } else {
+                    _disposePlayer();
+                  }
+                });
+              },
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: const Color(0xB30B0B12),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: gold.withValues(alpha: 0.5), width: 0.6),
+                ),
+                child: Text(
+                  _playing ? '${widget.modeLabel} · 动图' : '静帧',
+                  style: const TextStyle(fontSize: 10, color: gold),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

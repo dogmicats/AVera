@@ -1681,23 +1681,59 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     );
   }
 
+  bool _translatingSub = false;
+
   Future<void> _startSubtitleTranslation(String mode) async {
     final mid = widget.itemId ?? 0;
-    if (mid <= 0) return;
+    if (mid <= 0 || _translatingSub) return;
     final app = AveraAppScope.of(context);
-    _flashHud(mode == 'bilingual' ? '正在提交双语字幕翻译…' : '正在提交中文字幕翻译…');
+    setState(() => _translatingSub = true);
+    _flashHud('正在核验可翻译源字幕轨…');
     try {
-      await app.api.postJson(
+      final status = await app.api.getJson('/api/v1/subtitles/translation/$mid');
+      if (!mounted) return;
+      if (status['can_translate'] == false) {
+        _flashHud('${status['reason'] ?? '当前无翻译权限或未配置 AI 模型'}');
+        return;
+      }
+      var sid = _captions.selectedId.trim();
+      var revision = '${status['revision'] ?? ''}'.trim();
+      final tracks = ((status['source_tracks'] as List?) ?? (status['tracks'] as List?) ?? const [])
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+      final validSids = tracks
+          .map((t) => '${t['sid'] ?? t['id'] ?? ''}'.trim())
+          .where((s) => s.isNotEmpty)
+          .toSet();
+      if (sid.isEmpty || (validSids.isNotEmpty && !validSids.contains(sid))) {
+        final rec = '${status['recommended_sid'] ?? ''}'.trim();
+        sid = rec.isNotEmpty ? rec : (validSids.isNotEmpty ? validSids.first : '');
+      }
+      if (sid.isEmpty) {
+        _flashHud('未检测到可核验的外语源字幕轨，暂无法发起翻译');
+        return;
+      }
+      final res = await app.api.postJson(
         '/api/v1/subtitles/translation/$mid',
-        body: {'source_sid': _captions.selectedId, 'mode': mode},
+        body: {
+          'source_sid': sid,
+          'mode': mode,
+          if (revision.isNotEmpty) 'revision': revision,
+        },
       );
-      if (mounted) {
-        _flashHud(mode == 'bilingual' ? '双语字幕翻译已启动，完成后刷新字幕' : '中文字幕翻译已启动，完成后刷新字幕');
+      if (!mounted) return;
+      if (res['ok'] == false) {
+        _flashHud('${res['error'] ?? '字幕翻译提交未受理'}');
+      } else {
+        _flashHud(mode == 'bilingual' ? '双语字幕翻译已受理，完成后可在字幕面板启用' : '中文字幕翻译已受理，完成后可在字幕面板启用');
       }
     } catch (_) {
       if (mounted) {
-        _flashHud('字幕翻译启动失败，请确认已配置 AI 模型且有可用源字幕');
+        _flashHud('核验或启动字幕翻译失败，请确认已配置 AI 模型且有可用外语字幕');
       }
+    } finally {
+      if (mounted) setState(() => _translatingSub = false);
     }
   }
 
@@ -1706,28 +1742,24 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     if (mid <= 0) return;
     final app = AveraAppScope.of(context);
     const gold = Color(0xFFE6BC7B);
+    // 将正文拉取固定在本次打开的单一 Future 上，避免播放位置流刷新重复拉全文
+    final storyFuture = app.api.getJson(
+      '/api/user/story/$mid',
+      query: const {'style': 'ultimate', 'auto': '1', 'read_only': '1', 'voices': '1'},
+    );
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: const Color(0xF012101A),
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
       builder: (ctx) => FutureBuilder<Map<String, dynamic>>(
-        future: app.api.getJson(
-          '/api/user/story/$mid',
-          query: const {'style': 'ultimate', 'auto': '1', 'read_only': '1', 'voices': '1'},
-        ),
+        future: storyFuture,
         builder: (ctx, snap) {
-          final nowMs = _player.state.position.inMilliseconds;
           final data = snap.data;
           final pages = ((data?['pages'] as List?) ?? const [])
               .whereType<Map>()
               .map((e) => Map<String, dynamic>.from(e))
               .toList();
-          var activeIdx = 0;
-          for (var i = 0; i < pages.length; i++) {
-            final sm = (pages[i]['start_ms'] as num?)?.toInt() ?? 0;
-            if (sm <= nowMs) activeIdx = i;
-          }
           return DraggableScrollableSheet(
             expand: false,
             initialChildSize: 0.62,
@@ -1762,37 +1794,58 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
                 Expanded(
                   child: snap.connectionState == ConnectionState.waiting
                       ? const Center(child: CircularProgressIndicator(color: gold))
-                      : pages.isEmpty
+                      : snap.hasError
                           ? const Center(
                               child: Padding(
                                 padding: EdgeInsets.all(24),
                                 child: Text(
-                                  '这部影片还没有已成书的视觉小说，可先在详情页或故事书架执笔生成。',
+                                  '读取伴读小说失败，请检查网络连接后重试。',
                                   textAlign: TextAlign.center,
                                   style: TextStyle(color: AveraTokens.textDim, fontSize: 13),
                                 ),
                               ),
                             )
-                          : ListView.separated(
-                              controller: scrollCtrl,
-                              padding: const EdgeInsets.all(14),
-                              itemCount: pages.length,
-                              separatorBuilder: (_, __) => const SizedBox(height: 10),
-                              itemBuilder: (_, idx) {
-                                final pg = pages[idx];
-                                final active = idx == activeIdx;
-                                final startMs = (pg['start_ms'] as num?)?.toInt() ?? 0;
-                                return Container(
-                                  padding: const EdgeInsets.all(12),
-                                  decoration: BoxDecoration(
-                                    color: active ? gold.withValues(alpha: 0.16) : Colors.white.withValues(alpha: 0.05),
-                                    borderRadius: BorderRadius.circular(12),
-                                    border: Border.all(
-                                      color: active ? gold.withValues(alpha: 0.55) : Colors.white12,
-                                      width: 0.75,
+                          : pages.isEmpty
+                              ? const Center(
+                                  child: Padding(
+                                    padding: EdgeInsets.all(24),
+                                    child: Text(
+                                      '这部影片还没有已成书的视觉小说，可先在详情页或故事书架执笔生成。',
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(color: AveraTokens.textDim, fontSize: 13),
                                     ),
                                   ),
-                                  child: Column(
+                                )
+                              : StreamBuilder<Duration>(
+                                  stream: _player.stream.position,
+                                  initialData: _player.state.position,
+                                  builder: (ctx, posSnap) {
+                                    final nowMs = (posSnap.data ?? _player.state.position).inMilliseconds;
+                                    var activeIdx = 0;
+                                    for (var i = 0; i < pages.length; i++) {
+                                      final sm = (pages[i]['start_ms'] as num?)?.toInt() ?? 0;
+                                      if (sm <= nowMs) activeIdx = i;
+                                    }
+                                    return ListView.separated(
+                                      controller: scrollCtrl,
+                                      padding: const EdgeInsets.all(14),
+                                      itemCount: pages.length,
+                                      separatorBuilder: (_, __) => const SizedBox(height: 10),
+                                      itemBuilder: (_, idx) {
+                                        final pg = pages[idx];
+                                        final active = idx == activeIdx;
+                                        final startMs = (pg['start_ms'] as num?)?.toInt() ?? 0;
+                                        return Container(
+                                          padding: const EdgeInsets.all(12),
+                                          decoration: BoxDecoration(
+                                            color: active ? gold.withValues(alpha: 0.16) : Colors.white.withValues(alpha: 0.05),
+                                            borderRadius: BorderRadius.circular(12),
+                                            border: Border.all(
+                                              color: active ? gold.withValues(alpha: 0.55) : Colors.white12,
+                                              width: 0.75,
+                                            ),
+                                          ),
+                                          child: Column(
                                     crossAxisAlignment: CrossAxisAlignment.start,
                                     children: [
                                       GestureDetector(
@@ -1833,7 +1886,9 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
                                   ),
                                 );
                               },
-                            ),
+                            );
+                          },
+                        ),
                 ),
               ],
             ),

@@ -46,6 +46,8 @@ class _SourceCorrectionSheetBodyState extends State<_SourceCorrectionSheetBody> 
   String _createName = '';
   bool _canSaveFolderRule = false;
   bool _saveFolderRule = false;
+  List<Map<String, dynamic>> _currentCreators = const [];
+  int _replaceCreatorId = 0; // 0 = 仅追加新署名，>0 = 精准替换该错误署名
 
   String _choiceKind = ''; // 'work' | 'creator' | 'new_creator'
   int _choiceId = 0;
@@ -85,6 +87,12 @@ class _SourceCorrectionSheetBodyState extends State<_SourceCorrectionSheetBody> 
       _folderName = '${src['folder_name'] ?? ''}';
       _sourceVersion = '${src['version'] ?? ''}';
       _itemStamp = '${src['item_stamp'] ?? ''}';
+      final curCreators = ((res['current_creators'] as List?) ?? const [])
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+      _currentCreators = curCreators;
+      _replaceCreatorId = curCreators.length == 1 ? ((curCreators.first['id'] as num?)?.toInt() ?? 0) : 0;
       _termCtrl.text = '${res['suggested_term'] ?? ''}';
       setState(() => _loading = false);
       await _runPreview();
@@ -114,7 +122,11 @@ class _SourceCorrectionSheetBodyState extends State<_SourceCorrectionSheetBody> 
     try {
       final res = await app.api.postJson(
         '/api/v1/catalog/sources/${widget.sourceId}/correction-preview',
-        body: {'term': _termCtrl.text.trim(), 'include_siblings': false},
+        body: {
+          'term': _termCtrl.text.trim(),
+          'include_siblings': false,
+          if (_replaceCreatorId > 0) 'replace_creator_id': _replaceCreatorId,
+        },
       );
       if (!mounted || seq != _previewSeq) return;
       final create = (res['can_create_creator'] as Map?) ?? const {};
@@ -167,6 +179,8 @@ class _SourceCorrectionSheetBodyState extends State<_SourceCorrectionSheetBody> 
         if (_choiceKind == 'work') 'target_item_id': _choiceId,
         if (_choiceKind == 'creator') 'target_creator_id': _choiceId,
         if (_choiceKind == 'new_creator') 'create_creator_name': _createName,
+        if ((_choiceKind == 'creator' || _choiceKind == 'new_creator') && _replaceCreatorId > 0)
+          'replace_creator_id': _replaceCreatorId,
       };
       final res = await app.api.postJson(
         '/api/v1/catalog/sources/${widget.sourceId}/correction-apply',
@@ -381,6 +395,35 @@ class _SourceCorrectionSheetBodyState extends State<_SourceCorrectionSheetBody> 
                     if (_creatorCands.isNotEmpty || (_canCreate && _createName.isNotEmpty)) ...[
                       const SizedBox(height: 6),
                       const Text('归属到国产/网黄博主', style: TextStyle(fontSize: 11.5, color: AveraTokens.textDim)),
+                      if (_currentCreators.length >= 2) ...[
+                        const SizedBox(height: 6),
+                        const Text('多人署名处理方式（选一个替换错误署名，或仅追加）：',
+                            style: TextStyle(fontSize: 11, color: AveraTokens.textFaint)),
+                        const SizedBox(height: 4),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          children: [
+                            for (final cc in _currentCreators)
+                              ChoiceChip(
+                                label: Text('替换「${cc['name'] ?? ''}」', style: const TextStyle(fontSize: 11)),
+                                selected: _replaceCreatorId == ((cc['id'] as num?)?.toInt() ?? 0),
+                                onSelected: (_) {
+                                  setState(() => _replaceCreatorId = (cc['id'] as num?)?.toInt() ?? 0);
+                                  _runPreview();
+                                },
+                              ),
+                            ChoiceChip(
+                              label: const Text('仅追加新署名', style: TextStyle(fontSize: 11)),
+                              selected: _replaceCreatorId == 0,
+                              onSelected: (_) {
+                                setState(() => _replaceCreatorId = 0);
+                                _runPreview();
+                              },
+                            ),
+                          ],
+                        ),
+                      ],
                       const SizedBox(height: 6),
                       for (final c in _creatorCands.take(6))
                         _candTile(

@@ -22,9 +22,42 @@ from server.db.connection import DatabaseManager, sqlite_hot_copy, utc_now_iso
 PORTABLE_BACKUP_FORMAT = "avera.portable.v1"
 _HOT_BACKUP_LOCK = threading.Lock()
 
+_PORTABLE_SCOPE = {
+    "kind": "portable_user_json",
+    "included": ["favorites", "ratings", "watch_history_and_progress", "watch_later", "collections", "subtitle_choices", "personal_tags", "annotations", "comments", "frame_picks", "visible_library_chapters", "smart_collections", "moment_playlists", "radar_follows", "manual_metadata_overrides", "tombstones", "tier_snapshots"],
+    "excluded": ["original_video_files", "external_subtitle_files", "thumbnail_and_animation_cache"],
+}
+_HOT_SCOPE = {
+    "kind": "server_hot_zip",
+    "included": ["user_database", "non_secret_settings_summary", "catalog_locked_fields_summary"],
+    "excluded": ["catalog_database", "original_video_files", "external_subtitle_files", "thumbnail_and_animation_cache"],
+}
+
+
+def _import_scope(payload: dict[str, Any], on) -> dict[str, Any]:
+    # Describe the supplied package, including older packages with absent sections.
+    mapping = {
+        "favorites": ("items", "favorites"), "ratings": ("items", "ratings"),
+        "watch_history_and_progress": ("items", "history"), "watch_later": ("items", "watch_later"),
+        "collections": ("items", "collections"), "subtitle_choices": ("subtitle_choices", "subtitle_choices"),
+        "personal_tags": ("personal_tags", "personal_tags"), "annotations": ("annotations", "annotations"),
+        "comments": ("user_comments", "user_comments"), "frame_picks": ("frame_picks", "frame_picks"),
+        "visible_library_chapters": ("ai_chapters", "ai_chapters"), "smart_collections": ("smart_collections", "smart_collections"),
+        "moment_playlists": ("moment_playlists", "moment_playlists"), "radar_follows": ("radar_follows", "radar_follows"),
+        "manual_metadata_overrides": ("meta_overrides", "meta_overrides"),
+        "tombstones": ("tombstones", "tombstones"), "tier_snapshots": ("tier_snapshots", "tier_snapshots"),
+    }
+    included = [name for name, (field, kind) in mapping.items() if field in payload and on(kind)]
+    if "collection_definitions" in payload and on("collections") and "collections" not in included:
+        included.append("collections")
+    if "cover_overrides" in payload and on("meta_overrides") and "manual_metadata_overrides" not in included:
+        included.append("manual_metadata_overrides")
+    return {"kind": _PORTABLE_SCOPE["kind"], "included": included, "excluded": list(_PORTABLE_SCOPE["excluded"])}
+
+
 # Parent tables precede children so restored rows can satisfy foreign keys.
 _JOURNAL_TABLES = (
-    "favorites", "user_ratings", "history", "history_versions", "watch_later",
+    "personal_tags", "subtitle_choice", "favorites", "user_ratings", "history", "history_versions", "watch_later",
     "collections", "collection_items", "tombstone_ledger", "tier_snapshot",
     "annotations", "user_comments", "frame_picks", "media_chapters", "smart_collections",
     "moment_playlists", "moment_playlist_items", "radar_follows", "meta_override", "cover_override",
@@ -107,6 +140,7 @@ class BackupManager:
             ]
 
         meta = {
+            "scope_manifest": _HOT_SCOPE,
             "format": "avera.hotbackup.v1",
             "version": VERSION,
             "kind": kind,
@@ -146,6 +180,7 @@ class BackupManager:
             "size_bytes": size_bytes,
             "created_at": meta["created_at"],
             "pruned": pruned,
+            "scope_manifest": _HOT_SCOPE,
         }
 
     def prune_hot_backups(self) -> int:
@@ -166,6 +201,7 @@ class BackupManager:
         for p in sorted(self.backups_dir.glob("avera_hot_*.zip"), key=lambda x: x.stat().st_mtime, reverse=True):
             out.append({
                 "filename": p.name,
+                "scope_manifest": _HOT_SCOPE,
                 "size_bytes": p.stat().st_size,
                 "modified_at": dt.datetime.fromtimestamp(p.stat().st_mtime, dt.timezone.utc)
                 .replace(microsecond=0)
@@ -199,6 +235,12 @@ class BackupManager:
     def export_portable(self, user_id: int = 1, *, allowed_library_keys: set[str] | None = None) -> dict[str, Any]:
         """Portable canonical_key-anchored JSON export (survives NAS/source switches)."""
         with self.db.user_db() as uconn:
+            personal_tags = [dict(r) for r in uconn.execute("SELECT canonical_key,name,origin,removed,updated_at FROM personal_tags WHERE user_id=?", (user_id,))]
+            subtitle_choices = [dict(r) for r in uconn.execute(
+                "SELECT canonical_key,subtitle_id,updated_at FROM subtitle_choice WHERE user_id=?", (user_id,)
+            )]
+            for choice in subtitle_choices:
+                choice["disabled"] = choice["subtitle_id"] == ""
             favs = {
                 r["canonical_key"]: r["created_at"]
                 for r in uconn.execute("SELECT canonical_key, created_at FROM favorites WHERE user_id = ?", (user_id,))
@@ -325,6 +367,8 @@ class BackupManager:
                     "WHERE s.library_key IN (SELECT value FROM json_each(?))",
                     (json.dumps(sorted(allowed_library_keys)),),
                 )}
+            personal_tags = [r for r in personal_tags if r["canonical_key"] in visible]
+            subtitle_choices = [r for r in subtitle_choices if r["canonical_key"] in visible]
             favs = {k: v for k, v in favs.items() if k in visible}
             hist = {k: v for k, v in hist.items() if k in visible}
             later = {k: v for k, v in later.items() if k in visible}
@@ -407,11 +451,16 @@ class BackupManager:
             })
 
         return {
+            "scope_manifest": _PORTABLE_SCOPE,
+            "subtitle_choices": subtitle_choices,
+            "personal_tags": personal_tags,
             "format": PORTABLE_BACKUP_FORMAT,
             "exported_at": utc_now_iso(),
             "server_version": VERSION,
             "count": len(items),
             "counts": {
+                "subtitle_choices": len(subtitle_choices),
+                "personal_tags": len(personal_tags),
                 "favorites": len(favs),
                 "ratings": len(rates),
                 "history": len(hist),
@@ -500,9 +549,9 @@ class BackupManager:
             "favorites": 0, "ratings": 0, "history": 0, "watch_later": 0, "collections": 0,
             "tombstones": 0, "tier_snapshots": 0, "annotations": 0, "user_comments": 0,
             "frame_picks": 0, "ai_chapters": 0, "smart_collections": 0, "moment_playlists": 0,
-            "radar_follows": 0, "meta_overrides": 0,
+            "radar_follows": 0, "meta_overrides": 0, "subtitle_choices": 0, "personal_tags": 0,
         }
-        skipped = {"ai_chapters": 0, "meta_overrides": 0}
+        skipped = {"ai_chapters": 0, "meta_overrides": 0, "subtitle_choices": 0, "personal_tags": 0}
         snap_name = ""
         if not dry_run and save_snapshot:
             snap_name = self._save_pre_import_snapshot(user_id=user_id)
@@ -588,6 +637,39 @@ class BackupManager:
                     uconn.execute("DELETE FROM collections WHERE user_id = ?", (user_id,))
                 if on("meta_overrides") and isinstance(payload.get("cover_overrides"), list):
                     uconn.execute("DELETE FROM cover_override WHERE user_id = ?", (user_id,))
+
+            if on("personal_tags"):
+                for tag in payload.get("personal_tags") or []:
+                    if not isinstance(tag, dict):
+                        continue
+                    ck, name = str(tag.get("canonical_key") or "").strip(), str(tag.get("name") or "").strip()
+                    if not ck or not name:
+                        continue
+                    stamp = str(tag.get("updated_at") or "")
+                    existing = uconn.execute("SELECT updated_at FROM personal_tags WHERE user_id=? AND canonical_key=? AND name=?", (user_id, ck, name)).fetchone()
+                    if existing and (not stamp or str(existing[0] or "") >= stamp):
+                        skipped["personal_tags"] += 1
+                        continue
+                    if not dry_run:
+                        uconn.execute("INSERT INTO personal_tags(user_id,canonical_key,name,origin,removed,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,canonical_key,name) DO UPDATE SET origin=excluded.origin,removed=excluded.removed,updated_at=excluded.updated_at", (user_id, ck, name, str(tag.get("origin") or "manual"), int(bool(tag.get("removed"))), stamp or now))
+                    applied["personal_tags"] += 1
+
+            if on("subtitle_choices"):
+                for choice in payload.get("subtitle_choices") or []:
+                    if not isinstance(choice, dict):
+                        continue
+                    ck = str(choice.get("canonical_key") or "").strip()
+                    if not ck:
+                        continue
+                    stamp = str(choice.get("updated_at") or "")
+                    existing = uconn.execute("SELECT updated_at FROM subtitle_choice WHERE user_id=? AND canonical_key=?", (user_id, ck)).fetchone()
+                    if existing and (not stamp or str(existing[0] or "") >= stamp):
+                        skipped["subtitle_choices"] += 1
+                        continue
+                    subtitle_id = "" if choice.get("disabled") is True else str(choice.get("subtitle_id") or "")
+                    if not dry_run:
+                        uconn.execute("INSERT INTO subtitle_choice(user_id,canonical_key,subtitle_id,updated_at) VALUES(?,?,?,?) ON CONFLICT(user_id,canonical_key) DO UPDATE SET subtitle_id=excluded.subtitle_id,updated_at=excluded.updated_at", (user_id, ck, subtitle_id, stamp or now))
+                    applied["subtitle_choices"] += 1
 
             if on("collections") and not dry_run:
                 for folder in payload.get("collection_definitions") or []:
@@ -982,6 +1064,8 @@ class BackupManager:
             "ok": True,
             "mode": mode,
             "dry_run": dry_run,
+            "scope_manifest": _import_scope(payload, on),
+            "warnings": (["External video, subtitle files and image caches are not included."] + ([f"Skipped {sum(skipped.values())} older or equal records."] if sum(skipped.values()) else [])) if dry_run else [],
             "applied": applied,
             "skipped": skipped,
             "matched": matched,
