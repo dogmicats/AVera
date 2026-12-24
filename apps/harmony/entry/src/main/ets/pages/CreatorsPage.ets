@@ -1265,6 +1265,22 @@ struct CreatorsPage {
         Text(this.expandedLibId === item.id ? '收起作品 ▴' : '查看作品 ▾')
           .fontSize(12).fontColor(Theme.ACCENT_INK).padding({ top: 4, bottom: 4 }).maxLines(1)
           .onClick(() => { this.toggleLibExpand(item); })
+        if (item.item_count > 0) {
+          Text('刷短片')
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.ON_ACCENT)
+            .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+            .backgroundColor(Theme.ACCENT)
+            .borderRadius(Theme.R_PILL)
+            .maxLines(1)
+            .onClick(() => {
+              router.pushUrl({
+                url: 'pages/ShortsPage',
+                params: { mode: 'cn_clips', creatorId: item.id, creatorName: item.name }
+              });
+            })
+        }
         Blank()
         if (this.isAdmin) {
           if (['cn_studio', 'western_star', 'western_performer', '3d_artist', 'comic_creator', 'fc2_seller'].indexOf(item.creator_kind) >= 0) {

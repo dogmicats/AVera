@@ -3,7 +3,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { curves, display, window } from '@kit.ArkUI';
 import { router } from '@kit.ArkUI';
-import { httpGet } from '../common/Http';
+import { httpGet, httpPost } from '../common/Http';
 import { GripSense, GripHand } from '../common/GripSense';
 import { Store } from '../common/Store';
 import { PoolParams } from '../common/PoolParams';
@@ -62,6 +62,246 @@ interface ShortItem {
   plot_tags?: string[];
   heat?: number;
   palette?: MediaPalette;
+  /** 三模式流式剧场扩展字段（国产小片 / 短剧连刷） */
+  file_key?: string;
+  full_play?: boolean;
+  content_type?: string;
+  episode_label?: string;
+  drama_key?: string;
+  drama_title?: string;
+  finished?: boolean;
+}
+
+interface LocalDramaVersion {
+  item_id: number;
+  source_id: number;
+  file_key: string;
+  canonical_key: string;
+  online: boolean;
+  position: number;
+  duration: number;
+  finished: boolean;
+  episode_label: string;
+}
+
+interface LocalDramaEpisode {
+  season: number;
+  number: number;
+  label: string;
+  versions: LocalDramaVersion[];
+}
+
+interface LocalDramaSummary {
+  key: string;
+  title: string;
+  poster_url: string;
+  following: boolean;
+  available: number;
+  resume: LocalDramaVersion | undefined;
+  next: LocalDramaVersion | undefined;
+  first: LocalDramaVersion | undefined;
+  episodes: LocalDramaEpisode[];
+}
+
+interface ShortsHistoryPayload {
+  metadata_id: number;
+  position: number;
+  duration: number;
+  finished: boolean;
+  file_key: string;
+  client_ts_ms: number;
+}
+
+function parseLocalDramaVer(raw: Object | undefined | null): LocalDramaVersion | undefined {
+  if (raw === undefined || raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const o: Record<string, Object> = raw as Record<string, Object>;
+  const itemId: number = typeof o['item_id'] === 'number' ? Math.trunc(o['item_id'] as number) : 0;
+  const sourceId: number = typeof o['source_id'] === 'number' ? Math.trunc(o['source_id'] as number) : 0;
+  if (itemId <= 0 || sourceId <= 0) {
+    return undefined;
+  }
+  const fk: string = typeof o['file_key'] === 'string' && (o['file_key'] as string).trim().length > 0
+    ? (o['file_key'] as string).trim()
+    : `f${sourceId}`;
+  return {
+    item_id: itemId,
+    source_id: sourceId,
+    file_key: fk,
+    canonical_key: typeof o['canonical_key'] === 'string' ? (o['canonical_key'] as string) : '',
+    online: o['online'] === true,
+    position: typeof o['position'] === 'number' && isFinite(o['position'] as number) ? (o['position'] as number) : 0,
+    duration: typeof o['duration'] === 'number' && isFinite(o['duration'] as number) ? (o['duration'] as number) : 0,
+    finished: o['finished'] === true,
+    episode_label: typeof o['episode_label'] === 'string' ? (o['episode_label'] as string) : ''
+  };
+}
+
+function canPlayLocalDramaVer(v: LocalDramaVersion | undefined): boolean {
+  return v !== undefined && v.online && v.item_id > 0 && v.source_id > 0;
+}
+
+function parseLocalDramas(rawText: string): LocalDramaSummary[] {
+  const parsed: Record<string, Object> = JSON.parse(rawText) as Record<string, Object>;
+  const rawItems: Object | undefined = parsed['items'];
+  if (!Array.isArray(rawItems)) {
+    return [];
+  }
+  const out: LocalDramaSummary[] = [];
+  const list: Object[] = rawItems as Object[];
+  for (let i: number = 0; i < list.length; i++) {
+    const entry: Object = list[i];
+    if (entry === undefined || entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      continue;
+    }
+    const o: Record<string, Object> = entry as Record<string, Object>;
+    const key: string = typeof o['key'] === 'string' ? (o['key'] as string).trim() : '';
+    if (key.length === 0) {
+      continue;
+    }
+    const eps: LocalDramaEpisode[] = [];
+    const rawEps: Object | undefined = o['episodes'];
+    let playableEpCount: number = 0;
+    if (Array.isArray(rawEps)) {
+      const epList: Object[] = rawEps as Object[];
+      for (let j: number = 0; j < epList.length; j++) {
+        const er: Object = epList[j];
+        if (er === undefined || er === null || typeof er !== 'object' || Array.isArray(er)) {
+          continue;
+        }
+        const eo: Record<string, Object> = er as Record<string, Object>;
+        const num: number = typeof eo['number'] === 'number' ? Math.trunc(eo['number'] as number) : 0;
+        const season: number = typeof eo['season'] === 'number' ? Math.trunc(eo['season'] as number) : 0;
+        const label: string = typeof eo['label'] === 'string' && (eo['label'] as string).trim().length > 0
+          ? (eo['label'] as string).trim()
+          : (season > 0 ? `S${season}E${num}` : `第 ${num} 集`);
+        const vers: LocalDramaVersion[] = [];
+        const rawVers: Object | undefined = eo['versions'];
+        if (Array.isArray(rawVers)) {
+          const vList: Object[] = rawVers as Object[];
+          for (let k: number = 0; k < vList.length; k++) {
+            const v: LocalDramaVersion | undefined = parseLocalDramaVer(vList[k]);
+            if (v !== undefined) {
+              vers.push(v);
+            }
+          }
+        }
+        let hasOnline: boolean = false;
+        for (let k: number = 0; k < vers.length; k++) {
+          if (canPlayLocalDramaVer(vers[k])) {
+            hasOnline = true;
+            break;
+          }
+        }
+        if (hasOnline) {
+          playableEpCount++;
+        }
+        eps.push({ season: season, number: num, label: label, versions: vers });
+      }
+    }
+    if (playableEpCount <= 0) {
+      continue;
+    }
+    out.push({
+      key: key,
+      title: typeof o['title'] === 'string' && (o['title'] as string).trim().length > 0
+        ? (o['title'] as string).trim()
+        : '未命名短剧',
+      poster_url: typeof o['poster_url'] === 'string' ? (o['poster_url'] as string).trim() : '',
+      following: o['following'] === true,
+      available: typeof o['available'] === 'number' ? Math.trunc(o['available'] as number) : playableEpCount,
+      resume: parseLocalDramaVer(o['resume']),
+      next: parseLocalDramaVer(o['next']),
+      first: parseLocalDramaVer(o['first']),
+      episodes: eps
+    });
+  }
+  return out;
+}
+
+function buildDramaShortItems(drama: LocalDramaSummary): ShortItem[] {
+  const out: ShortItem[] = [];
+  for (let i: number = 0; i < drama.episodes.length; i++) {
+    const ep: LocalDramaEpisode = drama.episodes[i];
+    let chosen: LocalDramaVersion | undefined = undefined;
+    if (drama.resume !== undefined) {
+      for (let k: number = 0; k < ep.versions.length; k++) {
+        const v: LocalDramaVersion = ep.versions[k];
+        if (canPlayLocalDramaVer(v) && v.item_id === drama.resume.item_id && v.source_id === drama.resume.source_id) {
+          chosen = v;
+          break;
+        }
+      }
+    }
+    if (chosen === undefined) {
+      for (let k: number = 0; k < ep.versions.length; k++) {
+        if (canPlayLocalDramaVer(ep.versions[k])) {
+          chosen = ep.versions[k];
+          break;
+        }
+      }
+    }
+    if (chosen === undefined) {
+      continue;
+    }
+    const epLabel: string = ep.label.length > 0
+      ? ep.label
+      : (chosen.episode_label.length > 0 ? chosen.episode_label : `第 ${ep.number} 集`);
+    out.push({
+      meta_id: chosen.item_id,
+      file_id: chosen.source_id,
+      file_key: chosen.file_key,
+      start: chosen.position > 0 && !chosen.finished ? Math.floor(chosen.position) : 0,
+      dur: chosen.duration > 0 ? Math.floor(chosen.duration) : 0,
+      cover: drama.poster_url,
+      poster: drama.poster_url,
+      score: 0,
+      skin: 0,
+      number: epLabel,
+      title: `${drama.title} · ${epLabel}`,
+      runtime: chosen.duration > 0 ? Math.floor(chosen.duration) : 0,
+      actor: drama.title,
+      full_play: true,
+      content_type: 'comic_3d',
+      episode_label: epLabel,
+      drama_key: drama.key,
+      drama_title: drama.title,
+      finished: chosen.finished
+    });
+  }
+  return out;
+}
+
+function pickInitialDramaIdx(drama: LocalDramaSummary, list: ShortItem[]): number {
+  if (list.length === 0) {
+    return 0;
+  }
+  const cands: (LocalDramaVersion | undefined)[] = [drama.resume, drama.next, drama.first];
+  for (let c: number = 0; c < cands.length; c++) {
+    const t: LocalDramaVersion | undefined = cands[c];
+    if (t === undefined) {
+      continue;
+    }
+    for (let i: number = 0; i < list.length; i++) {
+      if (list[i].meta_id === t.item_id && (list[i].file_key === undefined || list[i].file_key === t.file_key)) {
+        return i;
+      }
+    }
+  }
+  for (let i: number = 0; i < list.length; i++) {
+    if (list[i].finished !== true) {
+      return i;
+    }
+  }
+  return 0;
+}
+
+function normalizeShortsMode(raw: string): string {
+  if (raw === 'highlights' || raw === 'cn_clips' || raw === 'drama') {
+    return raw;
+  }
+  return '';
 }
 
 interface ShortsResp {
@@ -185,6 +425,22 @@ export struct ShortsView {
   @Prop @Watch('onResumeTick') resumeTick: number = 0;
   /** 页面退后台/切走时由 Index 自增：立刻暂停播放，避免切后台后继续静音空播。 */
   @Prop @Watch('onPauseTick') pauseTick: number = 0;
+  /** 外部直达参数（如短剧页「连刷」或创作者页「刷短片」跳入） */
+  @Prop initialMode: string = '';
+  @Prop initialDramaKey: string = '';
+  @Prop initialCreatorId: number = 0;
+  @Prop initialCreatorName: string = '';
+  @State mode: string = 'highlights';
+  @State lockedCreatorId: number = 0;
+  @State lockedCreatorName: string = '';
+  @State loopSingle: boolean = false;
+  @State playFullCn: boolean = false;
+  @State dramas: LocalDramaSummary[] = [];
+  @State activeDramaKey: string = '';
+  @State episodesSheetOpen: boolean = false;
+  @State localFinishedKeys: string[] = [];
+  @State actualDurSec: number = 0;
+  private lastHistoryPos: number = -1;
   @State items: ShortItem[] = [];
   @State idx: number = 0;
   @State err: string = '';
@@ -279,6 +535,20 @@ export struct ShortsView {
   private scopeSig: string = '';
 
   aboutToAppear(): void {
+    const explicitMode: string = normalizeShortsMode(this.initialMode);
+    if (explicitMode.length > 0) {
+      this.mode = explicitMode;
+    } else {
+      const savedMode: string = normalizeShortsMode(Store.I.prefString('shorts_mode', 'highlights'));
+      this.mode = savedMode.length > 0 ? savedMode : 'highlights';
+    }
+    if (this.initialDramaKey.length > 0) {
+      this.activeDramaKey = this.initialDramaKey;
+    }
+    if (this.initialCreatorId > 0) {
+      this.lockedCreatorId = this.initialCreatorId;
+      this.lockedCreatorName = this.initialCreatorName;
+    }
     this.likes = Store.I.prefString('shorts_likes', '')
       .split(',')
       .filter((k: string) => k.length > 0);
@@ -300,10 +570,11 @@ export struct ShortsView {
     this.timers.after(() => {
       this.loadingVisible = true;
     }, 260);
-    this.load();
+    this.loadForMode();
   }
 
   aboutToDisappear(): void {
+    this.flushCurrentDramaProgress(false);
     GripSense.get().unsubscribe(this.gripToken);
     this.gripToken = -1;
     this.timers.clearAll();
@@ -390,7 +661,7 @@ export struct ShortsView {
     if (sig !== this.scopeSig) {
       this.scopeSig = sig;
       resetShortsCache();
-      this.load();
+      this.loadForMode();
       return;
     }
     this.retryFaces();
@@ -470,9 +741,9 @@ export struct ShortsView {
    * 不再跟 Swiper 的 `index` 较劲（那套和滑动会互相抢），改成把列表**从随机处切开再接回**：
    * 第 0 页天然就是随机那一条，翻页仍是完整 20 条，只是起点不同。
    */
-  private applyItems(list: ShortItem[]): void {
+  private applyItems(list: ShortItem[], rotateRandom: boolean = true, startIdx: number = 0): void {
     let ordered: ShortItem[] = list;
-    if (list.length > 1) {
+    if (rotateRandom && list.length > 1) {
       const start: number = Math.floor(Math.random() * list.length);
       ordered = list.slice(start).concat(list.slice(0, start));
     }
@@ -484,24 +755,274 @@ export struct ShortsView {
         console.info(`[amane] shorts apply stop: ${JSON.stringify(stopErr)}`);
       }
     }
+    const clampedIdx: number = ordered.length > 0
+      ? Math.max(0, Math.min(ordered.length - 1, startIdx))
+      : 0;
     this.openedKey = '';
     this.surfaceReady = false;
     this.surfaceForIdx = -1;
+    this.actualDurSec = 0;
+    this.lastHistoryPos = -1;
     this.bumpXcGen();
     this.items = ordered;
-    this.pending = SHORTS_CACHE_PENDING;
+    this.pending = this.mode === 'highlights' ? SHORTS_CACHE_PENDING : 0;
     this.loading = false;
-    this.idx = 0;
+    this.err = '';
+    this.idx = clampedIdx;
     this.clipEnteredAt = Date.now();
+    if (clampedIdx > 0) {
+      this.timers.after(() => {
+        try {
+          this.swiper.changeIndex(clampedIdx, false);
+        } catch (_e) {
+        }
+      }, 40);
+    }
   }
 
-  /**
-   * 刷片范围签名：直接读设置页写的两项原始偏好（`shorts_pool_spec` / `shorts_pool`）。
-   * 用它比对「从设置页返回时范围有没有变」，变了才重取片段。
-   * 不拼人话摘要——摘要可能撞车（两个不同库都显示「2 个库」），签名必须精确。
-   */
   private readScopeSig(): string {
-    return Store.I.prefString('shorts_pool_spec', '') + '|' + Store.I.prefString('shorts_pool', 'all');
+    return Store.I.prefString('shorts_pool_spec', '')
+      + '|' + Store.I.prefString('shorts_pool', 'all')
+      + '|' + Store.I.prefString('shorts_allow_cloud', '0');
+  }
+
+  private isFullPlay(it: ShortItem | undefined): boolean {
+    if (it === undefined) {
+      return false;
+    }
+    return it.full_play === true || this.mode === 'drama';
+  }
+
+  private epDoneKey(it: ShortItem): string {
+    return `${it.meta_id}:${it.file_key === undefined ? it.file_id : it.file_key}`;
+  }
+
+  private isEpisodeDone(it: ShortItem): boolean {
+    return it.finished === true || this.localFinishedKeys.indexOf(this.epDoneKey(it)) >= 0;
+  }
+
+  private activeDramaObj(): LocalDramaSummary | undefined {
+    for (let i: number = 0; i < this.dramas.length; i++) {
+      if (this.dramas[i].key === this.activeDramaKey) {
+        return this.dramas[i];
+      }
+    }
+    return this.dramas.length > 0 ? this.dramas[0] : undefined;
+  }
+
+  private flushCurrentDramaProgress(finished: boolean): void {
+    if (this.mode !== 'drama') {
+      return;
+    }
+    const it: ShortItem | undefined = this.cur();
+    if (it === undefined || !Store.I.ready) {
+      return;
+    }
+    const dur: number = Math.max(0, Math.floor(this.spanOf(it)));
+    const pos: number = finished && dur > 0 ? dur : Math.max(0, Math.floor(this.clipPos));
+    if (!finished && pos < 2) {
+      return;
+    }
+    this.lastHistoryPos = pos;
+    const payload: ShortsHistoryPayload = {
+      metadata_id: it.meta_id,
+      position: pos,
+      duration: dur,
+      finished: finished,
+      file_key: it.file_key === undefined ? '' : it.file_key,
+      client_ts_ms: Math.trunc(Date.now())
+    };
+    httpPost(`${Store.I.user}/api/user/history`, Store.I.token, JSON.stringify(payload))
+      .catch((err: BusinessError) => {
+        console.info(`[amane] shorts drama progress: ${err.code}`);
+      });
+    if (finished) {
+      const doneK: string = this.epDoneKey(it);
+      if (this.localFinishedKeys.indexOf(doneK) < 0) {
+        this.localFinishedKeys = this.localFinishedKeys.concat([doneK]);
+      }
+    }
+  }
+
+  private switchMode(nextMode: string): void {
+    if (nextMode === this.mode) {
+      return;
+    }
+    this.flushCurrentDramaProgress(false);
+    this.episodesSheetOpen = false;
+    this.loopSingle = false;
+    this.mode = nextMode;
+    Store.I.prefSetString('shorts_mode', nextMode);
+    this.loadForMode();
+  }
+
+  private lockCreator(creatorId: number, creatorName: string): void {
+    this.lockedCreatorId = creatorId;
+    this.lockedCreatorName = creatorName;
+    if (this.mode !== 'cn_clips') {
+      this.mode = 'cn_clips';
+    }
+    this.loadForMode();
+  }
+
+  private selectDramaByKey(key: string): void {
+    this.flushCurrentDramaProgress(false);
+    this.activeDramaKey = key;
+    this.episodesSheetOpen = false;
+    const target: LocalDramaSummary | undefined = this.activeDramaObj();
+    if (target !== undefined) {
+      const list: ShortItem[] = buildDramaShortItems(target);
+      const initIdx: number = pickInitialDramaIdx(target, list);
+      this.applyItems(list, false, initIdx);
+    } else {
+      this.loadForMode();
+    }
+  }
+
+  private cycleNextDrama(): void {
+    if (this.dramas.length <= 1) {
+      return;
+    }
+    let curPos: number = 0;
+    for (let i: number = 0; i < this.dramas.length; i++) {
+      if (this.dramas[i].key === this.activeDramaKey) {
+        curPos = i;
+        break;
+      }
+    }
+    const nextDrama: LocalDramaSummary = this.dramas[(curPos + 1) % this.dramas.length];
+    this.selectDramaByKey(nextDrama.key);
+  }
+
+  private loadForMode(): void {
+    if (this.mode === 'cn_clips') {
+      this.loadCnClips();
+      return;
+    }
+    if (this.mode === 'drama') {
+      this.loadDramas();
+      return;
+    }
+    this.load();
+  }
+
+  private async loadCnClips(): Promise<void> {
+    if (!Store.I.ready) {
+      this.loading = false;
+      this.err = '还没连上服务器';
+      return;
+    }
+    this.loading = true;
+    this.err = '';
+    const p: Player | undefined = this.player;
+    if (p !== undefined) {
+      try {
+        p.stop();
+      } catch (_e) {
+      }
+    }
+    try {
+      const qsParts: string[] = ['limit=36', 'mode=cn_clips', 'allow_cloud=true'];
+      if (this.lockedCreatorId > 0) {
+        qsParts.push(`creator_id=${this.lockedCreatorId}`);
+      } else {
+        const poolQ: string = PoolParams.queryFor('shorts_pool_spec', 'shorts_pool');
+        if (poolQ.length > 0 && poolQ !== 'pool=all') {
+          qsParts.push(poolQ);
+        }
+      }
+      if (this.playFullCn) {
+        qsParts.push('play_full=true');
+      }
+      const text: string = await httpGet(`${Store.I.user}/api/user/shorts?${qsParts.join('&')}`, Store.I.token);
+      if (this.mode !== 'cn_clips') {
+        return;
+      }
+      const data: ShortsResp = JSON.parse(text) as ShortsResp;
+      const list: ShortItem[] = data.items === undefined || data.items === null ? [] : data.items;
+      if (list.length > 0) {
+        this.applyItems(list, this.lockedCreatorId <= 0, 0);
+        return;
+      }
+      this.items = [];
+      this.loading = false;
+      this.err = this.lockedCreatorId > 0
+        ? '该创作者暂无可刷的短片'
+        : '当前范围下暂无国产小片';
+    } catch (err) {
+      const e = err as BusinessError;
+      this.items = [];
+      this.loading = false;
+      this.err = `加载国产小片失败（${e.code === undefined ? -1 : e.code}）`;
+    }
+  }
+
+  private async loadDramas(): Promise<void> {
+    if (!Store.I.ready) {
+      this.loading = false;
+      this.err = '还没连上服务器';
+      return;
+    }
+    this.loading = true;
+    this.err = '';
+    const p: Player | undefined = this.player;
+    if (p !== undefined) {
+      try {
+        p.stop();
+      } catch (_e) {
+      }
+    }
+    try {
+      const text: string = await httpGet(`${Store.I.user}/api/v1/short-dramas/library`, Store.I.token);
+      if (this.mode !== 'drama') {
+        return;
+      }
+      const list: LocalDramaSummary[] = parseLocalDramas(text);
+      this.dramas = list;
+      if (list.length === 0) {
+        this.items = [];
+        this.loading = false;
+        this.err = '暂无可连刷的本地/云盘短剧，请先在「我的短剧」查看片源';
+        return;
+      }
+      let picked: LocalDramaSummary | undefined = undefined;
+      if (this.activeDramaKey.length > 0) {
+        for (let i: number = 0; i < list.length; i++) {
+          if (list[i].key === this.activeDramaKey) {
+            picked = list[i];
+            break;
+          }
+        }
+      }
+      if (picked === undefined) {
+        for (let i: number = 0; i < list.length; i++) {
+          if (canPlayLocalDramaVer(list[i].resume)) {
+            picked = list[i];
+            break;
+          }
+        }
+      }
+      if (picked === undefined) {
+        for (let i: number = 0; i < list.length; i++) {
+          if (list[i].following) {
+            picked = list[i];
+            break;
+          }
+        }
+      }
+      if (picked === undefined) {
+        picked = list[0];
+      }
+      this.activeDramaKey = picked.key;
+      const eps: ShortItem[] = buildDramaShortItems(picked);
+      const initIdx: number = pickInitialDramaIdx(picked, eps);
+      this.applyItems(eps, false, initIdx);
+    } catch (err) {
+      const e = err as BusinessError;
+      this.items = [];
+      this.loading = false;
+      this.err = `加载短剧库失败（${e.code === undefined ? -1 : e.code}）`;
+    }
   }
 
   private async load(): Promise<void> {
@@ -680,22 +1201,26 @@ export struct ShortsView {
       return;
     }
     // 同一个片段的同一秒只开一次（Swiper 的 onChange 与 index 变化都会进来）
-    const key: string = `${it.file_id}@${it.start}`;
+    const fk: string = it.file_key === undefined ? '' : it.file_key;
+    const key: string = `${it.meta_id}:${fk.length > 0 ? fk : it.file_id}@${it.start}`;
     if (this.openedKey === key) {
       return;
     }
     this.openedKey = key;
     this.openedAt = Date.now();
+    this.actualDurSec = it.dur > 0 ? it.dur : 0;
+    this.lastHistoryPos = -1;
+    const fullPlay: boolean = this.isFullPlay(it);
     this.ratio = 0;
-    this.clipPos = 0;
+    this.clipPos = fullPlay ? it.start : 0;
     // 换条：进度条从头开始，单调兜底的基准也要归零（否则新片段会顶着上一条的进度）
-    this.shownMax = 0;
-    this.wallBase = 0;
+    this.shownMax = fullPlay ? it.start : 0;
+    this.wallBase = fullPlay ? it.start : 0;
     this.lastTick = 0;
     // 判据日志：`hilog -x | grep 'shorts open'` 能核对「显示的那页」和「实际开的片」是否一致
-    console.info(`[amane] shorts open idx=${i} n=${it.number} start=${it.start} dur=${it.dur}`);
+    console.info(`[amane] shorts open idx=${i} mode=${this.mode} n=${it.number} fk=${fk} start=${it.start} dur=${it.dur} full=${fullPlay}`);
     try {
-      Store.I.ensurePlaySource(it.meta_id, '').then((url: string) => {
+      Store.I.ensurePlaySource(it.meta_id, fk).then((url: string) => {
         if (this.openedKey !== key || this.player === undefined) {
           return;
         }
@@ -758,11 +1283,13 @@ export struct ShortsView {
       if (st === undefined || st === null) {
         return;
       }
-      const span: number = it.dur > 0 ? it.dur : 10;
-      const rel: number = st.position - it.start;
+      if (st.duration > 0 && Math.abs(st.duration - this.actualDurSec) > 0.5) {
+        this.actualDurSec = st.duration;
+      }
+      const fullPlay: boolean = this.isFullPlay(it);
+      const span: number = this.spanOf(it);
+      const rel: number = fullPlay ? st.position : (st.position - it.start);
       // 播放墙钟：只在「真的在播且没在缓冲」时累计（暂停不计，否则恢复播放会一次跳一大截）。
-      // seek 刚落下后的保护期也停表：那时 wallBase 已压到目标位置，若继续累加，
-      // 保护期一过进度条会比实际快 1 秒多（position 才刚到位）。
       const nowMs: number = Date.now();
       const inHold: boolean = nowMs < this.seekHoldUntil;
       if (st.playing && !st.buffering && !inHold) {
@@ -774,35 +1301,28 @@ export struct ShortsView {
         this.lastTick = 0;
       }
       if (this.scrub) {
-        // 拖进度条时用用户手的位置，别被 tick 拽回去（松手后 mpv 要几百毫秒才跟上）
         this.ratio = this.scrubRatio;
       } else if (Date.now() < this.seekHoldUntil) {
-        // 刚点/拖完进度条：这个窗口里的 position 还是 seek 之前的旧值，
-        // 拿它算 ratio 会让滑块「跳一下又弹回去」（真机 23:44 实测），保持乐观值不动。
+        // seek 保护期保持乐观值不动
       } else {
-        let relShown: number = Math.max(0, Math.min(span, rel));
-        // 墙钟兜底（2026-11-15 立、2026-11-16 改成「持续顶」）：
-        // mpv 换源后 `state.position` 要从 0 慢慢爬上来（画面已经在动、position 还停在 start），
-        // 只信 position 就是「片段都播了一会了条才动」。
-        // 原来只顶 3 秒，第 3 秒切回 position 时它多半还没追上 —— 于是条从 3 秒**倒回 0**
-        // （用户报的「跑两秒退回 0」）；改成单调前进后又变成**卡在 2 秒**等 position 追上来。
-        // 现在改成：只要 position 落后实际播放墙钟，就一直用墙钟顶着（不设 3 秒天花板）；
-        // 墙钟只在 playing && !buffering 时累计，所以暂停/缓冲时条不会假走。
-        const wall: number = Math.min(span, this.wallBase);
+        const capSpan: number = span > 0 ? span : Math.max(1, this.wallBase, rel);
+        let relShown: number = Math.max(0, Math.min(capSpan, rel));
+        const wall: number = Math.min(capSpan, this.wallBase);
         if (relShown < wall - 0.35) {
           relShown = wall;
         }
-        // 兜底：无论如何不许回退（回退由 seek 造成，seek 会重置 shownMax / wallBase）
         if (relShown < this.shownMax) {
           relShown = this.shownMax;
         } else {
           this.shownMax = relShown;
         }
-        this.ratio = Math.max(0, Math.min(1, relShown / span));
+        this.ratio = capSpan > 0 ? Math.max(0, Math.min(1, relShown / capSpan)) : 0;
         this.clipPos = relShown;
+        if (this.mode === 'drama' && relShown >= 3
+          && (this.lastHistoryPos < 0 || Math.abs(relShown - this.lastHistoryPos) >= 8)) {
+          this.flushCurrentDramaProgress(false);
+        }
       }
-      // 真实画面比例：有了就套上，上下留白才是「模糊填充」而不是黑边
-      // 不声明中间变量：`VideoParams` 不从包根导出，靠 `st.videoParams` 的声明类型推导
       if (st.videoParams !== undefined && st.videoParams !== null
         && st.videoParams.w > 0 && st.videoParams.h > 0) {
         const a: number = st.videoParams.w / st.videoParams.h;
@@ -810,16 +1330,34 @@ export struct ShortsView {
           this.aspect = a;
         }
       }
-      // 播过片段尾部就自动切下一条 —— 但必须排除两种情况，否则会「连跳」：
-      //   ① 刚 `open()` 的 1.5 秒内：`position` 还是上一条的进度（mpv 换源要几帧~1 秒才跟上），
-      //      拿旧值算 rel 会当场满足「播完」→ 一条接一条地跳；
-      //      用户翻回去时又立刻被拽回来，看着就是死循环（2026-11-14 20:47 反馈）。
-      //   ② rel 远大于 span：那是旧值/异常值，不是"刚好播完"；
-      //      正常播完时 rel 只会比 span 多出不到一个 tick（250ms）。
       if (this.advancing || Date.now() - this.openedAt < 1500) {
         return;
       }
-      if (rel >= span && rel <= span + 3) {
+      if (fullPlay) {
+        const reachedEnd: boolean = st.eof === true || (span > 0 && st.position >= span - 0.6 && st.position <= span + 5);
+        if (reachedEnd) {
+          if (this.mode === 'cn_clips' && this.loopSingle) {
+            this.shownMax = 0;
+            this.wallBase = 0;
+            this.clipPos = 0;
+            this.ratio = 0;
+            this.lastTick = 0;
+            this.seekHoldUntil = Date.now() + 900;
+            p.seek(0);
+            p.play();
+            return;
+          }
+          if (this.mode === 'drama') {
+            this.flushCurrentDramaProgress(true);
+            if (this.idx + 1 < this.items.length) {
+              this.go(1);
+            }
+            return;
+          }
+          console.info(`[amane] shorts full finish idx=${this.idx} n=${it.number}`);
+          this.go(1);
+        }
+      } else if (rel >= span && rel <= span + 3) {
         console.info(`[amane] shorts finish idx=${this.idx} n=${it.number} rel=${rel.toFixed(1)} span=${span}`);
         this.go(1);
       }
@@ -865,6 +1403,7 @@ export struct ShortsView {
 
   /** 切条统一入口：先停旧流并废弃旧 surface 标记，换一代 XComponent 后由 onLoad 绑完新 surface 再 open。 */
   private switchToIndex(next: number): void {
+    this.flushCurrentDramaProgress(false);
     const p: Player | undefined = this.player;
     if (p !== undefined) {
       try {
@@ -1024,14 +1563,15 @@ export struct ShortsView {
               console.info(`[amane] shorts surface onLoad idx=${i} key=${xcKey} sid=${sid.substring(0, 6)}`);
               const curItem: ShortItem | undefined = this.cur();
               if (curItem !== undefined) {
-                const wantKey: string = `${curItem.file_id}@${curItem.start}`;
+                const fk: string = curItem.file_key === undefined ? '' : curItem.file_key;
+                const wantKey: string = `${curItem.meta_id}:${fk.length > 0 ? fk : curItem.file_id}@${curItem.start}`;
                 if (this.openedKey !== wantKey) {
                   this.openAt(this.idx);
                 } else {
                   try {
                     p.play();
                     if (this.clipPos > 0.2) {
-                      p.seek(curItem.start + this.clipPos);
+                      p.seek(this.isFullPlay(curItem) ? this.clipPos : curItem.start + this.clipPos);
                     }
                   } catch (kickErr) {
                     console.info(`[amane] shorts surface kick: ${JSON.stringify(kickErr)}`);
@@ -1254,23 +1794,67 @@ export struct ShortsView {
         }
         // 番号兼作「去详情」的入口（用户 22:06：看中了的片段要能跳详情页）
         Row({ space: 8 }) {
-          Text(it.number)
+          Text(this.mode === 'drama'
+            ? (it.episode_label !== undefined && it.episode_label.length > 0 ? it.episode_label : it.number)
+            : it.number)
             .fontSize(13)
             .fontColor(Theme.GOLD)
             .fontWeight(FontWeight.Medium)
             .textShadow({ radius: 6, color: '#80000000', offsetX: 0, offsetY: 1 })
-          Text('看详情 ›')
-            .fontSize(11)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#F2FFFFFF')
-            .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-            .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
-            .backgroundColor('#2E000000')
-            .border({ width: 0.75, color: '#3DFFFFFF' })
-            .borderRadius(12)
-            .onClick(() => {
-              this.gotoDetail(it.meta_id);
-            })
+          if (this.isFullPlay(it) && this.mode !== 'drama') {
+            Text('完整播')
+              .fontSize(10)
+              .fontColor('#8CE6B0')
+              .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+              .backgroundColor('#2E103824')
+              .border({ width: 0.6, color: '#598CE6B0' })
+              .borderRadius(9)
+          }
+          if (this.mode === 'drama') {
+            Text(`选集 ${i + 1}/${this.items.length}`)
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.ACCENT_INK)
+              .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+              .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+              .backgroundColor(Theme.accentAlpha(0.26))
+              .border({ width: 0.75, color: Theme.inkAlpha(0.45) })
+              .borderRadius(12)
+              .onClick(() => {
+                this.episodesSheetOpen = true;
+              })
+          } else {
+            Text('看详情 ›')
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#F2FFFFFF')
+              .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+              .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+              .backgroundColor('#2E000000')
+              .border({ width: 0.75, color: '#3DFFFFFF' })
+              .borderRadius(12)
+              .onClick(() => {
+                this.gotoDetail(it.meta_id);
+              })
+          }
+          if (this.mode === 'cn_clips' && it.actor_id !== undefined && it.actor_id > 0) {
+            Text(this.lockedCreatorId === it.actor_id ? '取消只刷她' : '只刷她')
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.lockedCreatorId === it.actor_id ? Theme.ON_ACCENT : Theme.ACCENT_INK)
+              .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+              .backgroundColor(this.lockedCreatorId === it.actor_id ? Theme.ACCENT : Theme.accentAlpha(0.24))
+              .border({ width: 0.65, color: Theme.inkAlpha(0.45) })
+              .borderRadius(12)
+              .onClick(() => {
+                const aid: number = it.actor_id === undefined ? 0 : it.actor_id;
+                if (this.lockedCreatorId === aid) {
+                  this.lockCreator(0, '');
+                } else {
+                  this.lockCreator(aid, this.actorNameOf(it));
+                }
+              })
+          }
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -1282,12 +1866,18 @@ export struct ShortsView {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
           .onClick(() => {
-            this.gotoDetail(it.meta_id);
+            if (this.mode === 'drama') {
+              this.episodesSheetOpen = true;
+            } else {
+              this.gotoDetail(it.meta_id);
+            }
           })
-        Text('这一段从 ' + this.clock(it.start) + ' 开始')
-          .fontSize(11)
-          .fontColor('#99FFFFFF')
-          .width('100%')
+        if (!this.isFullPlay(it)) {
+          Text('这一段从 ' + this.clock(it.start) + ' 开始')
+            .fontSize(11)
+            .fontColor('#99FFFFFF')
+            .width('100%')
+        }
         this.ClipBar(it, i)
       }
       .width('100%')
@@ -1391,13 +1981,14 @@ export struct ShortsView {
   ClipBar(it: ShortItem, i: number) {
     Column({ space: 4 }) {
       Row() {
-        Text(this.clock(this.clipPos) + ' / ' + this.clock(this.spanOf(it)))
+        Text(this.clock(this.clipPos) + ' / ' + (this.spanOf(it) > 0 ? this.clock(this.spanOf(it)) : '完整播'))
           .fontSize(11)
           .fontColor('#E6FFFFFF')
           .fontFeature('"tnum" 1')
         Blank()
-        // 原片时间轴只作为「这段出自哪儿」的线索，进度本身按片段算
-        Text('原片 ' + this.clock(it.start))
+        Text(this.isFullPlay(it)
+          ? (this.mode === 'drama' ? '播完自动下一集' : (this.loopSingle ? '单条循环中' : '完整连播'))
+          : '原片 ' + this.clock(it.start))
           .fontSize(10)
           .fontColor('#8CFFFFFF')
           .fontFeature('"tnum" 1')
@@ -1448,22 +2039,27 @@ export struct ShortsView {
     })
   }
 
-  /** 片段时长（服务端给 dur，缺省 10 秒）。 */
+  /** 片段时长（完整播模式优先真实 duration，高光模式缺省 10 秒）。 */
   private spanOf(it: ShortItem): number {
+    if (this.isFullPlay(it)) {
+      if (this.actualDurSec > 0) {
+        return this.actualDurSec;
+      }
+      return it.dur > 0 ? it.dur : 0;
+    }
     return it.dur > 0 ? it.dur : 10;
   }
 
-  /** 跳到片段内的 p（0..1）。落点是 `原片起点 + p×片段长度`。 */
+  /** 跳到片段内的 p（0..1）。完整播直接落 `p×span`，高光落 `原片起点 + p×片段长度`。 */
   private seekClip(it: ShortItem, p: number): void {
     const span: number = this.spanOf(it);
+    if (span <= 0) {
+      return;
+    }
     const r: number = Math.max(0, Math.min(1, p));
-    // 先落 UI，再发 seek：mpv 的 position 要几百毫秒才跟上，否则滑块会先弹回去一下
     this.ratio = r;
     this.clipPos = r * span;
-    // seek 是唯一允许「进度条往回走」的操作：把单调兜底的基准压到目标位置，
-    // 否则上面 feedState 的 shownMax 会把往回拖的动作挡住（拖不动）。
     this.shownMax = r * span;
-    // 墙钟也从这个位置重新起算，否则 seek 之后进度条会被旧墙钟一把推回原处
     this.wallBase = r * span;
     this.lastTick = 0;
     const pl: Player | undefined = this.player;
@@ -1471,11 +2067,11 @@ export struct ShortsView {
       return;
     }
     try {
-      const target: number = Math.max(0, it.start + r * span);
+      const target: number = this.isFullPlay(it)
+        ? Math.max(0, r * span)
+        : Math.max(0, it.start + r * span);
       pl.seek(target);
       pl.play();
-      // 1.2 秒内不采信 position：seek 之后 mpv 的 state.position 要几帧到一秒才跟上来，
-      // 这段窗口里的旧值会把刚拖好的进度条打回 0（真机 23:44 就是这么「跳完又回去」的）。
       this.seekHoldUntil = Date.now() + 1200;
     } catch (err) {
       const e = err as BusinessError;
@@ -1613,53 +2209,292 @@ export struct ShortsView {
     })
   }
 
+  @Builder
+  ModeTabChip(label: string, target: string) {
+    Text(label)
+      .fontSize(12)
+      .fontWeight(this.mode === target ? FontWeight.Bold : FontWeight.Medium)
+      .fontColor(this.mode === target ? Theme.ACCENT_INK : '#CCFFFFFF')
+      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+      .backgroundColor(this.mode === target ? Theme.accentAlpha(0.32) : Color.Transparent)
+      .borderRadius(14)
+      .onClick(() => {
+        this.switchMode(target);
+      })
+  }
+
   /**
-   * 左上角「更多」胶囊（2026-11-20 用户定）：三个点（⋯）= 更多。
-   * 点一下**真跳转**到「设置 → 刷一刷」页，在那里改范围；不再盖浮层。
-   * 位置从顶边下移，避开状态栏/挖孔区（原先 top:14 太靠上）。
+   * 顶部悬浮条：三模式频道切换（高光 | 小片 | 短剧）+ 场景快捷胶囊。
    */
   @Builder
   ScopeCapsule() {
-    Row({ space: 8 }) {
-      // 统一高度 34vp / 圆角 17 / 液态玻璃描边风格
-      Row() {
-        Text('⋯')
-          .fontSize(15)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#F2FFFFFF')
-      }
-      .width(34)
-      .height(34)
-      .justifyContent(FlexAlign.Center)
-      .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
-      .backgroundColor('#330B0B0F')
-      .border({ width: 0.65, color: '#3DFFFFFF' })
-      .borderRadius(17)
-      .shadow({ radius: 10, color: '#59000000', offsetY: 2 })
-      .onClick(() => {
-        router.pushUrl({ url: 'pages/ShortsSettingsPage' });
-      })
+    Column({ space: 8 }) {
+      Row({ space: 8 }) {
+        // ⋯ 设置 / 选集入口
+        Row() {
+          Text('⋯')
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#F2FFFFFF')
+        }
+        .width(34)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+        .backgroundColor('#330B0B0F')
+        .border({ width: 0.65, color: '#3DFFFFFF' })
+        .borderRadius(17)
+        .shadow({ radius: 10, color: '#59000000', offsetY: 2 })
+        .onClick(() => {
+          if (this.mode === 'drama') {
+            this.episodesSheetOpen = !this.episodesSheetOpen;
+          } else {
+            router.pushUrl({ url: 'pages/ShortsSettingsPage' });
+          }
+        })
 
-      Row({ space: 5 }) {
-        Text(this.paceLabel())
-          .fontSize(12)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.paceMode === 'auto' ? '#F2FFFFFF' : Theme.ACCENT_INK)
+        // 三模式胶囊切换：高光 | 小片 | 短剧
+        Row({ space: 2 }) {
+          this.ModeTabChip('高光', 'highlights')
+          this.ModeTabChip('小片', 'cn_clips')
+          this.ModeTabChip('短剧', 'drama')
+        }
+        .padding(3)
+        .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+        .backgroundColor('#4D0B0B0F')
+        .border({ width: 0.65, color: '#3DFFFFFF' })
+        .borderRadius(17)
+        .shadow({ radius: 10, color: '#59000000', offsetY: 2 })
+
+        Blank()
+
+        if (this.mode === 'highlights') {
+          Row() {
+            Text(this.paceLabel())
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.paceMode === 'auto' ? '#F2FFFFFF' : Theme.ACCENT_INK)
+          }
+          .height(34)
+          .padding({ left: 11, right: 11 })
+          .justifyContent(FlexAlign.Center)
+          .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+          .backgroundColor(this.paceMode === 'auto' ? '#330B0B0F' : Theme.accentAlpha(0.32))
+          .border({ width: 0.65, color: this.paceMode === 'auto' ? '#3DFFFFFF' : Theme.inkAlpha(0.5) })
+          .borderRadius(17)
+          .onClick(() => {
+            this.cyclePace();
+          })
+        } else if (this.mode === 'cn_clips') {
+          Row() {
+            Text(this.loopSingle ? '循环中' : '循环')
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.loopSingle ? Theme.ACCENT_INK : '#F2FFFFFF')
+          }
+          .height(34)
+          .padding({ left: 11, right: 11 })
+          .justifyContent(FlexAlign.Center)
+          .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+          .backgroundColor(this.loopSingle ? Theme.accentAlpha(0.32) : '#330B0B0F')
+          .border({ width: 0.65, color: this.loopSingle ? Theme.inkAlpha(0.5) : '#3DFFFFFF' })
+          .borderRadius(17)
+          .onClick(() => {
+            this.loopSingle = !this.loopSingle;
+          })
+        } else if (this.mode === 'drama' && this.dramas.length > 1) {
+          Row() {
+            Text('换一部剧')
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.ACCENT_INK)
+          }
+          .height(34)
+          .padding({ left: 11, right: 11 })
+          .justifyContent(FlexAlign.Center)
+          .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+          .backgroundColor(Theme.accentAlpha(0.28))
+          .border({ width: 0.65, color: Theme.inkAlpha(0.45) })
+          .borderRadius(17)
+          .onClick(() => {
+            this.cycleNextDrama();
+          })
+        }
       }
-      .height(34)
-      .padding({ left: 13, right: 13 })
-      .justifyContent(FlexAlign.Center)
-      .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
-      .backgroundColor(this.paceMode === 'auto' ? '#330B0B0F' : Theme.accentAlpha(0.32))
-      .border({ width: 0.65, color: this.paceMode === 'auto' ? '#3DFFFFFF' : Theme.inkAlpha(0.5) })
-      .borderRadius(17)
-      .shadow({ radius: 10, color: '#59000000', offsetY: 2 })
-      .onClick(() => {
-        this.cyclePace();
-      })
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      // 第二行轻辅助胶囊：国产小片锁定创作者 / 长片完整播开关
+      if (this.mode === 'cn_clips') {
+        Row({ space: 8 }) {
+          if (this.lockedCreatorId > 0) {
+            Text(`只刷: ${this.lockedCreatorName.length > 0 ? this.lockedCreatorName : '创作者'} ×`)
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.ACCENT_INK)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+              .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+              .backgroundColor(Theme.accentAlpha(0.3))
+              .border({ width: 0.65, color: Theme.inkAlpha(0.5) })
+              .borderRadius(13)
+              .onClick(() => {
+                this.lockCreator(0, '');
+              })
+          }
+          Text(this.playFullCn ? '超5分也完整播' : '超5分高光切')
+            .fontSize(11)
+            .fontColor(this.playFullCn ? Theme.ACCENT_INK : '#CCFFFFFF')
+            .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+            .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+            .backgroundColor(this.playFullCn ? Theme.accentAlpha(0.26) : '#330B0B0F')
+            .border({ width: 0.65, color: this.playFullCn ? Theme.inkAlpha(0.45) : '#33FFFFFF' })
+            .borderRadius(13)
+            .onClick(() => {
+              this.playFullCn = !this.playFullCn;
+              this.loadCnClips();
+            })
+        }
+        .width('100%')
+      }
     }
-    .alignItems(VerticalAlign.Center)
-    .margin({ top: 48, left: 16 })
+    .width('100%')
+    .padding({ top: 46, left: 14, right: 14 })
+  }
+
+  /** 短剧模式底部选集与换剧半屏浮层 */
+  @Builder
+  EpisodesSheet() {
+    Stack({ alignContent: Alignment.Bottom }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#80000000')
+        .onClick(() => {
+          this.episodesSheetOpen = false;
+        })
+
+      Column({ space: 12 }) {
+        Row() {
+          Column({ space: 2 }) {
+            Text(this.activeDramaObj() !== undefined ? this.activeDramaObj()!.title : '短剧选集')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(Theme.TEXT)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(`共 ${this.items.length} 集可连刷 · 播完自动跳下一集`)
+              .fontSize(11)
+              .fontColor(Theme.TEXT_DIM)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Text('收起')
+            .fontSize(12)
+            .fontColor(Theme.ACCENT_INK)
+            .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+            .backgroundColor(Theme.accentAlpha(0.2))
+            .borderRadius(14)
+            .onClick(() => {
+              this.episodesSheetOpen = false;
+            })
+        }
+        .width('100%')
+
+        Scroll() {
+          Column({ space: 14 }) {
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(this.items, (ep: ShortItem, epIdx: number) => {
+                Column({ space: 2 }) {
+                  Text(ep.episode_label !== undefined && ep.episode_label.length > 0 ? ep.episode_label : `第${epIdx + 1}集`)
+                    .fontSize(11.5)
+                    .fontWeight(epIdx === this.idx ? FontWeight.Bold : FontWeight.Medium)
+                    .fontColor(epIdx === this.idx ? Theme.ON_ACCENT : (this.isEpisodeDone(ep) ? '#8CE6B0' : Theme.TEXT))
+                    .maxLines(1)
+                  Text(epIdx === this.idx ? '正在播' : (this.isEpisodeDone(ep) ? '已看' : (ep.start > 0 ? `续${this.clock(ep.start)}` : '未看')))
+                    .fontSize(9.5)
+                    .fontColor(epIdx === this.idx ? '#E6FFFFFF' : Theme.TEXT_FAINT)
+                }
+                .width('23%')
+                .padding({ top: 8, bottom: 8, left: 4, right: 4 })
+                .margin({ right: '2%', bottom: 8 })
+                .backgroundColor(epIdx === this.idx
+                  ? Theme.ACCENT
+                  : (this.isEpisodeDone(ep) ? '#2618442C' : Theme.CARD))
+                .border({
+                  width: 0.75,
+                  color: epIdx === this.idx ? Theme.ACCENT_INK : (this.isEpisodeDone(ep) ? '#4D8CE6B0' : Theme.STROKE)
+                })
+                .borderRadius(10)
+                .onClick(() => {
+                  this.episodesSheetOpen = false;
+                  if (epIdx !== this.idx) {
+                    this.switchToIndex(epIdx);
+                    try {
+                      this.swiper.changeIndex(epIdx, false);
+                    } catch (_e) {
+                    }
+                  }
+                })
+              }, (ep: ShortItem, epIdx: number) => `dep-${ep.meta_id}-${epIdx}-${epIdx === this.idx ? 1 : 0}-${this.isEpisodeDone(ep) ? 1 : 0}`)
+            }
+            .width('100%')
+
+            if (this.dramas.length > 1) {
+              Column({ space: 8 }) {
+                Text(`切换其他短剧（${this.dramas.length} 部）`)
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Theme.TEXT_DIM)
+                  .width('100%')
+                ForEach(this.dramas, (d: LocalDramaSummary) => {
+                  Row({ space: 10 }) {
+                    Text(d.title)
+                      .fontSize(13)
+                      .fontWeight(d.key === this.activeDramaKey ? FontWeight.Bold : FontWeight.Medium)
+                      .fontColor(d.key === this.activeDramaKey ? Theme.ACCENT_INK : Theme.TEXT)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .layoutWeight(1)
+                    Text(`${d.available} 集`)
+                      .fontSize(11)
+                      .fontColor(Theme.TEXT_DIM)
+                  }
+                  .width('100%')
+                  .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+                  .backgroundColor(d.key === this.activeDramaKey ? Theme.accentAlpha(0.22) : Theme.CARD)
+                  .border({ width: 0.75, color: d.key === this.activeDramaKey ? Theme.inkAlpha(0.45) : Theme.STROKE })
+                  .borderRadius(12)
+                  .onClick(() => {
+                    if (d.key !== this.activeDramaKey) {
+                      this.selectDramaByKey(d.key);
+                    } else {
+                      this.episodesSheetOpen = false;
+                    }
+                  })
+                }, (d: LocalDramaSummary) => `dsw-${d.key}-${d.key === this.activeDramaKey ? 1 : 0}`)
+              }
+              .width('100%')
+            }
+          }
+          .width('100%')
+        }
+        .constraintSize({ maxHeight: 380 })
+        .scrollBar(BarState.Off)
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 16, bottom: 32 })
+      .backgroundColor('#F215111A')
+      .borderRadius({ topLeft: 22, topRight: 22 })
+      .border({ width: { top: 0.75 }, color: Theme.STROKE })
+    }
+    .width('100%')
+    .height('100%')
+    .onTouch((e: TouchEvent) => {
+      e.stopPropagation();
+    })
   }
 
   build() {
@@ -1676,7 +2511,7 @@ export struct ShortsView {
         Swiper(this.swiper) {
           ForEach(this.items, (it: ShortItem, i: number) => {
             this.InfoLayer(it, i)
-          }, (it: ShortItem, i: number) => `sh-${it.file_id}-${i}`)
+          }, (it: ShortItem, i: number) => `sh-${this.mode}-${it.meta_id}-${it.file_key === undefined ? it.file_id : it.file_key}-${i}`)
         }
         .vertical(true)
         .indicator(false)
@@ -1709,46 +2544,79 @@ export struct ShortsView {
         })
       }
 
-      // 3.5) 左上角「更多」胶囊（2026-11-20）：⋯ 真跳转到设置页的刷片范围筛选。
-      //      只有拿到片段时才显示——空态下没有范围可筛。
-      if (this.items.length > 0) {
-        this.ScopeCapsule()
+      // 3.5) 顶部三模式频道栏（空态下也保留，随时切频道）
+      this.ScopeCapsule()
+
+      // 5) 短剧模式选集与换剧抽屉
+      if (this.episodesSheetOpen && this.mode === 'drama' && this.items.length > 0) {
+        this.EpisodesSheet()
       }
 
-      // 4) 右侧栏（仿抖音，2.6.2.16）：女优头像 / 爱心 / 静音。
-      //    用户 21:20：「顶部'刷一刷'几个字不好看，静音图标也不好看」——
-      //    顶部那行字整块撤掉，emoji 静音键也换成矢量图标，统一收进这一列。
-      //    定位仍用「全屏 Column + End/End」（Stack 里给子节点 .align 不生效，踩过）。
-      //    右侧栏不在这里 —— 它已经挪进每一页的 InfoLayer 里了（跟着画面一起刷，见下方注释）。
-
       // 6) 空态 / 错误态 / 加载态
-      // 加载态**延迟 260ms 才出现**（2.6.1.82）：服务端加了缓存后通常几十毫秒就回来，
-      // 一进来就闪一下「正在取片段」很脏 —— 超过 260ms 才说明真的在等。
       if (this.loading && this.loadingVisible) {
         Column({ space: 10 }) {
           LoadingProgress().width(30).height(30).color(Theme.ACCENT)
-          Text('正在取片段').fontSize(12).fontColor('#99FFFFFF')
+          Text(this.mode === 'drama' ? '正在加载可连刷短剧' : (this.mode === 'cn_clips' ? '正在加载国产小片' : '正在取片段'))
+            .fontSize(12).fontColor('#99FFFFFF')
         }
         .width('100%')
         .height('100%')
         .justifyContent(FlexAlign.Center)
+        .hitTestBehavior(HitTestMode.None)
       } else if (this.items.length === 0) {
-        Column({ space: 10 }) {
-          Text('暂时没得刷').fontSize(15).fontColor('#FFFFFF')
-          Text(this.err).fontSize(12).fontColor('#99FFFFFF').textAlign(TextAlign.Center)
-          if (this.pending > 0) {
+        Column({ space: 12 }) {
+          Text(this.mode === 'drama' ? '暂无可连刷短剧' : (this.mode === 'cn_clips' ? '暂无可刷国产小片' : '暂时没得刷'))
+            .fontSize(15).fontWeight(FontWeight.Medium).fontColor('#FFFFFF')
+          if (this.err.length > 0) {
+            Text(this.err).fontSize(12).fontColor('#99FFFFFF').textAlign(TextAlign.Center)
+          }
+          if (this.pending > 0 && this.mode === 'highlights') {
             Text(`后台正在准备 ${this.pending} 部片的素材`)
               .fontSize(11).fontColor(Theme.TEXT_FAINT)
           }
-          Text('返回')
-            .fontSize(13)
-            .fontColor(Theme.GOLD)
-            .padding({ left: 16, right: 16, top: 8, bottom: 8 })
-            .borderRadius(16)
-            .backgroundColor('#33FFFFFF')
-            .onClick(() => {
-              this.close();
-            })
+          Row({ space: 10 }) {
+            if (this.mode === 'cn_clips' && this.lockedCreatorId > 0) {
+              Text('取消创作者锁定')
+                .fontSize(12.5)
+                .fontColor(Theme.ACCENT_INK)
+                .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+                .borderRadius(16)
+                .backgroundColor(Theme.accentAlpha(0.28))
+                .onClick(() => {
+                  this.lockCreator(0, '');
+                })
+            }
+            if (this.mode === 'drama') {
+              Text('去我的短剧')
+                .fontSize(12.5)
+                .fontColor(Theme.ACCENT_INK)
+                .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+                .borderRadius(16)
+                .backgroundColor(Theme.accentAlpha(0.28))
+                .onClick(() => {
+                  router.pushUrl({ url: 'pages/ShortDramaPage' });
+                })
+            } else {
+              Text('调整范围')
+                .fontSize(12.5)
+                .fontColor(Theme.ACCENT_INK)
+                .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+                .borderRadius(16)
+                .backgroundColor(Theme.accentAlpha(0.28))
+                .onClick(() => {
+                  router.pushUrl({ url: 'pages/ShortsSettingsPage' });
+                })
+            }
+            Text('返回')
+              .fontSize(12.5)
+              .fontColor(Theme.GOLD)
+              .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+              .borderRadius(16)
+              .backgroundColor('#33FFFFFF')
+              .onClick(() => {
+                this.close();
+              })
+          }
         }
         .width('100%')
         .height('100%')

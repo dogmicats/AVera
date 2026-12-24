@@ -75,6 +75,8 @@ export class PoolParams {
    * 改刷一刷的范围不会再动顶部大图，反之亦然。
    */
   static shortsQuery(): string {
-    return PoolParams.queryFor('shorts_pool_spec', 'shorts_pool');
+    const base: string = PoolParams.queryFor('shorts_pool_spec', 'shorts_pool');
+    const allowCloud: boolean = Store.I.prefString('shorts_allow_cloud', '0') === '1';
+    return allowCloud ? `${base}&allow_cloud=true` : base;
   }
 }

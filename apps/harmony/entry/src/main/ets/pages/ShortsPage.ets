@@ -14,6 +14,13 @@ import { window } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { ShortsView } from '../view/ShortsView';
 
+interface ShortsRouteParams {
+  mode?: string;
+  dramaKey?: string;
+  creatorId?: number;
+  creatorName?: string;
+}
+
 @Entry
 @Component
 struct ShortsPage {
@@ -22,8 +29,27 @@ struct ShortsPage {
   private sy0: number = 0;
   private sx1: number = 0;
   private sy1: number = 0;
+  private initMode: string = '';
+  private initDramaKey: string = '';
+  private initCreatorId: number = 0;
+  private initCreatorName: string = '';
 
   aboutToAppear(): void {
+    const rawParams = router.getParams() as ShortsRouteParams | undefined;
+    if (rawParams !== undefined && rawParams !== null) {
+      if (typeof rawParams.mode === 'string') {
+        this.initMode = rawParams.mode;
+      }
+      if (typeof rawParams.dramaKey === 'string') {
+        this.initDramaKey = rawParams.dramaKey;
+      }
+      if (typeof rawParams.creatorId === 'number' && isFinite(rawParams.creatorId) && rawParams.creatorId > 0) {
+        this.initCreatorId = Math.floor(rawParams.creatorId);
+      }
+      if (typeof rawParams.creatorName === 'string') {
+        this.initCreatorName = rawParams.creatorName;
+      }
+    }
     window.getLastWindow(getContext(this) as common.UIAbilityContext)
       .then((w: window.Window) => {
         w.setWindowLayoutFullScreen(true);
@@ -94,6 +120,10 @@ struct ShortsPage {
   build() {
     Column() {
       ShortsView({
+        initialMode: this.initMode,
+        initialDramaKey: this.initDramaKey,
+        initialCreatorId: this.initCreatorId,
+        initialCreatorName: this.initCreatorName,
         onClose: () => {
           router.back();
         }

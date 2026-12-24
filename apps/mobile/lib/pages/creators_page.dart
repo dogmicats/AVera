@@ -9,6 +9,7 @@ import '../theme/avera_tokens.dart';
 import '../widgets/glass_kit.dart';
 import '../widgets/stored_links.dart';
 import 'detail_page.dart';
+import 'shorts_page.dart';
 
 class _LibCreator {
   const _LibCreator({
@@ -1870,6 +1871,7 @@ class _CreatorsPageState extends State<CreatorsPage>
     required bool subbed,
     required bool subBusy,
     VoidCallback? onSniff,
+    VoidCallback? onSwipeShorts,
     required VoidCallback onSub,
     Widget? expandedBody,
   }) => Container(
@@ -1904,6 +1906,8 @@ class _CreatorsPageState extends State<CreatorsPage>
                   ),
                 ),
               ),
+              if (onSwipeShorts != null)
+                _pillBtn('刷短片', pal, active: true, onTap: onSwipeShorts),
               if (_isAdmin && onSniff != null)
                 _pillBtn('嗅探', pal, onTap: onSniff),
               if (_isAdmin)
@@ -2371,6 +2375,21 @@ class _CreatorsPageState extends State<CreatorsPage>
       ),
       onToggle: () => _toggleLibExpand(item),
       toggleLabel: expanded ? '收起作品 ▴' : '查看作品 ▾',
+      onSwipeShorts:
+          visibleCount > 0
+              ? () {
+                Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => ShortsPage(
+                      initialMode: 'cn_clips',
+                      initialCreatorId: item.id,
+                      initialCreatorName: item.name,
+                      onClose: () => Navigator.of(context).pop(),
+                    ),
+                  ),
+                );
+              }
+              : null,
       subbed: subbed,
       onSniff:
           const {
