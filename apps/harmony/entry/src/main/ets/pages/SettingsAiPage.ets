@@ -1234,7 +1234,7 @@ struct SettingsAiPage {
       Column() {
         Row({ space: 10 }) {
           GlassBack({ scrim: true })
-          PageTitle({ text: 'AI 与智能分析', fs: 18 })
+          PageTitle({ text: '剧情拆解与空闲补齐', fs: 18 })
           Blank()
           Text(this.saving ? '保存中…' : '保存')
             .fontSize(13)
@@ -1268,11 +1268,45 @@ struct SettingsAiPage {
                 LocalCopiesManageCard({ hostVisible: this.copyHostVisible })
               }
 
+              // AI 模型接口快捷入口（双向贯通 AiApiConfigPage）
+              Row({ space: 10 }) {
+                Column({ space: 2 }) {
+                  Text('AI 模型与接口配置')
+                    .fontSize(13.5)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Theme.TEXT)
+                  Text(this.activeModel.length > 0 ? `当前模型：${this.activeModel} · 点此切换服务商或测试连接` : '尚未配置模型接口 · 点此选择服务商并填入密钥')
+                    .fontSize(11)
+                    .fontColor(Theme.TEXT_FAINT)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Text('配置 ›')
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Theme.ACCENT_INK)
+                  .padding({ left: 10, right: 8, top: 5, bottom: 5 })
+                  .backgroundColor(Theme.accentAlpha(0.16))
+                  .borderRadius(Theme.R_PILL)
+              }
+              .width('100%')
+              .padding({ left: 14, right: 12, top: 12, bottom: 12 })
+              .backgroundColor(Theme.CARD)
+              .border({ width: 0.75, color: Theme.inkAlpha(0.32) })
+              .borderRadius(16)
+              .alignItems(VerticalAlign.Center)
+              .onClick(() => {
+                router.pushUrl({ url: 'pages/AiApiConfigPage' });
+              })
+
               // 紧急暂停与预算总览卡
               Column({ space: 10 }) {
                 Row({ space: 10 }) {
                   Column({ space: 3 }) {
-                    Text(this.paused ? 'LLM 任务已熔断 / 暂停' : 'LLM 预算护栏运行中')
+                    Text(this.paused ? 'AI 自动任务已暂停' : 'AI 自动补齐与预算运行中')
                       .fontSize(14)
                       .fontWeight(FontWeight.Bold)
                       .fontColor(this.paused ? Theme.DANGER : Theme.TEXT)

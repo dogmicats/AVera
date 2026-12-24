@@ -39,7 +39,7 @@ export struct ProfileTab {
   @StorageProp('averaDisplayName') displayName: string = '';
   @StorageProp('averaUserName') userName: string = '';
   @StorageProp('averaIsAdmin') isAdmin: boolean = true;
-  @StorageProp('averaCanUseAi') canUseAi: boolean = true;
+  @StorageProp('averaCanDownload') canDownload: boolean = true;
   /** 导航栈（五十七改）：整页套 Navigation 只为拿到标题栏这个材质落点。 */
   private navStack: NavPathStack = new NavPathStack();
   private sc: Scroller = new Scroller();
@@ -112,69 +112,100 @@ export struct ProfileTab {
     return '未配置';
   }
 
-  /** 顶部私人影院身份卡：应用图标 + 连接状态 + 版本胶囊。 */
+  /** 顶部双区身份连接卡：上半点进「账号与设备」，下半连接条直达「服务器与连接」，绝不绕路。 */
   @Builder
   IdentityCard() {
-    Row({ space: 12 }) {
-      Image($r('app.media.startIcon'))
-        .width(46)
-        .height(46)
-        .borderRadius(13)
-        .objectFit(ImageFit.Contain)
-        .backgroundColor(Theme.accentAlpha(0.10))
-        .border({ width: 0.75, color: Theme.inkAlpha(0.32) })
+    Column() {
+      // 上半区：个人身份 → 账号与设备
+      Row({ space: 12 }) {
+        Image($r('app.media.startIcon'))
+          .width(46)
+          .height(46)
+          .borderRadius(13)
+          .objectFit(ImageFit.Contain)
+          .backgroundColor(Theme.accentAlpha(0.10))
+          .border({ width: 0.75, color: Theme.inkAlpha(0.32) })
 
-      Column({ space: 4 }) {
-        Row({ space: 6 }) {
-          Text(this.displayName.length > 0 ? this.displayName : 'AVera 私人影院')
-            .fontSize(16)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(Theme.TEXT)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (this.userName.length > 0) {
-            Text(this.isAdmin ? '管理员' : '成员')
-              .fontSize(9.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.isAdmin ? Theme.ON_ACCENT : Theme.ACCENT_INK)
-              .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
-              .backgroundColor(this.isAdmin ? Theme.ACCENT : Theme.accentAlpha(0.18))
-              .borderRadius(Theme.R_PILL)
+        Column({ space: 3 }) {
+          Row({ space: 6 }) {
+            Text(this.displayName.length > 0 ? this.displayName : 'AVera 私人影院')
+              .fontSize(16)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(Theme.TEXT)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.userName.length > 0) {
+              Text(this.isAdmin ? '管理员' : '成员')
+                .fontSize(9.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.isAdmin ? Theme.ON_ACCENT : Theme.ACCENT_INK)
+                .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
+                .backgroundColor(this.isAdmin ? Theme.ACCENT : Theme.accentAlpha(0.18))
+                .borderRadius(Theme.R_PILL)
+            }
           }
-        }
-        .alignItems(VerticalAlign.Center)
-        Row({ space: 6 }) {
-          Row()
-            .width(7)
-            .height(7)
-            .borderRadius(3.5)
-            .backgroundColor(Store.I.onWan ? '#F4C97E' : '#45B075')
-          Text(`${Store.I.onWan ? '外网已连接' : '局域网已连接'} · ${this.serverHost}`)
+          .alignItems(VerticalAlign.Center)
+
+          Text(this.userName.length > 0 ? `@${this.userName} · 账号资料、密码与在线设备` : '管理账号资料与在线设备')
             .fontSize(11)
             .fontColor(Theme.TEXT_FAINT)
-            .fontFeature('"tnum" 1')
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
         }
-        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row({ space: 3 }) {
+          Text('账号')
+            .fontSize(11)
+            .fontColor(Theme.TEXT_DIM)
+          SettingsChevron({ glyphSize: 12 })
+        }
         .alignItems(VerticalAlign.Center)
       }
-      .alignItems(HorizontalAlign.Start)
-      .layoutWeight(1)
+      .width('100%')
+      .padding({ left: 14, right: 14, top: 14, bottom: 12 })
+      .onClick(() => {
+        router.pushUrl({ url: 'pages/AccountProfilePage' });
+      })
 
-      Text(this.shortVer())
-        .fontSize(10.5)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(Theme.TEXT_DIM)
-        .fontFeature('"tnum" 1')
-        .padding({ left: 9, right: 9, top: 4, bottom: 4 })
-        .backgroundColor('#14FFFFFF')
-        .border({ width: 0.5, color: '#24FFFFFF' })
+      SettingsRowDivider({ indent: 14 })
+
+      // 下半区：当前服务器状态条 → 服务器与连接
+      Row({ space: 8 }) {
+        Row()
+          .width(7)
+          .height(7)
+          .borderRadius(3.5)
+          .backgroundColor(Store.I.onWan ? '#F4C97E' : '#45B075')
+        Text(`${Store.I.onWan ? '外网已连接' : '局域网已连接'} · ${this.serverHost}`)
+          .fontSize(11.5)
+          .fontColor(Theme.TEXT_DIM)
+          .fontFeature('"tnum" 1')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        Row({ space: 3 }) {
+          Text('连接与切服')
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.ACCENT_INK)
+          SettingsChevron({ glyphSize: 11 })
+        }
+        .alignItems(VerticalAlign.Center)
+        .padding({ left: 9, right: 7, top: 4, bottom: 4 })
+        .backgroundColor(Theme.accentAlpha(0.14))
+        .border({ width: 0.5, color: Theme.inkAlpha(0.32) })
         .borderRadius(Theme.R_PILL)
+      }
+      .width('100%')
+      .padding({ left: 14, right: 12, top: 10, bottom: 11 })
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        router.pushUrl({ url: 'pages/SettingsConnectionPage' });
+      })
     }
     .width('100%')
-    .padding({ left: 14, right: 14, top: 14, bottom: 14 })
     .backgroundColor(Theme.CARD)
     .linearGradient({
       angle: 135,
@@ -182,9 +213,7 @@ export struct ProfileTab {
     })
     .borderRadius(18)
     .border({ width: 0.75, color: Theme.STROKE })
-    .onClick(() => {
-      router.pushUrl({ url: 'pages/AccountProfilePage' });
-    })
+    .clip(true)
   }
 
   /** 高频 Bento 双磁贴（观看记录 / 稍后再看）。 */
@@ -409,65 +438,33 @@ export struct ProfileTab {
             }
             .width('100%')
 
-            // 统一分组黑曜石卡：主入口齐聚一张卡
+            // 卡片 1：我的观影资产（纯粹个人内容，不混入系统设置）
             Column() {
-              this.GroupRow($r('sys.symbol.square_grid_2x2'), '我的内容', '收藏、统计、夯到拉、评价与截帧', '', () => {
-                router.pushUrl({ url: 'pages/MyContentPage' });
-              })
-              if (AppConfig.ENABLE_SUBSCRIPTION_POOL) {
-                SettingsRowDivider()
-                this.GroupRow($r('sys.symbol.rectangle_stack'), '分来源订阅池', '子池自动直推 · 批量挑选 · 滑卡审片与磁力复制', '', () => {
-                  router.pushUrl({ url: 'pages/SubscriptionPoolPage' });
-                })
-              }
-              if (this.isAdmin) {
-                SettingsRowDivider()
-                this.GroupRow($r('sys.symbol.folder'), '本地保存', '网盘存到 NAS · 进度与暂停', '', () => {
-                  router.pushUrl({ url: 'pages/LocalCopiesPage' });
-                })
-              }
-              SettingsRowDivider()
-              this.GroupRow($r('sys.symbol.person'), '账号与在线设备', '个人资料、修改密码、在线设备管理与切换账号', '', () => {
-                router.pushUrl({ url: 'pages/AccountProfilePage' });
-              })
-              if (this.isAdmin) {
-                SettingsRowDivider()
-                this.GroupRow($r('sys.symbol.person_2'), '用户与工作台管理', '多用户分库授权、能力开关、全服踢人与发现策略', '管理员', () => {
-                  router.pushUrl({ url: 'pages/UserAdminPage' });
-                })
-              }
-              if (this.canUseAi) {
-                SettingsRowDivider()
-                this.GroupRow(
-                  $r('sys.symbol.wand_and_stars'),
-                  'AI 接口配置',
-                  this.aiRowDesc(),
-                  this.aiRowBadge(),
-                  () => {
-                    router.pushUrl({ url: 'pages/AiApiConfigPage' });
-                  }
-                )
-              }
-              if (this.isAdmin) {
-                SettingsRowDivider()
-                this.GroupRow($r('sys.symbol.doc_text'), '网页管理', '刮削、入库与任务队列', '', () => {
-                  router.pushUrl({ url: 'pages/WebPage' });
-                })
-              }
-              SettingsRowDivider()
               this.GroupRow(
-                $r('sys.symbol.gearshape'),
-                '设置',
-                '连接、外观、播放与存储',
-                Theme.paletteOf(Theme.paletteKey).name,
+                $r('sys.symbol.square_grid_2x2'),
+                '我的内容',
+                '统计、口味、星级榜单、评价、截帧与评分',
+                this.stats.favorites > 0 ? `${this.stats.favorites} 收藏` : '',
                 () => {
-                  router.pushUrl({ url: 'pages/SettingsPage' });
+                  router.pushUrl({ url: 'pages/MyContentPage' });
                 }
               )
               SettingsRowDivider()
-              this.GroupRow($r('sys.symbol.info_circle'), '关于', '版本、检查更新与日志', '', () => {
-                router.pushUrl({ url: 'pages/AboutHubPage' });
-              }, true)
+              this.GroupRow(
+                $r('sys.symbol.bookmark'),
+                '观影笔记与记忆',
+                '检索保存过的片段、台词与清单',
+                '',
+                () => {
+                  router.pushUrl({ url: 'pages/MyMemoriesPage' });
+                }
+              )
+              if (AppConfig.ENABLE_SUBSCRIPTION_POOL) {
+                SettingsRowDivider()
+                this.GroupRow($r('sys.symbol.rectangle_stack'), '片库挑选', '待审新片 · 滑卡审片与资源核对', '', () => {
+                  router.pushUrl({ url: 'pages/SubscriptionPoolPage' });
+                })
+              }
             }
             .width('100%')
             .backgroundColor(Theme.CARD)
@@ -475,17 +472,50 @@ export struct ProfileTab {
             .border({ width: 0.75, color: Theme.STROKE })
             .clip(true)
 
-            Column({ space: 4 }) {
-              Text(`AVera for HarmonyOS · ${this.appVersion}`)
-                .fontSize(10.5)
-                .fontColor(Theme.TEXT_FAINT)
-                .fontFeature('"tnum" 1')
+            // 卡片 2：离线与本地保存（与观影强相关的本地任务）
+            if (this.canDownload || this.isAdmin) {
+              Column() {
+                if (this.canDownload) {
+                  this.GroupRow($r('sys.symbol.download'), '离线缓存', '已缓存到本机的影片队列与空间上限', '', () => {
+                    router.pushUrl({ url: 'pages/OfflinePage' });
+                  })
+                }
+                if (this.isAdmin) {
+                  if (this.canDownload) {
+                    SettingsRowDivider()
+                  }
+                  this.GroupRow($r('sys.symbol.folder'), '本地保存', '网盘转存到 NAS 的进度与管理', '', () => {
+                    router.pushUrl({ url: 'pages/LocalCopiesPage' });
+                  })
+                }
+              }
+              .width('100%')
+              .backgroundColor(Theme.CARD)
+              .borderRadius(18)
+              .border({ width: 0.75, color: Theme.STROKE })
+              .clip(true)
+            }
+
+            // 卡片 3：唯一系统设置入口（所有连接、外观、播放、AI、空间、管理、更新与关于统一收口）
+            Column() {
+              this.GroupRow(
+                $r('sys.symbol.gearshape'),
+                '设置',
+                '外观、播放、AI、空间、片库管理与更新',
+                `${Theme.paletteOf(Theme.paletteKey).name} · ${this.shortVer()}`,
+                () => {
+                  router.pushUrl({ url: 'pages/SettingsPage' });
+                },
+                true
+              )
             }
             .width('100%')
-            .padding({ top: 8, bottom: Theme.BOTTOM_SAFE })
-            .onClick(() => {
-              router.pushUrl({ url: 'pages/AboutPage' });
-            })
+            .backgroundColor(Theme.CARD)
+            .borderRadius(18)
+            .border({ width: 0.75, color: Theme.STROKE })
+            .clip(true)
+
+            Blank().height(Theme.BOTTOM_SAFE)
           }
           .width('100%')
           .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, bottom: Theme.BOTTOM_SAFE })

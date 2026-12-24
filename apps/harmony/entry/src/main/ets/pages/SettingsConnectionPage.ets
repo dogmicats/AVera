@@ -1509,7 +1509,7 @@ struct SettingsConnectionPage {
                 .alignItems(HorizontalAlign.Start)
 
                 Column({ space: 6 }) {
-                  Text('当前会话凭据（HUKS 硬件钥匙串加密托管）')
+                  Text('当前登录凭据（本机安全加密保存）')
                     .fontSize(11)
                     .fontColor(Theme.TEXT_FAINT)
                   Row() {
