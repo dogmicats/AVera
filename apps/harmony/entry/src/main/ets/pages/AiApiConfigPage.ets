@@ -754,11 +754,11 @@ struct AiApiConfigPage {
               // 快捷跳转：AI 具体功能在设置页
               Row({ space: 10 }) {
                 Column({ space: 2 }) {
-                  Text('AI 功能与用量管理')
+                  Text('剧情拆解与空闲补齐')
                     .fontSize(13)
                     .fontWeight(FontWeight.Medium)
                     .fontColor(Theme.TEXT)
-                  Text('前往「设置 → AI 与智能分析」管理剧情拆解回填、预算护栏与视觉引擎')
+                  Text('管理剧情拆解、空闲自动补齐、预算护栏与本地视觉引擎')
                     .fontSize(10.5)
                     .fontColor(Theme.TEXT_FAINT)
                 }

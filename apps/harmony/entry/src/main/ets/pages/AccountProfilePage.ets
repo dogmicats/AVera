@@ -5,8 +5,8 @@ import { NavBarWatch } from '../common/NavBarWatch';
 import { setPageFullScreen } from '../common/PageFullscreen';
 import { Store } from '../common/Store';
 import { Theme } from '../common/Theme';
-import { GlassBack, GlassCapsule, PageTitle } from '../view/GlassKit';
-import { SettingsAmbientGlow, SettingsRowDivider, SettingsSectionTitle } from '../view/SettingsKit';
+import { GlassBack, PageTitle } from '../view/GlassKit';
+import { SettingsAmbientGlow, SettingsIconTile, SettingsRowDivider, SettingsSectionTitle } from '../view/SettingsKit';
 
 /**
  * 个人账号与在线设备中心（DESIGN_CLIENTS_PARITY.md §4.2.1）。
@@ -32,6 +32,8 @@ struct AccountProfilePage {
   @State confirmPassword: string = '';
   @State savingPass: boolean = false;
   @State switching: boolean = false;
+  @State editProfileOpen: boolean = false;
+  @State editPassOpen: boolean = false;
   @StorageProp('amaneTopInset') topInset: number = 30;
   private navStack: NavPathStack = new NavPathStack();
 
@@ -99,6 +101,7 @@ struct AccountProfilePage {
     try {
       await ApiClient.updateMyProfile(this.draftDisplayName.trim(), this.draftAvatarUrl.trim());
       Haptics.tap();
+      this.editProfileOpen = false;
       this.toast('个人资料已更新');
       await this.load();
     } catch (_err) {
@@ -126,6 +129,7 @@ struct AccountProfilePage {
       this.oldPassword = '';
       this.newPassword = '';
       this.confirmPassword = '';
+      this.editPassOpen = false;
       this.toast('密码已修改，其他旧设备会话已自动失效');
       await this.load();
     } catch (_err) {
@@ -191,15 +195,8 @@ struct AccountProfilePage {
             router.back();
           }
         })
-        PageTitle({ text: '账号与设备', fs: 18 })
+        PageTitle({ text: '账号与在线设备', fs: 18 })
         Blank()
-        GlassCapsule({
-          label: '连接设置',
-          mat: true,
-          onTap: () => {
-            router.pushUrl({ url: 'pages/SettingsConnectionPage' });
-          }
-        })
       }
       .height(46)
       .alignItems(VerticalAlign.Center)
@@ -311,112 +308,172 @@ struct AccountProfilePage {
               .borderRadius(18)
             }
 
-            // 个人资料修改卡
-            Column({ space: 10 }) {
-              SettingsSectionTitle({ title: '个人资料' })
-              Column({ space: 10 }) {
-                TextInput({ text: this.draftDisplayName, placeholder: '显示昵称' })
-                  .height(40)
-                  .backgroundColor('#141114')
-                  .border({ width: 0.75, color: Theme.STROKE })
-                  .borderRadius(12)
-                  .fontColor(Theme.TEXT)
-                  .fontSize(13)
-                  .placeholderColor(Theme.TEXT_FAINT)
-                  .onChange((v: string) => {
-                    this.draftDisplayName = v;
-                  })
-                TextInput({ text: this.draftAvatarUrl, placeholder: '头像地址（留空则显示首字母徽章）' })
-                  .height(40)
-                  .backgroundColor('#141114')
-                  .border({ width: 0.75, color: Theme.STROKE })
-                  .borderRadius(12)
-                  .fontColor(Theme.TEXT)
-                  .fontSize(12.5)
-                  .placeholderColor(Theme.TEXT_FAINT)
-                  .onChange((v: string) => {
-                    this.draftAvatarUrl = v;
-                  })
-                Button(this.savingProfile ? '保存中…' : '保存个人资料')
-                  .width('100%')
-                  .height(38)
-                  .backgroundColor(Theme.accentAlpha(0.20))
-                  .border({ width: 0.75, color: Theme.inkAlpha(0.45) })
-                  .borderRadius(Theme.R_PILL)
-                  .fontColor(Theme.ACCENT_INK)
-                  .fontSize(13)
-                  .fontWeight(FontWeight.Medium)
-                  .enabled(!this.savingProfile)
-                  .onClick(() => {
-                    this.saveProfile();
-                  })
-              }
-              .width('100%')
-              .padding(14)
-              .backgroundColor(Theme.CARD)
-              .border({ width: 0.75, color: Theme.STROKE })
-              .borderRadius(16)
-            }
-            .width('100%')
+            // 资料与安全（默认折叠为干净设置行，点开再编辑，告别一进门满屏黑框）
+            Column({ space: 8 }) {
+              SettingsSectionTitle({ title: '资料与安全' })
+              Column() {
+                // 行 1：修改昵称与头像
+                Row({ space: 12 }) {
+                  SettingsIconTile({ icon: $r('sys.symbol.person'), tileSize: 34, iconSize: 16 })
+                  Column({ space: 2 }) {
+                    Text('昵称与头像')
+                      .fontSize(14.5)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Theme.TEXT)
+                    Text(this.draftDisplayName.length > 0 ? this.draftDisplayName : '点击设置显示昵称与头像')
+                      .fontSize(11)
+                      .fontColor(Theme.TEXT_FAINT)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
 
-            // 自助修改密码
-            Column({ space: 10 }) {
-              SettingsSectionTitle({ title: '修改密码', hint: '修改后其他设备需重新登录' })
-              Column({ space: 10 }) {
-                TextInput({ text: this.oldPassword, placeholder: '当前密码' })
-                  .type(InputType.Password)
-                  .height(40)
-                  .backgroundColor('#141114')
-                  .border({ width: 0.75, color: Theme.STROKE })
-                  .borderRadius(12)
-                  .fontColor(Theme.TEXT)
-                  .fontSize(13)
-                  .placeholderColor(Theme.TEXT_FAINT)
-                  .onChange((v: string) => {
-                    this.oldPassword = v;
-                  })
-                TextInput({ text: this.newPassword, placeholder: '新密码（至少 6 位）' })
-                  .type(InputType.Password)
-                  .height(40)
-                  .backgroundColor('#141114')
-                  .border({ width: 0.75, color: Theme.STROKE })
-                  .borderRadius(12)
-                  .fontColor(Theme.TEXT)
-                  .fontSize(13)
-                  .placeholderColor(Theme.TEXT_FAINT)
-                  .onChange((v: string) => {
-                    this.newPassword = v;
-                  })
-                TextInput({ text: this.confirmPassword, placeholder: '确认新密码' })
-                  .type(InputType.Password)
-                  .height(40)
-                  .backgroundColor('#141114')
-                  .border({ width: 0.75, color: Theme.STROKE })
-                  .borderRadius(12)
-                  .fontColor(Theme.TEXT)
-                  .fontSize(13)
-                  .placeholderColor(Theme.TEXT_FAINT)
-                  .onChange((v: string) => {
-                    this.confirmPassword = v;
-                  })
-                Button(this.savingPass ? '提交中…' : '更新登录密码')
+                  SymbolGlyph(this.editProfileOpen ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
+                    .fontSize(13)
+                    .fontColor([Theme.TEXT_FAINT])
+                }
+                .width('100%')
+                .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+                .onClick(() => {
+                  this.editProfileOpen = !this.editProfileOpen;
+                  if (this.editProfileOpen) {
+                    this.editPassOpen = false;
+                  }
+                })
+
+                if (this.editProfileOpen) {
+                  Column({ space: 10 }) {
+                    TextInput({ text: this.draftDisplayName, placeholder: '显示昵称' })
+                      .height(40)
+                      .backgroundColor('#141114')
+                      .border({ width: 0.75, color: Theme.STROKE })
+                      .borderRadius(12)
+                      .fontColor(Theme.TEXT)
+                      .fontSize(13)
+                      .placeholderColor(Theme.TEXT_FAINT)
+                      .onChange((v: string) => {
+                        this.draftDisplayName = v;
+                      })
+                    TextInput({ text: this.draftAvatarUrl, placeholder: '头像地址（留空则显示首字母徽章）' })
+                      .height(40)
+                      .backgroundColor('#141114')
+                      .border({ width: 0.75, color: Theme.STROKE })
+                      .borderRadius(12)
+                      .fontColor(Theme.TEXT)
+                      .fontSize(12.5)
+                      .placeholderColor(Theme.TEXT_FAINT)
+                      .onChange((v: string) => {
+                        this.draftAvatarUrl = v;
+                      })
+                    Button(this.savingProfile ? '保存中…' : '保存资料')
+                      .width('100%')
+                      .height(38)
+                      .backgroundColor(Theme.accentAlpha(0.20))
+                      .border({ width: 0.75, color: Theme.inkAlpha(0.45) })
+                      .borderRadius(Theme.R_PILL)
+                      .fontColor(Theme.ACCENT_INK)
+                      .fontSize(13)
+                      .fontWeight(FontWeight.Medium)
+                      .enabled(!this.savingProfile)
+                      .onClick(() => {
+                        this.saveProfile();
+                      })
+                  }
                   .width('100%')
-                  .height(38)
-                  .backgroundColor(Theme.CARD_HI)
-                  .border({ width: 0.75, color: Theme.STROKE_HI })
-                  .borderRadius(Theme.R_PILL)
-                  .fontColor(Theme.TEXT)
-                  .fontSize(13)
-                  .enabled(!this.savingPass)
-                  .onClick(() => {
-                    this.changePassword();
-                  })
+                  .padding({ left: 14, right: 14, bottom: 14 })
+                }
+
+                SettingsRowDivider({ indent: 60 })
+
+                // 行 2：修改登录密码
+                Row({ space: 12 }) {
+                  SettingsIconTile({ icon: $r('sys.symbol.slider_horizontal_2'), tileSize: 34, iconSize: 16 })
+                  Column({ space: 2 }) {
+                    Text('修改登录密码')
+                      .fontSize(14.5)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Theme.TEXT)
+                    Text('修改后其他设备需重新登录')
+                      .fontSize(11)
+                      .fontColor(Theme.TEXT_FAINT)
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  SymbolGlyph(this.editPassOpen ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
+                    .fontSize(13)
+                    .fontColor([Theme.TEXT_FAINT])
+                }
+                .width('100%')
+                .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+                .onClick(() => {
+                  this.editPassOpen = !this.editPassOpen;
+                  if (this.editPassOpen) {
+                    this.editProfileOpen = false;
+                  }
+                })
+
+                if (this.editPassOpen) {
+                  Column({ space: 10 }) {
+                    TextInput({ text: this.oldPassword, placeholder: '当前密码' })
+                      .type(InputType.Password)
+                      .height(40)
+                      .backgroundColor('#141114')
+                      .border({ width: 0.75, color: Theme.STROKE })
+                      .borderRadius(12)
+                      .fontColor(Theme.TEXT)
+                      .fontSize(13)
+                      .placeholderColor(Theme.TEXT_FAINT)
+                      .onChange((v: string) => {
+                        this.oldPassword = v;
+                      })
+                    TextInput({ text: this.newPassword, placeholder: '新密码（至少 6 位）' })
+                      .type(InputType.Password)
+                      .height(40)
+                      .backgroundColor('#141114')
+                      .border({ width: 0.75, color: Theme.STROKE })
+                      .borderRadius(12)
+                      .fontColor(Theme.TEXT)
+                      .fontSize(13)
+                      .placeholderColor(Theme.TEXT_FAINT)
+                      .onChange((v: string) => {
+                        this.newPassword = v;
+                      })
+                    TextInput({ text: this.confirmPassword, placeholder: '确认新密码' })
+                      .type(InputType.Password)
+                      .height(40)
+                      .backgroundColor('#141114')
+                      .border({ width: 0.75, color: Theme.STROKE })
+                      .borderRadius(12)
+                      .fontColor(Theme.TEXT)
+                      .fontSize(13)
+                      .placeholderColor(Theme.TEXT_FAINT)
+                      .onChange((v: string) => {
+                        this.confirmPassword = v;
+                      })
+                    Button(this.savingPass ? '提交中…' : '更新登录密码')
+                      .width('100%')
+                      .height(38)
+                      .backgroundColor(Theme.CARD_HI)
+                      .border({ width: 0.75, color: Theme.STROKE_HI })
+                      .borderRadius(Theme.R_PILL)
+                      .fontColor(Theme.TEXT)
+                      .fontSize(13)
+                      .enabled(!this.savingPass)
+                      .onClick(() => {
+                        this.changePassword();
+                      })
+                  }
+                  .width('100%')
+                  .padding({ left: 14, right: 14, bottom: 14 })
+                }
               }
               .width('100%')
-              .padding(14)
               .backgroundColor(Theme.CARD)
               .border({ width: 0.75, color: Theme.STROKE })
-              .borderRadius(16)
+              .borderRadius(18)
+              .clip(true)
             }
             .width('100%')
 
@@ -477,19 +534,35 @@ struct AccountProfilePage {
             .width('100%')
 
             // 切换账号 / 退出登录
-            Button(this.switching ? '正在退出…' : '切换账号 / 退出登录')
-              .width('100%')
-              .height(44)
-              .backgroundColor('#22FF5A5A')
-              .border({ width: 0.75, color: '#48FF5A5A' })
-              .borderRadius(22)
-              .fontColor(Theme.DANGER)
-              .fontSize(14)
-              .fontWeight(FontWeight.Medium)
-              .enabled(!this.switching)
-              .onClick(() => {
-                this.logoutAndSwitch();
-              })
+            Row({ space: 10 }) {
+              Button('切换账号')
+                .layoutWeight(1)
+                .height(42)
+                .backgroundColor(Theme.CARD_HI)
+                .border({ width: 0.75, color: Theme.STROKE_HI })
+                .borderRadius(21)
+                .fontColor(Theme.TEXT)
+                .fontSize(13.5)
+                .fontWeight(FontWeight.Medium)
+                .enabled(!this.switching)
+                .onClick(() => {
+                  router.pushUrl({ url: 'pages/SettingsConnectionPage', params: { step: 'sign_in' } });
+                })
+              Button(this.switching ? '正在退出…' : '退出登录')
+                .layoutWeight(1)
+                .height(42)
+                .backgroundColor('#22FF5A5A')
+                .border({ width: 0.75, color: '#48FF5A5A' })
+                .borderRadius(21)
+                .fontColor(Theme.DANGER)
+                .fontSize(13.5)
+                .fontWeight(FontWeight.Medium)
+                .enabled(!this.switching)
+                .onClick(() => {
+                  this.logoutAndSwitch();
+                })
+            }
+            .width('100%')
           }
           .width('100%')
           .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, bottom: Theme.pageBottomSafe() })

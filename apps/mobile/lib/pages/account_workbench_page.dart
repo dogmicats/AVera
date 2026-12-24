@@ -29,6 +29,8 @@ class _AccountSelfServicePageState extends State<AccountSelfServicePage> {
   bool _loading = true;
   bool _savingProfile = false;
   bool _savingPwd = false;
+  bool _editProfileOpen = false;
+  bool _editPwdOpen = false;
   List<Map<String, dynamic>> _sessions = const [];
 
   @override
@@ -76,6 +78,7 @@ class _AccountSelfServicePageState extends State<AccountSelfServicePage> {
       });
       await app.refreshMe();
       if (mounted) {
+        setState(() => _editProfileOpen = false);
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('个人资料已更新')));
       }
     } catch (e) {
@@ -104,6 +107,7 @@ class _AccountSelfServicePageState extends State<AccountSelfServicePage> {
       _oldPwdCtrl.clear();
       _newPwdCtrl.clear();
       if (mounted) {
+        setState(() => _editPwdOpen = false);
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('密码已修改，其他旧设备会话将失效')));
       }
       await _load();
@@ -141,15 +145,7 @@ class _AccountSelfServicePageState extends State<AccountSelfServicePage> {
       backgroundColor: AveraTokens.bgRoot,
       appBar: AppBar(
         backgroundColor: Colors.transparent,
-        title: const Text('账号安全与在线设备'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => const ConnectionPage()),
-            ),
-            child: Text('切换账号', style: TextStyle(color: pal.ink, fontSize: 13)),
-          ),
-        ],
+        title: const Text('账号与在线设备'),
       ),
       body: Stack(
         children: [
@@ -225,39 +221,85 @@ class _AccountSelfServicePageState extends State<AccountSelfServicePage> {
                 ),
                 const SizedBox(height: 16),
 
-                const SectionHead(title: '个人展示资料'),
+                const SectionHead(title: '资料与安全'),
                 const SizedBox(height: 8),
-                _obsidianFieldCard(
-                  pal,
-                  children: [
-                    _inputField(_displayNameCtrl, '显示昵称（留空则显示用户名）'),
-                    const SizedBox(height: 10),
-                    _inputField(_avatarCtrl, '头像地址 URL（可选）'),
-                    const SizedBox(height: 12),
-                    GlassPrimaryButton(
-                      label: _savingProfile ? '保存中…' : '保存个人资料',
-                      height: 42,
-                      onTap: _savingProfile ? null : _saveProfile,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-
-                const SectionHead(title: '修改登录密码'),
-                const SizedBox(height: 8),
-                _obsidianFieldCard(
-                  pal,
-                  children: [
-                    _inputField(_oldPwdCtrl, '当前密码', obscure: true),
-                    const SizedBox(height: 10),
-                    _inputField(_newPwdCtrl, '新密码（至少 6 位）', obscure: true),
-                    const SizedBox(height: 12),
-                    GlassPrimaryButton(
-                      label: _savingPwd ? '提交中…' : '更新密码',
-                      height: 42,
-                      onTap: _savingPwd ? null : _changePassword,
-                    ),
-                  ],
+                Material(
+                  color: pal.card,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(18),
+                    side: const BorderSide(color: AveraTokens.stroke, width: 0.75),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: Column(
+                    children: [
+                      ListTile(
+                        leading: Icon(Icons.badge_outlined, color: pal.ink, size: 20),
+                        title: const Text('昵称与头像', style: TextStyle(fontSize: 14, color: AveraTokens.textPrimary)),
+                        subtitle: Text(
+                          me.shownName.isNotEmpty ? me.shownName : '点击设置显示昵称与头像',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11, color: AveraTokens.textFaint),
+                        ),
+                        trailing: Icon(
+                          _editProfileOpen ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                          color: AveraTokens.textFaint,
+                        ),
+                        onTap: () => setState(() {
+                          _editProfileOpen = !_editProfileOpen;
+                          if (_editProfileOpen) _editPwdOpen = false;
+                        }),
+                      ),
+                      if (_editProfileOpen)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+                          child: Column(
+                            children: [
+                              _inputField(_displayNameCtrl, '显示昵称（留空则显示用户名）'),
+                              const SizedBox(height: 10),
+                              _inputField(_avatarCtrl, '头像地址 URL（可选）'),
+                              const SizedBox(height: 12),
+                              GlassPrimaryButton(
+                                label: _savingProfile ? '保存中…' : '保存资料',
+                                height: 40,
+                                onTap: _savingProfile ? null : _saveProfile,
+                              ),
+                            ],
+                          ),
+                        ),
+                      const SettingsRowDivider(indent: 56),
+                      ListTile(
+                        leading: Icon(Icons.lock_outline_rounded, color: pal.ink, size: 20),
+                        title: const Text('修改登录密码', style: TextStyle(fontSize: 14, color: AveraTokens.textPrimary)),
+                        subtitle: const Text('修改后其他设备需重新登录', style: TextStyle(fontSize: 11, color: AveraTokens.textFaint)),
+                        trailing: Icon(
+                          _editPwdOpen ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                          color: AveraTokens.textFaint,
+                        ),
+                        onTap: () => setState(() {
+                          _editPwdOpen = !_editPwdOpen;
+                          if (_editPwdOpen) _editProfileOpen = false;
+                        }),
+                      ),
+                      if (_editPwdOpen)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+                          child: Column(
+                            children: [
+                              _inputField(_oldPwdCtrl, '当前密码', obscure: true),
+                              const SizedBox(height: 10),
+                              _inputField(_newPwdCtrl, '新密码（至少 6 位）', obscure: true),
+                              const SizedBox(height: 12),
+                              GlassPrimaryButton(
+                                label: _savingPwd ? '提交中…' : '更新密码',
+                                height: 40,
+                                onTap: _savingPwd ? null : _changePassword,
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
                 const SizedBox(height: 16),
 
@@ -276,6 +318,32 @@ class _AccountSelfServicePageState extends State<AccountSelfServicePage> {
                   )
                 else
                   for (final s in _sessions) _sessionCard(pal, s, showUser: false),
+
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    Expanded(
+                      child: GlassCapsule(
+                        label: '切换账号',
+                        icon: Icons.switch_account_rounded,
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(builder: (_) => const ConnectionPage()),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: GlassCapsule(
+                        label: '退出登录',
+                        icon: Icons.logout_rounded,
+                        onTap: () async {
+                          await app.logout();
+                          if (context.mounted) Navigator.of(context).pop();
+                        },
+                      ),
+                    ),
+                  ],
+                ),
               ],
             ),
           ),
