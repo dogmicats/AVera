@@ -2797,6 +2797,16 @@ export async function resetV1LlmBreaker(): Promise<{ ok: boolean; circuit_trippe
   return transport.request('/api/v1/llm/reset-breaker', { method: 'POST', body: '{}' });
 }
 
+export async function resumeV1IdleBackfill(): Promise<{
+  ok: boolean;
+  paused?: boolean;
+  circuit_tripped?: boolean;
+  triggered?: boolean;
+  busy?: boolean;
+}> {
+  return transport.request('/api/v1/llm/resume-idle', { method: 'POST', body: '{}' });
+}
+
 export async function fetchLlmProfiles(): Promise<Array<Record<string, unknown>>> {
   const res = await transport.request<{ items?: Array<Record<string, unknown>>; profiles?: Array<Record<string, unknown>> }>('/api/v1/llm/profiles');
   return res.items || res.profiles || [];

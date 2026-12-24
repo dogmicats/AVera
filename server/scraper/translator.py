@@ -593,10 +593,16 @@ class MetadataTranslator:
             except Exception as exc:
                 self._trans_bf_state["stopped_reason"] = f"补译中断（{type(exc).__name__}）"
             finally:
-                self._trans_bf_running = False
-                self._trans_bf_state["running"] = False
-                self._trans_bf_state["current_number"] = ""
-                self._batch_lock.release()
+                try:
+                    if (self._trans_bf_state["translated"] + self._trans_bf_state["cache_hits"] > 0
+                            and not self._trans_bf_state.get("fuse_tripped")):
+                        from server.ai.idle import clear_track_alert
+                        clear_track_alert(self.db, ("translate",))
+                finally:
+                    self._trans_bf_running = False
+                    self._trans_bf_state["running"] = False
+                    self._trans_bf_state["current_number"] = ""
+                    self._batch_lock.release()
 
         try:
             threading.Thread(target=_run, name="avera-translate-backfill", daemon=True).start()

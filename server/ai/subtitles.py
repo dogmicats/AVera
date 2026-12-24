@@ -6278,9 +6278,14 @@ class SubtitlePlotService:
                 if not self._chap_bf_stop.is_set():
                     self._chap_bf_state["current_stage"] = "本批完成"
             finally:
-                self._chap_bf_state["running"] = False
-                self._chap_bf_state["current_number"] = ""
-                self._chap_bf_running = False
+                try:
+                    if self._chap_bf_state["ok_count"] > 0 and not self._chap_bf_state.get("fuse_tripped"):
+                        from server.ai.idle import clear_track_alert
+                        clear_track_alert(self.db, ("chapters",))
+                finally:
+                    self._chap_bf_state["running"] = False
+                    self._chap_bf_state["current_number"] = ""
+                    self._chap_bf_running = False
 
         if should_stop is not None:
             batch = self._chap_bf_state
