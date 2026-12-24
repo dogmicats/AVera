@@ -7,7 +7,7 @@ name = "avera-server"
 version = "0.3.5"
 description = "AVera unified private media management and AI curation brain"
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "PolyForm-Noncommercial-1.0.0" }
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",

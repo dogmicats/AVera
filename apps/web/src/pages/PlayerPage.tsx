@@ -66,6 +66,7 @@ import {
 import { fetchLocalCopies, type CopySource } from '@/api/localCopies';
 import { useApp } from '@/state/appStore';
 import { GlassCapsule, GlassIconButton } from '@/components/ui/GlassKit';
+import { SatisfactionButton } from '@/components/ui/SatisfactionButton';
 import { useSaveBookmark } from '../components/PersonalMemory';
 import { editionLabels, sourceKindLabel } from '@/adapters/sourceEdition';
 import type { MediaChapter } from '@/types/amane';
@@ -2557,6 +2558,16 @@ export const PlayerPage: React.FC = () => {
               <GlassCapsule size="sm" onClick={() => void handleSnap()} title="截当前高清帧加入亮点 (S)">
                 <Camera className="w-3.5 h-3.5 text-[var(--ink)]" /> 截帧 (S)
               </GlassCapsule>
+
+              {canonicalKey ? (
+                <SatisfactionButton
+                  canonicalKey={canonicalKey}
+                  size="sm"
+                  positionSec={currentTime}
+                  durationSec={totalSec}
+                  showUndo={false}
+                />
+              ) : null}
 
               <div className="md:relative">
                 <GlassCapsule
