@@ -1325,12 +1325,72 @@ function normalizeOutfit(outfit: WardrobeTag) {
     (!outfit.stills && filmCount ? Math.max(filmCount, outfit.count) : filmCount) };
 }
 
+export type NormalizedWardrobeItem = ReturnType<typeof normalizeOutfit>;
+
+export interface ActorWardrobeBundle {
+  outfits: NormalizedWardrobeItem[];
+  dimensions: {
+    outfit: NormalizedWardrobeItem[];
+    look: NormalizedWardrobeItem[];
+    state: NormalizedWardrobeItem[];
+  };
+}
+
+export async function fetchActorWardrobeFull(id: number): Promise<ActorWardrobeBundle> {
+  if (demo()) {
+    const outfits = DEMO_WARDROBE.map(normalizeOutfit);
+    return { outfits, dimensions: { outfit: outfits, look: [], state: [] } };
+  }
+  const res = await transport.request<{
+    outfits?: WardrobeTag[];
+    items?: WardrobeTag[];
+    wardrobe?: WardrobeTag[];
+    dimensions?: {
+      outfit?: WardrobeTag[];
+      look?: WardrobeTag[];
+      state?: WardrobeTag[];
+    };
+  }>(`/api/user/actors/${id}/wardrobe`);
+  const outfits = (res.outfits || res.items || res.wardrobe || []).map(normalizeOutfit);
+  const dims = res.dimensions;
+  return {
+    outfits,
+    dimensions: {
+      outfit: dims?.outfit ? dims.outfit.map(normalizeOutfit) : outfits,
+      look: dims?.look ? dims.look.map(normalizeOutfit) : [],
+      state: dims?.state ? dims.state.map(normalizeOutfit) : [],
+    },
+  };
+}
+
 export async function fetchActorWardrobe(id: number) {
-  if (demo()) return DEMO_WARDROBE.map(normalizeOutfit);
-  const res = await transport.request<{ outfits?: WardrobeTag[]; items?: WardrobeTag[]; wardrobe?: WardrobeTag[] }>(
-    `/api/user/actors/${id}/wardrobe`,
+  const full = await fetchActorWardrobeFull(id);
+  return full.outfits;
+}
+
+export async function fetchActorWardrobePeers(
+  actorId: number,
+  params: { group?: string; termIds?: string[]; name?: string; limit?: number },
+): Promise<import('@/types/amane').WardrobePeersResp> {
+  if (demo()) {
+    return { ok: true, group: params.group || 'outfit', name: params.name || '', term_ids: params.termIds || [], total_actors: 0, actors: [] };
+  }
+  const sp = new URLSearchParams();
+  if (params.group) sp.set('group', params.group);
+  if (params.termIds?.length) sp.set('term_ids', params.termIds.join(','));
+  if (params.name) sp.set('name', params.name);
+  if (params.limit) sp.set('limit', String(params.limit));
+  return transport.request<import('@/types/amane').WardrobePeersResp>(
+    `/api/user/actors/${actorId}/wardrobe/peers?${sp.toString()}`,
   );
-  return (res.outfits || res.items || res.wardrobe || []).map(normalizeOutfit);
+}
+
+export async function fetchActorPlotTags(actorId: number, limit = 12): Promise<import('@/types/amane').ActorPlotTagItem[]> {
+  if (demo()) return [];
+  const res = await transport.request<{ items?: import('@/types/amane').ActorPlotTagItem[] }>(
+    `/api/user/actors/${actorId}/plot-tags?limit=${limit}`,
+  );
+  return Array.isArray(res.items) ? res.items : [];
 }
 
 export async function autoFetchActorGallery(id: number, limit = 36) {
@@ -1585,7 +1645,7 @@ export async function addCustomPlotTag(
 export async function fetchPlotTagMedia(
   tagId: number,
   page = 1,
-  opts: { pinMid?: number; pinChapter?: number; groupKey?: string } = {},
+  opts: { pinMid?: number; pinChapter?: number; groupKey?: string; actor?: string } = {},
 ): Promise<PlotTagMediaResp> {
   if (demo()) {
     const tag = DEMO_PLOT_TAGS.find((t) => t.id === tagId) ?? DEMO_PLOT_TAGS[0];
@@ -1619,6 +1679,7 @@ export async function fetchPlotTagMedia(
     }
   }
   if (opts.groupKey?.trim()) sp.set('group_key', opts.groupKey.trim());
+  if (opts.actor?.trim()) sp.set('actor', opts.actor.trim());
   return transport.request<PlotTagMediaResp>(`/api/user/plot-tags/${tagId}/media?${sp.toString()}`);
 }
 

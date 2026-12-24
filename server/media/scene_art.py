@@ -19,7 +19,7 @@ from server.media.ffmpeg_guard import FFmpegBusyError, run_ffmpeg_guarded
 from server.media.image_proxy import fetch_remote_image_cached, is_allowed_local_image, media_type_for_path
 from server.media.live_portrait import _enforce_dir_budget, get_live_cover_path, poster_revision, resolve_local_item_video
 
-SCENE_VERSION = 3
+SCENE_VERSION = 4
 _MAX_FRAMES = 1600
 _MAX_BYTES = 256 * 1024 * 1024
 _CLEAN_LOCK = threading.Lock()
@@ -59,9 +59,12 @@ def _inspect(path: Path, stamp_ns: int, size: int) -> tuple[int, int] | None:
                 return None
             image.draft("RGB", (160, 120))
             reduced = image.convert("RGB").resize((64, 48), Image.Resampling.BILINEAR)
+            gray = reduced.convert("L")
+            st = ImageStat.Stat(gray)
+            if st.mean[0] < 18.0 or st.stddev[0] < 11.0:
+                return None
             sat = ImageStat.Stat(reduced.convert("HSV")).mean[1]
             if sat < 10:
-                gray = reduced.convert("L")
                 hist = gray.histogram()
                 # Text on a light card or a mostly solid grey card; preserve monochrome stills.
                 if sum(hist[221:]) > 64 * 48 * .65 and ImageStat.Stat(gray).stddev[0] < 44:
@@ -256,13 +259,20 @@ def snap_local_frame(ctx, iid: int, at_ms: int, *, edition=None) -> Path | None:
         snap_wait = 8.0 if edition is not None else 0.7
         snap_timeout = 8.0 if edition is not None else 5.0
         try:
-            run_ffmpeg_guarded([
-                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "file",
-                "-ss", f"{at_ms / 1000:.3f}", "-i", str(path), "-frames:v", "1", "-an", "-sn", "-dn",
-                "-vf", "scale=640:480:force_original_aspect_ratio=decrease", "-q:v", "4",
-                "-f", "image2", "-vcodec", "mjpeg", "-y", str(tmp),
-            ], mode="snap", timeout=snap_timeout, wait_timeout=snap_wait, check=True, stderr=subprocess.DEVNULL)
-            if not inspect_file(tmp) or local_revision(sid, path) != revision:
+            for timestamp in (at_ms, at_ms + 4000):
+                if timestamp != at_ms and (not duration or timestamp >= duration * 1000):
+                    return None
+                run_ffmpeg_guarded([
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "file",
+                    "-ss", f"{timestamp / 1000:.3f}", "-i", str(path), "-frames:v", "1", "-an", "-sn", "-dn",
+                    "-vf", "scale=960:540:force_original_aspect_ratio=decrease", "-q:v", "3",
+                    "-f", "image2", "-vcodec", "mjpeg", "-y", str(tmp),
+                ], mode="snap", timeout=snap_timeout, wait_timeout=snap_wait, check=True, stderr=subprocess.DEVNULL)
+                if local_revision(sid, path) != revision:
+                    return None
+                if inspect_file(tmp):
+                    break
+            else:
                 return None
             with _CLEAN_LOCK:
                 tmp.replace(dest)

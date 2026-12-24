@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
-import { useNavigate, useParams, useLocation, useNavigationType } from 'react-router-dom';
+import { useNavigate, useParams, useLocation, useNavigationType, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BadgeCheck,
+  ChevronRight,
   Download,
   Search,
   ExternalLink,
@@ -31,13 +32,16 @@ import {
   fetchActorCoActors,
   fetchActorGalleryState,
   fetchActorMediaPage,
+  fetchActorPlotTags,
   fetchActorSeries,
   setActorRating,
   updateActorGallery,
   type GalleryPhoto,
+  type NormalizedWardrobeItem,
   fetchActorDetail,
   fetchActorSns,
-  fetchActorWardrobe,
+  fetchActorWardrobeFull,
+  fetchActorWardrobePeers,
   toggleActorFavorite,
   toggleRadarFollow,
 } from '@/api/client';
@@ -111,9 +115,16 @@ function ActorSocials({ id, links }: { id: number; links: NonNullable<ActorDetai
   </>;
 }
 
-function OutfitAlbum({ outfit, actor, onClose }: {
-  outfit: Awaited<ReturnType<typeof fetchActorWardrobe>>[number];
+const WARDROBE_DIM_META: Array<{ key: 'outfit' | 'look' | 'state'; label: string; peerTitle: string }> = [
+  { key: 'outfit', label: '穿搭', peerTitle: '还有谁也这么穿' },
+  { key: 'look', label: '外观', peerTitle: '还有谁也有这造型' },
+  { key: 'state', label: '状态', peerTitle: '还有谁也有这氛围' },
+];
+
+function OutfitAlbum({ outfit, actor, dimension, onClose }: {
+  outfit: NormalizedWardrobeItem;
   actor: ActorDetail;
+  dimension: 'outfit' | 'look' | 'state';
   media?: MediaItem[];
   onClose: () => void;
 }) {
@@ -122,70 +133,172 @@ function OutfitAlbum({ outfit, actor, onClose }: {
   const items = outfit.stills;
   const title = `${actor.name} · ${outfit.name}（${items.length} 部）`;
   const grid = 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5';
+  const termIds = useMemo(() => {
+    const out: string[] = [];
+    if (outfit.term_id) out.push(outfit.term_id);
+    for (const tid of outfit.term_ids || []) {
+      if (tid && !out.includes(tid)) out.push(tid);
+    }
+    return out;
+  }, [outfit.term_id, outfit.term_ids]);
+
+  const { data: peersResp } = useQuery({
+    queryKey: ['actor-wardrobe-peers', actor.id, dimension, outfit.name, termIds.join(',')],
+    queryFn: () =>
+      fetchActorWardrobePeers(actor.id, {
+        group: dimension,
+        termIds,
+        name: outfit.name,
+        limit: 16,
+      }),
+    enabled: actor.id > 0 && !transport.isDemoMode(),
+    staleTime: 60_000,
+  });
+
+  const peerTitle = WARDROBE_DIM_META.find((m) => m.key === dimension)?.peerTitle || '还有谁也这么穿';
+  const peers = peersResp?.actors ?? [];
+  const resolvedTermIds = peersResp?.term_ids?.length ? peersResp.term_ids : termIds;
+
+  const openStyleWall = () => {
+    const sp = new URLSearchParams({ tab: 'gallery', gv: dimension, gmode: 'actors' });
+    if (resolvedTermIds.length > 0) {
+      sp.set('gterms', resolvedTermIds.slice(0, 4).join(','));
+    }
+    onClose();
+    navigate(`/discover?${sp.toString()}`);
+  };
+
   return (
     <GalleryDialog title={title} onClose={onClose}>
-      <div className={grid}>
-        {items.map((st, i) => {
-          const stillSrc = st.url || st.portrait_url || '';
-          const thumbSrc = st.portrait_url || st.url || '';
-          return (
-            <div
-              key={st.still_key || `${st.metadata_id}-${i}`}
-              className="group rounded-2xl overflow-hidden bg-white/[0.03] border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] transition-colors flex flex-col"
-            >
-              <button
-                type="button"
-                className="relative block aspect-[3/4] w-full overflow-hidden bg-[var(--soft)] cursor-pointer text-left"
-                onClick={() =>
-                  openLightbox(
-                    items.map((s) => ({
-                      url: s.url || s.portrait_url || '',
-                      title: `${s.number || outfit.name} · ${outfit.name}`,
-                      subtitle: s.title || '',
-                      metadataId: s.metadata_id > 0 ? s.metadata_id : undefined,
-                    })),
-                    i,
-                  )
-                }
+      <div className="space-y-6">
+        <div className={grid}>
+          {items.map((st, i) => {
+            const stillSrc = st.url || st.portrait_url || '';
+            const thumbSrc = st.portrait_url || st.url || '';
+            return (
+              <div
+                key={st.still_key || `${st.metadata_id}-${i}`}
+                className="group rounded-2xl overflow-hidden bg-white/[0.03] border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] transition-colors flex flex-col"
               >
-                {thumbSrc ? (
-                  <img
-                    loading="lazy"
-                    src={transport.resolveMediaUrl(thumbSrc)}
-                    alt={st.title || title}
-                    className="size-full object-cover object-top transition-transform duration-500 group-hover:scale-105"
-                    onError={(e) => {
-                      if (stillSrc && e.currentTarget.getAttribute('src') !== transport.resolveMediaUrl(stillSrc)) {
-                        e.currentTarget.src = transport.resolveMediaUrl(stillSrc);
-                      } else e.currentTarget.hidden = true;
-                    }}
-                  />
-                ) : null}
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
-                <span className="absolute bottom-2 left-2.5 text-[11px] font-bold text-white pill-shadow-text tabular-nums">
-                  {st.number || outfit.name}
-                </span>
-              </button>
-              <div className="px-2.5 py-2 flex items-center justify-between gap-2">
-                <span className="text-[11px] text-[var(--text-dim)] truncate flex-1" title={st.title || st.number}>
-                  {st.title || st.number}
-                </span>
-                {st.metadata_id > 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      navigate(`/item/${st.metadata_id}`);
-                    }}
-                    className="shrink-0 text-[11px] font-semibold text-[var(--ink)] hover:underline cursor-pointer"
-                  >
-                    详情 →
-                  </button>
+                <button
+                  type="button"
+                  className="relative block aspect-[3/4] w-full overflow-hidden bg-[var(--soft)] cursor-pointer text-left"
+                  onClick={() =>
+                    openLightbox(
+                      items.map((s) => ({
+                        url: s.url || s.portrait_url || '',
+                        title: `${s.number || outfit.name} · ${outfit.name}`,
+                        subtitle: s.title || '',
+                        metadataId: s.metadata_id > 0 ? s.metadata_id : undefined,
+                      })),
+                      i,
+                    )
+                  }
+                >
+                  {thumbSrc ? (
+                    <img
+                      loading="lazy"
+                      src={transport.resolveMediaUrl(thumbSrc)}
+                      alt={st.title || title}
+                      className="size-full object-cover object-top transition-transform duration-500 group-hover:scale-105"
+                      onError={(e) => {
+                        if (stillSrc && e.currentTarget.getAttribute('src') !== transport.resolveMediaUrl(stillSrc)) {
+                          e.currentTarget.src = transport.resolveMediaUrl(stillSrc);
+                        } else e.currentTarget.hidden = true;
+                      }}
+                    />
+                  ) : null}
+                  <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+                  <span className="absolute bottom-2 left-2.5 text-[11px] font-bold text-white pill-shadow-text tabular-nums">
+                    {st.number || outfit.name}
+                  </span>
+                </button>
+                <div className="px-2.5 py-2 flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-[var(--text-dim)] truncate flex-1" title={st.title || st.number}>
+                    {st.title || st.number}
+                  </span>
+                  {st.metadata_id > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        navigate(`/item/${st.metadata_id}`);
+                      }}
+                      className="shrink-0 text-[11px] font-semibold text-[var(--ink)] hover:underline cursor-pointer"
+                    >
+                      详情 →
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {(peers.length > 0 || resolvedTermIds.length > 0) ? (
+          <div className="pt-4 border-t border-white/[0.08] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-[var(--ink)]" />
+                <span className="text-sm font-bold text-white">{peerTitle}</span>
+                {peersResp?.total_actors ? (
+                  <span className="text-xs text-[var(--text-dim)] tabular-nums">
+                    共 {peersResp.total_actors} 位演员
+                  </span>
                 ) : null}
               </div>
+              {resolvedTermIds.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={openStyleWall}
+                  className="inline-flex items-center gap-0.5 text-xs font-medium text-[var(--ink)] hover:underline cursor-pointer"
+                >
+                  展开全部同款造型墙 <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              ) : null}
             </div>
-          );
-        })}
+            {peers.length > 0 ? (
+              <div className="flex gap-3 overflow-x-auto pb-2">
+                {peers.map((peer) => {
+                  const coverUrl = peer.cover || peer.avatar || '';
+                  return (
+                    <button
+                      key={`${peer.actor_id}-${peer.name}`}
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        if (peer.actor_id > 0) {
+                          const sp = new URLSearchParams({
+                            wardrobe: outfit.name,
+                            wdim: dimension,
+                          });
+                          navigate(`/actor/${peer.actor_id}?${sp.toString()}`);
+                        }
+                      }}
+                      className="group relative w-[112px] sm:w-[122px] aspect-[3/4] rounded-2xl overflow-hidden border border-white/15 hover:border-[rgba(var(--ink-rgb),0.6)] bg-[var(--soft)] shrink-0 text-left cursor-pointer transition-all"
+                    >
+                      {coverUrl ? (
+                        <img
+                          loading="lazy"
+                          src={transport.resolveMediaUrl(coverUrl)}
+                          alt={peer.name}
+                          className="size-full object-cover object-top group-hover:scale-105 transition-transform duration-500"
+                        />
+                      ) : null}
+                      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/92 via-black/40 to-transparent" />
+                      <div className="absolute bottom-2 inset-x-2.5">
+                        <div className="text-xs font-bold text-white truncate drop-shadow">{peer.name}</div>
+                        <div className="text-[10.5px] text-[var(--ink)] font-medium tabular-nums">
+                          {peer.film_count} 部
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </GalleryDialog>
   );
@@ -529,7 +642,13 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
   const { pushToast, openLightbox, lightbox, authUser } = useApp();
   const authScopeKey = `${authUser?.local_scope ?? authUser?.id ?? authUser?.user_id ?? authUser?.username ?? 'guest'}:${authUser?.role ?? ''}:${Boolean(authUser?.can_edit_meta)}`;
   const portraitScopeKey = `${authScopeKey}:${actorId}`;
-  const [outfit, setOutfit] = useState('');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialWardrobeDim = (() => {
+    const d = searchParams.get('wdim');
+    return d === 'look' || d === 'state' ? d : 'outfit';
+  })();
+  const [wardrobeDim, setWardrobeDim] = useState<'outfit' | 'look' | 'state'>(initialWardrobeDim);
+  const [outfit, setOutfit] = useState(() => searchParams.get('wardrobe') || '');
   const [aliasesExpanded, setAliasesExpanded] = useState(false);
   const nav = useNavigationType();
   const returnKey = useMemo(() => ['performer-work-return', portraitScopeKey, entry], [portraitScopeKey, entry]);
@@ -570,13 +689,16 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
   const [brokenStillUrls, setBrokenStillUrls] = useState<Set<string>>(() => new Set());
   const [brokenLiveUrls, setBrokenLiveUrls] = useState<Set<string>>(() => new Set());
   React.useEffect(() => {
-    setOutfit('');
+    const nextOutfit = searchParams.get('wardrobe') || '';
+    const nextDim = searchParams.get('wdim');
+    setOutfit(nextOutfit);
+    setWardrobeDim(nextDim === 'look' || nextDim === 'state' ? nextDim : 'outfit');
     setAliasesExpanded(false);
     setBrokenAvatarKey(null);
     setBrokenLiveKey(null);
     setLoadedLiveToken(null);
     setManualLiveActorKey(null);
-  }, [actorId]);
+  }, [actorId, searchParams]);
   const [stillsSeed, setStillsSeed] = useState(0);
   React.useEffect(() => {
     setBrokenStillUrls(new Set());
@@ -828,10 +950,26 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
   });
 
   const showGallery = !!actor && !['male', 'm', '男'].includes(String(actor.gender || '').trim().toLowerCase());
-  const { data: wardrobe = [], isError: wardrobeError, refetch: reloadWardrobe } = useQuery({
+  const { data: wardrobeBundle, isError: wardrobeError, refetch: reloadWardrobe } = useQuery({
     queryKey: ['actor-wardrobe', actorId],
-    queryFn: () => fetchActorWardrobe(actorId),
+    queryFn: () => fetchActorWardrobeFull(actorId),
     enabled: actorId > 0 && showGallery,
+  });
+  const wardrobeDims = wardrobeBundle?.dimensions ?? { outfit: [], look: [], state: [] };
+  const availableWardrobeDims = useMemo(
+    () => WARDROBE_DIM_META.filter((d) => (wardrobeDims[d.key]?.length ?? 0) > 0),
+    [wardrobeDims],
+  );
+  const activeWardrobeDim: 'outfit' | 'look' | 'state' = availableWardrobeDims.some((d) => d.key === wardrobeDim)
+    ? wardrobeDim
+    : (availableWardrobeDims[0]?.key ?? 'outfit');
+  const wardrobe = wardrobeDims[activeWardrobeDim] ?? [];
+
+  const { data: actorPlotTags = [] } = useQuery({
+    queryKey: ['actor-plot-tags', actorId],
+    queryFn: () => fetchActorPlotTags(actorId, 12),
+    enabled: actorId > 0 && !transport.isDemoMode(),
+    staleTime: 60_000,
   });
 
   const { data: sns = [], isError: snsError, refetch: reloadSns } = useQuery({
@@ -1334,29 +1472,113 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
       {showGallery && <ActorGallery key={actorId} id={actorId} name={actor.name} avatars={actor.avatars} activeLivePortrait={showLiveHero ? livePortrait : ''} />}
 
       {showGallery && wardrobeError && <GlassCapsule onClick={() => void reloadWardrobe()}>人设衣橱加载失败，点击重试</GlassCapsule>}
-      {showGallery && wardrobe.length > 0 && (
-        <section>
-          <SectionHeader title="人设衣橱" badge={`${wardrobe.length} 种造型`} />
-          <div className="flex gap-3 overflow-x-auto pb-3">
+      {showGallery && availableWardrobeDims.length > 0 && (
+        <section className="space-y-3">
+          <SectionHeader
+            title="人设衣橱"
+            badge={`${wardrobe.length} 种`}
+            action={
+              availableWardrobeDims.length > 1 ? (
+                <div
+                  role="tablist"
+                  aria-label="衣橱维度切换"
+                  className="inline-flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle edge-light"
+                >
+                  {availableWardrobeDims.map((dim) => {
+                    const active = activeWardrobeDim === dim.key;
+                    const cnt = wardrobeDims[dim.key]?.length ?? 0;
+                    return (
+                      <button
+                        key={dim.key}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => {
+                          setWardrobeDim(dim.key);
+                          setOutfit('');
+                        }}
+                        className={`px-3 py-1 rounded-full text-xs font-medium transition-all duration-200 cursor-pointer ${
+                          active
+                            ? 'bg-[rgba(var(--accent-rgb),0.28)] text-white border border-[rgba(var(--ink-rgb),0.48)] shadow-[0_2px_12px_rgba(var(--accent-rgb),0.25)]'
+                            : 'text-[var(--text-dim)] hover:text-white border border-transparent'
+                        }`}
+                      >
+                        {dim.label}
+                        <span className="ml-1 text-[10.5px] opacity-75 tabular-nums">{cnt}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null
+            }
+          />
+          <div
+            key={`wardrobe-grid-${activeWardrobeDim}`}
+            className="flex gap-3 overflow-x-auto pb-3 transition-opacity duration-200"
+          >
             {wardrobe.map(o => (
-              <button key={o.name} aria-haspopup="dialog" onClick={() => setOutfit(o.name)}
-                className="w-[132px] sm:w-[144px] aspect-[2/3] rounded-2xl overflow-hidden border border-white/15 relative group cursor-pointer shrink-0 shadow-lg bg-[var(--soft)] text-left">
+              <button key={`${activeWardrobeDim}-${o.name}`} aria-haspopup="dialog" onClick={() => setOutfit(o.name)}
+                className="w-[132px] sm:w-[144px] aspect-[2/3] rounded-2xl overflow-hidden border border-white/15 hover:border-[rgba(var(--ink-rgb),0.55)] relative group cursor-pointer shrink-0 shadow-lg bg-[var(--soft)] text-left transition-all duration-200">
                 <Shirt className="absolute top-1/3 left-1/2 -translate-x-1/2 text-[var(--ink)]" />
                 {o.cover && <img loading="lazy" alt="" src={transport.resolveMediaUrl(o.cover)}
                   onError={e => { e.currentTarget.hidden = true; }}
                   className="relative object-cover object-top size-full transition-transform duration-300 group-hover:scale-105" />}
                 <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#0B0B0F]/92 via-[#0B0B0F]/35 to-transparent px-3 pb-3 pt-12">
                   <strong className="block truncate text-white text-sm">{o.name}</strong>
-                  <span className="block mt-0.5 text-xs font-semibold text-[var(--ink)]">
+                  <span className="block mt-0.5 text-xs font-semibold text-[var(--ink)] tabular-nums">
                     {o.film_count > 0 ? `${o.film_count} 部作品` : `${o.count} 张写真`}
                   </span>
                 </span>
               </button>
             ))}
           </div>
-          {selected && <OutfitAlbum key={actorId} actor={actor} outfit={selected} media={media} onClose={() => setOutfit('')} />}
+          {selected && (
+            <OutfitAlbum
+              key={`${actorId}-${activeWardrobeDim}-${selected.name}`}
+              actor={actor}
+              outfit={selected}
+              dimension={activeWardrobeDim}
+              media={media}
+              onClose={() => {
+                setOutfit('');
+                if (searchParams.has('wardrobe') || searchParams.has('wdim')) {
+                  const next = new URLSearchParams(searchParams);
+                  next.delete('wardrobe');
+                  next.delete('wdim');
+                  setSearchParams(next, { replace: true });
+                }
+              }}
+            />
+          )}
         </section>
       )}
+
+      {actorPlotTags.length > 0 ? (
+        <section className="space-y-2.5">
+          <SectionHeader title="常演剧情桥段" badge={`${actorPlotTags.length} 个`} />
+          <div className="flex flex-wrap gap-2">
+            {actorPlotTags.map((pt) => (
+              <button
+                key={pt.tag}
+                type="button"
+                onClick={() => {
+                  const sp = new URLSearchParams({
+                    tab: 'plot',
+                    tag: String(pt.id),
+                    actor: actor.name,
+                  });
+                  navigate(`/discover?${sp.toString()}`);
+                }}
+                className="group inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/[0.04] hover:bg-[rgba(var(--accent-rgb),0.18)] border border-white/[0.1] hover:border-[rgba(var(--ink-rgb),0.45)] text-xs text-white/90 transition-all cursor-pointer"
+              >
+                <Sparkles className="w-3 h-3 text-[var(--gold)] shrink-0" />
+                <span className="font-medium">{pt.name}</span>
+                <span className="text-[11px] text-[var(--ink)] tabular-nums">{pt.count} 部</span>
+              </button>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       {/* 2.5 生涯出品年份与年龄曲线 */}
       {careerBars.length >= 2 ? (

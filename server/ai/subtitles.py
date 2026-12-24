@@ -5495,6 +5495,7 @@ class SubtitlePlotService:
         *,
         limit: int = 40,
         offset: int = 0,
+        actor: str = "",
         pin_mid: int = 0,
         pin_chapter: int = 0,
         sign_fn: Any = None,
@@ -5521,7 +5522,7 @@ class SubtitlePlotService:
             "count": 0,
         }
         if not want:
-            return {"ok": True, "tag": tag_obj, "scenes": [], "items": [], "total": 0}
+            return {"ok": True, "tag": tag_obj, "scenes": [], "items": [], "total": 0, "top_actors": []}
 
         with self.db.user_db() as uconn:
             aliases = [
@@ -5569,7 +5570,7 @@ class SubtitlePlotService:
                         ch_by_ck[ck] = chs
 
         if not tagged_cks:
-            return {"ok": True, "tag": tag_obj, "scenes": [], "items": [], "total": 0}
+            return {"ok": True, "tag": tag_obj, "scenes": [], "items": [], "total": 0, "top_actors": []}
 
         if group_canonical_keys is not None:
             tagged_cks = [ck for ck in tagged_cks if ck in group_canonical_keys]
@@ -5614,6 +5615,45 @@ class SubtitlePlotService:
                         marks_by_id[iid] = compute_marks(by_tags.get(iid, set()), has_external_sub=by_sub.get(iid, False))
 
         valid_cks = [ck for ck in tagged_cks if ck in meta_map]
+        # Build the actor bar before applying the actor filter or pagination.
+        with self.db.catalog_db() as conn:
+            actor_rows = list(conn.execute("SELECT id, canonical_name, gender, avatar_path FROM actors"))
+            actor_by_name = {str(r[1]): r for r in actor_rows}
+            linked = {}
+            if meta_map:
+                mids = [int(m["id"]) for m in meta_map.values()]
+                for mid, name in conn.execute(
+                    "SELECT ia.item_id, a.canonical_name FROM item_actors ia JOIN actors a ON a.id=ia.actor_id "
+                    "WHERE ia.item_id IN (SELECT value FROM json_each(?))", (json.dumps(mids),)):
+                    linked.setdefault(int(mid), set()).add(str(name))
+        actor_works = {}
+        for ck in valid_cks:
+            m = meta_map[ck]
+            try:
+                names = json.loads(m.get("actors_json") or "[]")
+                names = {n for n in names if isinstance(n, str)} if isinstance(names, list) else set()
+            except (ValueError, TypeError):
+                names = set()
+            names |= linked.get(int(m["id"]), set())
+            m["_actor_names"] = names
+            for name in names:
+                ar = actor_by_name.get(name)
+                if ar and str(ar[2] or "").lower() not in ("male", "m", "\u7537"):
+                    actor_works.setdefault(name, []).append(ck)
+        top_actors = []
+        pub = getattr(self, "image_url_fn", None)
+        for name, keys in actor_works.items():
+            ar = actor_by_name[name]
+            mid = int(meta_map[keys[0]]["id"])
+            urls = sign_fn(mid) if callable(sign_fn) else {}
+            avatar = str(ar[3] or "")
+            top_actors.append({"actor_id": int(ar[0]), "name": name,
+                               "avatar": pub(avatar) if avatar and callable(pub) else avatar,
+                               "count": len(keys), "cover": urls.get("thumb_md", "")})
+        top_actors.sort(key=lambda r: (-r["count"], r["name"]))
+        top_actors = top_actors[:16]
+        if actor.strip():
+            valid_cks = [ck for ck in valid_cks if actor.strip() in meta_map[ck]["_actor_names"]]
         # Prefer items with cover artwork first
         valid_cks.sort(
             key=lambda ck: (
@@ -5747,7 +5787,52 @@ class SubtitlePlotService:
             "scenes": scenes,
             "items": items,
             "total": total_films,
+            "top_actors": top_actors,
         }
+
+    def list_actor_plot_tags(self, actor_id: int, *, allowed_library_keys=None, limit: int = 12):
+        from server.domains.discovery import stable_facet_id
+        with self.db.catalog_db() as conn:
+            row = conn.execute("SELECT canonical_name FROM actors WHERE id=?", (actor_id,)).fetchone()
+            if not row:
+                return {"ok": True, "actor_id": actor_id, "items": []}
+            name = str(row[0])
+            scope = "" if allowed_library_keys is None else (
+                " AND EXISTS(SELECT 1 FROM catalog_sources s WHERE s.item_id=i.id "
+                "AND s.library_key IN (SELECT value FROM json_each(?)))")
+            params = [actor_id, name]
+            if allowed_library_keys is not None:
+                params.append(json.dumps(sorted(allowed_library_keys)))
+            keys = [r[0] for r in conn.execute(
+                "SELECT i.canonical_key FROM catalog_items i WHERE (EXISTS(SELECT 1 FROM item_actors ia "
+                "WHERE ia.item_id=i.id AND ia.actor_id=?) OR EXISTS(SELECT 1 FROM json_each(i.actors_json) "
+                "WHERE value=?))" + scope, params)]
+        with self.db.user_db() as conn:
+            rows = list(conn.execute(
+                "SELECT tag_name, COUNT(DISTINCT canonical_key) FROM media_plot_tags "
+                "WHERE canonical_key IN (SELECT value FROM json_each(?)) GROUP BY tag_name ORDER BY 2 DESC, tag_name LIMIT ?",
+                (json.dumps(keys), max(1, min(100, int(limit))))))
+            chapters = list(conn.execute(
+                "SELECT chapters_json FROM media_chapters WHERE status='ok' AND canonical_key IN "
+                "(SELECT value FROM json_each(?))", (json.dumps(keys),)))
+        items = []
+        for tag, count in rows:
+            quote = ""
+            for (raw,) in chapters:
+                try:
+                    chs = json.loads(raw or "[]")
+                except (ValueError, TypeError):
+                    continue
+                for ch in chs if isinstance(chs, list) else []:
+                    if isinstance(ch, dict) and self._score_chapter_for_tag(ch, tag, []) >= 4:
+                        quote = str(ch.get("quote_text") or "")
+                        if quote:
+                            break
+                if quote:
+                    break
+            items.append({"id": stable_facet_id("plot_tag", tag), "tag": tag, "name": tag,
+                          "count": int(count), "hook_quote": quote})
+        return {"ok": True, "actor_id": actor_id, "items": items}
 
     def list_chapter_items(self, **kwargs: Any) -> dict[str, Any]:
         return self.list_analyzed_films(**kwargs)

@@ -117,3 +117,23 @@ def test_stills_gacha_respects_group_key_and_never_leaks_outside_group(tmp_path:
     # 6. Direct scope="group" with scope_id=10 also scopes strictly to group 10
     res_direct = mexp.get_stills_gacha(scope="group", scope_id=10, limit=36, user_id=1)
     assert {it["id"] for it in res_direct["items"]}.issubset({1, 2})
+
+
+def test_gacha_prefers_crisp_stills_and_excludes_placeholders_and_clips(tmp_path):
+    ctx, _, mexp = _seed_group_catalog(tmp_path)
+    with ctx.db.catalog_db() as conn:
+        conn.execute("UPDATE catalog_items SET extrafanart_json=? WHERE id=1", (json.dumps([
+            "https://example.invalid/portrait.jpg", "https://example.invalid/tiny.jpg",
+            "https://example.invalid/now_printing.jpg", "https://example.invalid/crisp.jpg",
+        ]),))
+        conn.execute("UPDATE catalog_items SET content_type='clip' WHERE id=2")
+        conn.execute("UPDATE catalog_items SET extrafanart_json='[]' WHERE id IN (3,4)")
+    sizes = {"portrait.jpg": (400, 800), "tiny.jpg": (160, 90), "crisp.jpg": (1280, 720)}
+    mexp.vision.probe_image_dims = lambda url, **kw: sizes[url.rsplit('/', 1)[-1]]
+    result = mexp.get_stills_gacha(limit=1)
+    assert len(result["items"]) == 1
+    assert "crisp.jpg" in result["items"][0]["url"]
+    result = mexp.get_stills_gacha(limit=10)
+    assert len(result["items"]) == 3
+    assert result["items"][0]["ratio"] == 1.778
+    assert {item["id"] for item in result["items"]} == {1}

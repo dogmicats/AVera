@@ -37,6 +37,10 @@ class Browse(BaseModel):
     incognito: StrictBool = False
 
 
+class ActorBrowse(Browse):
+    sort: Literal["works", "favorite", "fresh"] = "works"
+
+
 class MaintenanceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     op: Literal["status", "start", "pause", "resume", "cancel", "undo"]
@@ -90,6 +94,10 @@ def build_gallery_router():
         if user.role == "admin" and not body.incognito:
             result["can_review"] = True
         return result
+
+    @router.post("/actors")
+    def actors(body: ActorBrowse, user: AuthPrincipal = Depends(_owner), ctx: AppContext = Depends(get_ctx)):
+        return explorer.Gallery(ctx, user, incognito=body.incognito).actors(body)
 
     @router.post("/manage")
     def manage(body: Action, user: AuthPrincipal = Depends(_owner), ctx: AppContext = Depends(get_ctx)):

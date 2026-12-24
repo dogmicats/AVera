@@ -89,6 +89,23 @@ WARDROBE_PROFILES: list[dict] = [
     {"key": "onsen", "name": "温泉浴袍", "tags": ["温泉", "混浴", "浴袍", "バスローブ", "露天風呂"], "title_kw": ["温泉", "混浴", "露天風呂", "浴袍"], "visual": "warm", "relaxed_skin": True},
     {"key": "cosplay", "name": "幻想角色", "tags": ["コスプレ", "COS", "角色扮演", "ロリータ", "哥特", "ゴスロリ", "军装", "魔法少女", "吸血鬼", "精灵"], "title_kw": ["コスプレ", "角色扮演", "ロリータ", "ゴスロリ", "魔法少女"], "visual": "vivid"},
 ]
+# Profile-to-gallery bridge; keys deliberately remain the stable profile keys.
+WARDROBE_GALLERY_TERMS: dict[str, tuple[str, ...]] = {
+    "ol": ("ol", "suit", "white-shirt", "pencil-skirt"),
+    "student": ("uniform", "pleated"), "glasses": ("glasses",),
+    "kimono": ("kimono", "yukata"),
+    "stockings": ("black-stockings", "pantyhose", "garter", "heels", "hosiery"),
+    "nurse": ("nurse",), "teacher": (), "wife": ("apron",),
+    "sport": ("yoga", "sports-top", "leggings"), "detective": ("police",),
+    "maid": ("maid",), "swim": ("swimsuit", "bikini", "one-piece"),
+    "bunny": ("bunny",), "stewardess": ("cabin-crew",), "qipao": ("qipao",),
+    "dress": ("wedding", "gown"), "gyaru": ("gyaru",), "shrine": (),
+    "catsuit": ("catsuit", "battlesuit", "armor", "mask"),
+    "lingerie": ("lingerie", "lace-lingerie", "bra", "pajamas", "nightdress"),
+    "casual": ("dress", "knit", "sweater"), "idol": (),
+    "onsen": ("bathrobe", "towel", "spring"), "cosplay": ("cosplay",),
+}
+
 _RELAXED_SKIN_OUTFITS = {p["name"] for p in WARDROBE_PROFILES if p.get("relaxed_skin")}
 
 _NOW_PRINTING_MD5S = {"f591f3826a"}
@@ -1772,7 +1789,7 @@ class VisionIntelligenceService:
         scope = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
         return self._wardrobe_cache.get_or_create(
             (actor_id, user_id, scope), lambda: self._build_wardrobe(actor_id, user_id=user_id, scope=scope),
-            version=self.db.version("actors", "catalog_items", "item_actors", "actor_gallery", "actor_photos"),
+            version=self.db.version("actors", "catalog_items", "catalog_sources", "item_actors", "actor_gallery", "actor_photos", "still_attrs", "smart_groups", "group_members", "personal_works"),
         )
 
     def _build_wardrobe(self, actor_id: int, *, user_id: int, scope=None):
@@ -1781,7 +1798,7 @@ class VisionIntelligenceService:
                               (actor_id,)).fetchone()
             name = ar[0] if ar else ""
             if ar and str(ar[1] or "").strip().lower() in ("male", "m", "男"):
-                return {"ok": True, "actor_id": actor_id, "actor_name": name, "outfits": [], "items": []}
+                return {"ok": True, "actor_id": actor_id, "actor_name": name, "outfits": [], "items": [], "dimensions": {"outfit": [], "look": [], "state": []}}
             restrict = "" if scope is None else (
                 "AND EXISTS(SELECT 1 FROM catalog_sources s WHERE s.item_id=i.id "
                 "AND s.library_key IN (SELECT value FROM json_each(?))) "
@@ -1974,9 +1991,157 @@ class VisionIntelligenceService:
         for item in outfits:
             item.update(label=item["name"],
                         preview_urls=[s["portrait_url"] for s in item["stills"][:4]])
+        profiles = {p["name"]: p for p in WARDROBE_PROFILES}
+        for item in outfits:
+            profile = profiles.get(item["name"], {})
+            item.update(group="outfit", term_ids=list(WARDROBE_GALLERY_TERMS.get(profile.get("key", ""), ())))
+        dimensions = self._wardrobe_dimensions(actor_id, name, outfits, scope, user_id)
         return {"ok": True, "actor_id": actor_id, "actor_name": name,
-                "outfits": outfits,
-                "items": [{k: o[k] for k in ("name", "label", "cover", "count", "film_count")} for o in outfits]}
+                "outfits": outfits, "items": outfits, "dimensions": dimensions}
+
+    def _wardrobe_solo_films(self, scope, user_id):
+        """Use only unambiguous female credits, within the requested libraries."""
+        with self.db.catalog_for_user(user_id) as conn:
+            actors = {str(r[1]): (int(r[0]), str(r[2] or ""), str(r[3] or "")) for r in conn.execute(
+                "SELECT id, canonical_name, gender, avatar_path FROM actors")}
+            restrict = "" if scope is None else (" WHERE EXISTS(SELECT 1 FROM catalog_sources s "
+                "WHERE s.item_id=i.id AND s.library_key IN (SELECT value FROM json_each(?)))")
+            rows = [dict(r) for r in conn.execute(
+                "SELECT i.id,i.canonical_key,i.number,i.title,i.original_title,i.series,i.plot,i.tags_json,"
+                "i.actors_json,i.extrafanart_json,i.poster_path FROM catalog_items i" + restrict,
+                () if scope is None else (json.dumps(list(scope)),))]
+            links = {}
+            for mid, name in conn.execute("SELECT ia.item_id,a.canonical_name FROM item_actors ia "
+                                          "JOIN actors a ON a.id=ia.actor_id"):
+                links.setdefault(int(mid), set()).add(str(name))
+        films = []
+        hidden = self.hidden_gallery_items(user_id)
+        for f in rows:
+            if f["id"] in hidden:
+                continue
+            if _RE_COMPILATION.search(f"{f['title'] or ''} {f['original_title'] or ''} {f['tags_json'] or ''}"):
+                continue
+            try:
+                names = json.loads(f["actors_json"] or "[]")
+                if not isinstance(names, list):
+                    continue
+                names = {n.strip() for n in names if isinstance(n, str) and n.strip()} | links.get(int(f["id"]), set())
+                refs = json.loads(f["extrafanart_json"] or "[]")
+            except (TypeError, ValueError):
+                continue
+            # Unknown credits cannot safely be assumed to be male.
+            if not names or any(n not in actors for n in names):
+                continue
+            female = [n for n in names if actors[n][1].strip().lower() not in ("male", "m", "\u7537")]
+            if len(female) != 1:
+                continue
+            f["actor_name"] = female[0]
+            f["actor_id"], _, f["avatar"] = actors[female[0]]
+            f["refs"] = {r for r in refs if isinstance(r, str)} if isinstance(refs, list) else set()
+            films.append(f)
+        return films
+
+    def _wardrobe_observations(self, films):
+        from server.ai.gallery.terms import ACTIVE_ONLY, TERMS
+        from server.ai.gallery.curation import LAYOUT
+        by_key = {f["canonical_key"]: f for f in films}
+        observations = []
+        with self.db.user_db() as conn:
+            rows = conn.execute("SELECT canonical_key,still_ref,attrs_json FROM still_attrs "
+                                "WHERE canonical_key IN (SELECT value FROM json_each(?))", (json.dumps(list(by_key)),))
+            for ck, ref, raw in rows:
+                f = by_key.get(ck)
+                if not f or ref not in f["refs"]:
+                    continue
+                try:
+                    proof = json.loads(raw or "{}").get("gallery_v1", {})
+                    labels = proof.get("labels", [])
+                    subjects = proof.get("subjects", [])
+                    values = list(labels) if isinstance(labels, list) else []
+                    if isinstance(subjects, list):
+                        for subject in subjects:
+                            if isinstance(subject, list):
+                                values.extend(subject)
+                    found = {t for t in values if isinstance(t, str) and t in TERMS and
+                             TERMS[t].person and TERMS[t].group in ("outfit", "look", "state") and
+                             t not in ACTIVE_ONLY and t not in LAYOUT}
+                except (ValueError, TypeError, AttributeError):
+                    continue
+                if found:
+                    observations.append((f, ref, found))
+        return observations
+
+    def _wardrobe_dimensions(self, actor_id, name, outfits, scope, user_id):
+        from server.ai.gallery.terms import TERMS
+        films = [f for f in self._wardrobe_solo_films(scope, user_id) if f["actor_id"] == actor_id]
+        observed = {}
+        for f, raw, terms in self._wardrobe_observations(films):
+            for term in terms:
+                by_film = observed.setdefault(term, {})
+                by_film.setdefault(f["id"], {"still_key": _still_key(f["id"], raw), "metadata_id": f["id"],
+                    "url": self._pub_url(raw), "portrait_url": self._pub_url(raw),
+                    "number": str(f["number"] or ""), "title": str(f["title"] or ""), "is_poster": False})
+        dimensions = {"outfit": [dict(o) for o in outfits], "look": [], "state": []}
+        for term, works in observed.items():
+            info = TERMS[term]
+            entries = dimensions[info.group]
+            match = next((o for o in entries if term in o.get("term_ids", [])), None) if info.group == "outfit" else None
+            if match:
+                known = {x["metadata_id"] for x in match["stills"]}
+                match["stills"] = list(match["stills"]) + [v for k, v in works.items() if k not in known]
+                match["count"] = match["film_count"] = len({x["metadata_id"] for x in match["stills"]})
+                continue
+            stills = list(works.values())
+            profile = next((p for p in WARDROBE_PROFILES
+                            if info.group == "outfit" and term in WARDROBE_GALLERY_TERMS[p["key"]]), None)
+            entries.append({"key": profile["key"] if profile else term,
+                            "name": profile["name"] if profile else info.name, "term_id": term,
+                            "term_ids": list(WARDROBE_GALLERY_TERMS[profile["key"]]) if profile else [term],
+                            "group": info.group, "count": len(stills), "film_count": len(stills),
+                            "cover": stills[0]["portrait_url"], "stills": stills})
+        for group in dimensions:
+            dimensions[group].sort(key=lambda o: (-o["film_count"], o["name"]))
+            if group != "outfit":
+                dimensions[group] = dimensions[group][:24]
+        return dimensions
+
+    def find_wardrobe_peers(self, actor_id: int, *, group="outfit", term_ids=(), name="", user_id=1,
+                            allowed_library_keys=None, limit=16):
+        from server.ai.gallery.terms import ACTIVE_ONLY, TERMS
+        from server.ai.gallery.curation import LAYOUT
+        if group not in ("outfit", "look", "state"):
+            group = "outfit"
+        profile = next((p for p in WARDROBE_PROFILES if name in (p["key"], p["name"])), None)
+        if not term_ids and profile:
+            term_ids = WARDROBE_GALLERY_TERMS.get(profile["key"], ())
+        resolved = list(dict.fromkeys(t for t in term_ids if t in TERMS and TERMS[t].group == group
+                                      and t not in ACTIVE_ONLY and t not in LAYOUT))
+        films = [f for f in self._wardrobe_solo_films(allowed_library_keys, user_id) if f["actor_id"] != actor_id]
+        hits = {}
+        for f, raw, terms in self._wardrobe_observations(films):
+            if set(resolved) & terms:
+                entry = hits.setdefault(f["actor_id"], {"film": {}, "stills": set()})
+                entry["film"].setdefault(f["id"], (f, raw))
+                entry["stills"].add((f["id"], raw))
+        if group == "outfit" and profile:
+            for f in films:
+                cues = _film_outfit_cues(str(f["title"] or ""), str(f["tags_json"] or "[]"),
+                                          str(f["original_title"] or ""), str(f["series"] or ""), str(f["plot"] or ""))
+                if cues.get(profile["name"], 0) >= 2.0:
+                    entry = hits.setdefault(f["actor_id"], {"film": {}, "stills": set()})
+                    entry["film"].setdefault(f["id"], (f, next(iter(sorted(f["refs"])), "")))
+        peers = []
+        for aid, data in hits.items():
+            f, raw = next(iter(data["film"].values()))
+            peers.append({"actor_id": aid, "name": f["actor_name"], "avatar": self._pub_url(f["avatar"]),
+                          "film_count": len(data["film"]), "still_count": len(data["stills"]),
+                          "cover": self._pub_url(raw or str(f["poster_path"] or "")),
+                          "sample_item_id": f["id"], "sample_number": str(f["number"] or ""),
+                          "sample_title": str(f["title"] or "")})
+        peers.sort(key=lambda p: (-p["film_count"], p["name"]))
+        return {"ok": True, "group": group, "name": name, "term_ids": resolved,
+                "total_actors": len(peers), "actors": peers[:max(1, min(100, int(limit)))],
+                "gallery_query": {"groups": [[t] for t in resolved[:4]]}}
 
     def actor_universe(self, actor_name: str) -> dict[str, Any]:
         """Living Actor Universe: career span, co-stars graph, and Wardrobe Showcase (hides <2-item groups)."""
