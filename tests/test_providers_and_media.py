@@ -182,7 +182,10 @@ def test_local_nfo_strm_cold_drive_locked_fields_thumbs_and_streaming(tmp_path: 
     assert r_304.status_code == 304
 
     # Tampered signature rejected 403
-    assert anon.get(thumb_sm_url + "bad").status_code == 403
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+    parts = urlsplit(thumb_sm_url)
+    query = [(key, value + "bad" if key == "sig" else value) for key, value in parse_qsl(parts.query)]
+    assert anon.get(urlunsplit(parts._replace(query=urlencode(query)))).status_code == 403
 
     # Direct Play Range / 206 Partial Content via signed URL
     play_url = online_detail["sources"][0]["play_direct"]

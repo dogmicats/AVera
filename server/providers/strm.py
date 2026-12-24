@@ -12,7 +12,7 @@ from server.db.connection import utc_now_iso
 _MAX_LINE = 16 * 1024
 
 
-def read_reference(path: Path) -> str:
+def read_reference(path: Path, *, raise_io: bool = False) -> str:
     """Read only the small text next to the local metadata. Never request the target."""
     try:
         with path.open("rb") as handle:
@@ -30,7 +30,11 @@ def read_reference(path: Path) -> str:
         if parts.username is not None or parts.password is not None:
             return ""
         return parts.scheme + value[value.index(":"):]
-    except (OSError, ValueError, UnicodeError):
+    except OSError:
+        if raise_io:
+            raise
+        return ""
+    except (ValueError, UnicodeError):
         return ""
 
 

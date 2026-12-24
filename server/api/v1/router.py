@@ -382,6 +382,7 @@ class HistoryUpsertPayload(BaseModel):
     canonical_key: str
     file_key: str = Field("", max_length=64)
     client_ts_ms: int = Field(0, ge=0)
+    updated_ms: int = Field(0, ge=0)
     position: float = 0.0
     duration: float = 0.0
     finished: bool = False
@@ -2196,7 +2197,7 @@ def build_v1_router() -> APIRouter:
         try:
             row = playback_history.save_progress(
                 ctx.db, principal.user_id, payload.canonical_key, pos, dur, finished, payload.client_ts,
-                payload.client_ts_ms, payload.file_key, resolve_allowed_library_keys(ctx, principal),
+                payload.client_ts_ms or payload.updated_ms, payload.file_key, resolve_allowed_library_keys(ctx, principal),
             )
         except (ValueError, TypeError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail="此版本或进度无效，请重新打开影片。") from exc

@@ -533,29 +533,15 @@ def build_compat_router() -> APIRouter:
                     })
         except Exception:
             pass
-        with ctx.db.user_db() as uconn:
-            cw_rows = uconn.execute(
-                "SELECT canonical_key, position, duration, played_at, client_ts, file_key, source_stamp FROM history "
-                "WHERE user_id = ? AND finished = 0 ORDER BY played_at DESC LIMIT 12",
-                (principal.user_id,),
-            ).fetchall()
+        with ctx.db.catalog_for_user(principal.user_id) as cconn:
+            _, cw_rows = _visible_personal_page(
+                cconn, principal.user_id, allowed_libs, history=True, unfinished=True,
+                limit=12, offset=0,
+            )
+            by_ck = _fetch_cards_by_cks(cconn, [r["canonical_key"] for r in cw_rows], ctx)
         cw_items: list[dict[str, Any]] = []
         if cw_rows:
             cks = [r["canonical_key"] for r in cw_rows]
-            with ctx.db.catalog_db() as cconn:
-                by_ck = _fetch_cards_by_cks(cconn, cks, ctx)
-                if allowed_libs is not None and by_ck:
-                    cw_ids = [int(v["id"]) for v in by_ck.values()]
-                    ph = ",".join("?" * len(cw_ids))
-                    ok_ids = {
-                        int(s["item_id"])
-                        for s in cconn.execute(
-                            f"SELECT DISTINCT item_id, library_key FROM catalog_sources WHERE item_id IN ({ph})",
-                            tuple(cw_ids),
-                        ).fetchall()
-                        if str(s["library_key"] or "") in allowed_libs
-                    }
-                    by_ck = {k: v for k, v in by_ck.items() if int(v["id"]) in ok_ids}
             versions = playback_history.sources_for(ctx.db, cks, allowed_libs)
             for hr in cw_rows:
                 base = by_ck.get(hr["canonical_key"])
@@ -1131,7 +1117,7 @@ def build_compat_router() -> APIRouter:
             finished = bool(body.get("finished") or (dur and pos >= dur * FINISH_RATIO))
             local_hour = int(body["local_hour"]) if body.get("local_hour") is not None else -1
             h = playback_history.save_progress(
-                ctx.db, principal.user_id, ck, pos, dur, finished, body.get("client_ts"), body.get("client_ts_ms"),
+                ctx.db, principal.user_id, ck, pos, dur, finished, body.get("client_ts"), body.get("client_ts_ms") or body.get("updated_ms"),
                 body.get("file_key"), resolve_allowed_library_keys(ctx, principal),
             )
         except (ValueError, TypeError, OverflowError) as exc:
@@ -1226,6 +1212,8 @@ def build_compat_router() -> APIRouter:
         seeds = (set(fav_cks) | {r["canonical_key"] for r in rated_rows if r["score"] >= 4}) - disliked
         weights = Counter(implicit)
         weights.update(seeds)
+        for ck in set(fav_cks) - disliked:
+            weights[ck] = max(0.85, weights[ck])
         for ck in disliked:
             weights[ck] = -1.0
         counts: dict[str, Counter[str]] = {

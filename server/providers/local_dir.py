@@ -862,6 +862,7 @@ class LocalDirProvider:
                           (st.st_mtime_ns == saved["mtime_ns"] and saved["is_online"]
                            or digest_file(file_path) == saved["sha256"]))
                 except OSError:
+                    incomplete_dirs.add(canonical_source_path(file_path.parent))
                     # Do not invalidate a verified copy for a transient I/O error.
                     ok = saved["is_online"] if probe_path(file_path).state != PathState.MISSING else False
                 if bool(ok) != bool(saved["is_online"]):
@@ -909,7 +910,11 @@ class LocalDirProvider:
             probed_orientation = ""
             if is_strm:
                 strm_count += 1
-                stream_ref = read_reference(file_path)
+                try:
+                    stream_ref = read_reference(file_path, raise_io=True)
+                except OSError:
+                    incomplete_dirs.add(canonical_source_path(file_path.parent))
+                    continue
                 if previous:
                     before = previous["stream_ref"]
                     if not compatible_reference(before, stream_ref, norm_path):
@@ -1570,6 +1575,8 @@ class LocalDirProvider:
         for directory, mtime in dir_mtimes.items():
             if last_file_index.get(directory, 0) <= processed and directory not in incomplete_dirs:
                 completed_dir_mtimes[directory] = mtime
+            elif directory in incomplete_dirs:
+                completed_dir_mtimes[directory] = 0
             elif prev_dir_mtimes and directory in prev_dir_mtimes:
                 completed_dir_mtimes[directory] = prev_dir_mtimes[directory]
 
@@ -1628,11 +1635,12 @@ class LocalDirProvider:
                             "WHERE source_observations.missing_at=''", verified,
                         )
 
-        with self.db.catalog_db() as conn:
-            conn.execute(
-                "UPDATE libraries SET last_scan_at = ?, updated_at = ? WHERE library_key = ?",
-                (now, now, library_key),
-            )
+        if not failed_dirs and not incomplete_dirs and not truncated:
+            with self.db.catalog_db() as conn:
+                conn.execute(
+                    "UPDATE libraries SET last_scan_at = ?, updated_at = ? WHERE library_key = ?",
+                    (now, now, library_key),
+                )
 
         if scanned >= 5:
             try:
@@ -1640,16 +1648,17 @@ class LocalDirProvider:
             except Exception:
                 pass  # Optional discovery must not fail an already persisted scan.
 
+        failures = failed_dirs | incomplete_dirs
         return {
             "ok": True,
             "library_key": library_key,
             "root_online": True,
-            "mount_status": "partial" if failed_dirs else "healthy",
+            "mount_status": "partial" if failures else "healthy",
             **({
-                "partial": True, "unreadable_dirs": len(failed_dirs),
+                "partial": True, "unreadable_dirs": len(failures),
                 "unreadable_paths": unreadable_paths,
-                "note": "部分子目录无法读取，已保留原有影片。请检查挂载和目录读取权限后重试。",
-            } if failed_dirs else {}),
+                "note": f"\u90e8\u5206\u76ee\u5f55/\u6587\u4ef6\u8bfb\u53d6\u5931\u8d25\uff08{len(failures)} \u5904\uff09\uff0c\u539f\u5e93\u5b58\u5df2\u4fdd\u7559\u3002",
+            } if failures else {}),
             "is_cloud_mount": is_cloud_mount,
             "scanned": scanned,
             "items_upserted": len(items_seen),
