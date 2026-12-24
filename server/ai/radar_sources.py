@@ -409,9 +409,12 @@ def secondary_actor(service, site, actor_id, names, hints, normalize, reserved, 
     if _blocked(html) or "Age Verification" in html:
         return unavailable("需要登录或验证")
     # Do not let stale saved IDs silently attach another person's catalogue.
-    labels = re.findall(r"""<[^>]+\bclass=["'][^"']*\b(?:actor-name|star-name)\b[^"']*["'][^>]*>(.*?)</""",
+    labels = re.findall(r"""<[^>]+\bclass=["'][^"']*\b(?:actor-name|actor-section-name|star-name)\b[^"']*["'][^>]*>(.*?)</""",
                         html, re.S | re.I)
-    if labels and not ({_norm(_text(s)) for s in labels} & {_norm(n) for n in names}):
+    from server.db.text_norm import norm_query
+    label_names = {norm_query(part.strip()) for label in labels
+                   for part in re.split(r"[,\uFF0C\u3001/|]+", _text(label)) if part.strip()}
+    if labels and not (label_names & {norm_query(n) for n in names}):
         return unavailable("无法确认演员身份", health=False)
     # Store a digest per source, not just a union of all previously seen numbers.
     reader = bus_release_page if site == "javbus" else parse_release_page
