@@ -1409,10 +1409,10 @@ export const LibraryPage: React.FC = () => {
                   active={groupExploreOpen}
                   aria-expanded={groupExploreOpen}
                   onClick={() => setGroupExploreOpen((v) => !v)}
-                  title="仅在此分组范围内查看演员、剧情桥段、视觉画廊或导演与分类"
+                  title="仅在此片单范围内查看演员、剧情桥段、视觉画廊或导演与分类"
                 >
                   <Compass className="w-3.5 h-3.5 text-[var(--ink)]" />
-                  <span>探索此分组</span>
+                  <span>探索此片单</span>
                   <ChevronDown className={`w-3 h-3 transition-transform ${groupExploreOpen ? 'rotate-180' : ''}`} />
                 </GlassCapsule>
                 {groupExploreOpen ? (
@@ -1426,7 +1426,7 @@ export const LibraryPage: React.FC = () => {
                       className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-white/90 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer text-left"
                     >
                       <Users className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
-                      <span>分组内的演员</span>
+                      <span>片单内的演员</span>
                     </button>
                     <button
                       type="button"
@@ -1437,7 +1437,7 @@ export const LibraryPage: React.FC = () => {
                       className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-white/90 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer text-left"
                     >
                       <Sparkles className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
-                      <span>分组内的剧情桥段</span>
+                      <span>片单内的剧情桥段</span>
                     </button>
                     <button
                       type="button"
@@ -1448,7 +1448,7 @@ export const LibraryPage: React.FC = () => {
                       className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-white/90 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer text-left"
                     >
                       <ImageIcon className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
-                      <span>分组内的视觉画廊</span>
+                      <span>片单内的视觉画廊</span>
                     </button>
                     <button
                       type="button"
@@ -1459,13 +1459,13 @@ export const LibraryPage: React.FC = () => {
                       className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-white/90 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer text-left"
                     >
                       <Tag className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
-                      <span>分组内的导演与分类</span>
+                      <span>片单内的导演与分类</span>
                     </button>
                   </div>
                 ) : null}
               </div>
             ) : null}
-            {canShowPicks ? (
+            {canShowPicks && !activeGroupKey ? (
               <div className="flex flex-wrap items-center gap-1.5">
                 <div
                   role="group"
@@ -1528,12 +1528,12 @@ export const LibraryPage: React.FC = () => {
               <GlassCapsule size="sm" active={urlView === 'videos'} onClick={() => setChannelView(urlView === 'videos' ? 'collections' : 'videos')}>
                 {urlView === 'videos' ? '按创作者和剧集归集' : '展开全部作品'}
               </GlassCapsule>}
-            {!bossMode && (cfg?.owned_counts?.comic_3d ?? 0) > 0 && !customWallActive && (
+            {!bossMode && !activeGroupKey && (cfg?.owned_counts?.comic_3d ?? 0) > 0 && !customWallActive && (
               <GlassCapsule size="sm" onClick={() => navigate('/library/dramas')}>我的短剧</GlassCapsule>
             )}
             {activeGroupKey ? (
               <GlassCapsule size="sm" onClick={exitGroup}>
-                退出分组 <X className="w-3 h-3" />
+                退出片单 <X className="w-3 h-3" />
               </GlassCapsule>
             ) : null}
           </div>
@@ -1606,8 +1606,8 @@ export const LibraryPage: React.FC = () => {
         ) : null}
       </div>
 
-      {/* 顶部常用分组胶囊条（按真实库存自动排好，无长文案引导卡） */}
-      {(cfg?.content_types?.length || smartGroups.length > 0) ? (
+      {/* 顶部片库频道条：在片单内部时不再混入无关的全库内容大类，保持片单视图干净聚焦 */}
+      {!activeGroupKey && (cfg?.content_types?.length || smartGroups.length > 0) ? (
         <div className="space-y-2">
           <div className="space-y-2 min-w-0">
             <ContentChannels channels={channels ?? []}

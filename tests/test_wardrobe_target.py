@@ -11,6 +11,13 @@ from server.media import portrait_verify, wardrobe_portrait as wd
 from test_wave123_backend import client, login
 
 
+def test_wardrobe_covers_fall_back_and_drop_empty():
+    from server.ai.vision import _wardrobe_with_covers
+    entries = [{"cover": "", "stills": [{"portrait_url": "", "url": "/still.jpg"}]},
+               {"cover": "", "stills": [{"portrait_url": "", "url": ""}]}]
+    assert _wardrobe_with_covers(entries) == [{"cover": "/still.jpg", "stills": entries[0]["stills"]}]
+
+
 def test_confidence_and_margin():
     ref = np.array([1., 0.])
     peer = np.array([0., 1.])
@@ -55,7 +62,8 @@ def test_wider_view_for_ambiguous_or_unavailable_references(monkeypatch, tmp_pat
     for refs in ([], [[1, 1]]):
         framed = wd.frame(image, refs, tmp_path)
         assert framed.size == (420, 630)
-        assert framed.getpixel((1, 300))[0] > 240 and framed.getpixel((418, 300))[2] > 240
+        assert framed.getpixel((210, 0)) == framed.getpixel((210, 629))
+        assert wd.VERSION == "wardrobe5"
     monkeypatch.setattr(portrait_verify, "_detect", lambda bgr: [[560., 100., 200., 190.], [650., 150., 94., 89.]])
     assert wd.target_box(image, [right], tmp_path) is None
 

@@ -1295,50 +1295,16 @@ export const HomePage: React.FC = () => {
                   ))}
                 </div>
               ) : null}
-              {activeDeckTab === 'recommend' && ((home?.recommend ?? []).length > 0 || (home?.daily_decks ?? []).length > 0) && !transport.isDemoMode() ? (
+              {((home?.recommend ?? []).length > 0 || (home?.daily_decks ?? []).length > 0) && !transport.isDemoMode() ? (
                 <GlassCapsule
                   size="sm"
                   disabled={shufflingDaily}
-                  title="在不改推荐口味的前提下，立即切换一批新的每日推荐与策划片单"
+                  title="换一批新的每日推荐与片单"
                   onClick={() => void handleShuffleDaily()}
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${shufflingDaily ? 'animate-spin' : ''}`} />
                   {shufflingDaily ? '切换中…' : '换一批'}
                 </GlassCapsule>
-              ) : null}
-              {activeDeckTab === 'plot' && plotTags.length > 0 && !transport.isDemoMode() ? (
-                <GlassCapsule
-                  size="sm"
-                  disabled={fetchingPlotTags}
-                  title="换一批新的剧情桥段"
-                  onClick={() => setPlotSeed((s) => ((Date.now() % 999983) + 1 === s ? s + 1 : (Date.now() % 999983) + 1))}
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${fetchingPlotTags ? 'animate-spin' : ''}`} />
-                  换一批
-                </GlassCapsule>
-              ) : null}
-              {activeDeckTab === 'recommend' && (home?.recommend ?? []).length > 0 ? (
-                <GlassCapsule size="sm" onClick={() => setReasonsOpen(true)}>
-                  <Sparkles className="w-3.5 h-3.5 text-[var(--gold)]" /> 今日推荐理由
-                </GlassCapsule>
-              ) : null}
-              {showPlotDeckTab ? (
-                <div className="flex items-center gap-1.5 p-1 rounded-full glass-bar edge-light-subtle edge-light">
-                  <GlassCapsule
-                    size="sm"
-                    active={activeDeckTab === 'recommend'}
-                    onClick={() => setDeckTab('recommend')}
-                  >
-                    每日特调
-                  </GlassCapsule>
-                  <GlassCapsule
-                    size="sm"
-                    active={activeDeckTab === 'plot'}
-                    onClick={() => setDeckTab('plot')}
-                  >
-                    <Sparkles className="w-3.5 h-3.5" /> 剧情桥段
-                  </GlassCapsule>
-                </div>
               ) : null}
             </div>
           }

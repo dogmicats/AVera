@@ -1687,7 +1687,7 @@ export async function addCustomPlotTag(
 export async function fetchPlotTagMedia(
   tagId: number,
   page = 1,
-  opts: { pinMid?: number; pinChapter?: number; groupKey?: string; actor?: string } = {},
+  opts: { tagName?: string; pinMid?: number; pinChapter?: number; groupKey?: string; actor?: string } = {},
 ): Promise<PlotTagMediaResp> {
   if (demo()) {
     const tag = DEMO_PLOT_TAGS.find((t) => t.id === tagId) ?? DEMO_PLOT_TAGS[0];
@@ -1720,9 +1720,11 @@ export async function fetchPlotTagMedia(
       sp.set('pin_chapter', String(opts.pinChapter));
     }
   }
+  if (opts.tagName?.trim()) sp.set('tag_name', opts.tagName.trim());
   if (opts.groupKey?.trim()) sp.set('group_key', opts.groupKey.trim());
   if (opts.actor?.trim()) sp.set('actor', opts.actor.trim());
-  return transport.request<PlotTagMediaResp>(`/api/user/plot-tags/${tagId}/media?${sp.toString()}`);
+  const keySeg = tagId > 0 ? String(tagId) : encodeURIComponent(opts.tagName?.trim() || '0');
+  return transport.request<PlotTagMediaResp>(`/api/user/plot-tags/${keySeg}/media?${sp.toString()}`);
 }
 
 export async function fetchVisualChannels(groupKey?: string): Promise<{ items: VisualChannel[]; indexed_movies?: number; warming?: boolean }> {

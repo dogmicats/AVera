@@ -5617,8 +5617,22 @@ class SubtitlePlotService:
         valid_cks = [ck for ck in tagged_cks if ck in meta_map]
         # Build the actor bar before applying the actor filter or pagination.
         with self.db.catalog_db() as conn:
-            actor_rows = list(conn.execute("SELECT id, canonical_name, gender, avatar_path FROM actors"))
+            actor_rows = list(conn.execute("SELECT id, canonical_name, gender, avatar_path, aliases_json FROM actors"))
             actor_by_name = {str(r[1]): r for r in actor_rows}
+            from server.db.text_norm import to_simplified
+            import unicodedata
+            def actor_norm(value):
+                return "".join(to_simplified(unicodedata.normalize("NFKC", str(value))).casefold().split())
+            actor_equivalents = {actor_norm(actor)} if actor.strip() else set()
+            for row in actor_rows:
+                try:
+                    aliases = json.loads(row[4] or "[]")
+                    aliases = aliases if isinstance(aliases, list) else []
+                except (ValueError, TypeError):
+                    aliases = []
+                names = {actor_norm(n) for n in [row[1], *aliases] if isinstance(n, str) and n.strip()}
+                if actor_norm(actor) in names:
+                    actor_equivalents.update(names)
             linked = {}
             if meta_map:
                 mids = [int(m["id"]) for m in meta_map.values()]
@@ -5653,7 +5667,7 @@ class SubtitlePlotService:
         top_actors.sort(key=lambda r: (-r["count"], r["name"]))
         top_actors = top_actors[:16]
         if actor.strip():
-            valid_cks = [ck for ck in valid_cks if actor.strip() in meta_map[ck]["_actor_names"]]
+            valid_cks = [ck for ck in valid_cks if any(actor_norm(n) in actor_equivalents for n in meta_map[ck]["_actor_names"])]
         # Prefer items with cover artwork first
         valid_cks.sort(
             key=lambda ck: (

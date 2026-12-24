@@ -1714,12 +1714,16 @@ class MediaExperienceDomainService:
             params.extend(ck_list)
 
         sql = (
-            f"SELECT DISTINCT ci.id, ci.canonical_key, ci.number, ci.actors_json, ci.tags_json, ci.extrafanart_json "
+            f"SELECT DISTINCT ci.id "
             f"FROM catalog_items ci{joins} WHERE {' AND '.join(where)} ORDER BY RANDOM() LIMIT ?"
         )
-        params.append(want * 2)
+        params.append(max(lim * 2, 48))
         with self.db.catalog_db() as cconn:
-            rows = cconn.execute(sql, tuple(params)).fetchall()
+            ids = [r[0] for r in cconn.execute(sql, tuple(params))]
+            rows = list(cconn.execute(
+                "SELECT id,canonical_key,number,actors_json,tags_json,extrafanart_json FROM catalog_items "
+                "WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))) if ids else []
+        random.shuffle(rows)
 
         lanes: list[tuple[int, str, str, list[str]]] = []
         for r in rows:
@@ -1736,6 +1740,20 @@ class MediaExperienceDomainService:
             if len(lanes) >= want:
                 break
 
+        dimensions = {}
+        with self.db.user_db() as uconn:
+            for ck, ref, raw in uconn.execute(
+                "SELECT canonical_key,still_ref,attrs_json FROM still_attrs "
+                "WHERE canonical_key IN (SELECT value FROM json_each(?))",
+                (json.dumps([lane[1] for lane in lanes]),),
+            ):
+                try:
+                    attrs = json.loads(raw or "{}")
+                    w, h = int(attrs.get("w") or 0), int(attrs.get("h") or 0)
+                    if w > 0 and h > 0:
+                        dimensions[(ck, ref)] = (w, h)
+                except (ValueError, TypeError, AttributeError):
+                    continue
         preferred: list[dict[str, Any]] = []
         unknown: list[dict[str, Any]] = []
         fallback: list[dict[str, Any]] = []
@@ -1743,7 +1761,7 @@ class MediaExperienceDomainService:
             for iid, ck, num, urls in lanes:
                 if round_no < len(urls):
                     u = urls[round_no]
-                    dims = self.vision.probe_image_dims(u, allow_remote=False)
+                    dims = dimensions.get((ck, u))
                     known = bool(dims and dims[0] > 0 and dims[1] > 0)
                     ratio = round(dims[0] / float(dims[1]), 3) if known else 0.0
                     bucket = (unknown if not known else fallback if
@@ -1752,6 +1770,10 @@ class MediaExperienceDomainService:
                         "id": iid, "canonical_key": ck, "number": num,
                         "url": self._pub_url(u), "ratio": ratio,
                     })
+                    if len(preferred) >= lim:
+                        break
+            if len(preferred) >= lim:
+                break
         items = (preferred + unknown + fallback)[:lim]
         return {"scope": scope, "id": scope_id, "items": items, "candidates": len(lanes)}
 

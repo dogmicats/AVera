@@ -20,6 +20,25 @@ def provider(tmp_path):
     return LocalDirProvider(db)
 
 
+def test_missing_cloud_root_preserves_online_sources(tmp_path, provider):
+    from server.media.cloud_guard import looks_like_cloud_mount
+
+    root = tmp_path / "xunlei"
+    root.mkdir()
+    (root / "TEST-901.mp4").write_bytes(b"video")
+    with provider.db.catalog_db() as conn:
+        conn.execute("INSERT INTO libraries(library_key,name,provider,root_path,created_at,updated_at) "
+                     "VALUES('cloud','迅雷','local',?,'','')", (str(root),))
+    assert looks_like_cloud_mount("OpenList", "")
+    assert provider.scan_library("cloud", root)["scanned"] == 1
+    (root / "TEST-901.mp4").unlink()
+    root.rmdir()
+    result = provider.scan_library("cloud", root)
+    assert result["mount_status"] == "unavailable" and result["marked_offline"] == 0
+    with provider.db.catalog_db() as conn:
+        assert conn.execute("SELECT is_online FROM catalog_sources WHERE library_key='cloud'").fetchone()[0] == 1
+
+
 def test_sidecars_are_relative_to_the_selected_library(tmp_path, provider):
     from server.providers.local_dir import is_sidecar_video_file
     from server.scraper.triage import TriageInboxService

@@ -1240,7 +1240,7 @@ function Collections() {
               </div>
             ))}
           </div>
-        ) : <p className="text-xs text-[var(--text-dim)]">还没有片单；可以从首页「今日策划片单」一键收藏，或点击上方新建</p>)}
+        ) : <p className="text-xs text-[var(--text-dim)]">还没有片单；可以从首页「今日片单」一键收藏，或点击上方新建</p>)}
 
         {openSmartId != null ? (
           <div className="glass-card p-4 space-y-3">

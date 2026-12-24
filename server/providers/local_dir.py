@@ -569,7 +569,7 @@ class LocalDirProvider:
         # FUSE / SMB mount-safe probe (DESIGN_ENGINEERING_GOVERNANCE.md §5.1):
         # Transient ENOTCONN/EIO MUST abort safely without altering existing online state!
         root_probe = probe_path(root)
-        if root_probe.state == PathState.MOUNT_UNAVAILABLE or (
+        if root_probe.state == PathState.MOUNT_UNAVAILABLE or (is_cloud_mount and root_probe.state != PathState.PRESENT_DIR) or (
             watch_files is not None and root_probe.state != PathState.PRESENT_DIR
         ):
             return {

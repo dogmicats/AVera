@@ -3153,6 +3153,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/plot-tags/{tag_key}/media")
     def compat_plot_tag_media(
         tag_key: str,
+        tag_name: str = "",
         group_key: str = "",
         actor: str = "",
         page: int = 1,
@@ -3183,6 +3184,16 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 if not labels["has_more"] or not labels["items"]:
                     break
                 start += len(labels["items"])
+            if want == tag_key.strip():
+                if tag_name.strip() and stable_facet_id("plot_tag", tag_name.strip()) == fid:
+                    want = tag_name.strip()
+                else:
+                    with ctx.db.user_db() as conn:
+                        found = next((str(row[0]) for row in conn.execute(
+                            "SELECT DISTINCT tag_name FROM media_plot_tags")
+                            if row[0] and stable_facet_id("plot_tag", str(row[0])) == fid), None)
+                    if found:
+                        want = found
         eff_lim = max(1, min(100, int(limit or page_size or 40)))
         eff_off = max(0, (max(1, int(page or 1)) - 1) * eff_lim)
         return ctx.subtitles.list_plot_tag_scenes(

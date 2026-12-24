@@ -225,11 +225,15 @@ class Retrieval:
         self._hits = TTLCache(120, 36)
 
     def scope(self, builder, user_id, allowed):
+        # Stamp before reading the snapshot: a concurrent catalog write must
+        # never label an older snapshot with the newer catalog version.
+        version = self.db.version("catalog_items", "catalog_sources", "libraries", "actors", "item_actors",
+                                  "smart_groups", "group_members", "name_variant", "search_alias",
+                                  "source_observations", "catalog_metadata_changes", "local_copy_proofs",
+                                  "personal_works", "personal_cast", "users")
         snap = builder._catalog_snapshot(allowed=allowed)
         hidden = builder.smart_groups.get_hidden_item_ids(scope="catalog", user_id=user_id) if builder.smart_groups else set()
         key = user_id, None if allowed is None else tuple(sorted(allowed)), frozenset(hidden)
-        version = self.db.version("catalog_items", "catalog_sources", "libraries", "actors", "item_actors",
-                                  "smart_groups", "group_members", "name_variant", "search_alias")
         idx = self._index.get_or_create(key, lambda: build_index(snap, hidden, allowed, self.db, user_id),
                                         version=version, shared=True)
         return snap, idx, key, version
