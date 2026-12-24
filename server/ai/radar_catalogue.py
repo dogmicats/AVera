@@ -194,10 +194,10 @@ def project(rows, local, choices, excluded, baseline, *, work_keys=None, library
             state = "ignored"
         elif any(r[2] == -1 for r in sources.values()):
             state = "review"
-        elif len(hits) > 1 or (not hits and code in uncertain) or _date_conflict(dates):
+        elif (not hits and code in uncertain) or _date_conflict(dates):
             state = "review"
         elif choice == "folded_compilation" or (choice not in ("promoted_regular", "legit", "wanted", "new")
-                                                and (all(r[2] for r in sources.values()) or any(detect_noise(code, r[0]) for r in sources.values()))):
+                                                and (detect_noise(code, "") or all(r[2] or bool(detect_noise(code, r[0])) for r in sources.values()))):
             state = "folded"
         elif hits:
             state = "owned"
@@ -294,7 +294,10 @@ def projections(db, uid, names, detail=None, *, transaction=None):
     with db.catalog_db() as c:
         from server.db.text_norm import norm_query
         actor_names = defaultdict(set)
+        canonical_names = defaultdict(set)
         for aid, canonical, raw in c.execute("SELECT id,canonical_name,aliases_json FROM actors"):
+            if norm_query(canonical or ""):
+                canonical_names[norm_query(canonical)].add(aid)
             try:
                 alternatives = json.loads(raw or "[]")
             except (TypeError, ValueError):
@@ -309,14 +312,20 @@ def projections(db, uid, names, detail=None, *, transaction=None):
             candidates = set()
             for value in [name, *aliases.get(name, [])]:
                 candidates.update(actor_names.get(norm_query(value), ()))
-            if len(candidates) == 1:
-                matches[name] = next(iter(candidates))
-        for name, aid in matches.items():
-            for item in c.execute(
-                    "SELECT ci.number,ci.canonical_key,ci.title,ci.release_date,ci.runtime_sec "
-                    "FROM item_actors ia JOIN catalog_items ci ON ci.id=ia.item_id "
-                    f"WHERE ia.actor_id=? AND {visible_sql}", (aid, *args)):
-                linked[name].append(tuple(item))
+            # Distinct alias names can point to separate unmerged actor records;
+            # a shared name alone cannot disambiguate same-name people.
+            keys = {norm_query(value) for value in [name, *aliases.get(name, [])] if norm_query(value)}
+            if len(candidates) == 1 or (1 < len(candidates) <= 3 and all(
+                    any(actor_names[key] == {aid} or canonical_names[key] == {aid} for key in keys)
+                    for aid in candidates)):
+                matches[name] = candidates
+        for name, aids in matches.items():
+            for aid in aids:
+                for item in c.execute(
+                        "SELECT ci.number,ci.canonical_key,ci.title,ci.release_date,ci.runtime_sec "
+                        "FROM item_actors ia JOIN catalog_items ci ON ci.id=ia.item_id "
+                        f"WHERE ia.actor_id=? AND {visible_sql}", (aid, *args)):
+                    linked[name].append(tuple(item))
         if any(rows.values()) or alerts or linked:
             for iid, num, ck in c.execute(
                     f"SELECT ci.id,ci.number,ci.canonical_key FROM catalog_items ci WHERE {visible_sql}", args):
@@ -336,8 +345,17 @@ def projections(db, uid, names, detail=None, *, transaction=None):
         keys = {code: radar_work_key(code) for code in {row[0] for row in evidence}}
         local = {code: local_by_work[key] for code, key in keys.items() if key in local_by_work}
         hidden = {code for code, key in keys.items() if key in excluded_keys or key in ignored}
+        def current_fold(code, title, folded):
+            if folded == -1:
+                return -1
+            detected = bool(detect_noise(code, title))
+            if (folded == 1 and title and not detect_noise(code, "") and not detected
+                    and re.search(r"生写真|チェキセット|ブルーレイディスク|特典付き|特典DVD付き|【FANZA限定】", title)):
+                return 0
+            return int(bool(folded or detected))
+
         normalized = ((code, source, title, released,
-                       folded if folded == -1 else int(bool(folded or detect_noise(code, title))), version)
+                       current_fold(code, title, folded), version)
                       for code, source, title, released, folded, version in evidence)
         counts, sites, items = project(normalized, local, choices, hidden, baseline, work_keys=keys,
                                        library_keys=library_keys, details=name == detail)

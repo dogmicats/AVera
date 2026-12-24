@@ -87,6 +87,17 @@ class RulePackManager:
                     official = loaded["pack_name"] == builtin["pack_name"]
                     missing = set(_NEW_SOURCES).difference(sources)
                     changed = False
+                    current_aliases = loaded.setdefault("actor_aliases", {})
+                    if isinstance(current_aliases, dict):
+                        for key, values in builtin.get("actor_aliases", {}).items():
+                            if key not in current_aliases:
+                                current_aliases[key] = list(values)
+                                changed = True
+                            elif isinstance(current_aliases[key], list):
+                                for value in values:
+                                    if value not in current_aliases[key]:
+                                        current_aliases[key].append(value)
+                                        changed = True
                     still_chain = loaded["field_priority"].get("extrafanart")
                     if isinstance(still_chain, list) and "mgstage" not in still_chain:
                         still_chain.append("mgstage")

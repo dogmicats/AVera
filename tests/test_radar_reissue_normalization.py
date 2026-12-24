@@ -101,4 +101,32 @@ def test_long_regular_and_bonus_titles():
     assert detect_noise("SNOS-109", "regular", 0, [], 5)
     assert not detect_noise("SNOS-109", "regular", 0, ["\u5358\u4f53\u4f5c\u54c1"], 5)
     for title in ("\u751f\u5199\u771f3\u679a\u30bb\u30c3\u30c8", "\u30c1\u30a7\u30ad\u30bb\u30c3\u30c8", "\u30d6\u30eb\u30fc\u30ec\u30a4\u30c7\u30a3\u30b9\u30af", "\u3010FANZA\u9650\u5b9a\u3011\u9650\u5b9a\u30bb\u30c3\u30c8"):
-        assert detect_noise("SNOS-109", title)
+        assert not detect_noise("SNOS-109", title)
+
+
+@pytest.mark.parametrize("number,title", [
+    ("SONE-123", "\u3010FANZA\u9650\u5b9a\u3011\u751f\u5199\u771f3\u679a\u4ed8\u304d"),
+    ("IPZZ-456", "\uff08\u30d6\u30eb\u30fc\u30ec\u30a4\u30c7\u30a3\u30b9\u30af\uff09"),
+    ("SONE-123", "\u7279\u5178\u4ed8\u304d"),
+])
+def test_regular_retail_packaging(number, title):
+    assert not detect_noise(number, title)
+
+
+@pytest.mark.parametrize("number,title", [("TKSNOS-109", ""), ("OAE-222", ""), ("OFJE-400", ""),
+                                           ("SONE-123", "8\u6642\u9593BEST"),
+                                           ("SONE-123", "\u30aa\u30f3\u30e9\u30a4\u30f3\u30b5\u30a4\u30f3\u4f1a")])
+def test_real_noise_remains_folded(number, title):
+    assert detect_noise(number, title)
+
+
+def test_rule_pack_alias_upgrade_preserves_custom_entries(ctx):
+    import json
+    from server.scraper.rule_packs import RulePackManager
+    with ctx.db.catalog_db() as db:
+        row = db.execute("SELECT id, payload_json FROM rule_pack_versions WHERE active=1 ORDER BY id DESC LIMIT 1").fetchone()
+        pack = json.loads(row["payload_json"])
+        pack["actor_aliases"]["\u6d45\u91ce\u5fc3"] = ["Custom Name"]
+        db.execute("UPDATE rule_pack_versions SET payload_json=? WHERE id=?", (json.dumps(pack), row["id"]))
+    names = RulePackManager(ctx.db).active["actor_aliases"]["\u6d45\u91ce\u5fc3"]
+    assert "Custom Name" in names and "\u6b4c\u91ce\u3053\u3053\u308d" in names

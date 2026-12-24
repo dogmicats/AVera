@@ -95,7 +95,7 @@ def test_ambiguous_dates_numbers_and_manual_decisions():
     rows.append(("B-12", "javdb", "", "2021-01-01", False, ""))
     counts, sites, _ = project(rows, {"AA-12": {1}, "C-12": {2, 3}}, {"D-12": "legit", "E-12": "ignored"},
                                {"F-12"}, "2026-10-01")
-    assert counts == {"review": 3, "history": 1, "ignored": 2}
+    assert counts == {"review": 2, "owned": 1, "history": 1, "ignored": 2}
     assert sites["r18dev_local"]["behind"] and sites["r18dev_local"]["unique"] == 5
 
 
@@ -311,3 +311,90 @@ def test_release_conflict_boundary_in_existing_and_incoming_facts():
     assert radar_catalogue.hold_for_review(conn, 1, "actor", incoming, set(), "2020-01-01") == (set(), set())
     assert not radar_catalogue._date_conflict({"2024-12-01", "2025-01-30"})
     assert radar_catalogue._date_conflict({"2024-12-01", "2025-01-31"})
+
+
+def test_retail_stale_and_source_consensus(api, monkeypatch):
+    client, ctx = api
+    prepare(ctx, monkeypatch)
+    with ctx.db.user_db() as conn:
+        radar_catalogue.store(conn, 1, NAME, [
+            ("SONE-123", "avbase", "\u3010FANZA\u9650\u5b9a\u3011\u751f\u5199\u771f3\u679a\u4ed8\u304d", "2025-01-01", 1, ""),
+            ("IPZZ-456", "avbase", "8\u6642\u9593BEST", "2025-01-01", 1, ""),
+            ("IPZZ-456", "javdb", "regular", "2025-01-01", 0, ""),
+            ("SONE-124", "avbase", "long runtime", "2025-01-01", 1, ""),
+        ], "now")
+    rows = {r["number"]: r for r in listing(client)["items"]}
+    assert rows["SONE-123"]["state"] in ("recent", "history")
+    assert rows["IPZZ-456"]["state"] in ("recent", "history")
+    assert rows["SONE-124"]["state"] == "folded"
+
+
+def test_multi_alias_avbase_and_clean_product(api, monkeypatch):
+    import json
+    from urllib.parse import unquote
+    _, ctx = api
+    service = ctx.search_curate
+    monkeypatch.setattr(service, "_provider_ok", lambda _: True)
+    monkeypatch.setattr(service, "_provider_mark", lambda *a: None)
+    _, names = service._catalog_actor_names("\u6d45\u91ce\u5fc3")
+    assert "\u6d45\u91ce\u3053\u3053\u308d" in names and "\u6b4c\u91ce\u3053\u3053\u308d" in names
+    def fetch(url, **kwargs):
+        name = unquote(url).split("/talents/")[-1]
+        number = {"\u6d45\u91ce\u3053\u3053\u308d": "SONE-123", "\u6b4c\u91ce\u3053\u3053\u308d": "IPZZ-456"}.get(name)
+        if not number:
+            return 404, ""
+        work = {"work_id": number, "title": "main", "products": [
+            {"title": "\u30d6\u30eb\u30fc\u30ec\u30a4", "image_url": "bad"},
+            {"title": "digital", "image_url": "good"}]}
+        return 200, '<script id="__NEXT_DATA__">' + json.dumps({"props":{"pageProps":{"total":1,"works":[work]}}}) + '</script>'
+    monkeypatch.setattr(service, "_http_fetch", fetch)
+    items, error = service._fetch_avbase_actor(0, "\u6d45\u91ce\u5fc3", set(), {}, candidate_names=names)
+    assert not error
+    assert {x["number"] for x in items} == {"SONE-123", "IPZZ-456"}
+    assert all(x["title"] == "main" and x["cover"] == "good" for x in items)
+
+
+def test_javdatabase_skips_missing_anchors():
+    from types import SimpleNamespace
+    from server.ai.fanza_catalogue import read_directory
+    class Adapter:
+        def is_enabled(self): return True
+        def applies_to(self, code): return True
+        def product(self, code):
+            if code == "SONE-999": raise ValueError("404")
+            return None, {"profile"}
+        def directory(self, *args, **kwargs): return [{"number": "SONE-001"}], False, 0
+    service = SimpleNamespace(scraper=SimpleNamespace(_adapters={"javdatabase": Adapter()}),
+                              _provider_ok=lambda _: True, _provider_mark=lambda *args: None)
+    sample = {"statuses": {}, "problems": {}}
+    result = read_directory(service, "actor", {"SONE-999", "SONE-998", "SONE-997"}, {}, True, sample, set())
+    assert result[0]["number"] == "SONE-001" and sample["statuses"]["javdatabase"] == "checked"
+
+
+def test_unmerged_alias_actors_include_both_local_works(api, monkeypatch):
+    import json
+    client, ctx = api
+    _, first = prepare(ctx, monkeypatch, alias="Stage Name")
+    with ctx.db.user_db() as c:
+        c.execute("UPDATE radar_subscriptions SET aliases_json=? WHERE target_value=?", (json.dumps(["Stage Name"]), NAME))
+    a, b = _catalog(ctx, "SONE-101"), _catalog(ctx, "SONE-102")
+    _source(ctx, a, "one")
+    _source(ctx, b, "two")
+    with ctx.db.catalog_db() as c:
+        second = c.execute("INSERT INTO actors(canonical_name,aliases_json,updated_at) VALUES(?,?,?)",
+                           ("Stage Name", "[]", "now")).lastrowid
+        c.executemany("INSERT INTO item_actors(item_id,actor_id) VALUES (?,?)", [(a, first), (b, second)])
+    assert {r["number"] for r in listing(client, view="owned")["items"]} == {"SONE-101", "SONE-102"}
+
+
+def test_javdb_section_header_alias(api, monkeypatch):
+    from test_radar_participation import dbpage
+    _, ctx = api
+    service = ctx.search_curate
+    monkeypatch.setattr(service, "_provider_ok", lambda _: True)
+    monkeypatch.setattr(service, "_provider_mark", lambda *a: None)
+    html = '<h2 class="actor-section-name">Other / \u6b4c\u91ce\u3053\u3053\u308d</h2>' + dbpage("SONE-123")
+    monkeypatch.setattr(service, "_http_fetch", lambda *a, **kw: (200, html))
+    items, error = service._fetch_javdb_actor(0, "\u6d45\u91ce\u5fc3", set(), {"javdb_id":"ABC"},
+                                              candidate_names=["\u6d45\u91ce\u5fc3", "\u6b4c\u91ce\u3053\u3053\u308d"])
+    assert not error and items[0]["number"] == "SONE-123"

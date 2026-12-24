@@ -72,12 +72,28 @@ def read_directory(service, name, anchors, cursor, first, sample, continuations,
     try:
         slug = pos.get("slug")
         if not slug:
-            choices = sorted(k for k in anchors if k and adapter.applies_to(k))
+            choices = sorted((k for k in anchors if k and adapter.applies_to(k)),
+                             key=lambda k: (bool(re.fullmatch(r"[A-Z]{2,5}-\d{3,4}", k)), k), reverse=True)
             if len(choices) < 2:
                 sample["statuses"][site] = "no_link"
                 return []
-            profiles = [adapter.product(code)[1] for code in choices[:2]]
-            joint = profiles[0] & profiles[1]
+            profiles = []
+            joint = set()
+            for code in choices[:6]:
+                try:
+                    found = set(adapter.product(code)[1] or ())
+                except (OSError, ValueError, TypeError, RuntimeError, httpx.HTTPError):
+                    continue
+                if not found:
+                    continue
+                for previous in profiles:
+                    overlap = previous & found
+                    if len(overlap) == 1:
+                        joint = overlap
+                        break
+                if joint:
+                    break
+                profiles.append(found)
             if len(joint) != 1:
                 sample["statuses"][site] = "no_link"
                 return []
