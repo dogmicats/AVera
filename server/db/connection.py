@@ -236,6 +236,7 @@ class DatabaseManager:
         if usr_ver >= 6:
             with self.user_db() as uconn:
                 self._ensure_table_columns(uconn, USER_SCHEMA_V6_COLUMNS)
+                uconn.execute("CREATE INDEX IF NOT EXISTS idx_media_plot_tags_tag_name ON media_plot_tags(tag_name, canonical_key)")
                 if usr_ver >= 9:
                     ensure_creator_discover_schema(uconn)
                 if usr_ver >= 10:

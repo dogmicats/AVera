@@ -140,7 +140,7 @@ docker compose -f compose.standalone.yml up -d</code></pre></div>
   <p class="eyebrow">首次入库</p>
   <h2>把影片目录加入片库</h2>
   <ol>
-    <li>新建片库时，管理员在首页点<strong>管理片源</strong>。已有片库要加目录，去<strong>管理与设置 → 片源</strong>。</li>
+    <p>管理员首次建库，在首页点<strong>管理片源</strong>。以后添加文件夹，在「管理与设置」顶部搜「片源目录」。</p>
     <li>在对应分类下点<strong>＋ 添加文件夹</strong>接入目录。NAS 部署选容器路径（如 <code>/media/JAV</code>），本机版选本地影片子目录。</li>
     <li>扫描出视频后，<strong>片库</strong>里就能按文件名找到它。封面还在加载时也可以先播。</li>
   </ol>
@@ -155,7 +155,7 @@ docker compose -f compose.standalone.yml up -d</code></pre></div>
   </a>
   <figcaption>画面里只显示符合两项筛选条件的片。用「重置全部」可以回到完整片库。</figcaption>
 </figure>
-  <p>想快点找到一部片，打开顶部的<strong>全库搜索</strong>。知道番号或演员名就搜关键词，也可以选「按描述找」，把年份、演员和字幕要求一起输入。<a class="text-link" href="features.html#choose">看关键词和自然语言搜索实拍</a></p>
+  <p>在顶部的<strong>全库搜索</strong>输入番号或演员名，也可以一起说清年份和字幕要求。想把造型和剧情放在一起挑，点<strong>高级筛选</strong>。<a class="text-link" href="features.html#choose">看搜索和筛选实拍</a></p>
   <p class="link-row"><a href="help.html#empty">片库是空的？ <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a><a href="help.html#access">找不到管理片源？ <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p>
 </section>
 <section id="return">
@@ -168,15 +168,15 @@ docker compose -f compose.standalone.yml up -d</code></pre></div>
     <label><input type="checkbox"><span>重开同一版本，能接着上次的位置看。</span></label>
   </div>
   <details id="catalog-care"><summary>几千部片怎么批量整理？</summary><div>
-    <p>在<strong>管理与设置 → 刮削</strong>里用熟悉的番号<strong>立即试刮</strong>，看返回的片名、演员和封面对不对。遇到某个资料站临时打不开或换了网址，系统会自动换其他来源补全，也可以直接在卡片上点一下换新网址；顶部配有<strong>设置项模糊搜索</strong>，常用设置也给了省心三档一键选。</p>
-    <p><strong>管理与设置 → 总览</strong>的<strong>片库管家</strong>会汇总真实改动，定期检查字幕、资料、重复版本与疑似捆绑样片（只提示不删文件），图片与章节批处理集中在<strong>图片与章节</strong>页。平时原片目录保持只读就够了；哪天想把硬盘文件改名整理或导出封面简介，也可以按文件夹单独放开，先预览再执行，换下的旧版会先进回收站随时可还原。</p>
+    <p>在<strong>管理与设置</strong>中搜「试刮」，用熟悉的番号核对片名、演员、封面。如果只有一个字段不对，先核对来源和手选内容，再决定要不要刷新。</p>
+    <p>打开<strong>片库管家</strong>查看字幕、资料和重复版本等检查结果。管理页可以直接搜「字幕」「AI 自动补齐」「空间占用」或「文件整理」。先用只读目录建库，需要改名或导出时再单独放开对应目录，逐条核对预览。</p>
     <p class="link-row"><a href="features.html#subtitles">自动找字幕与补译 ↗</a><a href="features.html#maintenance">整理文件与查看重复版本 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></p>
   </div></details>
-        <p class="link-row"><a href="index.html#journey-title">看看怎么挑片 ↗</a><a href="features.html#cast">演员档案与画廊 ↗</a><a href="index.html#novel">读 <span class="catalog-number">IPX-643</span> 第一章 ↗</a><a href="features.html#memory">整理观影足迹 ↗</a></p>
+        <p class="link-row"><a href="features.html#choose">看看怎么挑片 ↗</a><a href="features.html#cast">演员档案与画廊 ↗</a><a href="index.html#novel">读 <span class="catalog-number">IPX-643</span> 第一章 ↗</a><a href="features.html#memory">整理观影足迹 ↗</a></p>
 </section>
 <section id="upgrade">
   <h2>升级时保留收藏和进度</h2>
-  <p>支持软件内更新的 Windows 本机版和容器版，可以直接在<strong>管理与设置 → 版本与更新</strong>里预约升级（比如约到今晚不看片的时候自动更新）。看片或后台整理期间会自动等待，切换前先自动备份；万一新版打不开或进不去登录页，会自动退回旧版，收藏、进度和批注都在。</p>
+  <p>使用支持应用内升级的版本时，在<strong>管理与设置</strong>中搜「版本与更新」，核对版本和备份后选择时间。升级完成，确认服务能打开、片库正常，再检查一条收藏和一处进度。遇到失败先核对更新记录、实际运行版本和备份状态。</p>
   <p>如果你习惯手动备份升级，可以先在<strong>管理与设置 → 系统 → 数据备份与恢复</strong>里用<strong>立即备份</strong>导出片库记录，影片和部署配置另存一份。</p>
   <h3>Windows 本机版</h3>
   <p>除了在软件里直接预约更新，也可以手动更换目录：从托盘退出 AVera，把新版解压到另一个空目录，<strong>首次启动新版前</strong>将旧目录的 <code>data</code> 文件夹拖到新版 <code>AVera.exe</code> 上，程序会复制并检查数据。万一网页打不开，按住 <kbd>Ctrl</kbd> 双击启动程序即可查看程序与备份状态。</p>

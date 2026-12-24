@@ -23,6 +23,12 @@ def cover_variant(url):
 def risky_plot(text, title, key):
     if not text or text.strip() == title.strip() or (len(text.strip()) < 60 and re.search(r"(?:…|\.{3})\s*$", text)):
         return True
+    # Retail title cards are sometimes extracted as a synopsis from related items.
+    # Require both the distinctive bonus marker and title-like, short text.
+    if (len(text.strip()) <= 180 and text.strip() != title.strip()
+            and not re.search(r"[。！？\n]", text)
+            and re.search(r"(?:附赠仅限\s*MGS|MGS\s*だけのおまけ映像)", text, re.I)):
+        return True
     if "VR" not in title.upper() and (re.search(r"(?:【\s*VR\s*】|\[\s*VR\s*\]|\bVR\s*(?:版|専用|作品|対応|動画))", text, re.I) or text.lstrip().upper().startswith("VR")):
         return True
     return any(x.replace("-", "") != key.upper().replace("-", "") for x in
