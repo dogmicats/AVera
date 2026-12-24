@@ -163,6 +163,8 @@ def upsert_catalog_item(
     original_title: str = "",
     plot: str = "",
     actors: list[str] | None = None,
+    male_actors: list[str] | None = None,
+    preserve_existing_male_actors: bool = True,
     tags: list[str] | None = None,
     studio: str = "",
     series: str = "",
@@ -345,19 +347,32 @@ def upsert_catalog_item(
                 (*updates.values(), item_id),
             )
 
-    refresh_item_index(conn, item_id, actors, locked_cols, now)
+    refresh_item_index(conn, item_id, actors, locked_cols, now, male_actors=male_actors,
+                       preserve_existing_male_actors=preserve_existing_male_actors)
     return item_id
 
 
-def refresh_item_index(conn, item_id, actors, locked_cols, now, *, sync_actors=True):
+def refresh_item_index(conn, item_id, actors, locked_cols, now, *, sync_actors=True,
+                       male_actors=None, preserve_existing_male_actors=True):
     # Sync actors table & item_actors join cleanly (resolve existing aliases_json before creating new actor rows)
     cur_actors_row = conn.execute("SELECT actors_json FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
     authoritative_actors = json.loads(cur_actors_row["actors_json"] or "[]") if cur_actors_row else (actors or [])
+    if sync_actors and "actors_json" not in locked_cols:
+        preserved = []
+        if preserve_existing_male_actors:
+            preserved = [r[0] for r in conn.execute(
+                "SELECT a.canonical_name FROM actors a JOIN item_actors ia ON ia.actor_id=a.id "
+                "WHERE ia.item_id=? AND a.gender='male'", (item_id,))]
+        males = list(dict.fromkeys([*(male_actors or []), *preserved]))
+        for name in males:
+            conn.execute("INSERT OR IGNORE INTO actors(canonical_name,gender,updated_at) VALUES(?, 'male', ?)",
+                         (name, now))
+        authoritative_actors = list(dict.fromkeys([*authoritative_actors, *males]))
     if sync_actors and (authoritative_actors or (actors is not None and "actors_json" not in locked_cols)):
         conn.execute("DELETE FROM item_actors WHERE item_id = ?", (item_id,))
         from server.db.actor_identity import credits
         dedup_resolved = credits(conn, item_id, authoritative_actors, now, locked="actors_json" in locked_cols)
-        if dedup_resolved and dedup_resolved != authoritative_actors and "actors_json" not in locked_cols:
+        if "actors_json" not in locked_cols and cur_actors_row and json.loads(cur_actors_row["actors_json"] or "[]") != dedup_resolved:
             conn.execute(
                 "UPDATE catalog_items SET actors_json = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(dedup_resolved, ensure_ascii=False), now, item_id),

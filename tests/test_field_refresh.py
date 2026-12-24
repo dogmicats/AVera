@@ -11,6 +11,63 @@ KEY = "TEST-123"
 SYNOPSIS = "旅途中的一场意外让两位老友重逢。他们决定回到故乡，重新找回曾经丢失的那一段记忆。"
 
 
+def test_long_synopsis_and_vr_boundaries():
+    from server.scraper.source_checks import risky_plot
+    assert risky_plot("来自推荐栏的另一部作品…", "Film", KEY)
+    assert not risky_plot("彼女は故郷に戻り新たな生活を始める。" * 5 + "……", "Film", KEY)
+    assert not risky_plot("Everywhere there are memories.", "Film", KEY)
+    assert risky_plot("【VR】別バージョンの作品", "Film", KEY)
+
+
+def test_placeholder_image_and_gradient():
+    from PIL import ImageDraw
+    from server.scraper.cropper import is_placeholder_image_bytes
+    img = Image.new("RGB", (800, 538), "white")
+    ImageDraw.Draw(img).text((300, 260), "NOW PRINTING", fill="gray")
+    out = io.BytesIO()
+    img.save(out, format="BMP")
+    assert is_placeholder_image_bytes(out.getvalue())
+    assert not is_placeholder_image_bytes(art())
+
+
+def test_stills_drop_placeholder_and_failed_download(api, monkeypatch):
+    _, ctx = api
+    real = httpx.Client
+    def handle(req):
+        if req.url.path == "/dead":
+            return httpx.Response(404)
+        if req.url.path == "/blank":
+            out = io.BytesIO()
+            Image.new("RGB", (800, 538), "white").save(out, format="BMP")
+            return httpx.Response(200, content=out.getvalue())
+        return httpx.Response(200, content=art())
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(handle)))
+    result = ctx.scraper._localize_stills_webp(KEY, ["https://invalid.example/dead", "https://invalid.example/blank", "https://invalid.example/good"])
+    assert len(result) == 1 and result[0].endswith(".webp")
+
+
+def test_rescrape_keeps_existing_art_when_downloads_fail(api, monkeypatch):
+    import threading
+    _, ctx = api
+    iid = _catalog(ctx, KEY)
+    old = ["/existing/still.webp"]
+    with ctx.db.catalog_db() as c:
+        c.execute("UPDATE catalog_items SET poster_path=?,fanart_path=?,extrafanart_json=? WHERE id=?",
+                  ("/existing/poster.webp", "/existing/wide.webp", json.dumps(old), iid))
+    record = ScrapedRawRecord("javdb", KEY, number=KEY, title="Film", actors=["Actor"],
+                              poster_url="https://invalid.example/bad.jpg",
+                              extrafanart=["https://invalid.example/bad-still.jpg"])
+    monkeypatch.setattr(ctx.scraper, "fetch_sources_with_telemetry", lambda *a, **kw: ({"javdb": record}, {}, {}))
+    monkeypatch.setattr(ctx.scraper, "_download_and_crop_cover", lambda *a, **kw: None)
+    monkeypatch.setattr(ctx.scraper, "_localize_stills_webp", lambda *a: [])
+    monkeypatch.setattr(threading.Thread, "start", lambda self: self.run())
+    assert ctx.scraper.scrape_number(KEY, persist=True)["ok"]
+    with ctx.db.catalog_db() as c:
+        row = c.execute("SELECT poster_path,fanart_path,extrafanart_json FROM catalog_items WHERE id=?", (iid,)).fetchone()
+        assert row[0] == "/existing/poster.webp" and row[1] == "/existing/wide.webp"
+        assert json.loads(row[2]) == old
+
+
 def art(size=(800, 600)):
     out = io.BytesIO()
     Image.linear_gradient("L").resize(size).convert("RGB").save(out, format="PNG")

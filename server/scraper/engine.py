@@ -531,6 +531,7 @@ class ScraperEngine:
         import tempfile
         from PIL import Image
         from server.scraper.source_checks import portrait_asset
+        from server.scraper.cropper import is_placeholder_image_bytes
         from server.media.media_optimizer import transcode_image_to_webp
 
         posters_dir = output_dir or self.assets_dir / "posters"
@@ -569,6 +570,8 @@ class ScraperEngine:
                             if len(data) > 16 * 1024 * 1024:
                                 break
                 if not 0 < len(data) <= 16 * 1024 * 1024:
+                    continue
+                if is_placeholder_image_bytes(bytes(data), min_width=300, min_height=440):
                     continue
                 with Image.open(io.BytesIO(data)) as im:
                     width, height = im.size
@@ -614,6 +617,8 @@ class ScraperEngine:
         if not self.assets_dir or self._transport is not None or not still_urls:
             return list(still_urls)
         from server.media.media_optimizer import transcode_image_to_webp
+        from server.scraper.cropper import is_placeholder_image_bytes
+        from server.scraper.cropper import is_placeholder_url
 
         safe_key = re.sub(r"[^A-Za-z0-9._-]+", "_", canonical_key)
         prefix = (safe_key[:2] if len(safe_key) >= 2 else "00").lower()
@@ -622,7 +627,7 @@ class ScraperEngine:
 
         localized: list[str] = []
         for idx, u in enumerate(still_urls, 1):
-            if not u:
+            if not u or is_placeholder_url(u, self.rules.active.get("placeholder_image_patterns") or []):
                 continue
             if not u.startswith(("http://", "https://")):
                 localized.append(u)
@@ -630,7 +635,7 @@ class ScraperEngine:
             import hashlib
             asset_id = hashlib.sha256(u.encode()).hexdigest()[:16]
             dst_webp = out_dir / f"{safe_key}_{idx:02d}_{asset_id}.webp"
-            if dst_webp.is_file() and dst_webp.stat().st_size > 100:
+            if dst_webp.is_file() and not is_placeholder_image_bytes(dst_webp.read_bytes(), min_width=240, min_height=160):
                 localized.append(str(dst_webp).replace("\\", "/"))
                 continue
             view = sites(self.proxy_router)
@@ -655,7 +660,7 @@ class ScraperEngine:
                 site = view.match(u, view.overrides)
                 with httpx.Client(**view.client_options(site, u, kwargs)) as client:
                     resp = client.get(u)
-                if resp.status_code == 200 and len(resp.content) >= 2000:
+                if resp.status_code == 200 and not is_placeholder_image_bytes(resp.content, min_width=240, min_height=160):
                     ct = (resp.headers.get("content-type") or "").lower()
                     if "image" in ct or resp.content[:3] in (b"\xff\xd8\xff", b"\x89PN", b"RIF"):
                         tmp_raw.write_bytes(resp.content)
@@ -666,7 +671,6 @@ class ScraperEngine:
                             continue
             except Exception:
                 tmp_raw.unlink(missing_ok=True)
-            localized.append(u)
         return localized
 
     def _compute_completeness(self, merged: NormalizedMetadata, canonical_key: str) -> tuple[str, dict[str, str], dict[str, str]]:
@@ -822,8 +826,8 @@ class ScraperEngine:
 
         poster_crop: dict[str, Any] | None = None
         validate = self.assets_dir and self._transport is None
-        poster_to_save = "" if validate else merged.poster_url
-        fanart_to_save = "" if validate else merged.fanart_url
+        poster_to_save = ""
+        fanart_to_save = ""
         if persist:
             cover_candidates = self._collect_cover_candidates(merged, records)
             poster_crop = self._download_and_crop_cover(
@@ -847,6 +851,7 @@ class ScraperEngine:
                     original_title=merged.original_title,
                     plot=merged.plot,
                     actors=merged.actors,
+                    male_actors=merged.male_actors,
                     tags=merged.tags,
                     studio=merged.studio,
                     series=merged.series,
@@ -856,12 +861,14 @@ class ScraperEngine:
                     runtime_sec=merged.runtime_sec,
                     poster_path=poster_to_save,
                     fanart_path=fanart_to_save,
-                    extrafanart=merged.extrafanart,
+                    extrafanart=[] if validate else merged.extrafanart,
                     scores=merged.scores,
                     trailer_urls=merged.trailer_urls,
                 )
                 from server.scraper.actor_aliases import learn
                 learn(conn, item_id, merged, records, now)
+                still_row = conn.execute("SELECT extrafanart_json FROM catalog_items WHERE id=?", (item_id,)).fetchone()
+                previous_stills = json.loads(still_row[0] or "[]")
 
                 conn.execute(
                     "INSERT INTO item_completeness(item_id, tier0_status, tier1_json, tier2_json, next_retry_at, updated_at) "
@@ -893,12 +900,12 @@ class ScraperEngine:
                 def _bg_localize_stills(c_key: str, iid: int, urls: list[str]) -> None:
                     try:
                         loc = self._localize_stills_webp(c_key, urls)
-                        if loc and loc != urls:
+                        if loc:
                             with self.db.catalog_db() as c2:
                                 c2.execute("BEGIN IMMEDIATE")
                                 current = c2.execute("SELECT locked_fields_json,extrafanart_json FROM catalog_items "
                                                      "WHERE id=?", (iid,)).fetchone()
-                                if (not current or json.loads(current[1] or "[]") != urls or
+                                if (not current or json.loads(current[1] or "[]") != previous_stills or
                                         set(json.loads(current[0] or "[]")) & {"stills","extrafanart","extrafanart_json"}):
                                     return
                                 c2.execute(

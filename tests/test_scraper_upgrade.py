@@ -22,6 +22,108 @@ from server.scraper.source_policy import family
 from test_subscription_inventory import api, _catalog, _source
 
 
+@pytest.mark.parametrize("found,match", [("ABW-265", True), ("118ABW00265", True),
+    ("ABW00265", True), ("ABW2650", False), ("VRABW265", False), ("ZZ-265", False)])
+def test_product_identity_rejects_related_codes(found, match):
+    from server.scraper.adapters import _matches_canonical_code
+    assert _matches_canonical_code(found, "ABW-265") is match
+    assert _matches_canonical_code("THP67", "THP-067")
+
+
+def test_avbase_uses_rich_same_work_and_rejects_wrong_work():
+    from server.scraper.adapters import AVBaseAdapter
+    work = {"work_id": "ABW-265", "title": "Film", "products": [
+        {"source": "DMM", "image_url": "https://example.test/nowprinting.jpg"},
+        {"source": "MGS", "image_url": "https://example.test/cover.jpg",
+         "sample_image_urls": ["https://example.test/still.jpg"], "iteminfo": {"description": "official synopsis"}}]}
+    rec = AVBaseAdapter.from_work("ABW-265", work)
+    assert rec.fanart_url.endswith("cover.jpg") and rec.plot == "official synopsis"
+    assert rec.extrafanart == ["https://example.test/still.jpg"]
+    assert AVBaseAdapter.from_work("ABW-264", work) is None
+
+
+def test_jav321_filters_foreign_cards_and_javdb_male_credit(db):
+    from server.scraper.adapters import Jav321Adapter, JavDBAdapter, ScrapedRawRecord
+    rules, proxy = RulePackManager(db), ProxyRouter()
+    def j321(req):
+        if req.url.path == "/search":
+            return httpx.Response(302, headers={"Location": "/video/abw265"})
+        return httpx.Response(200, text='<h3>Film</h3><b>品番</b>: ABW-265<br>'
+            '<a href="/snapshot/123"><img src="/sample.jpg"></a>'
+            '<img class="img-responsive" src="/foreign.jpg">')
+    adapter = Jav321Adapter(rules, proxy, transport=httpx.MockTransport(j321))
+    rec = adapter.fetch("ABW-265")
+    assert rec.extrafanart == ["https://www.jav321.com/sample.jpg"]
+    assert adapter.fetch("ABW-264") is None
+    def jdb(req):
+        if req.url.path == "/search":
+            return httpx.Response(200, text='<a href="/v/abc"><strong>ABW-265</strong></a>')
+        return httpx.Response(200, text='<strong class="current-title">Film</strong>'
+            '<div><strong>番號:</strong><span>ABW-265</span></div>'
+            '<div><strong>演員:</strong><span><a>Female</a><strong class="symbol female">♀</strong>'
+            '<a>Male</a><strong class="symbol male">♂</strong></span></div>')
+    adapter = JavDBAdapter(rules, proxy, transport=httpx.MockTransport(jdb))
+    rec = adapter.fetch("ABW-265")
+    assert rec.actors == ["Female"] and rec.male_actors == ["Male"]
+    assert ScrapedRawRecord.from_dict(rec.to_dict()).male_actors == ["Male"]
+    assert not adapter._pick_detail_href('<a href="/v/abc"><strong>ABW-2650</strong></a>', "ABW-265")
+
+
+def test_rescrape_preserves_male_credits(db):
+    from server.providers.base import upsert_catalog_item
+    with db.catalog_db() as c:
+        iid = upsert_catalog_item(c, canonical_key="ABW-265", actors=["Female"], male_actors=["Old Male"])
+        upsert_catalog_item(c, canonical_key="ABW-265", actors=["New Female"], male_actors=["New Male"])
+        cast = json.loads(c.execute("SELECT actors_json FROM catalog_items WHERE id=?", (iid,)).fetchone()[0])
+        assert set(cast) == {"New Female", "Old Male", "New Male"}
+        rows = c.execute("SELECT a.canonical_name,a.gender FROM actors a JOIN item_actors i ON i.actor_id=a.id WHERE i.item_id=?", (iid,)).fetchall()
+        assert {r[0] for r in rows if r[1] == "male"} == {"Old Male", "New Male"}
+
+
+def test_tokyo_hot_search_page_is_read(db):
+    from server.scraper.adapters import TokyoHotAdapter
+    def handler(req):
+        if req.url.path == "/product/":
+            return httpx.Response(200, text='<a href="/product/123/">result</a>')
+        return httpx.Response(200, text="<h2>Film</h2>")
+    adapter = TokyoHotAdapter(RulePackManager(db), ProxyRouter(), transport=httpx.MockTransport(handler))
+    assert adapter.fetch("TOKYOHOT-N1234", force_apply=True).title == "Film"
+
+
+def test_fanza_prefix_fallback_and_mgstage_metadata(db):
+    from server.scraper.adapters import FanzaAdapter, MGStageAdapter
+    rules, proxy = RulePackManager(db), ProxyRouter()
+    seen = []
+    def fanza(req):
+        seen.append(req.url.path)
+        if "cid=118abw00265" not in req.url.path:
+            return httpx.Response(404)
+        return httpx.Response(200, text='<h1>ABW-265 Film</h1>'
+            '<table><tr><th>品番</th><td>118abw00265</td></tr></table>'
+            '<a href="https://pics.example/118abw00265jp-1.jpg">sample</a>')
+    rec = FanzaAdapter(rules, proxy, transport=httpx.MockTransport(fanza)).fetch("ABW-265")
+    assert len(seen) == 2 and rec.extrafanart == ["https://pics.example/118abw00265jp-1.jpg"]
+    def mg(req):
+        return httpx.Response(200, text='<h1 class="tag">Film</h1><table>'
+            '<tr><th>品番：</th><td>ABW-265</td></tr>'
+            '<tr><th>メーカー：</th><td><a>Prestige</a></td></tr>'
+            '<tr><th>シリーズ：</th><td>Series</td></tr>'
+            '<tr><th>レーベル：</th><td>Label</td></tr></table>')
+    rec = MGStageAdapter(rules, proxy, transport=httpx.MockTransport(mg)).fetch("ABW-265")
+    assert (rec.studio, rec.series, rec.publisher) == ("Prestige", "Series", "Label")
+
+
+def test_javdb_detail_identity_mismatch(db):
+    from server.scraper.adapters import JavDBAdapter
+    def handler(req):
+        if req.url.path == "/search":
+            return httpx.Response(200, text='<a href="/v/abc"><strong>ABW-265</strong></a>')
+        return httpx.Response(200, text='<strong class="current-title">Wrong film</strong>'
+            '<div><strong>番號:</strong><span>ABW-2650</span></div>')
+    adapter = JavDBAdapter(RulePackManager(db), ProxyRouter(), transport=httpx.MockTransport(handler))
+    assert adapter.fetch("ABW-265") is None
+
+
 @pytest.fixture
 def db(tmp_path):
     manager = DatabaseManager(tmp_path / "db", tmp_path / "backup")

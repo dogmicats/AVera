@@ -21,9 +21,9 @@ def cover_variant(url):
 
 
 def risky_plot(text, title, key):
-    if not text or text.strip() == title.strip() or re.search(r"(?:…|\.{3})\s*$", text):
+    if not text or text.strip() == title.strip() or (len(text.strip()) < 60 and re.search(r"(?:…|\.{3})\s*$", text)):
         return True
-    if "VR" in text.upper() and "VR" not in title.upper():
+    if "VR" not in title.upper() and (re.search(r"(?:【\s*VR\s*】|\[\s*VR\s*\]|\bVR\s*(?:版|専用|作品|対応|動画))", text, re.I) or text.lstrip().upper().startswith("VR")):
         return True
     return any(x.replace("-", "") != key.upper().replace("-", "") for x in
                re.findall(r"(?<![A-Z0-9])[A-Z]{2,8}-[0-9]{2,6}(?![A-Z0-9])", text.upper()))

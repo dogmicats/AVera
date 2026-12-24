@@ -23,6 +23,7 @@ class NormalizedMetadata:
     original_title: str = ""
     plot: str = ""
     actors: list[str] = field(default_factory=list)
+    male_actors: list[str] = field(default_factory=list)
     actor_aliases_used: dict[str, str] = field(default_factory=dict)
     tags: list[str] = field(default_factory=list)
     studio: str = ""
@@ -155,6 +156,7 @@ class CanonicalNormalizer:
 
         raw_actors = pick_scalar("actors", [])
         actors, actor_map = self.canonicalize_actors(raw_actors)
+        male_actors, _ = self.canonicalize_actors([name for rec in records_by_source.values() for name in rec.male_actors])
 
         def text_candidates(field_name: str) -> list[tuple[str, str]]:
             chain = dict.fromkeys([*prio.get(field_name, []), *records_by_source])
@@ -294,6 +296,7 @@ class CanonicalNormalizer:
             original_title=original_title,
             plot=plot,
             actors=actors,
+            male_actors=male_actors,
             actor_aliases_used=actor_map,
             tags=tags,
             studio=studio,
