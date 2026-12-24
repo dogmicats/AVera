@@ -272,7 +272,7 @@ function OutfitAlbum({ outfit, actor, dimension, onClose }: {
                             wardrobe: outfit.name,
                             wdim: dimension,
                           });
-                          navigate(`/actor/${peer.actor_id}?${sp.toString()}`);
+                          navigate(`/actors/${peer.actor_id}?${sp.toString()}`);
                         }
                       }}
                       className="group relative w-[112px] sm:w-[122px] aspect-[3/4] rounded-2xl overflow-hidden border border-white/15 hover:border-[rgba(var(--ink-rgb),0.6)] bg-[var(--soft)] shrink-0 text-left cursor-pointer transition-all"
