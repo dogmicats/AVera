@@ -35,39 +35,45 @@ function LaneStrip({
   }
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs sm:text-sm">
+    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
       <div className="flex flex-wrap items-center gap-2 min-w-0">
-        <span className="font-semibold text-[var(--ink)]">
-          {lane.name.replace(/\s*[（(]OpenList[)）]/gi, '').trim()}
-        </span>
         {(() => {
           const busyN = typeof lane.busy === 'number' ? lane.busy : 0;
           const waitN = typeof lane.waiting === 'number' ? lane.waiting : 0;
           const quotaN = typeof lane.waiting_quota === 'number' ? lane.waiting_quota : 0;
-          if (busyN > 0 || waitN > 0) {
-            return (
-              <span className="text-[var(--text-dim)] tabular-nums">
-                正在下 <strong className="text-[var(--text-primary)]">{busyN}</strong> · 排队{' '}
-                <strong className="text-[var(--text-primary)]">{waitN}</strong>
-                {quotaN > 0 ? <span className="ml-1.5 text-[var(--gold)]">· {quotaN} 个等额度</span> : null}
+          const dotColor =
+            busyN > 0
+              ? 'bg-emerald-400'
+              : quotaN > 0
+                ? 'bg-[var(--gold)]'
+                : waitN > 0
+                  ? 'bg-[var(--ink)]'
+                  : 'bg-white/25';
+          return (
+            <div className="inline-flex items-center gap-2 rounded-full bg-white/[0.04] border border-white/[0.08] px-3 py-1">
+              <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`} />
+              <span className="font-semibold text-white">
+                {lane.name.replace(/\s*[（(]OpenList[)）]/gi, '').trim()}
               </span>
-            );
-          }
-          if (quotaN > 0) {
-            return (
-              <span className="text-[var(--gold)] tabular-nums">
-                等待额度恢复（{quotaN}）
-              </span>
-            );
-          }
-          return <span className="text-[var(--text-faint)]">当前空闲</span>;
+              {busyN > 0 || waitN > 0 ? (
+                <span className="text-[var(--text-dim)] tabular-nums">
+                  {busyN} 下载{waitN > 0 ? ` · ${waitN} 排队` : ''}
+                  {quotaN > 0 ? <span className="ml-1 text-[var(--gold)]">· {quotaN} 等额度</span> : null}
+                </span>
+              ) : quotaN > 0 ? (
+                <span className="text-[var(--gold)] tabular-nums">等额度 {quotaN}</span>
+              ) : (
+                <span className="text-white/35">空闲</span>
+              )}
+            </div>
+          );
         })()}
         {stalledCount > 0 && (
           <button
             type="button"
             disabled={busy}
             onClick={onPickStalled}
-            className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 cursor-pointer"
             style={
               active === 'group-stalled'
                 ? {
@@ -82,56 +88,50 @@ function LaneStrip({
                   }
             }
           >
-            <span>{stalledCount} 个卡在 0%</span>
+            <span>{stalledCount} 卡在 0%</span>
           </button>
         )}
       </div>
 
       {!lane.unsupported && (
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             disabled={saving || busy || (!lane.enabled && !lane.available)}
             title="超过 1 小时仍卡在 0% 且后面有排队时，自动取消让后面的先下"
             onClick={() => void toggleAutoSkip(!lane.enabled, lane.backup)}
-            className="inline-flex min-h-[30px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50"
+            className="inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium transition-colors disabled:opacity-50 cursor-pointer"
             style={
               lane.enabled
                 ? {
-                    borderColor: 'color-mix(in srgb, var(--gold) 50%, transparent)',
-                    backgroundColor: 'color-mix(in srgb, var(--gold) 14%, transparent)',
+                    borderColor: 'color-mix(in srgb, var(--gold) 45%, transparent)',
+                    backgroundColor: 'color-mix(in srgb, var(--gold) 12%, transparent)',
                     color: 'var(--gold)',
                   }
                 : {
-                    borderColor: 'var(--stroke)',
-                    backgroundColor: 'var(--soft)',
+                    borderColor: 'rgba(255,255,255,0.08)',
+                    backgroundColor: 'rgba(255,255,255,0.03)',
                     color: 'var(--text-dim)',
                   }
             }
           >
-            <Zap className="h-3.5 w-3.5" />
+            <Zap className="h-3 w-3" />
             <span>
-              {saving
-                ? '保存中…'
-                : lane.halted
-                  ? '自动跳过已暂停'
-                  : lane.enabled
-                    ? '卡死自动跳过：已开启'
-                    : '开启卡死自动跳过'}
+              {saving ? '保存中…' : lane.halted ? '自动跳过已暂停' : lane.enabled ? '卡死自动跳过' : '卡死跳过：关'}
             </span>
           </button>
           {lane.enabled && (
             <button
               type="button"
               disabled={saving || busy}
-              title="卡死跳过后，如果配置了备用网盘则自动改投备用盘"
+              title="卡死跳过后，如果配置了备用网盘则自动转入备用盘"
               onClick={() => void toggleAutoSkip(true, !lane.backup)}
-              className="inline-flex min-h-[30px] items-center rounded-lg border border-[var(--stroke)] bg-[var(--soft)] px-2.5 py-1 text-xs text-[var(--text-dim)] hover:text-[var(--ink)] disabled:opacity-50"
+              className="inline-flex h-7 items-center rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 text-[11px] text-[var(--text-dim)] hover:text-white disabled:opacity-50 cursor-pointer"
             >
-              {lane.backup ? '跳过后转备用盘：开' : '跳过后转备用盘：关'}
+              {lane.backup ? '跳过后转备用盘' : '仅跳过不转盘'}
             </button>
           )}
-          {error && <span className="text-xs text-[var(--danger)]">{error}</span>}
+          {error && <span className="text-[11px] text-[var(--danger)]">{error}</span>}
         </div>
       )}
     </div>
@@ -165,7 +165,7 @@ export function RotationPanel({
   return (
     <section
       aria-label="下载通道状态"
-      className="space-y-2 rounded-2xl border border-[var(--stroke)] bg-[var(--card)] px-4 py-3"
+      className="space-y-2 rounded-2xl border border-white/[0.07] bg-white/[0.025] px-3.5 py-2.5"
     >
       {schedule.lanes.map((lane) => (
         <LaneStrip
