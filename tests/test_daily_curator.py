@@ -96,6 +96,43 @@ def test_daily_entry_points_share_snapshot(tmp_path, monkeypatch):
     assert len(loads) == 2
 
 
+def test_visual_parse_shared_across_candidate_sets(tmp_path, monkeypatch):
+    import server.ai.daily_curator as curator
+    _, ctx = _make_app_client(tmp_path)
+    with ctx.db.user_db() as conn:
+        for key in ("V1", "V2"):
+            conn.execute("INSERT INTO still_attrs VALUES(?,?,?,?)", (key, key, json.dumps({"gallery_v1": {"labels": ["office"]}}), "now"))
+    original = curator._load_visual_signals
+    calls = []
+    def counted(*args):
+        calls.append(1)
+        return original(*args)
+    monkeypatch.setattr(curator, "_load_visual_signals", counted)
+    first = load_visual_signals(ctx.db, 1, ["V1"])
+    second = load_visual_signals(ctx.db, 1, ["V2"])
+    assert set(first["ck_terms"]) == {"V1"}
+    assert set(second["ck_terms"]) == {"V2"}
+    assert len(calls) == 1
+
+
+def test_deck_large_tag_pool_is_bounded(tmp_path):
+    import time
+    from server.ai.gallery.terms import TERMS
+    _, ctx = _make_app_client(tmp_path)
+    terms = list(TERMS)[:30]
+    plots = [f"plot-{i:04}" for i in range(1500)]
+    rows = [{"id": i + 1, "canonical_key": f"PERF-{i}", "actors": [],
+             "ptags": [plots[(i + n * 17) % 1500] for n in range(30)]} for i in range(5000)]
+    visual = {r["canonical_key"]: {terms[(i + n * 3) % len(terms)] for n in range(6)} for i, r in enumerate(rows)}
+    context = {"visual_signals": {"ck_terms": visual, "user_term_weights": Counter({t: 1 for t in terms})},
+               "plot_w": Counter({p: 1 for p in plots})}
+    start = time.perf_counter()
+    result = build_daily_decks(ctx.db, rows, rows, context, "all", "2026-12-24", 1, 0)
+    elapsed = time.perf_counter() - start
+    assert result
+    assert elapsed < 0.5, f"deck generation took {elapsed:.3f}s"
+
+
 def test_consecutive_batches_never_repeat_primary_themes(tmp_path):
     _, ctx = _make_app_client(tmp_path)
     rows = [{"id": i + 1, "canonical_key": f"THEME-{i}", "actors": [f"ThemeActor-{i}"]} for i in range(15)]
@@ -126,8 +163,13 @@ def test_director_and_cloud_recipes_use_real_signals(tmp_path):
     assert {x["canonical_key"] for x in by_kind["cloud_gems"]["items"]} == {f"GEM-{i}" for i in range(4, 8)}
 
 
-def test_daily_endpoints_and_saved_rules(tmp_path):
+def test_daily_endpoints_and_saved_rules(tmp_path, monkeypatch):
     client, ctx = _make_app_client(tmp_path)
+    build_decks = ctx.search_curate.build_daily_decks
+    def fixed_day(**kwargs):
+        kwargs["date_iso"] = "2026-12-24"
+        return build_decks(**kwargs)
+    monkeypatch.setattr(ctx.search_curate, "build_daily_decks", fixed_day)
     headers = _login_headers(client)
     now = dt.datetime.now(dt.timezone.utc).isoformat()
     ids = []

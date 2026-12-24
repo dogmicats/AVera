@@ -550,12 +550,17 @@ class SearchAndCurateService:
         version = self.db.version("catalog_items", "catalog_sources", "personal_works", "favorites", "history", "user_ratings", "tombstone_ledger", "smart_groups", "group_members", "app_settings", "still_attrs", "still_likes", "watch_later", "media_plot_tags", "media_chapters", "story_scripts", "actors", "radar_follows")
         def compute():
             snapshot_rows, chapters, personal_rows, favs, hist, ratings = self._daily_snapshot(user_id)
+            seen = {r["canonical_key"] for r in hist}
+            positive = favs | seen | {k for k, v in ratings.items() if v >= 4}
             with self.db.user_db() as conn:
                 later = dict(conn.execute("SELECT canonical_key,created_at FROM watch_later WHERE user_id=?", (user_id,)))
                 follows = {r[0] for r in conn.execute("SELECT actor_key FROM radar_follows WHERE user_id=?", (user_id,))}
                 excluded = set(daily_dismissals(conn, user_id)) | {r[0] for r in conn.execute("SELECT canonical_key FROM tombstone_ledger WHERE user_id=?", (user_id,))} | {k for k, v in ratings.items() if v <= 2}
                 plot_map = {}
-                for ck, tag in conn.execute("SELECT canonical_key,tag_name FROM media_plot_tags"):
+                top_tags = [r[0] for r in conn.execute(
+                    "SELECT tag_name FROM media_plot_tags WHERE canonical_key IN (SELECT value FROM json_each(?)) "
+                    "GROUP BY tag_name ORDER BY COUNT(*) DESC, tag_name LIMIT 40", (json.dumps(sorted(positive)),))]
+                for ck, tag in conn.execute("SELECT canonical_key,tag_name FROM media_plot_tags WHERE tag_name IN (SELECT value FROM json_each(?))", (json.dumps(top_tags),)):
                     plot_map.setdefault(ck, []).append(tag)
                 stories = set()
                 from server.ai.story_shelf import decode
@@ -728,11 +733,17 @@ class SearchAndCurateService:
         positives = [r["canonical_key"] for r in all_rows if ck_weight.get(r["canonical_key"], 0) > 0]
         if positives:
             with self.db.user_db() as uconn:
+                positive_tags = Counter()
                 for ck, tag in uconn.execute(
-                    "SELECT canonical_key, tag_name FROM media_plot_tags WHERE tag_name IN ("
-                    "SELECT tag_name FROM media_plot_tags WHERE canonical_key IN (SELECT value FROM json_each(?)))",
+                    "SELECT canonical_key,tag_name FROM media_plot_tags WHERE canonical_key IN (SELECT value FROM json_each(?))",
                     (json.dumps(positives),),
                 ):
+                    positive_tags[tag] += ck_weight[ck]
+                top_tags = [tag for tag, _ in sorted(positive_tags.items(), key=lambda item: (-item[1], item[0]))[:80]]
+                for ck, tag in uconn.execute(
+                    "SELECT canonical_key,tag_name FROM media_plot_tags WHERE tag_name IN (SELECT value FROM json_each(?))",
+                    (json.dumps(top_tags),
+                )):
                     plot_map.setdefault(ck, []).append(tag)
 
         actor_w: Counter[str] = Counter()

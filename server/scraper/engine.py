@@ -896,8 +896,13 @@ class ScraperEngine:
                     try:
                         locks = json.loads(existing[2] or "[]")
                         old_plot = existing[0] or ""
+                        import hashlib
+                        cached_translation = bool(legacy_plot and conn.execute(
+                            "SELECT 1 FROM translation_cache WHERE src_hash=? AND target_lang='zh-CN' AND field_type='plot' AND translated_text=? LIMIT 1",
+                            (hashlib.sha256(legacy_plot.strip().encode("utf-8")).hexdigest(), old_plot),
+                        ).fetchone())
                         if (isinstance(locks, list) and "plot" not in locks and old_plot and
-                                (risky_plot(old_plot, merged.title or existing[1] or "", ck) or (legacy_plot and old_plot == legacy_plot))):
+                                (risky_plot(old_plot, merged.title or existing[1] or "", ck) or cached_translation or (legacy_plot and old_plot == legacy_plot))):
                             conn.execute("UPDATE catalog_items SET plot='', updated_at=? WHERE id=?", (now, item_id))
                             refresh_item_index(conn, item_id, None, set(), now)
                     except (ValueError, TypeError):
