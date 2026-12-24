@@ -466,9 +466,15 @@ def visible(ctx, user, *, membership=None):
             if not index or index[0] != key or time.monotonic() >= index[1]:
                 photos = _load(ctx, scope)
                 check_access(ctx, user, (scope, version))
-                index = (key, time.monotonic()+90, photos)
+                index = (key, time.monotonic()+300, photos)
                 ctx.vision._picture_observations = index
     return index[2]
+
+
+def invalidate_cache(ctx):
+    """Discard the current snapshot after an explicit change."""
+    with _LOCK:
+        ctx.vision._picture_observations = None
 
 
 def confirm(ctx, photos, p):
@@ -496,7 +502,11 @@ def exclude_unavailable(ctx, photos, bad):
 
 def allowed_picture(ctx, user, iid, pid):
     membership = _scope(ctx, user), ctx.db.version(*_MEMBERSHIP)
-    p = _load(ctx, membership[0], iid).get(pid)
+    index = getattr(ctx.vision, "_picture_observations", None)
+    key = (membership[0], ctx.db.version(*_ALBUM))
+    p = index[2].get(pid) if index and index[0] == key and time.monotonic() < index[1] else None
+    if not p or p.iid != iid:
+        p = _load(ctx, membership[0], iid).get(pid)
     check_access(ctx, user, membership)
     if not p or not p.current():
         raise HTTPException(404, "这张图已移除或不在当前可见范围。")

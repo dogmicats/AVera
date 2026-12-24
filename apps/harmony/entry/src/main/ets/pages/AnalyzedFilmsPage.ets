@@ -4,8 +4,8 @@ import { Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 import { DetailParams } from '../common/Types';
 import {
-  AnalyzedFilmItem, AnalyzedFilmsResp, StoryModeParams, StoryStartResult,
-  fetchAnalyzedFilmsEx, startStoryWritingInPlace
+  AnalyzedFilmItem, AnalyzedFilmsResp, PlotTagItem, PlotTagPageParams, StoryModeParams,
+  StoryStartResult, fetchAnalyzedFilmsEx, fetchPlotTags, startStoryWritingInPlace
 } from '../common/ChaptersApi';
 import { GlassBack, PageTitle } from '../view/GlassKit';
 
@@ -39,10 +39,16 @@ const UNWRITTEN_MOODS: SortChip[] = [
  *  - 「书架」：已成书双列画册展架（暗金书腰、清晰书名与原片区分、宽松间距、案头续读条、排序）；
  *  - 「未成书」：选稿台（展示女优名单 + 章数 + AI 剧情简介 + 情绪筛选；点「执笔成书」原地启动写作，不打断选稿）。
  */
+interface AnalyzedPageParams {
+  initialStage?: string;
+}
+
 @Entry
 @Component
 struct AnalyzedFilmsPage {
-  @State tab: string = 'books'; // 'books' | 'unwritten'
+  @State tab: string = 'books'; // 'tropes' | 'books' | 'unwritten'
+  @State tropeList: PlotTagItem[] = [];
+  @State tropeLoading: boolean = false;
   @State sort: string = 'recent';
   @State mood: string = '';
   @State items: AnalyzedFilmItem[] = [];
@@ -78,6 +84,10 @@ struct AnalyzedFilmsPage {
 
   aboutToAppear(): void {
     setPageFullScreen(getContext(this), true);
+    const p = router.getParams() as AnalyzedPageParams | undefined;
+    if (p !== undefined && p !== null && p.initialStage === 'tropes') {
+      this.tab = 'tropes';
+    }
     this.boundScope = this.currentScopePrefix();
     this.loadLastRead();
     this.reload();
@@ -203,6 +213,28 @@ struct AnalyzedFilmsPage {
     const seq: number = ++this.reqSeq;
     const scope: string = this.currentScopePrefix();
     const reqTab: string = this.tab;
+    if (reqTab === 'tropes') {
+      this.tropeLoading = true;
+      this.loading = true;
+      this.loadError = '';
+      try {
+        const list: PlotTagItem[] = await fetchPlotTags(true, 120, this.query.trim());
+        if (seq !== this.reqSeq) {
+          return;
+        }
+        this.tropeList = list;
+      } catch (_e) {
+        if (seq !== this.reqSeq) {
+          return;
+        }
+        this.loadError = '加载剧情桥段失败，请检查网络连接后重试';
+      }
+      if (seq === this.reqSeq) {
+        this.tropeLoading = false;
+        this.loading = false;
+      }
+      return;
+    }
     this.loading = true;
     this.loadError = '';
     try {
@@ -563,11 +595,24 @@ struct AnalyzedFilmsPage {
           PageTitle({ text: '故事书架', fs: 18 })
           Blank()
           Row({ space: 2 }) {
+            Text('剧情桥段')
+              .fontSize(11.5)
+              .fontWeight(this.tab === 'tropes' ? FontWeight.Bold : FontWeight.Normal)
+              .fontColor(this.tab === 'tropes' ? '#16111F' : Theme.TEXT_DIM)
+              .padding({ left: 9, right: 9, top: 6, bottom: 6 })
+              .backgroundColor(this.tab === 'tropes' ? '#E6BC7B' : Color.Transparent)
+              .borderRadius(10)
+              .onClick(() => {
+                if (this.tab !== 'tropes') {
+                  this.tab = 'tropes';
+                  this.reload();
+                }
+              })
             Text(`书架 ${this.storyTotal > 0 ? this.storyTotal : ''}`)
-              .fontSize(12)
+              .fontSize(11.5)
               .fontWeight(this.tab === 'books' ? FontWeight.Bold : FontWeight.Normal)
               .fontColor(this.tab === 'books' ? '#16111F' : Theme.TEXT_DIM)
-              .padding({ left: 11, right: 11, top: 6, bottom: 6 })
+              .padding({ left: 9, right: 9, top: 6, bottom: 6 })
               .backgroundColor(this.tab === 'books' ? '#E6BC7B' : Color.Transparent)
               .borderRadius(10)
               .onClick(() => {
@@ -577,10 +622,10 @@ struct AnalyzedFilmsPage {
                 }
               })
             Text(`未成书 ${this.unwrittenTotal > 0 ? this.unwrittenTotal : ''}`)
-              .fontSize(12)
+              .fontSize(11.5)
               .fontWeight(this.tab === 'unwritten' ? FontWeight.Bold : FontWeight.Normal)
               .fontColor(this.tab === 'unwritten' ? '#16111F' : Theme.TEXT_DIM)
-              .padding({ left: 11, right: 11, top: 6, bottom: 6 })
+              .padding({ left: 9, right: 9, top: 6, bottom: 6 })
               .backgroundColor(this.tab === 'unwritten' ? '#E6BC7B' : Color.Transparent)
               .borderRadius(10)
               .onClick(() => {
@@ -730,6 +775,86 @@ struct AnalyzedFilmsPage {
           .width('100%')
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)
+        } else if (this.tab === 'tropes') {
+          if (this.tropeList.length === 0) {
+            Column({ space: 6 }) {
+              Text('暂无已拆解的剧情桥段')
+                .fontSize(13.5)
+                .fontColor(Theme.TEXT_DIM)
+            }
+            .width('100%')
+            .layoutWeight(1)
+            .justifyContent(FlexAlign.Center)
+          } else {
+            Grid() {
+              ForEach(this.tropeList, (pt: PlotTagItem) => {
+                GridItem() {
+                  Stack({ alignContent: Alignment.BottomStart }) {
+                    if (pt.covers !== undefined && pt.covers.length > 0) {
+                      Image(Store.I.img(pt.covers[0]))
+                        .width('100%')
+                        .height('100%')
+                        .objectFit(ImageFit.Cover)
+                    } else if (pt.cover !== undefined && pt.cover.length > 0) {
+                      Image(Store.I.img(pt.cover))
+                        .width('100%')
+                        .height('100%')
+                        .objectFit(ImageFit.Cover)
+                    } else {
+                      Column().width('100%').height('100%').backgroundColor(Theme.CARD_HI)
+                    }
+                    Column()
+                      .width('100%')
+                      .height('100%')
+                      .linearGradient({
+                        angle: 180,
+                        colors: [['#00000000', 0.25], ['#E60B0B10', 1.0]]
+                      })
+                    Column({ space: 3 }) {
+                      Row({ space: 4 }) {
+                        Text(`# ${pt.name}`)
+                          .fontSize(13)
+                          .fontWeight(FontWeight.Bold)
+                          .fontColor('#FFFFFF')
+                          .maxLines(1)
+                          .layoutWeight(1)
+                        Text(`${pt.count || 0} 部`)
+                          .fontSize(9.5)
+                          .fontColor('#E6BC7B')
+                      }
+                      .width('100%')
+                      if (pt.hook_quote !== undefined && pt.hook_quote.length > 0) {
+                        Text(`“${pt.hook_quote}”`)
+                          .fontSize(10)
+                          .fontColor('#D4FFFFFF')
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .width('100%')
+                      }
+                    }
+                    .width('100%')
+                    .padding({ left: 10, right: 10, bottom: 9 })
+                    .alignItems(HorizontalAlign.Start)
+                  }
+                  .width('100%')
+                  .height(112)
+                  .borderRadius(12)
+                  .clip(true)
+                  .border({ width: 0.65, color: '#26FFFFFF' })
+                  .onClick(() => {
+                    const pp: PlotTagPageParams = { tagId: pt.id, tagName: pt.name };
+                    router.pushUrl({ url: 'pages/PlotTagPage', params: pp });
+                  })
+                }
+              }, (pt: PlotTagItem) => `st-pt-${pt.id}`)
+            }
+            .columnsTemplate('1fr 1fr')
+            .columnsGap(12)
+            .rowsGap(12)
+            .padding({ left: 14, right: 14, top: 4, bottom: 28 })
+            .width('100%')
+            .layoutWeight(1)
+          }
         } else if (this.items.length === 0) {
           Column({ space: 6 }) {
             Text(this.tab === 'books' ? '书架上还没有已成书的轻小说' : '没有符合条件的未成书影片')

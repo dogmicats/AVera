@@ -80,8 +80,8 @@ const GROUPS: NavGroup[] = [
   },
   {
     key: 'ai_group', title: 'AI 与内容分析', rows: [
-      { key: 'ai_api', icon: $r('sys.symbol.wand_and_stars'), label: 'AI 模型与接口', desc: '服务商、API Key、模型选择与测速', url: 'pages/AiApiConfigPage', selfOnly: false, aiOnly: true },
-      { key: 'ai', icon: $r('sys.symbol.slider_horizontal_2'), label: '剧情拆解与空闲补齐', desc: '拆解策略、预算护栏与本地视觉引擎', url: 'pages/SettingsAiPage', selfOnly: false, aiOnly: true },
+      { key: 'ai_api', icon: $r('sys.symbol.wand_and_stars'), label: 'AI 模型与接口', desc: '选择模型服务商、配置密钥与连通测试', url: 'pages/AiApiConfigPage', selfOnly: false, aiOnly: true },
+      { key: 'ai', icon: $r('sys.symbol.slider_horizontal_2'), label: '剧情拆解与空闲补齐', desc: '拆解策略、费用上限与画面识别引擎', url: 'pages/SettingsAiPage', selfOnly: false, aiOnly: true },
       { key: 'visual_channels', icon: $r('sys.symbol.rectangle_stack'), label: '视觉画廊频道', desc: '管理画廊主题与自定义风格频道', url: 'pages/VisualChannelsPage', selfOnly: false }
     ]
   },
@@ -95,7 +95,7 @@ const GROUPS: NavGroup[] = [
       { key: 'site_rules', icon: $r('sys.symbol.swap'), label: '站点网址修复', desc: '站点换址、检查更新和撤回', url: 'pages/SiteRules', selfOnly: false, adminOnly: true },
       { key: 'web_console', icon: $r('sys.symbol.doc_text'), label: '网页控制台', desc: '在内置浏览器打开完整刮削与入库后台', url: 'pages/WebPage', selfOnly: false, adminOnly: true },
       { key: 'pending', icon: $r('sys.symbol.list_bullet_square'), label: '待下载记录', desc: '待下载影片与网盘进度', url: 'pages/PendingHistoryPage', selfOnly: true },
-      { key: 'tools', icon: $r('sys.symbol.slider_horizontal_2'), label: '管理工具', desc: '入库队列与归档清理', url: 'pages/ToolsPage', selfOnly: false, needTools: true }
+      { key: 'tools', icon: $r('sys.symbol.slider_horizontal_2'), label: '管理工具', desc: '入库任务与整理维护', url: 'pages/ToolsPage', selfOnly: false, needTools: true }
     ]
   },
   {

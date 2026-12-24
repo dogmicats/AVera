@@ -474,7 +474,7 @@ struct AiApiConfigPage {
               // 主 API 配置卡（多组切换 + 服务商 + Key + 模型 + 单价 + 测试）
               Column({ space: 6 }) {
                 Row({ space: 8 }) {
-                  Text('OpenAI 兼容接口（LLM API）')
+                  Text('自定义模型接口')
                     .fontSize(13.5)
                     .fontWeight(FontWeight.Bold)
                     .fontColor(Theme.TEXT)
@@ -667,7 +667,7 @@ struct AiApiConfigPage {
                 }.width('100%')
 
                 Row({ space: 8 }) {
-                  Text('单位：人民币 元 / 1M tokens（DeepSeek 官方自动识峰谷 5 折与缓存 2% 折算）')
+                  Text('单位：人民币 元 / 百万字（DeepSeek 官方自动按夜间半价与缓存折扣折算）')
                     .fontSize(10)
                     .fontColor(Theme.TEXT_FAINT)
                     .layoutWeight(1)

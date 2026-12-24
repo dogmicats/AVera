@@ -53,6 +53,7 @@ import {
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { GalleryDialog } from '@/components/overlays/GalleryDialog';
+import { HorizontalScrollRail } from '@/components/ui/HorizontalScrollRail';
 import type { RadarFollow, RadarItem, RadarItemMatch, RadarResponse } from '@/types/amane';
 import { RadarRoster, checkpoint, progressText, CoverageLine } from '@/components/RadarRoster';
 import { fetchRadar, chooseActorWork, setRadarItemState, toggleRadarFollow, triggerRadarSync } from '@/api/client';
@@ -5341,7 +5342,12 @@ export const RadarPage: React.FC = () => {
             <RadarRoster key={authKey} actors={actorEntries} busy={syncing || saving} demo={transport.isDemoMode() || bossMode}
               openActor={(id, name) => {setActorId(id, name); setRadarTab('all');}}
               check={names => void handleSync('incremental', 0, names)} />
-            <div ref={actorRail} className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+            <HorizontalScrollRail
+              railRef={actorRail}
+              ariaLabel="追更演员列表"
+              className="min-w-0 flex-1"
+              trackClassName="flex items-center gap-2 pb-0.5"
+            >
             <GlassCapsule
               active={!actorId && !actorName}
               className="shrink-0"
@@ -5437,7 +5443,7 @@ export const RadarPage: React.FC = () => {
                 </div>
               );
             })}
-            </div>
+            </HorizontalScrollRail>
           </div>
 
           {!!workSubscriptions.length && (
@@ -5583,9 +5589,19 @@ export const RadarPage: React.FC = () => {
           )}
 
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            {collection && <span className="text-sm font-medium tabular-nums">
-              已收 {collection.owned} / {collection.total} 部
-              {collection.total > 0 && <span className="ml-2 text-[var(--ink)]">{(collection.owned * 100 / collection.total).toFixed(1)}%</span>}
+            {collection && <span className="inline-flex flex-wrap items-center gap-2 text-sm font-medium tabular-nums">
+              <span>
+                正片已收 {collection.owned} / {collection.total} 部
+                {collection.total > 0 && <span className="ml-2 text-[var(--ink)]">{(collection.owned * 100 / collection.total).toFixed(1)}%</span>}
+              </span>
+              {(collection.folded > 0 || collection.review > 0) && (
+                <span className="text-[11px] font-normal text-[var(--text-faint)]">
+                  {[
+                    collection.folded > 0 ? `已滤合集/特典 ${collection.folded}` : '',
+                    collection.review > 0 ? `待核对 ${collection.review}` : '',
+                  ].filter(Boolean).join(' · ')}
+                </span>
+              )}
             </span>}
             {!transport.isDemoMode() && selected?.actor_name && !bossMode &&
               <RadarCatalogue key={authKey + ':' + selected.actor_name} owner={authKey}

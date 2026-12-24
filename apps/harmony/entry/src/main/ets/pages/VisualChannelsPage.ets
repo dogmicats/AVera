@@ -74,6 +74,51 @@ interface VisualChannelsParams {
   similarUrl?: string;
   similarMid?: number;
   similarLabel?: string;
+  termId?: string;
+  termName?: string;
+}
+
+interface LookbookCardItem {
+  term?: string;
+  id?: string;
+  name?: string;
+  count?: number;
+  cover?: string;
+  covers?: string[];
+  image?: string;
+}
+
+interface LookbookBrowseResp {
+  cards?: LookbookCardItem[];
+  groups?: LookbookCardItem[];
+}
+
+interface LookbookActorCard {
+  actor_id?: number;
+  id?: number;
+  name: string;
+  count?: number;
+  film_count?: number;
+  covers?: string[];
+  avatar?: string;
+}
+
+interface LookbookActorsQuery {
+  groups: string[][];
+}
+
+interface LookbookActorsPayload {
+  view: string;
+  sort: string;
+  limit: number;
+  offset: number;
+  query: LookbookActorsQuery;
+}
+
+interface LookbookActorsResp {
+  actors?: LookbookActorCard[];
+  items?: LookbookActorCard[];
+  total?: number;
 }
 
 function galleryThumb(raw: string, w: number = 480): string {
@@ -346,6 +391,16 @@ struct GalleryStillTile {
 struct VisualChannelsPage {
   @State loading: boolean = true;
   @State manageMode: boolean = false;
+  // 新版视觉画廊 · 造型墙模式（穿搭 / 外观 / 状态 / 场景 + 按演员看 3 图拼贴）
+  @State galleryMode: string = 'lookbook'; // 'lookbook' | 'classic'
+  @State lbView: string = 'outfit'; // 'outfit' | 'look' | 'state' | 'scene'
+  @State lbCards: LookbookCardItem[] = [];
+  @State lbLoading: boolean = false;
+  @State lbTermId: string = '';
+  @State lbTermName: string = '';
+  @State lbActors: LookbookActorCard[] = [];
+  @State lbActorsLoading: boolean = false;
+  @State lbSort: string = 'works'; // 'works' | 'favorite' | 'fresh'
   @State channels: VisualChannelItem[] = [];
   @State allChannels: VisualChannelItem[] = [];
   @State poolStatus: VisionStatusResp | undefined = undefined;
@@ -448,9 +503,16 @@ struct VisualChannelsPage {
     if (p !== undefined && p !== null) {
       if (p.channelId !== undefined && Number(p.channelId) > 0) {
         this.initChannelId = Number(p.channelId);
+        this.galleryMode = 'classic';
       }
       if (p.manage === true) {
         this.manageMode = true;
+        this.galleryMode = 'classic';
+      }
+      if (p.termId !== undefined && p.termId.length > 0) {
+        this.lbTermId = p.termId;
+        this.lbTermName = p.termName !== undefined && p.termName.length > 0 ? p.termName : p.termId;
+        this.galleryMode = 'lookbook';
       }
       if (p.similarKey !== undefined && p.similarKey.length > 0) {
         initSimKey = p.similarKey;
@@ -464,6 +526,10 @@ struct VisualChannelsPage {
       if (p.similarLabel !== undefined && p.similarLabel.length > 0) {
         initSimLabel = p.similarLabel;
       }
+    }
+    this.loadLookbookCards(this.lbView);
+    if (this.lbTermId.length > 0) {
+      this.loadLookbookActors(this.lbTermId, this.lbSort);
     }
     if (initSimKey.length > 0 || initSimUrl.length > 0) {
       this.directSimilarEntry = true;
@@ -543,7 +609,74 @@ struct VisualChannelsPage {
     }
   }
 
+  private async loadLookbookCards(view: string): Promise<void> {
+    this.lbLoading = true;
+    try {
+      const raw: string = await httpPost(
+        `${Store.I.user}/api/v1/gallery/browse`,
+        Store.I.token,
+        JSON.stringify({ view: view, limit: 36 }),
+        15000
+      );
+      const res: LookbookBrowseResp = JSON.parse(raw) as LookbookBrowseResp;
+      const list: LookbookCardItem[] = res.cards !== undefined && Array.isArray(res.cards)
+        ? res.cards
+        : (res.groups !== undefined && Array.isArray(res.groups) ? res.groups : []);
+      this.lbCards = list;
+    } catch (_err) {
+      this.lbCards = [];
+    } finally {
+      this.lbLoading = false;
+    }
+  }
+
+  private async loadLookbookActors(termId: string, sort: string): Promise<void> {
+    this.lbActorsLoading = true;
+    try {
+      const q: LookbookActorsQuery = { groups: [[termId]] };
+      const payload: LookbookActorsPayload = {
+        view: this.lbView,
+        sort: sort,
+        limit: 36,
+        offset: 0,
+        query: q
+      };
+      const raw: string = await httpPost(
+        `${Store.I.user}/api/v1/gallery/actors`,
+        Store.I.token,
+        JSON.stringify(payload),
+        18000
+      );
+      const res: LookbookActorsResp = JSON.parse(raw) as LookbookActorsResp;
+      this.lbActors = Array.isArray(res.actors) ? res.actors
+        : (Array.isArray(res.items) ? res.items : []);
+    } catch (_err) {
+      this.lbActors = [];
+    } finally {
+      this.lbActorsLoading = false;
+    }
+  }
+
+  private lbCardCover(c: LookbookCardItem): string {
+    if (c.covers !== undefined && c.covers.length > 0 && c.covers[0].length > 0) {
+      return galleryThumb(c.covers[0], 480);
+    }
+    if (c.cover !== undefined && c.cover.length > 0) {
+      return galleryThumb(c.cover, 480);
+    }
+    if (c.image !== undefined && c.image.length > 0) {
+      return galleryThumb(c.image, 480);
+    }
+    return '';
+  }
+
   onBackPress(): boolean {
+    if (this.lbTermId.length > 0) {
+      this.lbTermId = '';
+      this.lbTermName = '';
+      this.lbActors = [];
+      return true;
+    }
     if (this.showEdit) {
       this.showEdit = false;
       return true;
@@ -673,8 +806,9 @@ struct VisualChannelsPage {
         `${Store.I.user}/api/user/stills/similar?${qs.join('&')}`, Store.I.token);
       const data = JSON.parse(raw) as ChannelStillsResp;
       this.stills = Array.isArray(data.items) ? data.items : [];
-      if (this.stills.length === 0 && data.hint !== undefined && data.hint.length > 0) {
-        this.flash(data.hint);
+      const hintStr: string = data.hint !== undefined ? data.hint : '';
+      if (this.stills.length === 0 && hintStr.length > 0) {
+        this.flash(hintStr);
       }
     } catch (e) {
       this.flash('类似画面检索失败');
@@ -1029,11 +1163,11 @@ struct VisualChannelsPage {
                       colors: [[Theme.ACCENT, 0.0], ['#8B5CF6', 1.0]]
                     })
                     Column({ space: 2 }) {
-                      Text('升级 768 维语义视觉引擎（SigLIP 2）')
+                      Text('升级高精度画面识别引擎')
                         .fontSize(13)
                         .fontWeight(FontWeight.Bold)
                         .fontColor(Theme.TEXT)
-                      Text(`你的 NAS 硬件支持${this.veTierLabel.length > 0 ? `（${this.veTierLabel}）` : ''}，下载约 430~765 MB 模型可显著提升画廊归类与「找类似画面」精准度，随时可卸载`)
+                      Text(`你的 NAS 硬件支持升级，下载约 430~765 MB 本地模型即可显著提升画廊归类与「找类似画面」精准度，随时可卸载`)
                         .fontSize(10.5)
                         .fontColor(Theme.TEXT_DIM)
                         .lineHeight(15)
@@ -1055,7 +1189,7 @@ struct VisualChannelsPage {
                       .onClick(() => {
                         router.pushUrl({ url: 'pages/SettingsAiPage', params: { focus: 'vision' } });
                       })
-                    Text('暂不下载，继续用轻量 64d')
+                    Text('暂不下载，继续使用内置模式')
                       .fontSize(11)
                       .fontColor(Theme.TEXT_DIM)
                       .padding({ left: 10, right: 10, top: 6, bottom: 6 })
@@ -1079,6 +1213,236 @@ struct VisualChannelsPage {
                 .margin({ left: 14, right: 14 })
               }
 
+              // 顶部模式条：造型墙（穿搭/外观/状态/场景）vs 经典频道
+              Row({ space: 6 }) {
+                Text('造型墙')
+                  .fontSize(12)
+                  .fontWeight(this.galleryMode === 'lookbook' ? FontWeight.Bold : FontWeight.Normal)
+                  .fontColor(this.galleryMode === 'lookbook' ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+                  .padding({ left: 11, right: 11, top: 5, bottom: 5 })
+                  .backgroundColor(this.galleryMode === 'lookbook' ? Theme.ACCENT : Theme.CARD)
+                  .borderRadius(12)
+                  .onClick(() => {
+                    this.galleryMode = 'lookbook';
+                    if (this.lbCards.length === 0) {
+                      this.loadLookbookCards(this.lbView);
+                    }
+                  })
+                Text('经典频道')
+                  .fontSize(12)
+                  .fontWeight(this.galleryMode === 'classic' ? FontWeight.Bold : FontWeight.Normal)
+                  .fontColor(this.galleryMode === 'classic' ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+                  .padding({ left: 11, right: 11, top: 5, bottom: 5 })
+                  .backgroundColor(this.galleryMode === 'classic' ? Theme.ACCENT : Theme.CARD)
+                  .borderRadius(12)
+                  .onClick(() => { this.galleryMode = 'classic'; })
+                Blank()
+                if (this.galleryMode === 'lookbook' && this.lbTermId.length > 0) {
+                  Text('‹ 全部主题')
+                    .fontSize(11.5)
+                    .fontColor(Theme.ACCENT_INK)
+                    .onClick(() => {
+                      this.lbTermId = '';
+                      this.lbTermName = '';
+                      this.lbActors = [];
+                    })
+                }
+              }
+              .width('100%')
+              .padding({ left: 14, right: 14 })
+
+              if (this.galleryMode === 'lookbook' && this.lbTermId.length === 0) {
+                Row({ space: 6 }) {
+                  ForEach([['outfit', '穿搭'], ['look', '外观'], ['state', '状态'], ['scene', '场景']], (pair: string[]) => {
+                    Text(pair[1])
+                      .fontSize(11.5)
+                      .fontWeight(this.lbView === pair[0] ? FontWeight.Bold : FontWeight.Normal)
+                      .fontColor(this.lbView === pair[0] ? Theme.ACCENT_INK : Theme.TEXT_DIM)
+                      .padding({ left: 11, right: 11, top: 5, bottom: 5 })
+                      .backgroundColor(this.lbView === pair[0] ? Theme.accentAlpha(0.22) : Theme.CARD)
+                      .borderRadius(12)
+                      .onClick(() => {
+                        if (this.lbView !== pair[0]) {
+                          this.lbView = pair[0];
+                          this.loadLookbookCards(pair[0]);
+                        }
+                      })
+                  }, (pair: string[]) => `lbv-${pair[0]}`)
+                }
+                .width('100%')
+                .padding({ left: 14, right: 14 })
+
+                if (this.lbLoading) {
+                  Column() {
+                    LoadingProgress().width(26).height(26).color(Theme.ACCENT)
+                  }
+                  .width('100%')
+                  .layoutWeight(1)
+                  .justifyContent(FlexAlign.Center)
+                } else {
+                  Grid() {
+                    ForEach(this.lbCards, (c: LookbookCardItem, idx: number) => {
+                      GridItem() {
+                        Stack({ alignContent: Alignment.BottomStart }) {
+                          if (this.lbCardCover(c).length > 0) {
+                            Image(this.lbCardCover(c))
+                              .width('100%')
+                              .height(118)
+                              .objectFit(ImageFit.Cover)
+                          } else {
+                            Column().width('100%').height(118).backgroundColor(Theme.CARD_HI)
+                          }
+                          Column()
+                            .width('100%')
+                            .height(118)
+                            .linearGradient({
+                              angle: 180,
+                              colors: [['#00000000', 0.25], ['#D90B0B10', 1.0]]
+                            })
+                          Row({ space: 4 }) {
+                            Text(c.name !== undefined ? c.name : (c.term !== undefined ? c.term : '造型'))
+                              .fontSize(13.5)
+                              .fontWeight(FontWeight.Bold)
+                              .fontColor('#FFFFFF')
+                              .maxLines(1)
+                              .layoutWeight(1)
+                            if (c.count !== undefined && c.count > 0) {
+                              Text(`${c.count}`)
+                                .fontSize(10)
+                                .fontColor(Theme.ACCENT_INK)
+                            }
+                          }
+                          .width('100%')
+                          .padding({ left: 10, right: 10, bottom: 9 })
+                        }
+                        .width('100%')
+                        .height(118)
+                        .borderRadius(14)
+                        .clip(true)
+                        .border({ width: 0.6, color: '#24FFFFFF' })
+                        .onClick(() => {
+                          const tid: string = c.term !== undefined ? c.term : (c.id !== undefined ? c.id : '');
+                          if (tid.length > 0) {
+                            this.lbTermId = tid;
+                            this.lbTermName = c.name !== undefined ? c.name : tid;
+                            this.loadLookbookActors(tid, this.lbSort);
+                          }
+                        })
+                      }
+                    }, (c: LookbookCardItem, idx: number) => `lbc-${this.lbView}-${c.term || c.id || idx}`)
+                  }
+                  .columnsTemplate('1fr 1fr')
+                  .columnsGap(10)
+                  .rowsGap(10)
+                  .padding({ left: 14, right: 14, bottom: 36 })
+                  .layoutWeight(1)
+                  .scrollBar(BarState.Off)
+                }
+              } else if (this.galleryMode === 'lookbook' && this.lbTermId.length > 0) {
+                Row({ space: 6 }) {
+                  Text(this.lbTermName)
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(Theme.TEXT)
+                    .layoutWeight(1)
+                    .maxLines(1)
+                  ForEach([['works', '作品最多'], ['favorite', '我常看'], ['fresh', '新面孔']], (sp: string[]) => {
+                    Text(sp[1])
+                      .fontSize(11)
+                      .fontColor(this.lbSort === sp[0] ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+                      .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                      .backgroundColor(this.lbSort === sp[0] ? Theme.ACCENT : Theme.CARD)
+                      .borderRadius(10)
+                      .onClick(() => {
+                        if (this.lbSort !== sp[0]) {
+                          this.lbSort = sp[0];
+                          this.loadLookbookActors(this.lbTermId, sp[0]);
+                        }
+                      })
+                  }, (sp: string[]) => `lbs-${sp[0]}`)
+                }
+                .width('100%')
+                .padding({ left: 14, right: 14 })
+                .alignItems(VerticalAlign.Center)
+
+                if (this.lbActorsLoading) {
+                  Column() {
+                    LoadingProgress().width(26).height(26).color(Theme.ACCENT)
+                  }
+                  .width('100%')
+                  .layoutWeight(1)
+                  .justifyContent(FlexAlign.Center)
+                } else {
+                  Grid() {
+                    ForEach(this.lbActors, (ac: LookbookActorCard, idx: number) => {
+                      GridItem() {
+                        Column({ space: 6 }) {
+                          Row({ space: 2 }) {
+                            if (ac.covers !== undefined && ac.covers.length > 0) {
+                              Image(galleryThumb(ac.covers[0], 360))
+                                .layoutWeight(2)
+                                .height(116)
+                                .objectFit(ImageFit.Cover)
+                            } else {
+                              Column().layoutWeight(2).height(116).backgroundColor(Theme.CARD_HI)
+                            }
+                            if (ac.covers !== undefined && ac.covers.length > 1) {
+                              Column({ space: 2 }) {
+                                Image(galleryThumb(ac.covers[1], 240))
+                                  .width('100%')
+                                  .layoutWeight(1)
+                                  .objectFit(ImageFit.Cover)
+                                if (ac.covers.length > 2) {
+                                  Image(galleryThumb(ac.covers[2], 240))
+                                    .width('100%')
+                                    .layoutWeight(1)
+                                    .objectFit(ImageFit.Cover)
+                                }
+                              }
+                              .layoutWeight(1)
+                              .height(116)
+                            }
+                          }
+                          .width('100%')
+                          .height(116)
+                          .borderRadius(10)
+                          .clip(true)
+
+                          Row() {
+                            Text(ac.name)
+                              .fontSize(12.5)
+                              .fontWeight(FontWeight.Medium)
+                              .fontColor(Theme.TEXT)
+                              .maxLines(1)
+                              .layoutWeight(1)
+                            Text(`${ac.film_count !== undefined && ac.film_count > 0 ? ac.film_count + '部' : (ac.count || 0) + '张'}`)
+                              .fontSize(10.5)
+                              .fontColor(Theme.ACCENT_INK)
+                          }
+                          .width('100%')
+                          .padding({ left: 2, right: 2 })
+                        }
+                        .padding(6)
+                        .backgroundColor(Theme.CARD)
+                        .borderRadius(12)
+                        .border({ width: 0.6, color: Theme.STROKE })
+                        .onClick(() => {
+                          const aid: number = ac.actor_id !== undefined ? ac.actor_id : (ac.id !== undefined ? ac.id : 0);
+                          if (aid > 0) {
+                            router.pushUrl({ url: 'ext/actors/ActorDetailPage', params: { id: aid, name: ac.name } });
+                          }
+                        })
+                      }
+                    }, (ac: LookbookActorCard, idx: number) => `lba-${ac.actor_id || ac.id || idx}-${ac.name}`)
+                  }
+                  .columnsTemplate('1fr 1fr')
+                  .columnsGap(10)
+                  .rowsGap(10)
+                  .padding({ left: 14, right: 14, bottom: 36 })
+                  .layoutWeight(1)
+                  .scrollBar(BarState.Off)
+                }
+              } else {
               Grid() {
                 ForEach(this.channels, (ch: VisualChannelItem, idx: number) => {
                   GridItem() {
@@ -1100,6 +1464,7 @@ struct VisualChannelsPage {
               .padding({ left: 14, right: 14, bottom: 36 })
               .layoutWeight(1)
               .scrollBar(BarState.Off)
+              }
             }
             .width('100%')
             .layoutWeight(1)

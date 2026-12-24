@@ -82,3 +82,23 @@ def test_scraper_enrichment_is_bounded_and_keeps_existing(ctx, monkeypatch):
     assert items[0]["title"] == "original" and items[0]["release_date"] == "2025-01-01"
     assert items[0]["cover"].endswith("cover.jpg")
     assert not items[20].get("cover")
+
+
+@pytest.mark.parametrize("number,base", [
+    ("TKSNOS-109", "SNOS-109"), ("TKSNOS-069", "SNOS-069"),
+    ("TKOAE-305", "OAE-305"), ("K9OAE-305", "OAE-305"),
+    ("BDSNOS-109", "SNOS-109"),
+])
+def test_bonus_variants(number, base):
+    assert base_work_number(number) == base
+    assert detect_noise(number, "")
+
+
+def test_long_regular_and_bonus_titles():
+    assert base_work_number("TKWA-123") == "TKWA-123"
+    assert not detect_noise("SNOS-109", "regular", 240, [], 4)
+    assert detect_noise("SNOS-109", "regular", 241)
+    assert detect_noise("SNOS-109", "regular", 0, [], 5)
+    assert not detect_noise("SNOS-109", "regular", 0, ["\u5358\u4f53\u4f5c\u54c1"], 5)
+    for title in ("\u751f\u5199\u771f3\u679a\u30bb\u30c3\u30c8", "\u30c1\u30a7\u30ad\u30bb\u30c3\u30c8", "\u30d6\u30eb\u30fc\u30ec\u30a4\u30c7\u30a3\u30b9\u30af", "\u3010FANZA\u9650\u5b9a\u3011\u9650\u5b9a\u30bb\u30c3\u30c8"):
+        assert detect_noise("SNOS-109", title)

@@ -1370,7 +1370,7 @@ struct StatsPage {
           .backgroundColor(Theme.CARD_HI)
           .borderRadius(8)
       } else if (this.calSt === ST_OFF) {
-        Text('这台服务端还没有日历接口（需要 1.4.52 以上）')
+        Text('当前服务端暂不支持日历视图，请更新 AVera 服务端')
           .fontSize(10)
           .fontColor(Theme.TEXT_FAINT)
           .width('100%')
@@ -2848,7 +2848,7 @@ struct StatsPage {
                   .linearGradient(Theme.ctaGradient())
                   .border({ width: 0.75, color: '#38FFFFFF' })
                   .borderRadius(Theme.R_PILL)
-                Text('这台服务端还没有统计接口（需要 1.4.0 以上），升级后回来就有数了。')
+                Text('当前服务端暂不支持统计视图，请更新 AVera 服务端后回来查看。')
                   .fontSize(10)
                   .fontColor(Theme.TEXT_DIM)
                   .layoutWeight(1)

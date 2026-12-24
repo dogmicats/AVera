@@ -2,6 +2,8 @@
   "src": [
     "pages/Index",
     "pages/DetailPage",
+    "pages/FavoritesPage",
+    "pages/FacetsHubPage",
     "pages/PlayerPage",
     "pages/PlayerHostPage",
     "pages/LibraryPage",

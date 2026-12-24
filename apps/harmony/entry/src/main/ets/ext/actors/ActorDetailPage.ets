@@ -86,6 +86,8 @@ interface WardrobeStill {
 }
 
 interface WardrobeOutfit {
+  id?: string;
+  term?: string;
   name: string;
   count: number;
   film_count: number;
@@ -93,9 +95,27 @@ interface WardrobeOutfit {
   stills: WardrobeStill[];
 }
 
+interface WardrobePeer {
+  actor_id: number;
+  name: string;
+  avatar?: string;
+  cover?: string;
+  count?: number;
+  film_count?: number;
+}
+
+interface WardrobePeersResp {
+  ok?: boolean;
+  items?: WardrobePeer[];
+  peers?: WardrobePeer[];
+}
+
 interface WardrobeResp {
   ok: boolean;
   outfits: WardrobeOutfit[];
+  outfit?: WardrobeOutfit[];
+  look?: WardrobeOutfit[];
+  state?: WardrobeOutfit[];
 }
 
 interface ActorSnsLink {
@@ -194,8 +214,14 @@ struct ActorDetailPage {
   @State radarTotal: number = 0;
   @State radarBusy: boolean = false;
   @State showActorLocalCopy: boolean = false;
-  /** Phase 4：演员「人设衣橱」横向入口与沉浸相册弹层。 */
+  /** Phase 4：演员「人设衣橱」三维度（穿搭/外观/状态）与同款联想弹层。 */
   @State outfits: WardrobeOutfit[] = [];
+  @State wardrobeOutfit: WardrobeOutfit[] = [];
+  @State wardrobeLook: WardrobeOutfit[] = [];
+  @State wardrobeState: WardrobeOutfit[] = [];
+  @State wardrobeDim: string = 'outfit';
+  @State wardrobePeers: WardrobePeer[] = [];
+  @State wardrobePeersLoading: boolean = false;
   @State activeOutfit: WardrobeOutfit | undefined = undefined;
   @State outfitViewMode: string = 'stills';
   /** Phase 5c：官方 SNS 快捷跳转 & 反差翻卡盲盒。 */
@@ -1668,9 +1694,60 @@ struct ActorDetailPage {
     try {
       const raw: string = await httpGet(`${Store.I.user}/api/user/actors/${this.actorId}/wardrobe`, Store.I.token);
       const data = JSON.parse(raw) as WardrobeResp;
-      this.outfits = Array.isArray(data.outfits) ? data.outfits : [];
+      const base: WardrobeOutfit[] = Array.isArray(data.outfits) ? data.outfits : [];
+      this.wardrobeOutfit = Array.isArray(data.outfit) && data.outfit.length > 0 ? data.outfit : base;
+      this.wardrobeLook = Array.isArray(data.look) ? data.look : [];
+      this.wardrobeState = Array.isArray(data.state) ? data.state : [];
+      this.outfits = this.wardrobeOutfit.length > 0 ? this.wardrobeOutfit
+        : (this.wardrobeLook.length > 0 ? this.wardrobeLook : this.wardrobeState);
+      if (this.wardrobeOutfit.length > 0) {
+        this.wardrobeDim = 'outfit';
+      } else if (this.wardrobeLook.length > 0) {
+        this.wardrobeDim = 'look';
+      } else if (this.wardrobeState.length > 0) {
+        this.wardrobeDim = 'state';
+      }
     } catch (e) {
       this.outfits = [];
+      this.wardrobeOutfit = [];
+      this.wardrobeLook = [];
+      this.wardrobeState = [];
+    }
+  }
+
+  private activeWardrobeList(): WardrobeOutfit[] {
+    if (this.wardrobeDim === 'look' && this.wardrobeLook.length > 0) {
+      return this.wardrobeLook;
+    }
+    if (this.wardrobeDim === 'state' && this.wardrobeState.length > 0) {
+      return this.wardrobeState;
+    }
+    return this.wardrobeOutfit.length > 0 ? this.wardrobeOutfit : this.outfits;
+  }
+
+  private hasAnyWardrobe(): boolean {
+    return this.wardrobeOutfit.length > 0 || this.wardrobeLook.length > 0 || this.wardrobeState.length > 0;
+  }
+
+  private async loadWardrobePeers(o: WardrobeOutfit): Promise<void> {
+    this.wardrobePeers = [];
+    const termKey: string = (o.term !== undefined && o.term.length > 0)
+      ? o.term
+      : ((o.id !== undefined && o.id.length > 0) ? o.id : o.name);
+    if (this.actorId <= 0 || termKey.length === 0) {
+      return;
+    }
+    this.wardrobePeersLoading = true;
+    try {
+      const qs: string = `term=${encodeURIComponent(termKey)}&group=${encodeURIComponent(this.wardrobeDim)}&limit=12`;
+      const raw: string = await httpGet(`${Store.I.user}/api/user/actors/${this.actorId}/wardrobe/peers?${qs}`, Store.I.token);
+      const parsed: WardrobePeersResp = JSON.parse(raw) as WardrobePeersResp;
+      this.wardrobePeers = Array.isArray(parsed.peers) ? parsed.peers
+        : (Array.isArray(parsed.items) ? parsed.items : []);
+    } catch (_err) {
+      this.wardrobePeers = [];
+    } finally {
+      this.wardrobePeersLoading = false;
     }
   }
 
@@ -2826,26 +2903,55 @@ struct ActorDetailPage {
                 .scrollBar(BarState.Off)
                 .width('100%')
               }
-              // Phase 4：人设衣橱（仅 1 条极简横向入口，为空时不渲染）
-              if (this.showGallery() && this.outfits.length > 0) {
+              // Phase 4：三维度人设衣橱（穿搭 / 外观 / 状态切换）
+              if (this.showGallery() && this.hasAnyWardrobe()) {
                 Column({ space: 8 }) {
-                  Row() {
+                  Row({ space: 8 }) {
                     Text('人设衣橱')
                       .fontSize(15)
                       .fontWeight(FontWeight.Bold)
                       .fontColor(Theme.TEXT)
                     Blank()
-                    Text(`${this.outfits.length} 种造型`)
-                      .fontSize(11)
-                      .fontColor(Theme.TEXT_FAINT)
+                    Row({ space: 4 }) {
+                      if (this.wardrobeOutfit.length > 0) {
+                        Text(`穿搭 ${this.wardrobeOutfit.length}`)
+                          .fontSize(11)
+                          .fontWeight(this.wardrobeDim === 'outfit' ? FontWeight.Bold : FontWeight.Normal)
+                          .fontColor(this.wardrobeDim === 'outfit' ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+                          .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+                          .backgroundColor(this.wardrobeDim === 'outfit' ? Theme.ACCENT : Theme.CARD)
+                          .borderRadius(12)
+                          .onClick(() => { this.wardrobeDim = 'outfit'; })
+                      }
+                      if (this.wardrobeLook.length > 0) {
+                        Text(`外观 ${this.wardrobeLook.length}`)
+                          .fontSize(11)
+                          .fontWeight(this.wardrobeDim === 'look' ? FontWeight.Bold : FontWeight.Normal)
+                          .fontColor(this.wardrobeDim === 'look' ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+                          .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+                          .backgroundColor(this.wardrobeDim === 'look' ? Theme.ACCENT : Theme.CARD)
+                          .borderRadius(12)
+                          .onClick(() => { this.wardrobeDim = 'look'; })
+                      }
+                      if (this.wardrobeState.length > 0) {
+                        Text(`状态 ${this.wardrobeState.length}`)
+                          .fontSize(11)
+                          .fontWeight(this.wardrobeDim === 'state' ? FontWeight.Bold : FontWeight.Normal)
+                          .fontColor(this.wardrobeDim === 'state' ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+                          .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+                          .backgroundColor(this.wardrobeDim === 'state' ? Theme.ACCENT : Theme.CARD)
+                          .borderRadius(12)
+                          .onClick(() => { this.wardrobeDim = 'state'; })
+                      }
+                    }
                   }
                   .width('100%')
+                  .alignItems(VerticalAlign.Center)
 
                   Scroll() {
                     Row({ space: 10 }) {
-                      ForEach(this.outfits, (o: WardrobeOutfit) => {
+                      ForEach(this.activeWardrobeList(), (o: WardrobeOutfit) => {
                         Stack({ alignContent: Alignment.BottomStart }) {
-                          // 2:3 竖版人像构图：优先采用竖版封面把演员正面造型完整框入画面
                           Image(Store.I.img(o.cover))
                             .width(100)
                             .height(146)
@@ -2866,7 +2972,7 @@ struct ActorDetailPage {
                               .fontWeight(FontWeight.Bold)
                               .fontColor('#FFFFFF')
                               .maxLines(1)
-                            Text(o.film_count > 0 ? `${o.film_count} 部作品` : `${o.count} 张写真`)
+                            Text(o.film_count > 0 ? `${o.film_count} 部 · ${o.count} 张` : `${o.count} 张`)
                               .fontSize(9.5)
                               .fontColor(Theme.ACCENT_INK)
                           }
@@ -2880,8 +2986,9 @@ struct ActorDetailPage {
                         .onClick(() => {
                           this.outfitViewMode = 'stills';
                           this.activeOutfit = o;
+                          this.loadWardrobePeers(o);
                         })
-                      }, (o: WardrobeOutfit) => `wd-${o.name}-${o.count}`)
+                      }, (o: WardrobeOutfit) => `wd-${this.wardrobeDim}-${o.name}-${o.count}`)
                     }
                   }
                   .scrollable(ScrollDirection.Horizontal)
@@ -3312,8 +3419,69 @@ struct ActorDetailPage {
                 .width('100%')
               }
             }
-            .constraintSize({ maxHeight: 420 })
+            .constraintSize({ maxHeight: 340 })
             .scrollBar(BarState.Off)
+
+            // 还有谁也这么穿 / 也有这造型 同款联想
+            if (this.wardrobePeers.length > 0) {
+              Column({ space: 8 }) {
+                Row() {
+                  Text(this.wardrobeDim === 'outfit' ? '还有谁也这么穿' : '还有谁也有这造型')
+                    .fontSize(12.5)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Theme.TEXT)
+                  Blank()
+                  Text('造型墙 ›')
+                    .fontSize(11)
+                    .fontColor(Theme.ACCENT_INK)
+                    .onClick(() => {
+                      const o = this.activeOutfit;
+                      this.activeOutfit = undefined;
+                      router.pushUrl({
+                        url: 'pages/VisualChannelsPage',
+                        params: {
+                          termId: o !== undefined && o.term !== undefined ? o.term : '',
+                          termName: o !== undefined ? o.name : ''
+                        }
+                      });
+                    })
+                }
+                .width('100%')
+
+                Scroll() {
+                  Row({ space: 10 }) {
+                    ForEach(this.wardrobePeers, (p: WardrobePeer) => {
+                      Column({ space: 4 }) {
+                        Image(Store.I.img(p.cover !== undefined && p.cover.length > 0 ? p.cover : (p.avatar || '')))
+                          .width(54)
+                          .height(54)
+                          .objectFit(ImageFit.Cover)
+                          .borderRadius(27)
+                          .backgroundColor(Theme.CARD)
+                        Text(p.name)
+                          .fontSize(10.5)
+                          .fontColor(Theme.TEXT)
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .width(58)
+                          .textAlign(TextAlign.Center)
+                      }
+                      .onClick(() => {
+                        this.activeOutfit = undefined;
+                        const ap: ActorParams = { id: p.actor_id, name: p.name };
+                        router.pushUrl({ url: 'ext/actors/ActorDetailPage', params: ap });
+                      })
+                    }, (p: WardrobePeer) => `wp-${p.actor_id}`)
+                  }
+                }
+                .scrollable(ScrollDirection.Horizontal)
+                .scrollBar(BarState.Off)
+                .width('100%')
+                .height(78)
+              }
+              .width('100%')
+              .padding({ top: 6 })
+            }
           }
           .width('100%')
           .padding(16)

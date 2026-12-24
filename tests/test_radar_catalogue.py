@@ -271,3 +271,43 @@ def test_directory_upgrade_fails_closed_then_retries_without_losing_user_data(tm
     with closing(sqlite3.connect(snapshots[0].as_uri()+"?mode=ro",uri=True)) as prior_copy:
         assert prior_copy.execute("SELECT * FROM interrupted_preflight").fetchone()[0] == "keep"
         assert prior_copy.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] == 43
+
+
+def test_bonus_original_and_release_windows():
+    from server.ai.search_and_curate import radar_work_key
+    rows = [("SNOS-109", "javdb", "regular", "2024-12-27", 0, ""),
+            ("SNOS-109", "javbus", "regular", "2025-01-14", 1, ""),
+            ("TKSNOS-109", "r18dev_local", "bonus", "2025-01-14", 1, "")]
+    keys = {row[0]: radar_work_key(row[0]) for row in rows}
+    counts, _, items = project(rows, {}, {}, set(), "2020-01-01", work_keys=keys)
+    assert counts == {"recent": 1}
+    assert len(items) == 1 and items[0]["number"] == "SNOS-109"
+    assert set(items[0]["sources"]) == {"javdb", "javbus", "r18dev_local"}
+    rows[1] = ("SNOS-109", "javbus", "regular", "2025-03-01", 0, "")
+    assert project(rows, {}, {}, set(), "2020-01-01", work_keys=keys)[0] == {"review": 1}
+
+
+def test_actor_aliases_link_only_unambiguous_local_actor(api, monkeypatch):
+    client, ctx = api
+    _, aid = prepare(ctx, monkeypatch)
+    iid = _catalog(ctx, "ALIAS-123")
+    _source(ctx, iid, "alias", online=False)
+    with ctx.db.catalog_db() as conn:
+        conn.execute("UPDATE actors SET canonical_name=?,aliases_json=? WHERE id=?",
+                     ("\u4e09\u7530\u771f\u9234", '["other alias"]', aid))
+        conn.execute("INSERT INTO item_actors(item_id,actor_id) VALUES(?,?)", (iid, aid))
+    with ctx.db.user_db() as conn:
+        conn.execute("UPDATE radar_subscriptions SET aliases_json=? WHERE target_value=?",
+                     ('["\u4e09\u7530\u771f\u94c3"]', NAME))
+    assert any(row["number"] == "ALIAS-123" and row["owned"] for row in listing(client)["items"])
+
+
+def test_release_conflict_boundary_in_existing_and_incoming_facts():
+    import sqlite3
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE radar_catalogue(user_id, target, number, site, released, folded)")
+    conn.execute("INSERT INTO radar_catalogue VALUES(1,'actor','SNOS-109','javdb','2024-12-27',0)")
+    incoming = [("SNOS-109", "javbus", "regular", "2025-01-14", 0, "")]
+    assert radar_catalogue.hold_for_review(conn, 1, "actor", incoming, set(), "2020-01-01") == (set(), set())
+    assert not radar_catalogue._date_conflict({"2024-12-01", "2025-01-30"})
+    assert radar_catalogue._date_conflict({"2024-12-01", "2025-01-31"})

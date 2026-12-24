@@ -234,7 +234,7 @@ export struct ProfileTab {
           .fontWeight(FontWeight.Medium)
           .fontColor(Theme.TEXT)
           .maxLines(1)
-        Text(kind === 'history' ? `${this.stats.history} 条 · 可续播` : '想看的先记一下')
+        Text(kind === 'fav' ? `${this.stats.favorites} 部` : (kind === 'history' ? `${this.stats.history} 条` : '想看清单'))
           .fontSize(11)
           .fontColor(Theme.TEXT_FAINT)
           .fontFeature('"tnum" 1')
@@ -403,11 +403,11 @@ export struct ProfileTab {
     }
     .width('100%')
     .height('100%')
-    .padding({ top: this.topInset, left: Theme.PAGE_PAD, right: Theme.PAGE_PAD })
+    .padding({ top: this.topInset + 8, left: Theme.PAGE_PAD, right: Theme.PAGE_PAD })
   }
 
   private barH(): number {
-    return this.topInset + 46;
+    return this.topInset + 62;
   }
 
   build() {
@@ -417,18 +417,16 @@ export struct ProfileTab {
 
         Scroll(this.sc) {
           Column({ space: 14 }) {
-            Blank().height(this.barH() + 8)
+            Blank().height(this.barH() + 14)
 
             // 私人影院身份卡
             this.IdentityCard()
 
-            // 自治管家战报卡片（仅管理员可见，普通成员完全隐藏工作台）
-            if (AppConfig.ENABLE_CARETAKER && this.isAdmin) {
-              CaretakerDigestCard({ refreshKey: this.refreshKey })
-            }
-
-            // 高频双磁贴（观看记录 / 稍后再看）
-            Row({ space: 12 }) {
+            // 高频三连入口：我的收藏 + 观看记录 + 稍后再看
+            Row({ space: 10 }) {
+              this.BentoTile($r('sys.symbol.heart'), 'fav', '我的收藏', () => {
+                router.pushUrl({ url: 'pages/FavoritesPage' });
+              })
               this.BentoTile($r('sys.symbol.arrow_counterclockwise_clock'), 'history', '观看记录', () => {
                 router.pushUrl({ url: 'pages/HistoryPage' });
               })
@@ -443,7 +441,7 @@ export struct ProfileTab {
               this.GroupRow(
                 $r('sys.symbol.square_grid_2x2'),
                 '我的内容',
-                '统计、口味、星级榜单、评价、截帧与评分',
+                '统计、口味、星级榜单、评价与高光截帧',
                 this.stats.favorites > 0 ? `${this.stats.favorites} 收藏` : '',
                 () => {
                   router.pushUrl({ url: 'pages/MyContentPage' });
@@ -476,7 +474,7 @@ export struct ProfileTab {
             if (this.canDownload || this.isAdmin) {
               Column() {
                 if (this.canDownload) {
-                  this.GroupRow($r('sys.symbol.download'), '离线缓存', '已缓存到本机的影片队列与空间上限', '', () => {
+                  this.GroupRow($r('sys.symbol.download'), '离线缓存', '已缓存到本机的影片与空间上限', '', () => {
                     router.pushUrl({ url: 'pages/OfflinePage' });
                   })
                 }
@@ -487,6 +485,12 @@ export struct ProfileTab {
                   this.GroupRow($r('sys.symbol.folder'), '本地保存', '网盘转存到 NAS 的进度与管理', '', () => {
                     router.pushUrl({ url: 'pages/LocalCopiesPage' });
                   })
+                  if (AppConfig.ENABLE_CARETAKER) {
+                    SettingsRowDivider()
+                    this.GroupRow($r('sys.symbol.checkmark_shield'), '片库管家', '定时巡检、异常整理与维护记录', '', () => {
+                      router.pushUrl({ url: 'pages/CaretakerPage' });
+                    })
+                  }
                 }
               }
               .width('100%')

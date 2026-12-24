@@ -18,6 +18,7 @@ import {
   Heart,
   Image as ImageIcon,
   Layers,
+  Maximize2,
   Play,
   Plus,
   RefreshCw,
@@ -78,6 +79,7 @@ import {
   PrimaryCta,
   SectionHeader,
 } from '@/components/ui/GlassKit';
+import { HorizontalScrollRail } from '@/components/ui/HorizontalScrollRail';
 import { PosterCard } from '@/components/media/PosterCard';
 import { SceneArt, collectPlotTagArt } from '@/components/media/SceneArt';
 import { CreatorDiscoverView } from '@/components/media/CreatorDiscoverView';
@@ -255,34 +257,8 @@ export const DiscoverPage: React.FC = () => {
   const gallerySession = session ? String(session) : '';
   const entry = loc.state?.underlayKey ?? loc.key;
   const galleryConnected = Boolean(authUser) && !transport.isDemoMode() && connected !== false;
-  const galleryPrivacyKey = useMemo(
-    () => ['visual-gallery-privacy', gallerySession, entry] as const,
-    [gallerySession, entry],
-  );
-  const galleryScopeKey = `${gallerySession}:${entry}`;
-  const cachedGalleryPrivacy =
-    nav === 'POP' && gallerySession
-      ? qc.getQueryData<{ sessionIncognito: boolean; effectiveIncognito: boolean }>(galleryPrivacyKey)
-      : undefined;
-  const [incognitoOverride, setIncognitoOverride] = useState<{ scope: string; value: boolean } | null>(null);
-  const hasLocalIncognitoToggle = Boolean(incognitoOverride && incognitoOverride.scope === galleryScopeKey);
-  const sessionIncognito =
-    incognitoOverride && incognitoOverride.scope === galleryScopeKey
-      ? incognitoOverride.value
-      : Boolean(cachedGalleryPrivacy?.sessionIncognito);
-  const effectiveIncognito = Boolean(bossMode || sessionIncognito);
-  useEffect(() => {
-    if (!gallerySession || view !== 'gallery') return;
-    qc.setQueryData(galleryPrivacyKey, { sessionIncognito, effectiveIncognito });
-  }, [qc, galleryPrivacyKey, gallerySession, view, sessionIncognito, effectiveIncognito]);
-  const toggleSessionIncognito = () => {
-    if (bossMode) return;
-    setIncognitoOverride({ scope: galleryScopeKey, value: !sessionIncognito });
-  };
-  const galleryRestore =
-    nav === 'POP' &&
-    !hasLocalIncognitoToggle &&
-    (cachedGalleryPrivacy === undefined || cachedGalleryPrivacy.effectiveIncognito === effectiveIncognito);
+  const effectiveIncognito = Boolean(bossMode);
+  const galleryRestore = nav === 'POP';
   const returnToFeaturedGallery = () => {
     const next = new URLSearchParams(searchParams);
     next.set('tab', 'gallery');
@@ -379,17 +355,21 @@ export const DiscoverPage: React.FC = () => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  // --- 数据源：大厅与子视图共享缓存 ---
-  const { data: randomBrowse } = useQuery({
-    queryKey: ['discover-random-pool'],
-    queryFn: () => fetchBrowse({ sort: 'random', limit: 36, onlineOnly: true }),
-    enabled: view === 'hub',
+  const isDiscoverWall = view === 'hub' || view === 'gacha';
+  const [wallExtra, setWallExtra] = useState<StillItem[]>([]);
+  const [wallLoadingMore, setWallLoadingMore] = useState(false);
+  const [wallCols, setWallCols] = useState<3 | 4 | 5>(() => {
+    const saved = Number(cloudPrefs.still_columns || 4);
+    if (saved <= 3) return 3;
+    if (saved >= 5) return 5;
+    return 4;
   });
+  const wallSentinelRef = useRef<HTMLDivElement | null>(null);
 
   const { data: gachaPool = [], isFetching: gachaLoading, isError: gachaError, refetch: drawStills } = useQuery({
     queryKey: ['stills-gacha', authUser?.id],
-    queryFn: () => fetchStillsGacha(view === 'gacha' ? 36 : 18),
-    enabled: view === 'hub' || view === 'gacha',
+    queryFn: () => fetchStillsGacha(36),
+    enabled: isDiscoverWall,
   });
 
   const shouldProbeGallery =
@@ -408,7 +388,7 @@ export const DiscoverPage: React.FC = () => {
   const { data: channelsRes } = useQuery({
     queryKey: ['visual-channels', authUser?.id ?? authUser?.user_id, groupKey],
     queryFn: () => fetchVisualChannels(groupKey || undefined),
-    enabled: view === 'hub' || useClassicGallery,
+    enabled: useClassicGallery,
   });
 
   const { data: channelPool = [], isError: channelError, isFetching: channelLoading, refetch: reloadChannel } = useQuery({
@@ -418,7 +398,7 @@ export const DiscoverPage: React.FC = () => {
   });
 
   const viewer = authUser?.id ?? authUser?.user_id;
-  const effectivePlotSort: PlotTagSort = view === 'plot' ? plotSort : hubPlotMode;
+  const effectivePlotSort: PlotTagSort = plotSort;
   const tagsQuery = useInfiniteQuery({
     queryKey: ['plot-tags-paged', viewer, view === 'plot' ? plotSearch : '', effectivePlotSort, plotSeed, groupKey],
     initialPageParam: 0,
@@ -432,7 +412,7 @@ export const DiscoverPage: React.FC = () => {
       }),
     getNextPageParam: p => p.has_more && p.items.length ? p.offset + p.items.length : undefined,
     placeholderData: (prev) => prev,
-    enabled: view === 'hub' || view === 'plot',
+    enabled: view === 'plot',
   });
   const plotTags = useMemo(() => tagsQuery.data?.pages.flatMap(p => p.items) ?? [], [tagsQuery.data]);
   const filmsQuery = useInfiniteQuery({
@@ -488,155 +468,37 @@ export const DiscoverPage: React.FC = () => {
   const { data: clipPicks = [], isLoading: picksLoading, isError: picksError, refetch: reloadPicks } = useQuery({
     queryKey: ['highlight-picks', authUser?.id ?? authUser?.user_id],
     queryFn: fetchHighlightPicks,
-    enabled: view === 'hub' || view === 'clips',
-  });
-
-  const { data: virtualFacets = [] } = useQuery({
-    queryKey: ['v1-virtual-facets', authUser?.id ?? authUser?.user_id],
-    queryFn: fetchVirtualFacets,
-    enabled: view === 'hub' && !transport.isDemoMode(),
+    enabled: view === 'clips',
   });
 
   const { data: storyBooksRes } = useQuery({
     queryKey: ['discover-story-bookshelf', authUser?.id ?? authUser?.user_id],
     queryFn: () => fetchAnalyzedFilmsV1({ story_only: true, limit: 24, include_counts: true }),
-    enabled: (view === 'hub' || view === 'plot' || view === 'analyzed') && !transport.isDemoMode(),
+    enabled: (view === 'plot' || view === 'analyzed') && !transport.isDemoMode(),
     staleTime: 60_000,
   });
 
-  const { data: hubDramaData } = useQuery({
-    queryKey: ['discover-hub-dramas-local', authUser?.id ?? authUser?.user_id],
-    queryFn: fetchLocalDramasV1,
-    enabled: view === 'hub' && !transport.isDemoMode(),
-    staleTime: 120_000,
-    retry: false,
-  });
+  const storyTotal = Number(storyBooksRes?.story_total ?? storyBooksRes?.total ?? 0);
 
-  const { data: hubCreatorsRes } = useQuery({
-    queryKey: ['discover-hub-creators', authUser?.id ?? authUser?.user_id],
-    queryFn: () => fetchCreatorDiscoverV1({ mode: 'hot', scope: 'all', limit: 48, offset: 0 }),
-    enabled: view === 'hub' && !transport.isDemoMode(),
-    staleTime: 120_000,
-    retry: false,
-  });
-
-  const hubDramas = useMemo(() => {
-    type DramaCard = {
-      key: string;
-      title: string;
-      following: boolean;
-      poster_url: string;
-      owned_count: number;
-      episode_count: number;
-      source_count: number;
-      isLocal: boolean;
-    };
-    const out: DramaCard[] = [];
-    const seen = new Set<string>();
-    const pushDrama = (d: DramaCard) => {
-      const k = d.title.trim().toLowerCase() || d.key;
-      if (!k || seen.has(k)) return;
-      seen.add(k);
-      out.push(d);
-    };
-    for (const it of Array.isArray(hubDramaData?.items) ? hubDramaData.items : []) {
-      pushDrama({
-        key: String(it.key || ''),
-        title: String(it.title || '').trim() || '未命名短剧',
-        following: it.following === true,
-        poster_url: String(it.poster_url || '').trim(),
-        owned_count: Number(it.available || 0),
-        episode_count: Number(it.total || it.available || 0),
-        source_count: 1,
-        isLocal: true,
-      });
-    }
-    out.sort((a, b) => {
-      const sa = (a.poster_url ? 10 : 0) + (a.following ? 5 : 0) + (a.owned_count > 0 ? 3 : 0);
-      const sb = (b.poster_url ? 10 : 0) + (b.following ? 5 : 0) + (b.owned_count > 0 ? 3 : 0);
-      return sb - sa;
-    });
-    return out.slice(0, 4);
-  }, [hubDramaData]);
-
-  // 严禁回退到通用演员表（避免男优与动画厂牌混入「热门创作者」）
-  const hubCreators = useMemo(() => {
-    type CreatorCard = {
-      key: string;
-      name: string;
-      sub: string;
-      pic: string;
-      actorId: number;
-    };
-    const withPhoto: CreatorCard[] = [];
-    const withoutPhoto: CreatorCard[] = [];
-    const seen = new Set<string>();
-
-    for (const c of (Array.isArray(hubCreatorsRes?.items) ? hubCreatorsRes.items : []) as CreatorDiscoverProfile[]) {
-      const name = String(c.display_name || c.canonical_name || '').trim();
-      const norm = name.toLowerCase();
-      if (!name || seen.has(norm)) continue;
-      seen.add(norm);
-      const pic = firstArt(c.avatar_url, c.preview_images?.[0]) || '';
-      const card: CreatorCard = {
-        key: `disc-${c.canonical_key}`,
-        name,
-        sub: c.style_tags?.[0] || c.platform || (c.owned_count > 0 ? `已收 ${c.owned_count} 部` : ''),
-        pic,
-        actorId: c.creator_id && c.creator_id > 0 ? c.creator_id : 0,
-      };
-      if (pic) withPhoto.push(card);
-      else withoutPhoto.push(card);
-    }
-
-    // 优先展示有实景照片的真实创作者；若不足 4 位则仅补真实创作者（绝不混普通演员）
-    if (withPhoto.length >= 3) {
-      return withPhoto.slice(0, 6);
-    }
-    return [...withPhoto, ...withoutPhoto].slice(0, 4);
-  }, [hubCreatorsRes, failedArt]);
-
-  const storyProgressMap = useMemo(
-    () => readAllStoryProgress(getArtworkAccountScope(authUser)),
-    [authUser],
-  );
-  const storyBooks = useMemo(() => {
-    const raw = Array.isArray(storyBooksRes?.items) ? storyBooksRes.items : [];
-    const normalized = raw
-      .map((it) => normalizeShelfBook(it, true))
-      .filter((b) => b.id > 0);
-    // 默认把最近翻阅过的书自然提到前面
-    return normalized.sort((a, b) => {
-      const pa = storyProgressMap[a.id]?.updatedAt ?? 0;
-      const pb = storyProgressMap[b.id]?.updatedAt ?? 0;
-      if (pa !== pb) return pb - pa;
-      return (b.storyUpdatedAt || b.updatedAt).localeCompare(a.storyUpdatedAt || a.updatedAt);
-    });
-  }, [storyBooksRes, storyProgressMap]);
-  const storyTotal = Number(storyBooksRes?.story_total ?? storyBooksRes?.total ?? storyBooks.length ?? 0);
-
-  const catalogPool: MediaItem[] = useMemo(() => {
-    const items = randomBrowse?.items ?? [];
-    const withArt = items.filter((m) => Boolean(m.fanart || m.poster));
-    return withArt.length > 0 ? withArt : items;
-  }, [randomBrowse]);
-
-  // 实时迷你划卡盲盒卡片
-  const swipeCard: MediaItem | undefined =
-    catalogPool[miniSwipeIdx % Math.max(1, catalogPool.length)];
-  const nextSwipeCard: MediaItem | undefined =
-    catalogPool[(miniSwipeIdx + 1) % Math.max(1, catalogPool.length)];
-
-  const swipeArt = firstArt(swipeCard?.fanart, swipeCard?.poster);
-  const nextSwipeArt = firstArt(nextSwipeCard?.fanart, nextSwipeCard?.poster);
   // Keep the original slot for React, but use the filtered position for the lightbox.
   // Re-indexing on every failed image remounts and reloads all later tiles.
   const visibleStills = (items: StillItem[]) => items.flatMap((s, slot) =>
     firstArt(s.url) ? [{ ...s, slot }] : []);
-  const gachaStills = visibleStills(gachaPool);
+  const combinedWallPool = useMemo(() => {
+    const seen = new Set<string>();
+    const out: StillItem[] = [];
+    for (const s of [...gachaPool, ...wallExtra]) {
+      if (!s.url || seen.has(s.url)) continue;
+      seen.add(s.url);
+      out.push(s);
+    }
+    return out;
+  }, [gachaPool, wallExtra]);
+  const gachaStills = visibleStills(combinedWallPool);
   const channelStills = visibleStills(channelPool);
   const refreshStills = async () => {
     if (gachaLoading) return;
+    setWallExtra([]);
     const result = await drawStills();
     if (result.isError) {
       if (gachaStills.length) pushToast('暂时没能换一批，原来的剧照还在。', 'info');
@@ -644,47 +506,40 @@ export const DiscoverPage: React.FC = () => {
     }
     setFailedArt(new Set());
   };
-
-  // Replace a failed slot as a whole. Its detail link, like and similar-image
-  // actions must always belong to the image the user actually sees.
-  const contactSheetStills = useMemo(() => {
-    const fallback: StillItem[] = [];
-    for (const m of catalogPool) {
-      const url = [m.fanart, m.poster].find((src) => src && !failedArt.has(src));
-      if (url) fallback.push({
-        url, metadata_id: m.id, number: m.number, title: m.title,
-        liked: !gachaPool.length && Boolean(m.favorite), actors: m.actors,
-      });
-    }
-    if (!gachaPool.length) return fallback.slice(0, 6);
-    const visible = gachaPool.slice(0, 6);
-    const used = new Set(visible.map((s) => s.url));
-    const spare = [...gachaPool.slice(6), ...fallback];
-    return visible.map((s) => {
-      if (s.url && !failedArt.has(s.url)) return s;
-      const next = spare.find((item) => item.url && !used.has(item.url) && !failedArt.has(item.url));
-      if (next) used.add(next.url);
-      return next;
-    });
-  }, [gachaPool, catalogPool, failedArt]);
-  const clipArt = firstArt(clipPicks[0]?.url, contactSheetStills[5]?.url);
-
-  // 从库内真实片源提取 Top 番号前缀（用于「番号前缀字典」视觉卡片）
-  const topPrefixes = useMemo(() => {
-    const map = new Map<string, { prefix: string; count: number; art?: string }>();
-    for (const it of catalogPool) {
-      const m = (it.number || '').toUpperCase().match(/^([A-Z]{2,8})[-_\s]?\d/);
-      if (!m) continue;
-      const pfx = m[1];
-      const cur = map.get(pfx);
-      if (cur) {
-        cur.count += 1;
-      } else {
-        map.set(pfx, { prefix: pfx, count: 1, art: it.poster || it.fanart });
+  const appendMoreStills = React.useCallback(async () => {
+    if (wallLoadingMore || gachaLoading) return;
+    setWallLoadingMore(true);
+    try {
+      const more = await fetchStillsGacha(36);
+      if (Array.isArray(more) && more.length > 0) {
+        setWallExtra((prev) => {
+          const seen = new Set(prev.map((x) => x.url));
+          const fresh = more.filter((x) => x.url && !seen.has(x.url));
+          return fresh.length ? [...prev, ...fresh] : prev;
+        });
       }
+    } catch {
+      // ignore transient append failures
+    } finally {
+      setWallLoadingMore(false);
     }
-    return [...map.values()].sort((a, b) => b.count - a.count).slice(0, 4);
-  }, [catalogPool]);
+  }, [wallLoadingMore, gachaLoading]);
+
+  useEffect(() => {
+    if (!isDiscoverWall || gachaStills.length === 0) return;
+    const el = wallSentinelRef.current;
+    if (!el) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          void appendMoreStills();
+        }
+      },
+      { rootMargin: '640px' },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [isDiscoverWall, gachaStills.length, appendMoreStills]);
 
   const channels = channelsRes?.items ?? [];
   const isCompat = (ch: typeof channels[number]) => Boolean((ch as typeof ch & { compatibility_only?: boolean }).compatibility_only) && ch.is_builtin !== 0;
@@ -739,1072 +594,271 @@ export const DiscoverPage: React.FC = () => {
     }
   }, [view, searchParams, setSearchParams, openFindSimilar]);
 
-  const scrollToRef = (ref: React.RefObject<HTMLElement | null>) => {
-    ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  };
+  const isDiscoverStage = view === 'hub' || view === 'gacha' || view === 'swipe';
 
   return (
-    <div className="relative space-y-8 pb-12">
-      <AmbientBackdrop
-        dominant={view === 'hub' ? swipeCard?.palette?.dominant : undefined}
-        secondary={view === 'hub' ? swipeCard?.palette?.secondary : undefined}
-      />
+    <div className="relative space-y-6 pb-12">
+      <AmbientBackdrop />
 
       {/* ===================================================================
-       * Layer 0：发现 · 影院画报式内容漫游（零胶囊堆砌 · 零宣传空卡 · 纯内容说话）
+       * Layer 0：发现 · 无边框全屏剧照墙 + 划一划（极致纯粹，零多余信息干扰）
        * =================================================================== */}
-      {view === 'hub' ? (
-        <div className="space-y-11" data-testid="discover-editorial-hub">
-          {/* 极简页头 + 零滚动全玩法直达条 */}
-          <header className="space-y-3.5 pt-1">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <div className="flex flex-wrap items-baseline gap-3">
-                <h1 className="text-2xl md:text-[28px] font-bold text-white tracking-tight">发现</h1>
-                <p className="text-xs text-[var(--text-dim)]">
-                  凭画面、造型、剧情与书架，随手逛片库
-                </p>
-              </div>
+      {isDiscoverStage ? (
+        <div className="space-y-4" data-testid="discover-editorial-hub">
+          {/* 极简浮空切换顶栏：剧照墙 | 划一划 */}
+          <header className="flex flex-wrap items-center justify-between gap-3">
+            <div
+              role="tablist"
+              aria-label="发现模式切换"
+              className="inline-flex items-center gap-1 p-1 rounded-full bg-white/[0.045] border border-white/[0.09] backdrop-blur-xl shadow-[0_6px_24px_rgba(0,0,0,0.3)]"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={isDiscoverWall}
+                data-testid="discover-portal-gacha"
+                onClick={() => switchView('hub')}
+                className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
+                  isDiscoverWall
+                    ? 'bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.45)] shadow-[0_2px_12px_rgba(var(--accent-rgb),0.22)]'
+                    : 'border border-transparent text-[var(--text-dim)] hover:text-white'
+                }`}
+              >
+                <ImageIcon className="w-3.5 h-3.5" />
+                <span>剧照墙</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={view === 'swipe'}
+                data-testid="discover-portal-swipe"
+                onClick={() => switchView('swipe')}
+                className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
+                  view === 'swipe'
+                    ? 'bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.45)] shadow-[0_2px_12px_rgba(var(--accent-rgb),0.22)]'
+                    : 'border border-transparent text-[var(--text-dim)] hover:text-white'
+                }`}
+              >
+                <Flame className="w-3.5 h-3.5" />
+                <span>划一划</span>
+              </button>
             </div>
 
-            <nav
-              aria-label="发现玩法直达"
-              className="flex items-center gap-2 overflow-x-auto pb-1 -mx-1 px-1 no-scrollbar"
-            >
-              {(
-                [
-                  {
-                    key: 'gallery',
-                    label: '视觉画廊 · 造型墙',
-                    icon: <Layers className="w-3.5 h-3.5 text-[var(--ink)]" />,
-                    onClick: () => switchView('gallery'),
-                  },
-                  {
-                    key: 'plot',
-                    label: '剧情桥段',
-                    icon: <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />,
-                    onClick: () => switchView('plot'),
-                  },
-                  {
-                    key: 'analyzed',
-                    label: storyTotal > 0 ? `视觉小说书架 · ${storyTotal}` : '视觉小说书架',
-                    icon: <BookOpen className="w-3.5 h-3.5 text-[var(--gold)]" />,
-                    onClick: () => switchView('analyzed'),
-                  },
-                  {
-                    key: 'swipe',
-                    label: '全屏划卡盲盒',
-                    icon: <Flame className="w-3.5 h-3.5 text-rose-400" />,
-                    onClick: () => switchView('swipe'),
-                  },
-                  {
-                    key: 'gacha',
-                    label: '剧照墙',
-                    icon: <ImageIcon className="w-3.5 h-3.5 text-sky-300" />,
-                    onClick: () => switchView('gacha'),
-                  },
-                  {
-                    key: 'clips',
-                    label: clipPicks.length > 0 ? `高光瞬间 · ${clipPicks.length}` : '高光瞬间',
-                    icon: <Clapperboard className="w-3.5 h-3.5 text-amber-300" />,
-                    onClick: () => switchView('clips'),
-                  },
-                ] as const
-              ).map((entryItem) => (
-                <button
-                  key={entryItem.key}
-                  type="button"
-                  onClick={entryItem.onClick}
-                  className="shrink-0 inline-flex items-center gap-1.5 rounded-full bg-white/[0.045] hover:bg-white/[0.09] border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.45)] px-3.5 py-1.5 text-xs font-medium text-white/90 hover:text-white transition-all cursor-pointer"
+            {isDiscoverWall ? (
+              <div className="flex items-center gap-2">
+                <div
+                  role="group"
+                  aria-label="剧照墙列数"
+                  className="hidden md:inline-flex items-center gap-0.5 rounded-full bg-white/[0.04] border border-white/[0.08] p-0.5 text-[11px]"
                 >
-                  {entryItem.icon}
-                  <span>{entryItem.label}</span>
+                  {([3, 4, 5] as const).map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      aria-pressed={wallCols === n}
+                      onClick={() => setWallCols(n)}
+                      className={`px-2.5 py-1 rounded-full cursor-pointer transition-colors ${
+                        wallCols === n
+                          ? 'bg-[var(--soft)] text-[var(--ink)] font-semibold'
+                          : 'text-[var(--text-dim)] hover:text-white'
+                      }`}
+                    >
+                      {n} 列
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void refreshStills()}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white/[0.055] hover:bg-white/[0.1] border border-white/[0.1] px-3.5 py-1.5 text-xs font-medium text-white/90 hover:text-white transition-all cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${gachaLoading ? 'animate-spin' : ''}`} />
+                  <span>换一墙</span>
                 </button>
-              ))}
-            </nav>
+              </div>
+            ) : null}
           </header>
 
-          {/* ===============================================================
-           * 区块 1 · 首屏双核互动舞台（左右严格等高 · 不对称剧照拼版 + 全出血翻牌盲盒）
-           * =============================================================== */}
-          <section ref={chapter1Ref} className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch scroll-mt-24">
-            {/* 左 8 列：凭画面心动（左 1 大主剧照 + 右 2x2 紧凑剧照，零文字遮脸、零黑洞留白） */}
-            <div className="lg:col-span-8 flex flex-col gap-3">
-              <div className="flex items-center justify-between gap-3">
-                <h2 className="text-base font-bold text-white tracking-tight">凭画面心动</h2>
-                <div className="flex items-center gap-4 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => void refreshStills()}
-                    className="inline-flex items-center gap-1.5 text-[var(--text-dim)] hover:text-white cursor-pointer transition-colors"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${gachaLoading ? 'animate-spin' : ''}`} />
-                    换一墙
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="discover-portal-gacha"
-                    onClick={() => switchView('gacha')}
-                    className="inline-flex items-center gap-0.5 text-[var(--ink)] hover:underline cursor-pointer"
-                  >
-                    剧照墙 <ChevronRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              {!gachaLoading && !contactSheetStills.some(Boolean) && (gachaError || failedArt.size > 0) ? (
-                <div className="h-[310px] sm:h-[340px] lg:h-[364px] rounded-2xl border border-white/[0.08] bg-white/[0.02] flex items-center justify-center">
-                  <button
-                    type="button"
-                    className="text-sm text-[var(--ink)] hover:underline cursor-pointer"
-                    onClick={() => void refreshStills()}
-                  >
-                    这批画面暂时打不开，点这里换一墙
-                  </button>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 sm:h-[344px] lg:h-[364px] overflow-hidden">
-                  {/* 主视觉大剧照（手机端 16:9 紧凑主图，桌面端左半幅全高） */}
-                  {(() => {
-                    const heroStill = contactSheetStills[0];
-                    if (!heroStill) {
-                      return (
-                        <div
-                          onClick={() => switchView('gacha')}
-                          className="sm:col-span-6 aspect-[16/9] sm:aspect-auto sm:h-full min-h-0 rounded-2xl border border-white/[0.06] cursor-pointer"
-                          style={{ background: 'linear-gradient(135deg, rgba(var(--accent-rgb), 0.16), rgba(18,15,24,0.94))' }}
-                        />
-                      );
-                    }
-                    return (
-                      <div
-                        key={`lead-${heroStill.url}`}
-                        onClick={() => heroStill.metadata_id && navigate(`/item/${heroStill.metadata_id}`)}
-                        className="group relative sm:col-span-6 aspect-[16/9] sm:aspect-auto sm:h-full min-h-0 rounded-2xl overflow-hidden bg-[#191620] cursor-pointer border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] transition-all"
-                      >
-                        <img
-                          src={transport.resolveMediaUrl(heroStill.url)}
-                          onLoad={(e) => {
-                            const img = e.currentTarget;
-                            if (
-                              img.naturalWidth < 300 ||
-                              img.naturalHeight < 170 ||
-                              img.naturalHeight > img.naturalWidth * 1.12
-                            ) {
-                              rejectArt(heroStill.url);
+          {view === 'swipe' ? (
+            <SwipeDiscoveryPanel />
+          ) : gachaStills.length === 0 ? (
+            <EmptyGlassState
+              icon={<ImageIcon className="w-6 h-6" />}
+              title={gachaLoading ? '正在铺开剧照墙…' : gachaError || gachaPool.length ? '这批剧照暂时打不开' : '暂无可展示的剧照'}
+              desc={!gachaLoading && !gachaError && !gachaPool.length ? '刮削补全剧照后，这里将汇集全库无边框沉浸剧照墙' : undefined}
+              action={!gachaLoading && (gachaError || gachaPool.length > 0)
+                ? <GlassCapsule size="sm" onClick={() => void refreshStills()}>重新加载</GlassCapsule>
+                : undefined}
+            />
+          ) : (
+            /* 无边框全出血沉浸式剧照瀑布流（突破外层留白，纯画面震撼铺开） */
+            <div className="-mx-3 sm:-mx-5 lg:-mx-8">
+              <div
+                className={
+                  wallCols === 3
+                    ? 'columns-2 md:columns-3 gap-[3px]'
+                    : wallCols === 5
+                      ? 'columns-2 sm:columns-3 lg:columns-4 2xl:columns-5 gap-[3px]'
+                      : 'columns-2 sm:columns-3 xl:columns-4 gap-[3px]'
+                }
+              >
+                {gachaStills.map((s, idx) => {
+                  const isLiked = likedStillsMap[s.url] ?? Boolean(s.liked);
+                  return (
+                    <div
+                      key={`${s.url}-${s.slot}`}
+                      onClick={() => s.metadata_id && navigate(`/item/${s.metadata_id}`)}
+                      className="group relative mb-[3px] break-inside-avoid overflow-hidden bg-[#121017] cursor-pointer"
+                    >
+                      <img
+                        src={transport.resolveMediaUrl(s.url)}
+                        onLoad={(e) => {
+                          const img = e.currentTarget;
+                          if (img.naturalWidth < 260 || img.naturalHeight < 150) {
+                            rejectArt(s.url);
+                          }
+                        }}
+                        onError={() => rejectArt(s.url)}
+                        alt=""
+                        loading="lazy"
+                        className="w-full block transition-transform duration-500 ease-out group-hover:scale-[1.03] group-hover:brightness-[1.04]"
+                      />
+                      {/* 仅悬停轻浮操作，平时 100% 零遮挡 */}
+                      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/55 via-transparent to-black/25 opacity-0 group-hover:opacity-100 transition-opacity duration-200" />
+                      <div className="absolute top-2 right-2 z-10 flex items-center gap-1.5 opacity-0 max-md:opacity-100 group-hover:opacity-100 transition-opacity duration-200">
+                        <button
+                          type="button"
+                          title="全屏看原图"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openLightbox(
+                              gachaStills.map((item) => ({
+                                url: transport.resolveMediaUrl(item.url),
+                                title: item.number || item.title || '',
+                                metadataId: item.metadata_id,
+                              })),
+                              idx,
+                            );
+                          }}
+                          className="w-8 h-8 rounded-full bg-black/60 hover:bg-black/85 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer transition-colors"
+                        >
+                          <Maximize2 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title="找类似画面"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void openFindSimilar(s);
+                          }}
+                          className="w-8 h-8 rounded-full bg-black/60 hover:bg-black/85 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer transition-colors"
+                        >
+                          <Search className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title={isLiked ? '取消剧照收藏' : '收藏剧照'}
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            const nextLiked = !isLiked;
+                            setLikedStillsMap((prev) => ({ ...prev, [s.url]: nextLiked }));
+                            try {
+                              await toggleLikeStill(s.url, s.metadata_id, nextLiked);
+                              pushToast(nextLiked ? '已收藏这张剧照 ♥' : '已取消剧照收藏', 'accent');
+                            } catch {
+                              setLikedStillsMap((prev) => ({ ...prev, [s.url]: isLiked }));
+                              pushToast('剧照收藏更新失败', 'danger');
                             }
                           }}
-                          onError={() => rejectArt(heroStill.url)}
-                          alt=""
-                          className="absolute inset-0 w-full h-full object-cover object-[50%_20%] group-hover:scale-[1.04] transition-transform duration-500"
-                        />
-                        <div className="absolute top-2.5 right-2.5 z-10 flex gap-1.5 opacity-0 max-md:opacity-100 group-hover:opacity-100 transition-opacity">
-                          <button
-                            type="button"
-                            title="找类似画面"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void openFindSimilar(heroStill);
-                            }}
-                            className="w-8 h-8 rounded-full bg-black/60 backdrop-blur-md text-white border border-white/20 flex items-center justify-center hover:bg-black/80 cursor-pointer"
-                          >
-                            <Search className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            title="收藏剧照"
-                            onClick={async (e) => {
-                              e.stopPropagation();
-                              const curLiked = likedStillsMap[heroStill.url] ?? Boolean(heroStill.liked);
-                              const nextLiked = !curLiked;
-                              setLikedStillsMap((prev) => ({ ...prev, [heroStill.url]: nextLiked }));
-                              try {
-                                await toggleLikeStill(heroStill.url, heroStill.metadata_id, nextLiked);
-                                pushToast(nextLiked ? '已收藏这张剧照 ♥' : '已取消剧照收藏', 'accent');
-                              } catch {
-                                setLikedStillsMap((prev) => ({ ...prev, [heroStill.url]: curLiked }));
-                                pushToast('剧照收藏更新失败', 'danger');
-                              }
-                            }}
-                            className="w-8 h-8 rounded-full bg-black/60 backdrop-blur-md text-white border border-white/20 flex items-center justify-center hover:bg-black/80 cursor-pointer"
-                          >
-                            <Heart className={`w-3.5 h-3.5 ${(likedStillsMap[heroStill.url] ?? Boolean(heroStill.liked)) ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })()}
-
-                  {/* 手机端：1 行 4 格紧凑缩略剧照带（整区高度收进一屏）；桌面端：右半幅 2x2 剧照网格 */}
-                  <div className="sm:col-span-6 grid grid-cols-4 sm:grid-cols-2 sm:grid-rows-2 gap-2 sm:gap-2.5 sm:h-full min-h-0 overflow-hidden">
-                    {[1, 2, 3, 4].map((idx) => {
-                      const s = contactSheetStills[idx];
-                      if (!s) {
-                        return (
-                          <div
-                            key={idx}
-                            onClick={() => switchView('gacha')}
-                            className="aspect-[4/3] sm:aspect-auto sm:h-full min-h-0 rounded-xl sm:rounded-2xl border border-white/[0.06] cursor-pointer"
-                            style={{
-                              background: `linear-gradient(135deg, rgba(var(--accent-rgb), ${0.1 + (idx % 3) * 0.04}), rgba(18,15,24,0.92))`,
-                            }}
-                          />
-                        );
-                      }
-                      return (
-                        <div
-                          key={`${s.url}-${idx}`}
-                          onClick={() => s.metadata_id && navigate(`/item/${s.metadata_id}`)}
-                          className="group relative aspect-[4/3] sm:aspect-auto sm:h-full min-h-0 rounded-xl sm:rounded-2xl overflow-hidden bg-[#191620] cursor-pointer border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] transition-all"
+                          className="w-8 h-8 rounded-full bg-black/60 hover:bg-black/85 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer transition-colors"
                         >
-                          <img
-                            src={transport.resolveMediaUrl(s.url)}
-                            onLoad={(e) => {
-                              const img = e.currentTarget;
-                              if (
-                                img.naturalWidth < 300 ||
-                                img.naturalHeight < 170 ||
-                                img.naturalHeight > img.naturalWidth * 1.12
-                              ) {
-                                rejectArt(s.url);
-                              }
-                            }}
-                            onError={() => rejectArt(s.url)}
-                            alt=""
-                            loading="lazy"
-                            className="absolute inset-0 w-full h-full object-cover object-[50%_20%] group-hover:scale-[1.06] transition-transform duration-500"
-                          />
-                          <div className="absolute top-2 right-2 z-10 flex gap-1 opacity-0 max-md:opacity-100 group-hover:opacity-100 transition-opacity">
-                            <button
-                              type="button"
-                              title="找类似画面"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void openFindSimilar(s);
-                              }}
-                              className="w-7 h-7 rounded-full bg-black/60 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
-                            >
-                              <Search className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
-                              title="收藏剧照"
-                              onClick={async (e) => {
-                                e.stopPropagation();
-                                const curLiked = likedStillsMap[s.url] ?? Boolean(s.liked);
-                                const nextLiked = !curLiked;
-                                setLikedStillsMap((prev) => ({ ...prev, [s.url]: nextLiked }));
-                                try {
-                                  await toggleLikeStill(s.url, s.metadata_id, nextLiked);
-                                  pushToast(nextLiked ? '已收藏这张剧照 ♥' : '已取消剧照收藏', 'accent');
-                                } catch {
-                                  setLikedStillsMap((prev) => ({ ...prev, [s.url]: curLiked }));
-                                  pushToast('剧照收藏更新失败', 'danger');
-                                }
-                              }}
-                              className="w-7 h-7 rounded-full bg-black/60 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
-                            >
-                              <Heart className={`w-3 h-3 ${(likedStillsMap[s.url] ?? Boolean(s.liked)) ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
-                            </button>
-                          </div>
+                          <Heart className={`w-3.5 h-3.5 ${isLiked ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
+                        </button>
+                      </div>
+                      {s.number ? (
+                        <div className="pointer-events-none absolute bottom-2 left-2.5 z-10 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
+                          <span className="px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md text-[11px] font-mono text-white/90 border border-white/15">
+                            {s.number}
+                          </span>
                         </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* 右 4 列：划卡盲盒（全出血立体翻牌 + 真实滑出微动效 + 极简圆形动作钮） */}
-            <div className="lg:col-span-4 flex flex-col gap-3">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-base font-bold text-white tracking-tight">划卡盲盒</h2>
-                <button
-                  type="button"
-                  data-testid="discover-portal-swipe"
-                  onClick={() => switchView('swipe')}
-                  className="inline-flex items-center gap-0.5 text-xs text-[var(--ink)] hover:underline cursor-pointer"
-                >
-                  全屏盲盒 <ChevronRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-
-              {swipeCard ? (
-                <div className="relative h-[320px] sm:h-[344px] lg:h-[364px]">
-                  {/* 底层下一张卡（微微探头，切卡时顺滑顶上） */}
-                  {nextSwipeCard && nextSwipeCard.id !== swipeCard.id ? (
-                    <div
-                      className={`absolute inset-x-3 -top-2 bottom-2.5 rounded-2xl overflow-hidden border border-white/[0.09] bg-[#16131E] pointer-events-none transition-all duration-200 ${
-                        hubSwipeAnim ? 'scale-[0.99] opacity-85 -translate-y-0.5' : 'scale-[0.95] opacity-55'
-                      }`}
-                    >
-                      {nextSwipeArt ? (
-                        <img
-                          src={transport.resolveMediaUrl(nextSwipeArt)}
-                          onError={() => rejectArt(nextSwipeArt)}
-                          alt=""
-                          className="w-full h-full object-cover object-[50%_18%] blur-[1.5px] opacity-60"
-                        />
                       ) : null}
                     </div>
-                  ) : null}
-
-                  {/* 当前全出血翻牌卡 */}
-                  <div
-                    onClick={() => navigate(`/item/${swipeCard.id}`)}
-                    className={`relative h-full rounded-2xl overflow-hidden border border-white/[0.14] hover:border-[rgba(var(--ink-rgb),0.55)] bg-[#14111B] cursor-pointer group shadow-[0_20px_50px_rgba(0,0,0,0.55)] transition-all duration-200 ease-out ${
-                      hubSwipeAnim === 'left'
-                        ? '-translate-x-10 -rotate-3 opacity-0'
-                        : hubSwipeAnim === 'right'
-                          ? 'translate-x-10 rotate-3 opacity-0'
-                          : hubSwipeAnim === 'up'
-                            ? '-translate-y-6 scale-95 opacity-0'
-                            : 'translate-x-0 rotate-0 opacity-100'
-                    }`}
-                  >
-                    {swipeArt ? (
-                      <img
-                        key={swipeCard.id}
-                        src={transport.resolveMediaUrl(swipeArt)}
-                        onError={() => rejectArt(swipeArt)}
-                        alt={swipeCard.title}
-                        className="absolute inset-0 w-full h-full object-cover object-[50%_18%] group-hover:scale-[1.03] transition-transform duration-500"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center text-2xl font-bold font-mono text-white/25">
-                        {swipeCard.number}
-                      </div>
-                    )}
-                    <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/95 via-black/35 to-transparent" />
-                    <div className="absolute top-3 left-3">
-                      <MarkBadges marks={swipeCard.marks} hasChapters={swipeCard.has_chapters} size="xs" />
-                    </div>
-
-                    {/* 底部片名与 3 枚极简圆形操作钮 */}
-                    <div className="absolute bottom-3.5 inset-x-4 space-y-3">
-                      <div className="space-y-0.5">
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <span className="font-mono font-bold text-[var(--ink)]">{swipeCard.number}</span>
-                          <span className="text-white/70 truncate">
-                            {(swipeCard.actors || []).slice(0, 2).join(' · ')}
-                          </span>
-                        </div>
-                        <div className="text-sm font-bold text-white line-clamp-1 pill-shadow-text">
-                          {swipeCard.title}
-                        </div>
-                      </div>
-
-                      <div className="flex items-center justify-center gap-4 pt-0.5">
-                        <button
-                          type="button"
-                          title="跳过 · 换一张"
-                          aria-label="换一张"
-                          data-testid="discover-mini-swipe-skip"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            triggerHubSwipe('left');
-                          }}
-                          className="w-10 h-10 rounded-full bg-black/55 hover:bg-white/15 backdrop-blur-md border border-white/20 text-white/90 flex items-center justify-center cursor-pointer transition-all hover:scale-105 active:scale-95"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          title="加入今晚候选"
-                          aria-label="今晚候选"
-                          disabled={!tonight.available}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            triggerHubSwipe('up', () => {
-                              tonight.add(swipeCard.id);
-                            });
-                          }}
-                          className="w-10 h-10 rounded-full bg-black/55 hover:bg-white/15 backdrop-blur-md border border-white/20 text-[var(--ink)] disabled:opacity-40 flex items-center justify-center cursor-pointer transition-all hover:scale-105 active:scale-95"
-                        >
-                          <TonightIcon className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          title="收藏这部作品"
-                          aria-label="收藏"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            const target = swipeCard;
-                            triggerHubSwipe('right', () => {
-                              void toggleFavorite(target.id, true).then(() => {
-                                pushToast(`${target.number} 已收藏 ♥`, 'accent');
-                              });
-                            });
-                          }}
-                          className="w-11 h-11 rounded-full bg-[var(--accent)] hover:brightness-110 text-[var(--on-accent)] shadow-lg flex items-center justify-center cursor-pointer transition-all hover:scale-105 active:scale-95"
-                        >
-                          <Heart className="w-4 h-4 fill-current" />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <div className="h-[320px] sm:h-[344px] lg:h-[364px] rounded-2xl border border-white/[0.08] bg-white/[0.02] flex flex-col items-center justify-center text-center p-6 space-y-2">
-                  <Flame className="w-6 h-6 text-[var(--ink)] opacity-60" />
-                  <div className="text-xs text-[var(--text-dim)]">接入影片后即可在这里随手翻牌盲选</div>
-                </div>
-              )}
-            </div>
-          </section>
-
-          {/* ===============================================================
-           * 区块 2 · 剧情桥段（无模型且无历史成果时：成员自动收起不占位，管理员一步直达 AI 配置）
-           * =============================================================== */}
-          {plotTags.length > 0 || !plotModelMissing || canConfigureAi ? (
-          <section ref={chapter2Ref} className="space-y-4 scroll-mt-24" data-testid="discover-portal-plot">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-baseline gap-5">
-                <h2 className="text-base font-bold text-white tracking-tight">剧情桥段</h2>
-                {plotTags.length > 0 ? (
-                  <div className="flex items-center gap-3.5 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (hubPlotMode === 'discover') handleShufflePlotTags();
-                        else {
-                          setHubPlotMode('discover');
-                          setPlotSort('discover');
-                        }
-                      }}
-                      className={`cursor-pointer transition-colors ${
-                        hubPlotMode === 'discover' ? 'text-white font-semibold' : 'text-[var(--text-dim)] hover:text-white/85'
-                      }`}
-                    >
-                      惊喜发现
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (hubPlotMode === 'hidden') handleShufflePlotTags();
-                        else {
-                          setHubPlotMode('hidden');
-                          setPlotSort('hidden');
-                        }
-                      }}
-                      className={`cursor-pointer transition-colors ${
-                        hubPlotMode === 'hidden' ? 'text-white font-semibold' : 'text-[var(--text-dim)] hover:text-white/85'
-                      }`}
-                    >
-                      小众宝藏
-                    </button>
-                  </div>
-                ) : null}
+                  );
+                })}
               </div>
 
-              <div className="flex items-center gap-4 text-xs">
-                {plotTags.length > 0 ? (
-                  <button
-                    type="button"
-                    onClick={handleShufflePlotTags}
-                    className="inline-flex items-center gap-1 text-[var(--text-dim)] hover:text-white cursor-pointer transition-colors"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${tagsQuery.isFetching ? 'animate-spin' : ''}`} />
-                    换一批
-                  </button>
-                ) : null}
+              <div ref={wallSentinelRef} className="flex justify-center pt-6">
                 <button
                   type="button"
-                  onClick={() => (plotTags.length === 0 && plotModelMissing && canConfigureAi ? navigate('/admin?tab=ai') : switchView('plot'))}
-                  className="inline-flex items-center gap-0.5 text-[var(--ink)] hover:underline cursor-pointer"
+                  disabled={wallLoadingMore}
+                  onClick={() => void appendMoreStills()}
+                  className="inline-flex items-center gap-2 rounded-full bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] px-5 py-2 text-xs text-[var(--text-dim)] hover:text-white transition-all cursor-pointer disabled:opacity-50"
                 >
-                  {plotTags.length > 0
-                    ? `全部 ${tagsQuery.data?.pages[0]?.total ?? plotTags.length} 个`
-                    : plotModelMissing && canConfigureAi
-                      ? '去配置 AI 模型'
-                      : '查看剧情桥段'}
-                  <ChevronRight className="w-3.5 h-3.5" />
+                  <RefreshCw className={`w-3.5 h-3.5 ${wallLoadingMore ? 'animate-spin' : ''}`} />
+                  <span>{wallLoadingMore ? '正在加载更多剧照…' : '继续铺开更多剧照'}</span>
                 </button>
               </div>
             </div>
-
-            {plotTags.length > 0 ? (
-              <div className="flex overflow-x-auto snap-x snap-mandatory gap-3 pb-1 -mx-1 px-1 sm:mx-0 sm:px-0 sm:pb-0 sm:grid sm:grid-cols-2 lg:grid-cols-4 sm:gap-4 no-scrollbar">
-                {plotTags.slice(0, 4).map((tag) => (
-                  <div
-                    key={tag.id}
-                    onClick={(e) => openPlotTag(tag, e.currentTarget)}
-                    className="group relative w-[76vw] max-w-[290px] shrink-0 snap-start sm:w-auto sm:max-w-none aspect-[16/10] rounded-2xl overflow-hidden border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all bg-[var(--card)]"
-                  >
-                    <SceneArt
-                      sources={collectPlotTagArt(tag)}
-                      alt={tag.name}
-                      label={tag.name}
-                      hint={tag.category}
-                      variant="plot"
-                      imgClassName="object-[50%_20%] group-hover:scale-105 transition-transform duration-500 motion-reduce:transform-none"
-                    />
-                    <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/92 via-black/35 to-transparent" />
-                    <div className="absolute bottom-3 inset-x-3.5 space-y-0.5">
-                      <div className="flex items-center justify-between gap-2 text-sm">
-                        <span className="font-bold text-white truncate"># {tag.name}</span>
-                        <span className="text-xs text-[var(--ink)] tabular-nums shrink-0">{tag.count || 0} 部</span>
-                      </div>
-                      {tag.hook_quote ? (
-                        <p className="text-[11px] text-[var(--gold)] line-clamp-1">{tag.hook_quote}</p>
-                      ) : null}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div
-                onClick={() => (plotModelMissing && canConfigureAi ? navigate('/admin?tab=ai') : switchView('plot'))}
-                className="rounded-2xl border border-white/[0.08] bg-white/[0.02] px-5 py-6 flex items-center justify-between gap-4 cursor-pointer hover:border-[rgba(var(--ink-rgb),0.45)] transition-colors"
-              >
-                <div className="space-y-0.5">
-                  <div className="text-sm font-semibold text-white">
-                    {plotModelMissing ? '配置 AI 模型后开启剧情桥段' : '还没有沉淀剧情桥段'}
-                  </div>
-                  <p className="text-xs text-[var(--text-dim)]">
-                    在影片详情页拆解章节后，这里会自动生长出带封面剧照和台词金句的桥段入口
-                  </p>
-                </div>
-                <ChevronRight className="w-4 h-4 text-[var(--ink)] shrink-0" />
-              </div>
-            )}
-          </section>
-          ) : null}
-
-          {/* ===============================================================
-           * 区块 3 · 视觉画廊特色大卡 + 暗金书腰故事书架 + 高光瞬间
-           * =============================================================== */}
-          <section className="space-y-10">
-            {/* 3A · 视觉画廊：不规则杂志感氛围拼图大卡（与首页海报行彻底拉开差距） */}
-            <div
-              data-testid="discover-portal-gallery"
-              className="rounded-2xl border border-white/[0.08] bg-gradient-to-br from-[#191322]/90 via-[#13101B]/95 to-[#100D16] p-5 space-y-4"
-            >
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-baseline gap-2.5 min-w-0">
-                  <h2 className="text-base font-bold text-white tracking-tight shrink-0 whitespace-nowrap">视觉画廊</h2>
-                  <span className="hidden sm:inline text-xs text-[var(--text-faint)] truncate">
-                    按穿搭、外观、状态与场景逛造型墙与剧照
-                    {visualChannels.length > 0 ? ` · ${visualChannels.length} 个主题` : ''}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => switchView('gallery')}
-                  className="inline-flex items-center gap-0.5 text-xs text-[var(--ink)] hover:underline cursor-pointer shrink-0 whitespace-nowrap"
-                >
-                  进入画廊 <ChevronRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-
-              {visualChannels.length > 0 ? (
-                <div
-                  className={`grid grid-cols-1 gap-3 overflow-hidden ${
-                    visualChannels.length === 1
-                      ? 'lg:grid-cols-1 lg:h-[220px]'
-                      : 'lg:grid-cols-12 lg:h-[268px]'
-                  }`}
-                >
-                  {/* 左主氛围大图 */}
-                  {(() => {
-                    const leadCh = visualChannels[0];
-                    const leadArt = firstArt(...(leadCh.covers || []), leadCh.cover, contactSheetStills[1]?.url);
-                    return (
-                      <div
-                        onClick={() => switchView('gallery')}
-                        className={`group relative aspect-[16/10] lg:aspect-auto lg:h-full min-h-0 rounded-xl overflow-hidden border border-white/[0.09] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer bg-[#16131E] transition-all ${
-                          visualChannels.length === 1 ? '' : 'lg:col-span-5'
-                        }`}
-                      >
-                        {leadArt ? (
-                          <img
-                            src={transport.resolveMediaUrl(leadArt)}
-                            onError={() => rejectArt(leadArt)}
-                            alt={leadCh.name}
-                            loading="lazy"
-                            className="absolute inset-0 w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-500"
-                          />
-                        ) : (
-                          <div
-                            className="absolute inset-0"
-                            style={{
-                              background: `linear-gradient(135deg, ${leadCh.color_hint || 'rgba(var(--accent-rgb),0.36)'}55, #14111B)`,
-                            }}
-                          />
-                        )}
-                        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/90 via-black/25 to-transparent" />
-                        <div className="absolute bottom-3.5 inset-x-4 flex items-baseline justify-between gap-2">
-                          <span className="text-base font-bold text-white truncate pill-shadow-text">
-                            {leadCh.name}
-                          </span>
-                          {leadCh.count ? (
-                            <span className="text-xs text-[var(--ink)] tabular-nums shrink-0">{leadCh.count} 帧</span>
-                          ) : null}
-                        </div>
-                      </div>
-                    );
-                  })()}
-
-                  {/* 右 7 列：氛围主题拼格（根据频道数量自适应 1~4 格） */}
-                  {visualChannels.length > 1 ? (
-                    <div
-                      className={`lg:col-span-7 grid gap-3 lg:h-full min-h-0 overflow-hidden ${
-                        visualChannels.length === 2
-                          ? 'grid-cols-1 grid-rows-1'
-                          : visualChannels.length === 3
-                            ? 'grid-cols-2 grid-rows-1'
-                            : 'grid-cols-2 grid-rows-2'
-                      }`}
-                    >
-                      {visualChannels.slice(1, 5).map((ch, idx) => {
-                        const art = firstArt(...(ch.covers || []), ch.cover, contactSheetStills[(idx + 2) % 6]?.url);
-                        return (
-                          <div
-                            key={ch.id}
-                            onClick={() => switchView('gallery')}
-                            className="group relative aspect-[16/10] lg:aspect-auto lg:h-full min-h-0 rounded-xl overflow-hidden border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all bg-[#16131E]"
-                          >
-                            {art ? (
-                              <img
-                                src={transport.resolveMediaUrl(art)}
-                                onError={() => rejectArt(art)}
-                                alt={ch.name}
-                                loading="lazy"
-                                className="absolute inset-0 w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-500"
-                              />
-                            ) : (
-                              <div
-                                className="absolute inset-0"
-                                style={{
-                                  background: `linear-gradient(135deg, ${ch.color_hint || 'rgba(var(--accent-rgb),0.32)'}55, #14111B)`,
-                                }}
-                              />
-                            )}
-                            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/88 via-black/25 to-transparent" />
-                            <div className="absolute bottom-2.5 inset-x-3 flex items-center justify-between gap-2">
-                              <span className="text-xs sm:text-[13px] font-semibold text-white truncate pill-shadow-text">
-                                {ch.name}
-                              </span>
-                              {ch.count ? (
-                                <span className="text-[10px] text-white/65 tabular-nums shrink-0">{ch.count}</span>
-                              ) : null}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : null}
-                </div>
-              ) : (
-                <div
-                  onClick={() => switchView('gallery')}
-                  className="rounded-xl border border-white/[0.06] bg-white/[0.015] px-5 py-5 flex items-center justify-between gap-4 cursor-pointer hover:border-[rgba(var(--ink-rgb),0.45)] transition-colors"
-                >
-                  <div className="text-xs text-[var(--text-dim)]">
-                    按场景、穿搭与画面光影逛剧照，也可以一句话自建专属主题频道
-                  </div>
-                  <span className="text-xs text-[var(--ink)] shrink-0">打开视觉画廊 →</span>
-                </div>
-              )}
-            </div>
-
-            {/* 3B · 故事书架：4 列大间距暗金书腰精装画廊（与完整书房视觉完全统一） */}
-            {storyBooks.length > 0 ? (
-              <div className="space-y-5" data-testid="discover-story-bookshelf">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-baseline gap-2.5">
-                    <h2 className="text-base font-bold text-white tracking-tight">故事书架</h2>
-                    <span className="text-xs text-[var(--text-faint)] tabular-nums">
-                      已成书 {storyTotal} 卷 · 暗金腰封精装
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-4 text-xs">
-                    {storyBooks.length > 4 ? (
-                      <button
-                        type="button"
-                        onClick={() => setHubStoryOffset((o) => (o + 4) % storyBooks.length)}
-                        className="inline-flex items-center gap-1 text-[var(--text-dim)] hover:text-white cursor-pointer transition-colors"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        换一排
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      onClick={() => switchView('analyzed')}
-                      className="inline-flex items-center gap-0.5 text-[var(--ink)] hover:underline cursor-pointer"
-                    >
-                      进入书架 <ChevronRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 lg:grid-cols-4 gap-x-4 sm:gap-x-8 lg:gap-x-9 gap-y-7 sm:gap-y-8">
-                  {Array.from({ length: Math.min(4, storyBooks.length) }).map((_, i) => {
-                    const book = storyBooks[(hubStoryOffset + i) % storyBooks.length];
-                    const prog = storyProgressMap[book.id];
-                    return (
-                      <ObiBookCard
-                        key={`${book.canonicalKey}-${i}`}
-                        book={book}
-                        progress={prog}
-                        failedCovers={failedArt}
-                        onCoverError={rejectArt}
-                        onOpenStory={(b) => {
-                          const chQuery = prog && prog.chapterIdx > 0 ? `?ch=${prog.chapterIdx + 1}` : '';
-                          navigate(`/story/${b.id}${chQuery}`);
-                        }}
-                        onOpenDetail={(b) => navigate(`/item/${b.id}`)}
-                        compact
-                      />
-                    );
-                  })}
-                </div>
-              </div>
-            ) : null}
-
-            {/* 3C · 高光瞬间（仅在已有收藏高光时自然出现，点一下直接跳秒播放） */}
-            {clipPicks.length > 0 ? (
-              <div className="space-y-3.5" data-testid="discover-portal-clips">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-baseline gap-2.5">
-                    <h2 className="text-base font-bold text-white tracking-tight">高光瞬间</h2>
-                    <span className="text-xs text-[var(--text-faint)] tabular-nums">{clipPicks.length} 段收藏</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => switchView('clips')}
-                    className="inline-flex items-center gap-0.5 text-xs text-[var(--ink)] hover:underline cursor-pointer"
-                  >
-                    全部高光 <ChevronRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
-                  {clipPicks.slice(0, 4).map((c, idx) => {
-                    const clipThumb = firstArt(c.url);
-                    return (
-                      <div
-                        key={`${c.metadata_id}-${c.ms}-${idx}`}
-                        onClick={() => {
-                          if (!c.metadata_id) return;
-                          if (!c.file_key || c.version_status === 'offline') {
-                            navigate(`/item/${c.metadata_id}`);
-                            return;
-                          }
-                          void replay(c.metadata_id, 'pick', 0, c.file_key, c.ms ?? c.t * 1000);
-                        }}
-                        className="group relative aspect-video rounded-2xl overflow-hidden border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer bg-[#16131E]"
-                      >
-                        {clipThumb ? (
-                          <img
-                            src={transport.resolveMediaUrl(clipThumb)}
-                            onError={() => rejectArt(clipThumb)}
-                            alt=""
-                            loading="lazy"
-                            className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                          />
-                        ) : (
-                          <div className="absolute inset-0 bg-gradient-to-br from-[rgba(var(--accent-rgb),0.22)] via-[#1A1524] to-[#110E18] flex items-center justify-center">
-                            <span className="w-10 h-10 rounded-full bg-white/[0.08] border border-white/15 flex items-center justify-center text-white/75 group-hover:scale-110 transition-transform">
-                              <Play className="w-4 h-4 fill-current ml-0.5" />
-                            </span>
-                          </div>
-                        )}
-                        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/88 via-transparent to-transparent" />
-                        <div className="absolute bottom-2 inset-x-2.5 flex items-center justify-between gap-2 text-[11px]">
-                          <span className="inline-flex items-center gap-1 font-mono font-bold text-[var(--ink)] tabular-nums">
-                            <Play className="w-3 h-3 fill-current" />
-                            {formatMs(c.ms)}
-                          </span>
-                          <span className="font-mono text-white/85 truncate">{c.number}</span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : null}
-          </section>
-
-          {/* ===============================================================
-           * 区块 4 · 热门短剧 & 热门创作者（真实内容双栏橱窗，彻底消灭空紫盒子）
-           * =============================================================== */}
-          <section ref={chapter3Ref} className="space-y-6 scroll-mt-24" data-testid="discover-tools-dock">
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              {/* 左栏：本地短剧橱窗 */}
-              <div
-                data-testid="discover-portal-dramas"
-                className="rounded-2xl border border-white/[0.08] bg-white/[0.02] p-5 flex flex-col justify-between gap-4"
-              >
-                <div className="flex items-center justify-between gap-3">
-                  <h2 className="text-base font-bold text-white tracking-tight">我的短剧</h2>
-                  <div className="flex items-center gap-4 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => navigate('/dramas?tab=updates')}
-                      className="text-[var(--text-dim)] hover:text-white cursor-pointer transition-colors"
-                    >
-                      在看追更
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => navigate('/dramas')}
-                      className="inline-flex items-center gap-0.5 text-[var(--ink)] hover:underline cursor-pointer"
-                    >
-                      进入短剧 <ChevronRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-
-                {hubDramas.length > 0 ? (
-                  <div className="grid grid-cols-2 gap-3">
-                    {hubDramas.map((d) => {
-                      const dramaArt = firstArt(d.poster_url);
-                      return (
-                        <div
-                          key={`loc-${d.key}`}
-                          onClick={() =>
-                            d.key
-                              ? navigate(`/dramas/${encodeURIComponent(d.key)}`)
-                              : navigate('/dramas')
-                          }
-                          className="group relative aspect-[16/10] rounded-xl overflow-hidden border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer bg-[#171320] transition-all"
-                        >
-                          {dramaArt ? (
-                            <img
-                              src={transport.resolveMediaUrl(dramaArt)}
-                              onError={() => rejectArt(dramaArt)}
-                              alt={d.title}
-                              loading="lazy"
-                              className="absolute inset-0 w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-500"
-                            />
-                          ) : (
-                            <div className="absolute inset-0 bg-gradient-to-br from-[rgba(var(--accent-rgb),0.22)] via-[#1A1525] to-[#120F1A]" />
-                          )}
-                          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/92 via-black/35 to-transparent" />
-                          <div className="absolute bottom-2.5 inset-x-3 space-y-0.5">
-                            <div className="text-xs font-bold text-white line-clamp-1 pill-shadow-text">{d.title}</div>
-                            <div className="text-[10px] text-white/65 tabular-nums flex items-center gap-2">
-                              {d.following ? <span className="text-[var(--ink)]">在看</span> : null}
-                              {d.owned_count > 0 ? (
-                                <span>已收 {d.owned_count} 集</span>
-                              ) : d.episode_count > 0 ? (
-                                <span>共 {d.episode_count} 集</span>
-                              ) : null}
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div
-                    onClick={() => navigate('/dramas')}
-                    className="flex-1 min-h-[140px] rounded-xl border border-white/[0.06] bg-white/[0.015] p-5 flex items-center justify-between gap-4 cursor-pointer hover:border-[rgba(var(--ink-rgb),0.45)] transition-colors"
-                  >
-                    <div className="space-y-1">
-                      <div className="text-sm font-semibold text-white">管理本地短剧、续播与搜补集</div>
-                      <p className="text-xs text-[var(--text-dim)]">入库扫描后自动分季分集，支持缺集检索与推送下载</p>
-                    </div>
-                    <ChevronRight className="w-4 h-4 text-[var(--ink)] shrink-0" />
-                  </div>
-                )}
-              </div>
-
-              {/* 右栏：热门国产/网黄真实橱窗 */}
-              <div className="rounded-2xl border border-white/[0.08] bg-white/[0.02] p-5 flex flex-col justify-between gap-4">
-                <div className="flex items-center justify-between gap-3">
-                  <h2 className="text-base font-bold text-white tracking-tight">热门国产/网黄</h2>
-                  <button
-                    type="button"
-                    onClick={() => navigate('/influencers?tab=hot')}
-                    className="inline-flex items-center gap-0.5 text-xs text-[var(--ink)] hover:underline cursor-pointer"
-                  >
-                    进入国产/网黄 <ChevronRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-
-                {hubCreators.length > 0 ? (
-                  <div
-                    className={`grid gap-3 ${
-                      hubCreators.length <= 2
-                        ? 'grid-cols-2'
-                        : hubCreators.length === 4
-                          ? 'grid-cols-2'
-                          : 'grid-cols-2 sm:grid-cols-3'
-                    }`}
-                  >
-                    {hubCreators.map((c) => {
-                      const pic = firstArt(c.pic);
-                      return (
-                        <div
-                          key={c.key}
-                          onClick={() =>
-                            c.actorId > 0
-                              ? navigate(`/actors/${c.actorId}`)
-                              : navigate('/influencers?tab=hot')
-                          }
-                          className="group relative aspect-[4/3] rounded-xl overflow-hidden border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer bg-[#171320] transition-all"
-                        >
-                          {pic ? (
-                            <img
-                              src={transport.resolveMediaUrl(pic)}
-                              onError={() => rejectArt(pic)}
-                              alt={c.name}
-                              loading="lazy"
-                              className="absolute inset-0 w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
-                            />
-                          ) : (
-                            <div className="absolute inset-0 bg-gradient-to-br from-rose-500/20 via-[#1B1528] to-[#120F1A] flex items-center justify-center">
-                              <span className="text-xl font-bold text-white/25">
-                                {c.name.slice(0, 1)}
-                              </span>
-                            </div>
-                          )}
-                          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/92 via-black/30 to-transparent" />
-                          <div className="absolute bottom-2 inset-x-2.5 space-y-0.5">
-                            <div className="text-xs font-bold text-white truncate pill-shadow-text">
-                              {c.name}
-                            </div>
-                            <div className="text-[10px] text-white/65 truncate">{c.sub}</div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div
-                    onClick={() => navigate('/influencers?tab=hot')}
-                    className="flex-1 min-h-[140px] rounded-xl border border-white/[0.06] bg-white/[0.015] p-5 flex items-center justify-between gap-4 cursor-pointer hover:border-[rgba(var(--ink-rgb),0.45)] transition-colors"
-                  >
-                    <div className="space-y-1">
-                      <div className="text-sm font-semibold text-white">逛逛热门国产/网黄</div>
-                      <p className="text-xs text-[var(--text-dim)]">支持一键搜源、关注追新与直达本地作品</p>
-                    </div>
-                    <ChevronRight className="w-4 h-4 text-[var(--ink)] shrink-0" />
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* 页底极简细分割线轻链接（零胶囊底座、不重复摆「已拆解影片」） */}
-            <footer className="border-t border-white/[0.07] pt-5 flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-dim)]">
-              <span>更多片库索引</span>
-              <div className="flex flex-wrap items-center gap-5">
-                <button
-                  type="button"
-                  onClick={() => switchView('prefix')}
-                  className="hover:text-white cursor-pointer transition-colors"
-                >
-                  番号前缀字典
-                  {topPrefixes.length > 0 ? (
-                    <span className="ml-1.5 text-[10px] text-[var(--text-faint)] font-mono">
-                      {topPrefixes.slice(0, 2).map((p) => p.prefix).join('/')}
-                    </span>
-                  ) : null}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => switchView('self_facet')}
-                  className="hover:text-white cursor-pointer transition-colors"
-                >
-                  自建虚拟分类
-                  {virtualFacets.length > 0 ? (
-                    <span className="ml-1 text-[10px] text-[var(--text-faint)] tabular-nums">({virtualFacets.length})</span>
-                  ) : null}
-                </button>
-                {storyBooks.length === 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => switchView('analyzed')}
-                    className="hover:text-white cursor-pointer transition-colors"
-                  >
-                    故事书架
-                  </button>
-                ) : null}
-                {clipPicks.length === 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => switchView('clips')}
-                    className="hover:text-white cursor-pointer transition-colors"
-                  >
-                    高光瞬间
-                  </button>
-                ) : null}
-              </div>
-            </footer>
-          </section>
+          )}
         </div>
       ) : (
         /* ===================================================================
-         * Layer 1：聚焦子视图（极简返回导航 + 当页专属操作，零多余胶囊）
+         * Layer 1：聚焦子视图（视觉画廊 / 故事书架 / 兼容深链）
          * =================================================================== */
         <div className="space-y-6" data-testid={`discover-subview-${view}`}>
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3">
-              {view !== 'gallery' && view !== 'plot' && view !== 'analyzed' ? (
-                <GlassCapsule size="sm" onClick={() => switchView('hub')}>
-                  <ArrowLeft className="w-3.5 h-3.5" /> 返回发现
-                </GlassCapsule>
-              ) : null}
-              <h1
-                className={
-                  view === 'gallery' || view === 'plot' || view === 'analyzed'
-                    ? 'text-2xl md:text-[26px] font-bold text-white tracking-tight'
-                    : 'text-xl font-bold text-white tracking-tight'
-                }
-              >
-                {VIEW_TITLES[view]}
-              </h1>
-              {groupKey && (view === 'plot' || view === 'gallery') ? (
-                <button
-                  type="button"
-                  onClick={clearGroupScope}
-                  title="点击清除分组范围，切回全库视角"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)] hover:brightness-110 cursor-pointer"
-                >
-                  <span>分组：{activeGroup ? `${activeGroup.icon || ''} ${activeGroup.name}`.trim() : groupKey}</span>
-                  <X className="w-3 h-3" />
-                </button>
-              ) : null}
-            </div>
-
-            <div className="flex items-center gap-2">
-              {view === 'gacha' ? (
-                <GlassCapsule size="sm" edgeLight onClick={() => void refreshStills()}>
-                  <RefreshCw className={`w-3.5 h-3.5 ${gachaLoading ? 'animate-spin' : ''}`} /> 换一批
-                </GlassCapsule>
-              ) : null}
-              {view === 'gallery' && useNewGallery ? (
-                <GlassCapsule
-                  size="sm"
-                  active={effectiveIncognito}
-                  disabled={Boolean(bossMode)}
-                  title={bossMode ? '全局遮罩已开启，当前处于无痕保护' : '开启后本次探索不记录偏好与最近浏览，返回该次探索保持'}
-                  onClick={toggleSessionIncognito}
-                >
-                  <EyeOff className="w-3.5 h-3.5 text-[var(--ink)]" />
-                  {bossMode ? '全局无痕中' : sessionIncognito ? '本次无痕：已开' : '本次无痕'}
-                </GlassCapsule>
-              ) : view === 'gallery' && useClassicGallery ? (
-                <>
-                  {classicGallery && galleryConnected ? (
-                    <GlassCapsule size="sm" onClick={returnToFeaturedGallery}>
-                      返回精选画廊
-                    </GlassCapsule>
-                  ) : null}
-                  {activeChannelId > 0 ? (
-                    <GlassCapsule size="sm" onClick={() => setActiveChannelId(0)}>
-                      全部频道
-                    </GlassCapsule>
-                  ) : null}
-                  <GlassCapsule size="sm" edgeLight onClick={() => setNewChannelOpen(true)}>
-                    <Plus className="w-3.5 h-3.5 text-[var(--ink)]" /> 新建频道
+          {!(view === 'gallery' && useNewGallery && !groupKey) ? (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                {view !== 'gallery' && view !== 'plot' && view !== 'analyzed' ? (
+                  <GlassCapsule size="sm" onClick={() => switchView('hub')}>
+                    <ArrowLeft className="w-3.5 h-3.5" /> 返回发现
                   </GlassCapsule>
-                </>
-              ) : null}
-              {view === 'plot' || view === 'analyzed' ? null : null}
+                ) : null}
+                {!(view === 'gallery' && useNewGallery) ? (
+                  <h1
+                    className={
+                      view === 'gallery' || view === 'plot' || view === 'analyzed'
+                        ? 'text-2xl md:text-[26px] font-bold text-white tracking-tight'
+                        : 'text-xl font-bold text-white tracking-tight'
+                    }
+                  >
+                    {VIEW_TITLES[view]}
+                  </h1>
+                ) : null}
+                {groupKey && (view === 'plot' || view === 'gallery') ? (
+                  <button
+                    type="button"
+                    onClick={clearGroupScope}
+                    title="点击清除片单范围，切回全库视角"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)] hover:brightness-110 cursor-pointer"
+                  >
+                    <span>片单：{activeGroup ? `${activeGroup.icon || ''} ${activeGroup.name}`.trim() : groupKey}</span>
+                    <X className="w-3 h-3" />
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {view === 'gallery' && useClassicGallery ? (
+                  <>
+                    {classicGallery && galleryConnected ? (
+                      <GlassCapsule size="sm" onClick={returnToFeaturedGallery}>
+                        返回视觉画廊
+                      </GlassCapsule>
+                    ) : null}
+                    {activeChannelId > 0 ? (
+                      <GlassCapsule size="sm" onClick={() => setActiveChannelId(0)}>
+                        全部频道
+                      </GlassCapsule>
+                    ) : null}
+                    <GlassCapsule size="sm" edgeLight onClick={() => setNewChannelOpen(true)}>
+                      <Plus className="w-3.5 h-3.5 text-[var(--ink)]" /> 新建频道
+                    </GlassCapsule>
+                  </>
+                ) : null}
+              </div>
             </div>
-          </div>
+          ) : null}
 
           {/* 故事书架一体双舞台切换器：剧情桥段 ↔ 视觉小说书架 */}
           {view === 'plot' || view === 'analyzed' ? (
@@ -1998,27 +1052,38 @@ export const DiscoverPage: React.FC = () => {
                     ) : (
                       <>
                         {(plotTagDetail.top_actors && plotTagDetail.top_actors.length > 0) || activePlotActor ? (
-                          <section className="space-y-2.5">
+                          <section className="space-y-3">
                             <div className="flex items-center justify-between gap-2">
-                              <SectionHeader title="常演该桥段的演员" />
+                              <SectionHeader
+                                title="常演该桥段的演员"
+                                badge={plotTagDetail.top_actors?.length ? `${plotTagDetail.top_actors.length} 位` : undefined}
+                              />
                               {activePlotActor ? (
                                 <button
                                   type="button"
                                   onClick={() => setActivePlotActor('')}
-                                  className="text-xs text-[var(--ink)] hover:underline cursor-pointer"
+                                  className="inline-flex items-center gap-1 rounded-full bg-[var(--soft)] border border-[rgba(var(--ink-rgb),0.4)] px-2.5 py-1 text-xs text-[var(--ink)] hover:brightness-110 cursor-pointer transition-all"
                                 >
-                                  清除演员筛选
+                                  <X className="w-3 h-3" />
+                                  <span>清除「{activePlotActor}」</span>
                                 </button>
                               ) : null}
                             </div>
-                            <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
+                            <HorizontalScrollRail
+                              expandable
+                              expandLabel="展开全部"
+                              collapseLabel="收起横排"
+                              ariaLabel="常演该桥段的演员列表"
+                              trackClassName="flex items-center gap-2.5 py-0.5"
+                              wrapClassName="flex flex-wrap items-center gap-2.5"
+                            >
                               <button
                                 type="button"
                                 onClick={() => setActivePlotActor('')}
-                                className={`shrink-0 rounded-full px-3 py-1.5 text-xs border transition-colors cursor-pointer ${
+                                className={`shrink-0 h-12 rounded-2xl px-4 text-xs font-medium border transition-all cursor-pointer ${
                                   !activePlotActor
-                                    ? 'bg-[var(--soft)] border-[rgba(var(--ink-rgb),0.5)] text-[var(--ink)] font-semibold'
-                                    : 'bg-white/[0.04] border-white/[0.08] text-[var(--text-dim)] hover:text-white'
+                                    ? 'bg-[var(--soft)] border-[rgba(var(--ink-rgb),0.55)] text-[var(--ink)] shadow-[0_4px_16px_rgba(var(--accent-rgb),0.18)]'
+                                    : 'bg-white/[0.035] border-white/[0.08] text-[var(--text-dim)] hover:text-white hover:border-white/20'
                                 }`}
                               >
                                 全部演员
@@ -2028,37 +1093,53 @@ export const DiscoverPage: React.FC = () => {
                                 return (
                                   <div
                                     key={`${act.actor_id}-${act.name}`}
-                                    className={`shrink-0 inline-flex items-center gap-1.5 rounded-full pl-1.5 pr-2.5 py-1 border transition-all ${
+                                    className={`group shrink-0 inline-flex items-center gap-2.5 h-12 rounded-2xl pl-2 pr-2.5 border transition-all ${
                                       isActive
-                                        ? 'bg-[var(--soft)] border-[rgba(var(--ink-rgb),0.55)] text-[var(--ink)]'
-                                        : 'bg-white/[0.04] border-white/[0.08] text-white/85 hover:border-white/25'
+                                        ? 'bg-gradient-to-r from-[rgba(var(--accent-rgb),0.22)] to-[rgba(var(--accent-rgb),0.08)] border-[rgba(var(--ink-rgb),0.55)] shadow-[0_4px_18px_rgba(var(--accent-rgb),0.2)]'
+                                        : 'bg-white/[0.035] hover:bg-white/[0.065] border-white/[0.08] hover:border-white/20'
                                     }`}
                                   >
                                     <button
                                       type="button"
                                       onClick={() => setActivePlotActor(isActive ? '' : act.name)}
-                                      className="inline-flex items-center gap-2 text-xs cursor-pointer"
+                                      className="inline-flex items-center gap-2.5 text-left cursor-pointer min-w-0"
                                     >
-                                      {act.avatar ? (
-                                        <img
-                                          src={transport.resolveMediaUrl(act.avatar)}
-                                          alt={act.name}
-                                          className="w-6 h-6 rounded-full object-cover object-top"
-                                        />
-                                      ) : (
-                                        <span className="w-6 h-6 rounded-full bg-white/10 flex items-center justify-center text-[10px] font-bold">
-                                          {act.name.slice(0, 1)}
+                                      <span
+                                        className={`relative w-8 h-8 rounded-full overflow-hidden shrink-0 ring-1 transition-all ${
+                                          isActive
+                                            ? 'ring-[var(--ink)]'
+                                            : 'ring-white/15 group-hover:ring-white/35'
+                                        }`}
+                                      >
+                                        {act.avatar ? (
+                                          <img
+                                            src={transport.resolveMediaUrl(act.avatar)}
+                                            alt={act.name}
+                                            loading="lazy"
+                                            className="w-full h-full object-cover object-top"
+                                          />
+                                        ) : (
+                                          <span className="w-full h-full bg-white/10 flex items-center justify-center text-xs font-bold text-white/75">
+                                            {act.name.slice(0, 1)}
+                                          </span>
+                                        )}
+                                      </span>
+                                      <span className="min-w-0 leading-tight">
+                                        <span className={`block text-[12.5px] truncate max-w-[110px] ${isActive ? 'font-semibold text-[var(--ink)]' : 'font-medium text-white/90 group-hover:text-white'}`}>
+                                          {act.name}
                                         </span>
-                                      )}
-                                      <span className={isActive ? 'font-semibold' : ''}>{act.name}</span>
-                                      <span className="text-[11px] opacity-65 tabular-nums">{act.count} 部</span>
+                                        <span className="block text-[10.5px] text-[var(--text-faint)] tabular-nums mt-0.5">
+                                          {act.count} 部作品
+                                        </span>
+                                      </span>
                                     </button>
                                     {act.actor_id > 0 ? (
                                       <button
                                         type="button"
-                                        title={`进入 ${act.name} 详情页`}
+                                        title={`进入 ${act.name} 主页`}
+                                        aria-label={`进入 ${act.name} 主页`}
                                         onClick={() => navigate(`/actors/${act.actor_id}`)}
-                                        className="ml-0.5 text-[11px] opacity-60 hover:opacity-100 hover:text-[var(--ink)] cursor-pointer"
+                                        className="w-6 h-6 rounded-full bg-white/[0.06] hover:bg-[var(--soft)] text-[var(--text-faint)] hover:text-[var(--ink)] flex items-center justify-center transition-colors cursor-pointer shrink-0"
                                       >
                                         <ArrowUpRight className="w-3.5 h-3.5" />
                                       </button>
@@ -2066,7 +1147,7 @@ export const DiscoverPage: React.FC = () => {
                                   </div>
                                 );
                               })}
-                            </div>
+                            </HorizontalScrollRail>
                           </section>
                         ) : null}
 
@@ -2423,76 +1504,6 @@ export const DiscoverPage: React.FC = () => {
             )
           ) : null}
 
-          {/* Sub 3: 沉浸式剧照抽卡墙（纯图零番号文字，点击直达详情） */}
-          {view === 'gacha' ? (
-            gachaStills.length === 0 ? (
-              <EmptyGlassState
-                icon={<ImageIcon className="w-6 h-6" />}
-                title={gachaLoading ? '正在抽取剧照…' : gachaError || gachaPool.length ? '这批剧照暂时打不开' : '暂无可抽卡的剧照'}
-                desc={!gachaLoading && !gachaError && !gachaPool.length ? '刮削补全剧照后，这里将汇集全库沉浸式海报墙' : undefined}
-                action={!gachaLoading && (gachaError || gachaPool.length > 0)
-                  ? <GlassCapsule size="sm" onClick={() => void refreshStills()}>重新抽取</GlassCapsule>
-                  : undefined}
-              />
-            ) : (
-              <div
-                className="gap-2 space-y-2"
-                style={{
-                  columnCount: Math.max(2, Math.min(4, Number(cloudPrefs.still_columns || 3))),
-                }}
-              >
-                {gachaStills.map((s) => (
-                  <div
-                    key={`${s.url}-${s.slot}`}
-                    onClick={() => s.metadata_id && navigate(`/item/${s.metadata_id}`)}
-                    className="group relative break-inside-avoid rounded-xl overflow-hidden bg-[#2E2E36] cursor-pointer"
-                  >
-                    <img
-                      src={transport.resolveMediaUrl(s.url)}
-                      onError={() => rejectArt(s.url)}
-                      alt=""
-                      loading="lazy"
-                      className="w-full block group-hover:scale-[1.02] group-hover:brightness-105 transition duration-300"
-                    />
-                    <div className="absolute top-2 right-2 flex gap-1.5 opacity-0 max-md:opacity-100 group-hover:opacity-100 transition-opacity">
-                      <button
-                        type="button"
-                        title="找类似画面"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void openFindSimilar(s);
-                        }}
-                        className="w-7 h-7 rounded-full bg-black/65 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
-                      >
-                        <Search className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        title="收藏剧照"
-                        onClick={async (e) => {
-                          e.stopPropagation();
-                          const curLiked = likedStillsMap[s.url] ?? Boolean(s.liked);
-                          const nextLiked = !curLiked;
-                          setLikedStillsMap((prev) => ({ ...prev, [s.url]: nextLiked }));
-                          try {
-                            await toggleLikeStill(s.url, s.metadata_id, nextLiked);
-                            pushToast(nextLiked ? '已收藏这张剧照 ♥' : '已取消剧照收藏', 'accent');
-                          } catch {
-                            setLikedStillsMap((prev) => ({ ...prev, [s.url]: curLiked }));
-                            pushToast('剧照收藏更新失败', 'danger');
-                          }
-                        }}
-                        className="w-7 h-7 rounded-full bg-black/65 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
-                      >
-                        <Heart className={`w-3.5 h-3.5 ${(likedStillsMap[s.url] ?? Boolean(s.liked)) ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )
-          ) : null}
-
           {/* Sub 4: 高光片段墙 */}
           {view === 'clips' ? (
             picksError ? <EmptyGlassState title="暂时无法读取高光" desc="请检查连接，收藏记录不会因此移除。"
@@ -2562,7 +1573,6 @@ export const DiscoverPage: React.FC = () => {
           ) : null}
 
           {view === 'prefix' ? <PrefixDictPanel /> : null}
-          {view === 'swipe' ? <SwipeDiscoveryPanel /> : null}
           {view === 'self_facet' ? <VirtualFacetsPanel /> : null}
           {view === 'creators' ? <CreatorDiscoverView isAdmin={isAdmin} /> : null}
           {view === 'dramas' ? (

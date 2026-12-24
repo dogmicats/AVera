@@ -32,9 +32,9 @@ export class BackAudio {
     try {
       const s: avSession.AVSession = await avSession.createAVSession(ctx, 'amane_playback', 'audio');
       await s.setAVMetadata({
-        assetId: 'amane',
-        title: title.length > 0 ? title : 'Amane',
-        artist: 'Amane'
+        assetId: 'avera',
+        title: title.length > 0 ? title : 'AVera',
+        artist: 'AVera'
       });
       await s.setAVPlaybackState({
         state: avSession.PlaybackState.PLAYBACK_STATE_PLAY

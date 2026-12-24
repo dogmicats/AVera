@@ -28,6 +28,14 @@ const PAGE_SIZE: number = 45;
 /** 悬浮 Tab 导航栏占的底部高度：Tab 内的筛选/排序面板要让出这么多，否则最下面被挡住。 */
 export const TAB_SAFE: number = 84;
 
+export const STOCK_OPTIONS: ChipOption[] = [
+  { key: '', label: '全部片源' },
+  { key: 'no_local', label: '无本地片源（仅云端）' },
+  { key: 'local', label: '有本地片源' },
+  { key: 'mixed', label: '云端+本地双份' },
+  { key: 'offline', label: '仅离线' }
+];
+
 export const MOSAIC_OPTIONS: ChipOption[] = [
   { key: '', label: '全部' },
   { key: 'LEAKED', label: '无码流出' },
@@ -197,6 +205,10 @@ export struct BrowseGrid {
   @State error: string = '';
   @State sort: string = 'recent';
   @State order: string = 'desc';
+  @State fStock: string = '';
+  @State fHasStory: boolean = false;
+  @State fHasChapters: boolean = false;
+  @State fHasVisual: boolean = false;
   @State fMosaic: string = '';
   @State fCtype: string = '';
   @State fSub: string = '';
@@ -384,6 +396,18 @@ export struct BrowseGrid {
 
   private filterCount(): number {
     let n: number = 0;
+    if (this.fStock.length > 0) {
+      n++;
+    }
+    if (this.fHasStory) {
+      n++;
+    }
+    if (this.fHasChapters) {
+      n++;
+    }
+    if (this.fHasVisual) {
+      n++;
+    }
     if (this.fMosaic.length > 0) {
       n++;
     }
@@ -450,6 +474,18 @@ export struct BrowseGrid {
     // 清单视图（2.5.5.25）：`collection=<id>` 由 collections 扩展在 browse 里加条件
     if (this.collectionId > 0) {
       parts.push(`collection=${this.collectionId}`);
+    }
+    if (this.fStock.length > 0) {
+      parts.push(`stock=${this.fStock}`);
+    }
+    if (this.fHasStory) {
+      parts.push('has_story=1');
+    }
+    if (this.fHasChapters) {
+      parts.push('has_chapters=1');
+    }
+    if (this.fHasVisual) {
+      parts.push('has_visual=1');
     }
     if (this.fMosaic.length > 0) {
       parts.push(`mosaic=${this.fMosaic}`);
@@ -668,6 +704,10 @@ export struct BrowseGrid {
   }
 
   private resetFilters(): void {
+    this.fStock = '';
+    this.fHasStory = false;
+    this.fHasChapters = false;
+    this.fHasVisual = false;
     this.fMosaic = '';
     this.fCtype = '';
     this.fSub = '';
@@ -876,6 +916,16 @@ export struct BrowseGrid {
 
   private suggestedGroupName(): string {
     const segs: string[] = [];
+    if (this.fStock === 'no_local') {
+      segs.push('仅云端待存本地');
+    } else if (this.fStock === 'local') {
+      segs.push('本地片源');
+    } else if (this.fStock === 'mixed') {
+      segs.push('云端本地双份');
+    }
+    if (this.fHasStory) {
+      segs.push('视觉小说');
+    }
     if (this.fMosaic === 'CRACKED') {
       segs.push('破解');
     } else if (this.fMosaic === 'LEAKED') {
@@ -945,6 +995,10 @@ export struct BrowseGrid {
       if (libKeys.length > 0) {
         lq['libs'] = libKeys.join(',');
       }
+      if (this.fStock.length > 0) { lq['stock'] = this.fStock; }
+      if (this.fHasStory) { lq['has_story'] = '1'; }
+      if (this.fHasChapters) { lq['has_chapters'] = '1'; }
+      if (this.fHasVisual) { lq['has_visual'] = '1'; }
       if (this.fCtype.length > 0) { lq['content_type'] = this.fCtype; }
       if (this.fSub.length > 0) { lq['sub'] = this.fSub; }
       if (this.fMulti.length > 0) { lq['multi'] = this.fMulti; }
@@ -1034,6 +1088,59 @@ export struct BrowseGrid {
         })
       }
       ChipGroup({
+        title: '片源位置', options: STOCK_OPTIONS, current: this.fStock,
+        onPick: (key: string) => {
+          this.fStock = key;
+          this.reload();
+        }
+      })
+      Column({ space: 8 }) {
+        Text('AI 与内容')
+          .fontSize(11.5)
+          .fontColor(Theme.TEXT_FAINT)
+          .width('100%')
+        Flex({ wrap: FlexWrap.Wrap }) {
+          Text('有视觉小说')
+            .fontSize(12)
+            .fontColor(this.fHasStory ? Theme.ACCENT_INK : Theme.TEXT_DIM)
+            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+            .margin({ right: 8, bottom: 8 })
+            .backgroundColor(this.fHasStory ? Theme.accentAlpha(0.20) : Theme.CARD)
+            .border({ width: this.fHasStory ? 1 : 0.5, color: this.fHasStory ? Theme.inkAlpha(0.52) : Theme.STROKE })
+            .borderRadius(14)
+            .onClick(() => {
+              this.fHasStory = !this.fHasStory;
+              this.reload();
+            })
+          Text('已拆解剧情')
+            .fontSize(12)
+            .fontColor(this.fHasChapters ? Theme.ACCENT_INK : Theme.TEXT_DIM)
+            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+            .margin({ right: 8, bottom: 8 })
+            .backgroundColor(this.fHasChapters ? Theme.accentAlpha(0.20) : Theme.CARD)
+            .border({ width: this.fHasChapters ? 1 : 0.5, color: this.fHasChapters ? Theme.inkAlpha(0.52) : Theme.STROKE })
+            .borderRadius(14)
+            .onClick(() => {
+              this.fHasChapters = !this.fHasChapters;
+              this.reload();
+            })
+          Text('有剧照索引')
+            .fontSize(12)
+            .fontColor(this.fHasVisual ? Theme.ACCENT_INK : Theme.TEXT_DIM)
+            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+            .margin({ right: 8, bottom: 8 })
+            .backgroundColor(this.fHasVisual ? Theme.accentAlpha(0.20) : Theme.CARD)
+            .border({ width: this.fHasVisual ? 1 : 0.5, color: this.fHasVisual ? Theme.inkAlpha(0.52) : Theme.STROKE })
+            .borderRadius(14)
+            .onClick(() => {
+              this.fHasVisual = !this.fHasVisual;
+              this.reload();
+            })
+        }
+        .width('100%')
+      }
+      .width('100%')
+      ChipGroup({
         title: '马赛克', options: MOSAIC_OPTIONS, current: this.fMosaic,
         onPick: (key: string) => {
           this.fMosaic = key;
@@ -1119,16 +1226,16 @@ export struct BrowseGrid {
         })
       }
 
-      // 筛选存为分组（同步 Web 端 /api/v1/groups，支持固定到首页）
+      // 筛选存为我的片单（同步 Web 端 /api/v1/groups，支持固定到首页）
       Column({ space: 10 }) {
         Row() {
           Column({ space: 2 }) {
-            Text('将当前筛选存为分组')
+            Text('将当前筛选存为我的片单')
               .fontSize(13.5)
               .fontWeight(FontWeight.Medium)
               .fontColor(Theme.TEXT)
             Text(this.filterCount() > 0 || this.activeLibIds().length > 0 || this.keyword.trim().length > 0
-              ? `当前匹配 ${this.total} 部，可在首页与片库一键切换`
+              ? `当前匹配 ${this.total} 部，新入库自动更新，可在首页与片库一键切换`
               : '先勾选至少一个库或筛选条件后再保存')
               .fontSize(11.5)
               .fontColor(Theme.TEXT_DIM)
@@ -1136,7 +1243,7 @@ export struct BrowseGrid {
           .layoutWeight(1)
           .alignItems(HorizontalAlign.Start)
 
-          Text(this.saveGroupOpen ? '收起' : '存为分组')
+          Text(this.saveGroupOpen ? '收起' : '存为片单')
             .fontSize(12.5)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.saveGroupOpen ? Theme.TEXT_DIM : Theme.ACCENT_INK)
@@ -1161,7 +1268,7 @@ export struct BrowseGrid {
         .alignItems(VerticalAlign.Center)
 
         if (this.saveGroupOpen) {
-          TextInput({ placeholder: '输入分组名称（如：本地破解、高分中字）', text: this.saveGroupName })
+          TextInput({ placeholder: '输入片单名称（如：仅云端高分、本地破解）', text: this.saveGroupName })
             .height(38)
             .fontSize(13.5)
             .fontColor(Theme.TEXT)
@@ -1187,7 +1294,7 @@ export struct BrowseGrid {
           .width('100%')
           .alignItems(VerticalAlign.Center)
 
-          Button(this.savingGroup ? '保存中…' : '确认保存分组')
+          Button(this.savingGroup ? '保存中…' : '确认保存片单')
             .width('100%')
             .height(38)
             .fontSize(13.5)
@@ -1324,7 +1431,7 @@ export struct BrowseGrid {
                   this.reload();
                 })
             } else {
-              Text('在 amane 网页端入库后会自动出现在这里')
+              Text('在 AVera 网页端扫描入库后会自动出现在这里')
                 .fontSize(11)
                 .fontColor(Theme.TEXT_FAINT)
             }
