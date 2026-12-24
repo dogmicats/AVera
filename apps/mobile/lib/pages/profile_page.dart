@@ -18,6 +18,8 @@ import 'connection_page.dart';
 import 'detail_page.dart';
 import 'my_memories_page.dart';
 import 'my_ratings_page.dart';
+import 'downloads_center_page.dart';
+import 'radar_catalogue_page.dart';
 import 'tools_settings_pages.dart';
 
 /// Top-Level Tab #6: Profile, Assets & Autonomous Caretaker Digest (1:1 from amane-hap ProfileTab.ets).
@@ -463,6 +465,20 @@ class _ProfilePageState extends State<ProfilePage> {
                       '本地保存',
                       '网盘转存到 NAS · 进度与暂停',
                       () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const LocalCopiesPage())),
+                    ),
+                  if (app.isLoggedIn && app.isAdmin)
+                    _row(
+                      Icons.downloading_rounded,
+                      '下载中心',
+                      '进行中 / 待核对 · 失败转备用与批量核对',
+                      () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const DownloadsCenterPage())),
+                    ),
+                  if (app.isLoggedIn)
+                    _row(
+                      Icons.radar_rounded,
+                      '追更雷达 · 全员目录',
+                      '全员已有/缺片数与完整作品清单',
+                      () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const RadarCataloguePage())),
                     ),
                 ]),
                 const SizedBox(height: 12),

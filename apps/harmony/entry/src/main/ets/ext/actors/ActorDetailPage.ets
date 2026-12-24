@@ -17,6 +17,7 @@ import { StillsWall } from '../../view/StillsWall';
 import { ContrastFlipCard, ContrastPair } from '../../view/ContrastFlipCard';
 import { Haptics } from '../../common/Haptics';
 import { GlassBack, GlassGlyph } from '../../view/GlassKit';
+import { ActorLocalCopySheet } from '../../view/ActorLocalCopySheet';
 import { safeDetail } from '../../common/Safe';
 import { AppConfig } from '../../common/AppConfig';
 import { ActorIngestButton } from '../ingest/IngestTriage';
@@ -192,6 +193,7 @@ struct ActorDetailPage {
   @State radarOwned: number = 0;
   @State radarTotal: number = 0;
   @State radarBusy: boolean = false;
+  @State showActorLocalCopy: boolean = false;
   /** Phase 4：演员「人设衣橱」横向入口与沉浸相册弹层。 */
   @State outfits: WardrobeOutfit[] = [];
   @State activeOutfit: WardrobeOutfit | undefined = undefined;
@@ -2405,6 +2407,20 @@ struct ActorDetailPage {
             .onClick(() => {
               this.toggleRadar();
             })
+          if (Store.I.me !== undefined && Store.I.isAdmin()) {
+            Text('转存本地')
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.ACCENT_INK)
+              .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+              .backgroundColor(Theme.accentAlpha(0.18))
+              .border({ width: 0.6, color: Theme.inkAlpha(0.42) })
+              .borderRadius(10)
+              .margin({ right: 6, top: 2 })
+              .onClick(() => {
+                this.showActorLocalCopy = true;
+              })
+          }
           if (this.hasLivePortraitEntry()) {
             Text(this.livePortraitChipLabel())
               .fontSize(10)
@@ -3312,6 +3328,16 @@ struct ActorDetailPage {
         .justifyContent(FlexAlign.End)
         .backgroundColor('#88000000')
         .onClick(() => { this.activeOutfit = undefined; })
+      }
+
+      if (this.showActorLocalCopy) {
+        ActorLocalCopySheet({
+          actorId: this.actorId,
+          actorName: this.data.name,
+          onClose: () => {
+            this.showActorLocalCopy = false;
+          }
+        })
       }
 
       if (this.toast.length > 0) {
