@@ -769,7 +769,6 @@ export struct HomeTab {
     // 2.8.2 P1 零割裂冷启：在建连完成之前先同步读一次本地首屏缓存，
     // 命中时首帧直接铺出真实分区 + 顶部玻璃骨架，未命中时维持 HomeGlassSkeleton 占位。
     this.hydrateBootCache();
-    this.loadFeaturedTropes();
     this.load();
     this.glowTimer = setTimeout(() => {
       this.glowTimer = -1;
@@ -985,7 +984,6 @@ export struct HomeTab {
         this.deckSeed = ((this.deckSeed * 1664525 + 1013904223) >>> 0) % 999983 + 1;
         this.deckRotatedAt = Date.now();
       }
-      this.loadFeaturedTropes();
     } catch (err) {
       const e = err as BusinessError;
       this.heroSkeleton = false;
@@ -1022,8 +1020,9 @@ export struct HomeTab {
     }
     this.pulling = true;
     try {
+      // 冷启首帧走服务端缓存（fresh=0），避免每次启动都击穿服务端首页聚合缓存；仅下拉刷新带 fresh=1
       const text: string = await httpGet(
-        `${this.homeUrl(true)}`, Store.I.token);
+        `${this.homeUrl(false)}`, Store.I.token);
       this.home = safeHome(JSON.parse(text) as HomeData);
       this.heroSkeleton = false;
       this.lastLoadAt = Date.now();
@@ -1038,7 +1037,6 @@ export struct HomeTab {
       // 用户主动下拉刷新：立即换一组新的画廊与桥段顺序
       this.deckSeed = ((this.deckSeed * 1664525 + 1013904223) >>> 0) % 999983 + 1;
       this.deckRotatedAt = Date.now();
-      this.loadFeaturedTropes();
     } catch (err) {
       const e = err as BusinessError;
       this.heroSkeleton = false;
@@ -1086,8 +1084,9 @@ export struct HomeTab {
       }
     }
     try {
+      // 冷启首帧走服务端缓存（fresh=0），避免每次启动都击穿服务端首页聚合缓存；仅下拉刷新带 fresh=1
       const text: string = await httpGet(
-        `${this.homeUrl(true)}`, Store.I.token);
+        `${this.homeUrl(false)}`, Store.I.token);
       this.home = safeHome(JSON.parse(text) as HomeData);
       // 留一份给下次冷启动"先画出来"用（含跨内/外网固定键，切网不断档）
       cachePut(url, text, 1800000);
@@ -1109,7 +1108,6 @@ export struct HomeTab {
     this.refreshReasons();
     this.buildLibCards();
     this.buildSections();
-    this.loadFeaturedTropes();
     this.warmHero();
     // 光晕由 aboutToAppear 的 1 秒硬延时触发，这里不再掺一脚
   }

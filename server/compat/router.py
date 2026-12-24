@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import sqlite3
+import threading
 import time
 from collections import Counter
 from typing import Any
@@ -341,11 +342,38 @@ def build_compat_router() -> APIRouter:
             "smart_groups", "group_members", "app_settings", "story_scripts",
             "media_plot_tags", "tombstone_ledger", "meta_override", "collection_items", "temp_cover", "still_likes", "collections",
         )
+        flight_key = (cache_key, tuple(sorted(qp.items())), version, refresh, dt.date.today().isoformat())
         with ctx._home_snapshot_lock:
             entry = cache.get(cache_key)
             if (not refresh and entry and entry[0] > time.monotonic() and entry[1] == qp
                     and entry[3] == version and entry[2]["home_date"] == dt.date.today().isoformat()):
                 return entry[2]
+            flights = getattr(ctx, "_home_snapshot_flights", None)
+            if flights is None:
+                flights = ctx._home_snapshot_flights = {}
+            flight = flights.get(flight_key)
+            leader = flight is None
+            if leader:
+                flight = flights[flight_key] = {"event": threading.Event()}
+        if not leader:
+            flight["event"].wait()
+            if "error" in flight:
+                raise flight["error"]
+            return flight["result"]
+
+        try:
+            result = _build_compat_home(principal, ctx, qp, allowed_libs, cache_key, refresh, cache, version)
+            flight["result"] = result
+            return result
+        except BaseException as exc:
+            flight["error"] = exc
+            raise
+        finally:
+            with ctx._home_snapshot_lock:
+                flights.pop(flight_key, None)
+                flight["event"].set()
+
+    def _build_compat_home(principal, ctx, qp, allowed_libs, cache_key, refresh, cache, version):
         if refresh:
             ctx.search_curate.invalidate_daily_recommendations_cache(principal.user_id)
         with ctx.db.user_db() as uconn:

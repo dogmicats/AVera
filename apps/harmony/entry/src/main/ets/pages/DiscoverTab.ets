@@ -25,6 +25,7 @@ interface GalleryBrowseResp {
   cards?: GalleryCardItem[];
   groups?: GalleryCardItem[];
   items?: GalleryCardItem[];
+  terms?: GalleryCardItem[];
 }
 
 interface DiscoverShortcut {
@@ -55,6 +56,8 @@ export struct DiscoverTab {
   @State books: AnalyzedFilmItem[] = [];
   @State pulling: boolean = false;
   @State loading: boolean = true;
+  private loadingInFlight: boolean = false;
+  private lastLoadAt: number = 0;
   private navStack: NavPathStack = new NavPathStack();
   private sc: Scroller = new Scroller();
 
@@ -63,14 +66,25 @@ export struct DiscoverTab {
   }
 
   onRefresh(): void {
+    if (this.refreshKey <= 0) {
+      return;
+    }
     this.loadAll();
   }
 
   private async loadAll(): Promise<void> {
     if (!Store.I.ready || Store.I.user.length === 0) {
       this.loading = false;
+      this.pulling = false;
       return;
     }
+    const now: number = Date.now();
+    if (this.loadingInFlight || (!this.pulling && this.galleryCards.length > 0 && now - this.lastLoadAt < 5000)) {
+      this.pulling = false;
+      return;
+    }
+    this.loadingInFlight = true;
+    this.lastLoadAt = now;
     try {
       await Promise.all([
         this.loadGallery(),
@@ -78,6 +92,7 @@ export struct DiscoverTab {
         this.loadBooks()
       ]);
     } finally {
+      this.loadingInFlight = false;
       this.loading = false;
       this.pulling = false;
     }
@@ -92,9 +107,11 @@ export struct DiscoverTab {
         15000
       );
       const res: GalleryBrowseResp = JSON.parse(raw) as GalleryBrowseResp;
-      const list: GalleryCardItem[] = res.cards !== undefined && Array.isArray(res.cards)
-        ? res.cards
-        : (res.groups !== undefined && Array.isArray(res.groups) ? res.groups : []);
+      const list: GalleryCardItem[] = res.terms !== undefined && Array.isArray(res.terms) && res.terms.length > 0
+        ? res.terms
+        : (res.cards !== undefined && Array.isArray(res.cards) && res.cards.length > 0
+          ? res.cards
+          : (res.groups !== undefined && Array.isArray(res.groups) ? res.groups : []));
       this.galleryCards = list.slice(0, 10);
     } catch (_err) {
       // 忽略网络错误
