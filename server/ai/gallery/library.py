@@ -270,8 +270,8 @@ def _scope(ctx, user):
     return user.user_id, None if allowed is None else frozenset(allowed), frozenset(hidden)
 
 
-def _solo_actor(raw):
-    """Only a work with exactly one distinct artist can name every frame's actor."""
+def _solo_actor(raw, male_names):
+    """Only a work with exactly one non-male credit can name an actor."""
     try:
         actors = json.loads(raw) if raw else []
     except (TypeError, ValueError):
@@ -279,7 +279,7 @@ def _solo_actor(raw):
     if not isinstance(actors, list):
         return ""
     names = list(dict.fromkeys(a.strip() for a in actors
-                               if isinstance(a, str) and a.strip()))
+                               if isinstance(a, str) and a.strip() and a.strip() not in male_names))
     return names[0] if len(names) == 1 else ""
 
 
@@ -302,9 +302,12 @@ def _rows(ctx, scope, iid=None):
     # private subscription picture into another reader's visible catalogue.
     with ctx.db.catalog_for_user(uid) as db:
         db.execute("BEGIN")
+        male_names = {str(name).strip() for name, gender in db.execute(
+            "SELECT canonical_name,gender FROM actors")
+            if str(gender or "").strip().lower() in ("male", "m", "\u7537")}
         cur = db.execute("SELECT ci.id,ci.canonical_key,ci.title,ci.number,ci.extrafanart_json,ci.actors_json "
                          "FROM catalog_items ci WHERE " + " AND ".join(where), args)
-        albums = {key: (mid, title, number, photos, _solo_actor(actors))
+        albums = {key: (mid, title, number, photos, _solo_actor(actors, male_names))
                   for mid, key, title, number, photos, actors in cur}
         originals = {}
         def refs(key):
