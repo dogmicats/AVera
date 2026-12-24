@@ -1,29 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Bookmark, Building2, Clapperboard, Heart, Layers, Layers3, Search, Split, Tag, X, type LucideIcon } from 'lucide-react';
+import { Bookmark, Building2, Clapperboard, Heart, Layers, Layers3, Search, Tag, X, type LucideIcon } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { fetchSmartGroupsV1 } from '@/api/averaV1';
-import { fetchFacetsPage, fetchPlotTagsPage, toggleFacetFavorite, type PlotTagSort } from '@/api/client';
-import {
-  PlotSortCapsulesBar,
-  buildPlotTagUrl,
-  capturePlotCardOrigin,
-  nextPlotSeed,
-} from '@/components/discover/PlotTagHeroMorph';
-import { useExperienceCapabilities } from '@/api/firstRun';
+import { fetchFacetsPage, toggleFacetFavorite } from '@/api/client';
 import { useApp } from '@/state/appStore';
-import { AmbientBackdrop, EmptyGlassState, GlassCapsule, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
-import { SceneArt, collectPlotTagArt } from '@/components/media/SceneArt';
+import { AmbientBackdrop, EmptyGlassState, GlassCapsule, SkeletonBlock } from '@/components/ui/GlassKit';
 import { useMemoryAccess } from '@/components/PersonalMemory';
 import { clearPersonalTagNames, rememberPersonalTagName } from '@/components/PersonalTags';
 import type { FacetItem } from '@/types/amane';
 
-type FacetKind = 'tag' | 'plot' | 'series' | 'director' | 'studio' | 'user_tag';
+type FacetKind = 'tag' | 'series' | 'director' | 'studio' | 'user_tag';
 
 const KIND_TABS: Array<{ key: FacetKind; label: string; icon: LucideIcon }> = [
   { key: 'tag', label: '标签', icon: Tag },
-  { key: 'plot', label: '剧情', icon: Split },
   { key: 'series', label: '系列', icon: Layers3 },
   { key: 'director', label: '导演', icon: Clapperboard },
   { key: 'studio', label: '制片商', icon: Building2 },
@@ -62,15 +53,17 @@ export const FacetsPage: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { pushToast, authUser } = useApp();
+  const { pushToast } = useApp();
   const memoryAccess = useMemoryAccess();
-  const isAdmin = !authUser || authUser.role === 'admin';
-  const { data: expCap, hasLoaded: expCapLoaded } = useExperienceCapabilities();
-  const canConfigureAi = expCapLoaded ? expCap.can_configure : isAdmin;
 
   const requestedKind = searchParams.get('kind');
   const kind: FacetKind = KIND_TABS.find(t => t.key === requestedKind)?.key ?? 'tag';
   const groupKey = searchParams.get('group')?.trim() || '';
+  useEffect(() => {
+    if (requestedKind === 'plot') {
+      navigate(groupKey ? `/discover?tab=plot&group=${encodeURIComponent(groupKey)}` : '/discover?tab=plot', { replace: true });
+    }
+  }, [requestedKind, groupKey, navigate]);
   const { data: smartGroups = [] } = useQuery({
     queryKey: ['smart-groups'],
     queryFn: fetchSmartGroupsV1,
@@ -121,49 +114,7 @@ export const FacetsPage: React.FC = () => {
     queryFn: ({ pageParam }) =>
       fetchFacetsPage(kind, q, { sort: sortBy, order, favorite: effectiveOnlyFav, groupKey: groupKey || undefined, limit: PAGE_SIZE, offset: pageParam }),
     getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.offset + lastPage.limit : undefined),
-    enabled: kind !== 'plot' && (!isUserTag || memoryAccess.enabled),
-  });
-
-  const [plotSort, setPlotSort] = useState<PlotTagSort>(() => {
-    try {
-      const saved = window.sessionStorage.getItem('avera:facets:plot_sort');
-      if (saved === 'discover' || saved === 'fresh' || saved === 'hidden' || saved === 'random' || saved === 'popular') {
-        return saved;
-      }
-    } catch { /* ignore */ }
-    return 'discover';
-  });
-  const [plotSeed, setPlotSeed] = useState<number>(() => {
-    try {
-      const saved = Number(window.sessionStorage.getItem('avera:facets:plot_seed') || 0);
-      if (Number.isFinite(saved) && saved > 0) return saved;
-    } catch { /* ignore */ }
-    return nextPlotSeed(0);
-  });
-  useEffect(() => {
-    try {
-      window.sessionStorage.setItem('avera:facets:plot_sort', plotSort);
-      window.sessionStorage.setItem('avera:facets:plot_seed', String(plotSeed));
-    } catch { /* ignore */ }
-  }, [plotSort, plotSeed]);
-
-  const {
-    data: plotPages,
-    isLoading: loadingPlot,
-    isFetching: fetchingPlot,
-    isError: errorPlot,
-    refetch: refetchPlot,
-    fetchNextPage: fetchNextPlot,
-    hasNextPage: hasMorePlot,
-    isFetchingNextPage: loadingMorePlot,
-  } = useInfiniteQuery({
-    queryKey: ['facets-plot-tags', q, plotSort, plotSeed, groupKey],
-    initialPageParam: 0,
-    queryFn: ({ pageParam }) =>
-      fetchPlotTagsPage(q, { limit: PAGE_SIZE, offset: pageParam, sort: plotSort, seed: plotSeed, groupKey: groupKey || undefined }),
-    getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.offset + lastPage.limit : undefined),
-    placeholderData: (prev) => prev,
-    enabled: kind === 'plot',
+    enabled: !isUserTag || memoryAccess.enabled,
   });
 
   const facets = useMemo(() => {
@@ -187,23 +138,8 @@ export const FacetsPage: React.FC = () => {
     for (const f of facets) rememberPersonalTagName(memoryAccess.scope, f.id, f.name);
   }, [isUserTag, memoryAccess.enabled, memoryAccess.scope, facets]);
 
-  const plotTags = useMemo(() => {
-    const seen = new Set<number>();
-    const out = [];
-    for (const pg of plotPages?.pages ?? []) {
-      for (const it of pg.items) {
-        if (!seen.has(it.id)) {
-          seen.add(it.id);
-          out.push(it);
-        }
-      }
-    }
-    return out;
-  }, [plotPages]);
-  const plotTotal = plotPages?.pages?.[0]?.total ?? plotTags.length;
-
-  const hasMore = kind === 'plot' ? Boolean(hasMorePlot) : Boolean(hasMoreFacets);
-  const loadingMore = kind === 'plot' ? loadingMorePlot : loadingMoreFacets;
+  const hasMore = Boolean(hasMoreFacets);
+  const loadingMore = loadingMoreFacets;
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -212,15 +148,14 @@ export const FacetsPage: React.FC = () => {
     const io = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
-          if (kind === 'plot') void fetchNextPlot();
-          else void fetchNextFacets();
+          void fetchNextFacets();
         }
       },
       { rootMargin: '320px' },
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [fetchNextFacets, fetchNextPlot, hasMore, kind, loadingMore]);
+  }, [fetchNextFacets, hasMore, loadingMore]);
 
   const switchKind = (next: FacetKind) => {
     setQ('');
@@ -243,7 +178,7 @@ export const FacetsPage: React.FC = () => {
     }
   };
 
-  const isLoading = kind === 'plot' ? loadingPlot : (isUserTag && !memoryAccess.enabled ? false : loadingFacets);
+  const isLoading = isUserTag && !memoryAccess.enabled ? false : loadingFacets;
 
   return (
     <div className="space-y-5">
@@ -256,7 +191,7 @@ export const FacetsPage: React.FC = () => {
             {KIND_TABS.find((t) => t.key === kind)?.label || '分类'}
           </h1>
           <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--soft)] text-[var(--ink)] tabular-nums">
-            {kind === 'plot' ? plotTotal : facetsTotal}
+            {facetsTotal}
           </span>
           {groupKey ? (
             <button
@@ -283,44 +218,40 @@ export const FacetsPage: React.FC = () => {
             />
           </div>
 
-          {kind !== 'plot' ? (
-            <>
-              <select
-                aria-label="分类排序" value={sortBy}
-                onChange={(e) => {
-                  const opt = sortOpts.find((o) => o.key === e.target.value);
-                  setSortBy(e.target.value);
-                  if (opt) setOrder(opt.defOrder);
-                }}
-                className="px-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white cursor-pointer"
-              >
-                {sortOpts.map((o) => (
-                  <option key={o.key} value={o.key} className="bg-[var(--bg-raised)]">
-                    {o.label}
-                  </option>
-                ))}
-              </select>
+          <select
+            aria-label="分类排序" value={sortBy}
+            onChange={(e) => {
+              const opt = sortOpts.find((o) => o.key === e.target.value);
+              setSortBy(e.target.value);
+              if (opt) setOrder(opt.defOrder);
+            }}
+            className="px-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white cursor-pointer"
+          >
+            {sortOpts.map((o) => (
+              <option key={o.key} value={o.key} className="bg-[var(--bg-raised)]">
+                {o.label}
+              </option>
+            ))}
+          </select>
 
-              <GlassCapsule
-                size="sm"
-                title={order === 'desc' ? '当前降序，点击切升序' : '当前升序，点击切降序'}
-                onClick={() => setOrder((o) => (o === 'desc' ? 'asc' : 'desc'))}
-              >
-                {order === 'desc' ? '↓ 降序' : '↑ 升序'}
-              </GlassCapsule>
+          <GlassCapsule
+            size="sm"
+            title={order === 'desc' ? '当前降序，点击切升序' : '当前升序，点击切降序'}
+            onClick={() => setOrder((o) => (o === 'desc' ? 'asc' : 'desc'))}
+          >
+            {order === 'desc' ? '↓ 降序' : '↑ 升序'}
+          </GlassCapsule>
 
-              {kind !== 'user_tag' ? (
-                <GlassCapsule size="sm" active={onlyFav} onClick={() => setOnlyFav((v) => !v)}>
-                  <Heart className={`w-3.5 h-3.5 ${onlyFav ? 'fill-current' : ''}`} /> 只看收藏
-                </GlassCapsule>
-              ) : null}
-            </>
+          {kind !== 'user_tag' ? (
+            <GlassCapsule size="sm" active={onlyFav} onClick={() => setOnlyFav((v) => !v)}>
+              <Heart className={`w-3.5 h-3.5 ${onlyFav ? 'fill-current' : ''}`} /> 只看收藏
+            </GlassCapsule>
           ) : null}
         </div>
       </div>
 
       <div role="group" aria-label="选择分类"
-        className="grid grid-cols-3 sm:grid-cols-6 gap-1 sm:gap-1.5 p-1.5 rounded-2xl glass-bar edge-light-subtle">
+        className="grid grid-cols-3 sm:grid-cols-5 gap-1 sm:gap-1.5 p-1.5 rounded-2xl glass-bar edge-light-subtle">
         {KIND_TABS.map(({ key, label, icon: Icon }) => (
           <button key={key} type="button" onClick={() => switchKind(key)} aria-pressed={kind === key}
             className={`relative flex items-center justify-center
@@ -335,46 +266,14 @@ export const FacetsPage: React.FC = () => {
         ))}
       </div>
 
-      {kind === 'plot' && !q.trim() ? (
-        <PlotSortCapsulesBar
-          sort={plotSort}
-          onSelectSort={(next) => {
-            if (next === plotSort && (next === 'discover' || next === 'hidden' || next === 'random')) {
-              setPlotSeed((s) => nextPlotSeed(s));
-              return;
-            }
-            setPlotSort(next);
-            if (next === 'discover' || next === 'hidden' || next === 'random') {
-              setPlotSeed((s) => (s > 0 ? s : nextPlotSeed(0)));
-            }
-          }}
-          onShuffle={() => {
-            if (plotSort === 'popular' || plotSort === 'fresh') {
-              setPlotSort('discover');
-            }
-            setPlotSeed((s) => nextPlotSeed(s));
-          }}
-          fetching={fetchingPlot}
-          canRandomOpen={plotTags.length > 1}
-          onRandomOpen={() => {
-            const pick = plotTags[Math.floor(Math.random() * plotTags.length)];
-            if (pick) {
-              navigate(buildPlotTagUrl(pick), {
-                state: { plotHero: capturePlotCardOrigin(null, pick, { fromPath: '/facets?kind=plot', fromLabel: '返回剧情分类' }) },
-              });
-            }
-          }}
-        />
-      ) : null}
-
       {/* 内容区 */}
-      {(kind === 'plot' ? errorPlot : errorFacets) ? (
+      {errorFacets ? (
         <EmptyGlassState
           icon={<Tag className="w-6 h-6" />}
           title="分类列表加载失败"
           desc="请检查网络连接或服务端状态后重试。"
           action={
-            <GlassCapsule size="sm" onClick={() => void (kind === 'plot' ? refetchPlot() : refetchFacets())}>
+            <GlassCapsule size="sm" onClick={() => void refetchFacets()}>
               重试加载
             </GlassCapsule>
           }
@@ -385,73 +284,6 @@ export const FacetsPage: React.FC = () => {
             <SkeletonBlock key={i} className={isLane ? 'h-28 rounded-2xl' : 'h-28 rounded-xl'} />
           ))}
         </div>
-      ) : kind === 'plot' ? (
-        plotTags.length === 0 ? (
-          <EmptyGlassState
-            icon={<Tag className="w-6 h-6" />}
-            title={
-              q.trim()
-                ? `没有找到「${q.trim()}」`
-                : expCapLoaded && !expCap.plot_split
-                  ? '尚未配置 AI 剧情拆解模型'
-                  : '暂无剧情分类'
-            }
-            desc={
-              q.trim()
-                ? undefined
-                : expCapLoaded && !expCap.plot_split
-                  ? canConfigureAi
-                    ? '配置 AI 模型后，可在影片详情页拆解章节并沉淀剧情桥段'
-                    : '请联系管理员配置 AI 模型后开启剧情桥段功能'
-                  : '在影片详情页点击「立即 AI 拆解章节」，系统会自动沉淀剧情桥段与台词金句'
-            }
-            action={
-              !q.trim() && expCapLoaded && !expCap.plot_split && canConfigureAi ? (
-                <PrimaryCta size="sm" onClick={() => navigate('/admin?tab=ai')}>
-                  前往配置 AI 模型
-                </PrimaryCta>
-              ) : undefined
-            }
-          />
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-            {plotTags.map((tag) => (
-              <div
-                key={tag.id}
-                onClick={(e) =>
-                  navigate(buildPlotTagUrl(tag), {
-                    state: {
-                      plotHero: capturePlotCardOrigin(e.currentTarget, tag, {
-                        fromPath: '/facets?kind=plot',
-                        fromLabel: '返回剧情分类',
-                      }),
-                    },
-                  })
-                }
-                className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all bg-[var(--card)]"
-              >
-                <SceneArt
-                  sources={collectPlotTagArt(tag)}
-                  alt={tag.name}
-                  label={tag.name}
-                  hint={tag.category}
-                  variant="plot"
-                  imgClassName="object-[50%_20%] group-hover:scale-105 transition-transform duration-500 motion-reduce:transform-none"
-                />
-                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/90 via-black/35 to-transparent" />
-                <div className="absolute bottom-3 inset-x-3.5 space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-bold text-white truncate">{tag.name}</span>
-                    <span className="text-xs text-[var(--ink)] tabular-nums shrink-0">{tag.count || 0} 部</span>
-                  </div>
-                  {tag.hook_quote ? (
-                    <p className="text-[11px] text-[var(--gold)] line-clamp-1">{tag.hook_quote}</p>
-                  ) : null}
-                </div>
-              </div>
-            ))}
-          </div>
-        )
       ) : facets.length === 0 ? (
         isUserTag ? (
           <EmptyGlassState
@@ -669,14 +501,11 @@ export const FacetsPage: React.FC = () => {
           <GlassCapsule
             size="sm"
             disabled={loadingMore}
-            onClick={() => {
-              if (kind === 'plot') void fetchNextPlot();
-              else void fetchNextFacets();
-            }}
+            onClick={() => void fetchNextFacets()}
           >
             {loadingMore
               ? '正在加载更多…'
-              : `加载更多（已显示 ${kind === 'plot' ? plotTags.length : facets.length} / 共 ${kind === 'plot' ? plotTotal : facetsTotal}）`}
+              : `加载更多（已显示 ${facets.length} / 共 ${facetsTotal}）`}
           </GlassCapsule>
         </div>
       ) : null}

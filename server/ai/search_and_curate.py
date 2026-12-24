@@ -111,11 +111,11 @@ def _norm_number(num: str) -> str:
 
 _REISSUE_BASE_SERIES = (
     "IPX|IPZ|IPZZ|SSNI|SSIS|SONE|MIDV|MIDE|MIDA|JUQ|JUR|JUL|STARS|SDDE|"
-    "ABP|ABF|ABW|PRED|SNIS|SOE|FSDSS|START|DASS|CAWD|MIMK|PPPE|PPPD|DASD|"
-    "MEYD|MIAA|MIAB|NIMA|HMN|WAAA|ATID|ADN|SHKD|RBD|NSFS|ROE|MVSD|ROYD"
+    "ABP|ABF|ABW|PRED|SNIS|SNOS|OAE|SRO|SOE|FSDSS|START|DASS|CAWD|MIMK|PPPE|PPPD|DASD|"
+    "MEYD|MIAA|MIAB|NIMA|HMN|WAAA|ATID|ADN|SHKD|REBD|RBD|NSFS|ROE|MVSD|ROYD"
 )
 _REISSUE_2DIGIT_RE = re.compile(rf"^\d{{2}}({_REISSUE_BASE_SERIES})-?(\d{{3,5}})$")
-_PRESTIGE_BONUS_RE = re.compile(r"^(?:[A-Z]{0,2}TKT|GOOE)([A-Z]{3,5})-?(\d{3,5})$")
+_PRESTIGE_BONUS_RE = re.compile(r"^(?:[A-Z]{0,2}TKT|TK|K9|GOOE)([A-Z]{3,5})-?(\d{3,5})$")
 
 
 def base_work_number(num: str) -> str:
@@ -125,6 +125,9 @@ def base_work_number(num: str) -> str:
     if m:
         return f"{m[1]}-{m[2]}"
     m = _PRESTIGE_BONUS_RE.fullmatch(s)
+    if m:
+        return f"{m[1]}-{m[2]}"
+    m = re.fullmatch(rf"(?:K|9|BD)({_REISSUE_BASE_SERIES})-?(\d{{3,5}})", s)
     if m:
         return f"{m[1]}-{m[2]}"
     m = _REISSUE_2DIGIT_RE.fullmatch(s)
@@ -163,7 +166,7 @@ def _parse_js_date(raw: str) -> str:
 _JAVDB_RESERVED = {"censored", "uncensored", "western", "fc2", "ranking", "list", "search", "actors", "makers", "series"}
 
 
-_REISSUE_PREFIX_RE = re.compile(rf"^(?:K|TK|9|BD)(?:{_REISSUE_BASE_SERIES})-\d+$", re.I)
+_REISSUE_PREFIX_RE = re.compile(rf"^(?:K9|K|TK|9|BD)(?:{_REISSUE_BASE_SERIES})-\d+$", re.I)
 _VR_PREFIX_RE = re.compile(r"^(?:[A-Z0-9]{1,5}VR(?:SS|T)?|VR[A-Z]{2,4})$", re.I)
 
 
@@ -185,7 +188,7 @@ def _radar_defaults():
             r"(BEST|総集編|总集篇|ベスト|合集|精选|精選|4時間|6時間|8時間|10時間|12時間|16時間|24時間|\d{1,2}時間超|4小时|8小时|"
             r"\d+人\d+時間|大集合|COMPLETE|BOX|オムニバス|Special\s*DVD|スペシャルDVD|キャンペーン|"
             r"【プレコレ】|【数量限定】|特典DVD付き|A[45]フォトカード|A[45]ポスター|アクリルフレーム|アクリルスタンド|マグネットと特典|"
-            r"生写真\d*枚付き|特典付き|カチコチTV|メイキング|大全集|永久保存版|\bVR\b|【VR】)"
+            r"生写真\d*枚(?:付き|セット)|チェキセット|ブルーレイディスク|【FANZA限定】.*(?:セット|チェキ|生写真|ブルーレイ)|特典付き|カチコチTV|メイキング|大全集|永久保存版|\bVR\b|【VR】)"
         ),
     }
 
@@ -195,6 +198,8 @@ def detect_noise(number: str, title: str, runtime: int = 0,
     mf = _radar_defaults()
     norm = _norm_number(number)
     prefix = norm.split("-")[0] if "-" in norm else norm
+    if base_work_number(norm).split("-")[0] in ("OAE", "MMR"):
+        return "写真/活动周边"
     if base_work_number(norm) != norm:
         return "重发/蓝光版"
     if prefix in ("OAE", "MMR") or (prefix == "R" and re.fullmatch(r"R-\d{3,4}", norm)):
@@ -218,9 +223,9 @@ def detect_noise(number: str, title: str, runtime: int = 0,
         m = re.search(rx, title, re.IGNORECASE)
         if m:
             return f"标题合集词({m.group(0)})"
-    if runtime and runtime > 180:
+    if runtime and runtime > 240:
         return f"超长片长({runtime}分钟)"
-    if cast_count >= 4 and not t_set.intersection({"単体作品", "单体作品"}):
+    if cast_count >= 5 and not t_set.intersection({"単体作品", "单体作品"}):
         return f"多人拼盘({cast_count}人)"
     return ""
 

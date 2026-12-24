@@ -84,12 +84,12 @@ def test_collection_scope(api, monkeypatch):
     c, ctx = api
     aid = sample(ctx, monkeypatch)
     data = feed(c, aid)
-    assert data["tab_counts"] == dict(all=2, missing_old=1, missing_new=1, upcoming=1, wanted=0)
+    assert data["tab_counts"] == dict(all=2, missing_old=1, missing_new=1, upcoming=2, wanted=0)
     assert [x["number"] for x in data["items"]] == ["DOC-012","DOC-011"]
     assert data["follows"][0]["missing_count"] == 2
     assert data["collection"]["total"] == 3 and data["collection"]["owned"] == 1
     assert feed(c, aid, "missing_old")["items"][0]["number"] == "DOC-011"
-    assert feed(c, aid, "upcoming")["items"][0]["number"] == "DOC-013"
+    assert {row["number"] for row in feed(c, aid, "upcoming")["items"]} == {"DOC-013", "DOC-014"}
     assert not c.get("/api/user/radar", params={"actor_id":aid}).json()["items"]
     for key in ("DOC-013", "DOC-014", "DOC-015", "DOC-016", "DOC-017"):
         assert choice(c, key).status_code == 409
@@ -97,8 +97,8 @@ def test_collection_scope(api, monkeypatch):
     from server.ingest import work_index
     with ctx.db.user_db() as conn:
         group = work_index.WorkIndex(conn,1).groups["DOC-014"]
-        assert group.state == "needs_review" and not group.matches("review")
-        assert work_index.pending_history(conn,1,"DOC-014") == "uncertain"
+        assert group.state == "pending" and group.matches("review")
+        assert work_index.pending_history(conn,1,"DOC-014") == ""
         assert conn.execute("SELECT decision FROM subscription_pool_items").fetchall()[0][0] == "pending"
         assert not conn.execute("SELECT 1 FROM radar_items").fetchone()
         assert not conn.execute("SELECT 1 FROM download_tasks").fetchone()
@@ -208,3 +208,21 @@ def test_name_only_subscription_and_other_account(api):
     with ctx.db.user_db() as db:
         assert not db.execute("SELECT 1 FROM subscription_pool_items").fetchone()
     assert choice(c,"DOC-020").is_success
+
+
+def test_existing_pool_conflict_window():
+    import sqlite3
+    from server.ingest.work_index import radar_conflicts
+    conn = sqlite3.connect(":memory:")
+    conn.executescript("""
+        CREATE TABLE radar_catalogue(user_id, target, number, site, released, folded);
+        CREATE TABLE subscription_pool_items(user_id, canonical_key, channel, decision);
+        CREATE TABLE radar_subscriptions(user_id, kind, target_value, baseline_date);
+        INSERT INTO subscription_pool_items VALUES(1, 'SNOS-109', 'actor_radar', 'pending');
+        INSERT INTO radar_subscriptions VALUES(1, 'actor', 'actor', '2020-01-01');
+        INSERT INTO radar_catalogue VALUES(1, 'actor', 'SNOS-109', 'one', '2024-12-27', 0);
+        INSERT INTO radar_catalogue VALUES(1, 'actor', 'SNOS-109', 'two', '2025-01-14', 0);
+    """)
+    assert radar_conflicts(conn, 1) == set()
+    conn.execute("UPDATE radar_catalogue SET released='2025-03-01' WHERE site='two'")
+    assert radar_conflicts(conn, 1) == {"SNOS-109"}

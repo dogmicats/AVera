@@ -665,10 +665,10 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                       </span>
                       <button
                         type="button"
-                        title="去片库新建或固定片单"
-                        aria-label="新建自定义片单"
-                        onClick={() => navigate('/library')}
-                        className="p-0.5 rounded-md text-white/35 hover:text-[var(--ink)] hover:bg-white/[0.08] transition-colors cursor-pointer"
+                        title="新建智能片单（前往高级筛选组合条件并保存）"
+                        aria-label="新建我的片单"
+                        onClick={() => navigate('/filter')}
+                        className="p-0.5 rounded-md text-white/40 hover:text-[var(--ink)] hover:bg-white/[0.08] transition-colors cursor-pointer"
                       >
                         <Plus className="w-3.5 h-3.5" />
                       </button>
