@@ -814,6 +814,14 @@ export interface ShortsItem {
   actor_id?: number;
   palette?: MediaPalette;
   cues?: Array<{ s: number; e: number; t: string }>;
+  full_play?: boolean;
+  content_type?: string;
+  episode_label?: string;
+  drama_key?: string;
+  drama_title?: string;
+  season?: number;
+  episode_number?: number;
+  finished?: boolean;
 }
 
 export interface RadarCoverage {

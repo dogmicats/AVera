@@ -4,7 +4,7 @@ import { CreatorSourceNotice } from '@/components/SiteRepairLink';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, ArrowUpRight, Bell, Building2, Camera, Check, Clock, Compass, Copy, Film, Layers, Magnet, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, Bell, Building2, Camera, Check, Clock, Compass, Copy, Film, Layers, Magnet, PackageOpen, Play, Sparkles, UserRound, X } from 'lucide-react';
 import { formatBytes, formatTime } from '@/adapters/player';
 import { transport } from '@/adapters/transport';
 import { copyToClipboard } from '@/utils/clipboard';
@@ -1597,10 +1597,26 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     return (
       <div className="space-y-4">
         {isInfluencer && isAdmin && cr && !privacyMasked && <CreatorEditor key={cr.id} creator={cr} changed={invalidateAll}/>}
-        {isInfluencer && isAdmin && cr && !privacyMasked &&
-          <GlassCapsule size="sm" onClick={() => void handleSniffCreator(cr.id, cr.name)}>
-            <Magnet className="w-3.5 h-3.5" /> 搜片源
-          </GlassCapsule>}
+        {isInfluencer && cr && !privacyMasked && (
+          <div className="flex flex-wrap items-center gap-2">
+            <GlassCapsule
+              size="sm"
+              onClick={() =>
+                navigate(
+                  `/shorts?mode=cn_clips&creator_id=${cr.id}&creator_name=${encodeURIComponent(cr.name)}`,
+                )
+              }
+              title="连续刷这位创作者的全部短片（5 分钟以内自动完整播放）"
+            >
+              <Play className="w-3.5 h-3.5 text-[var(--ink)] fill-current" /> 连续刷短片
+            </GlassCapsule>
+            {isAdmin && (
+              <GlassCapsule size="sm" onClick={() => void handleSniffCreator(cr.id, cr.name)}>
+                <Magnet className="w-3.5 h-3.5" /> 搜片源
+              </GlassCapsule>
+            )}
+          </div>
+        )}
         {isInfluencer ? (
           <LocalInfluencerProfileHeader
             creator={cr}

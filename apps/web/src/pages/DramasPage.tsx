@@ -513,9 +513,18 @@ export const DramasPage: React.FC = () => {
 
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     {playablePrimary ? (
-                      <PrimaryCta size="sm" onClick={() => navigate(buildPlayUrl(drama.key, playablePrimary))}>
-                        <Play className="w-3.5 h-3.5 fill-current" /> {playCtaText}
-                      </PrimaryCta>
+                      <>
+                        <PrimaryCta size="sm" onClick={() => navigate(buildPlayUrl(drama.key, playablePrimary))}>
+                          <Play className="w-3.5 h-3.5 fill-current" /> {playCtaText}
+                        </PrimaryCta>
+                        <GlassCapsule
+                          size="sm"
+                          onClick={() => navigate(`/shorts?mode=drama&drama=${encodeURIComponent(drama.key)}`)}
+                          title="进入上下滑连刷模式，自动顺序连播全集"
+                        >
+                          <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 连刷全集
+                        </GlassCapsule>
+                      </>
                     ) : null}
                     <GlassCapsule
                       size="sm"
@@ -865,15 +874,24 @@ export const DramasPage: React.FC = () => {
                     </div>
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
                       {playable ? (
-                        <PrimaryCta
-                          size="sm"
-                          onClick={() => navigate(buildPlayUrl(heroContinueDrama.key, playable))}
-                        >
-                          <Play className="w-3.5 h-3.5 fill-current" />
-                          {playable === heroContinueDrama.resume
-                            ? `继续看 ${playable.episode_label}`
-                            : `播放 ${playable.episode_label}`}
-                        </PrimaryCta>
+                        <>
+                          <PrimaryCta
+                            size="sm"
+                            onClick={() => navigate(buildPlayUrl(heroContinueDrama.key, playable))}
+                          >
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                            {playable === heroContinueDrama.resume
+                              ? `继续看 ${playable.episode_label}`
+                              : `播放 ${playable.episode_label}`}
+                          </PrimaryCta>
+                          <GlassCapsule
+                            size="sm"
+                            onClick={() => navigate(`/shorts?mode=drama&drama=${encodeURIComponent(heroContinueDrama.key)}`)}
+                            title="进入短剧连刷模式，上下滑顺序连播"
+                          >
+                            <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 连刷全集
+                          </GlassCapsule>
+                        </>
                       ) : null}
                       {canSniff ? (
                         <GlassCapsule size="sm" onClick={() => openSniffModal(heroContinueDrama, true)}>
