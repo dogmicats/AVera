@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
-import { Bookmark, Building2, Clapperboard, Heart, Layers3, Search, Split, Tag, type LucideIcon } from 'lucide-react';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Bookmark, Building2, Clapperboard, Heart, Layers, Layers3, Search, Split, Tag, X, type LucideIcon } from 'lucide-react';
 import { transport } from '@/adapters/transport';
+import { fetchSmartGroupsV1 } from '@/api/averaV1';
 import { fetchFacetsPage, fetchPlotTagsPage, toggleFacetFavorite, type PlotTagSort } from '@/api/client';
 import {
   PlotSortCapsulesBar,
@@ -69,6 +70,18 @@ export const FacetsPage: React.FC = () => {
 
   const requestedKind = searchParams.get('kind');
   const kind: FacetKind = KIND_TABS.find(t => t.key === requestedKind)?.key ?? 'tag';
+  const groupKey = searchParams.get('group')?.trim() || '';
+  const { data: smartGroups = [] } = useQuery({
+    queryKey: ['smart-groups'],
+    queryFn: fetchSmartGroupsV1,
+    enabled: Boolean(groupKey) && !transport.isDemoMode(),
+  });
+  const activeGroup = smartGroups.find((g) => g.group_key === groupKey);
+  const clearGroupScope = () => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('group');
+    setSearchParams(next, { replace: true });
+  };
   const [q, setQ] = useState('');
   const [sortBy, setSortBy] = useState('count');
   const [order, setOrder] = useState<'asc' | 'desc'>('desc');
@@ -102,11 +115,11 @@ export const FacetsPage: React.FC = () => {
     isFetchingNextPage: loadingMoreFacets,
   } = useInfiniteQuery({
     queryKey: isUserTag
-      ? ['facets-page', kind, memoryAccess.scope, q, sortBy, order, false]
-      : ['facets-page', kind, q, sortBy, order, onlyFav],
+      ? ['facets-page', kind, memoryAccess.scope, q, sortBy, order, false, groupKey]
+      : ['facets-page', kind, q, sortBy, order, onlyFav, groupKey],
     initialPageParam: 0,
     queryFn: ({ pageParam }) =>
-      fetchFacetsPage(kind, q, { sort: sortBy, order, favorite: effectiveOnlyFav, limit: PAGE_SIZE, offset: pageParam }),
+      fetchFacetsPage(kind, q, { sort: sortBy, order, favorite: effectiveOnlyFav, groupKey: groupKey || undefined, limit: PAGE_SIZE, offset: pageParam }),
     getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.offset + lastPage.limit : undefined),
     enabled: kind !== 'plot' && (!isUserTag || memoryAccess.enabled),
   });
@@ -144,10 +157,10 @@ export const FacetsPage: React.FC = () => {
     hasNextPage: hasMorePlot,
     isFetchingNextPage: loadingMorePlot,
   } = useInfiniteQuery({
-    queryKey: ['facets-plot-tags', q, plotSort, plotSeed],
+    queryKey: ['facets-plot-tags', q, plotSort, plotSeed, groupKey],
     initialPageParam: 0,
     queryFn: ({ pageParam }) =>
-      fetchPlotTagsPage(q, { limit: PAGE_SIZE, offset: pageParam, sort: plotSort, seed: plotSeed }),
+      fetchPlotTagsPage(q, { limit: PAGE_SIZE, offset: pageParam, sort: plotSort, seed: plotSeed, groupKey: groupKey || undefined }),
     getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.offset + lastPage.limit : undefined),
     placeholderData: (prev) => prev,
     enabled: kind === 'plot',
@@ -213,7 +226,9 @@ export const FacetsPage: React.FC = () => {
     setQ('');
     setSortBy('count');
     setOrder('desc');
-    setSearchParams({ kind: next });
+    const sp: Record<string, string> = { kind: next };
+    if (groupKey) sp.group = groupKey;
+    setSearchParams(sp);
   };
 
   const handleToggleFav = async (e: React.MouseEvent, f: FacetItem) => {
@@ -236,13 +251,25 @@ export const FacetsPage: React.FC = () => {
 
       {/* 顶部标题 + 搜索 + 排序与收藏筛选 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <h1 className="text-2xl font-bold text-white tracking-tight">
             {KIND_TABS.find((t) => t.key === kind)?.label || '分类'}
           </h1>
           <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--soft)] text-[var(--ink)] tabular-nums">
             {kind === 'plot' ? plotTotal : facetsTotal}
           </span>
+          {groupKey ? (
+            <button
+              type="button"
+              onClick={clearGroupScope}
+              title="点击清除分组范围，切回全库分类"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)] hover:brightness-110 cursor-pointer"
+            >
+              <Layers className="w-3 h-3" />
+              <span>分组：{activeGroup ? `${activeGroup.icon || ''} ${activeGroup.name}`.trim() : groupKey}</span>
+              <X className="w-3 h-3" />
+            </button>
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto md:max-lg:w-full">

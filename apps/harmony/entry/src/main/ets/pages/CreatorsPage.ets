@@ -749,6 +749,13 @@ struct CreatorsPage {
   @State discLoading: boolean = false;
   @State discError: string = '';
   @State discLoaded: boolean = false;
+  @State feedItems: Record<string, Object>[] = [];
+  @State feedLoading: boolean = false;
+  @State feedLoaded: boolean = false;
+  @State feedTotal: number = 0;
+  @State feedOffset: number = 0;
+  @State feedScope: string = 'all';
+  @State feedLength: string = 'all';
   @State expandedDiscKey: string = '';
   @State busyKey: string = '';
   @State sniffOpen: boolean = false;
@@ -808,7 +815,8 @@ struct CreatorsPage {
     this.activeTab = next; this.tabEpoch++; this.feedbackText = '';
     this.libLoading = false; this.discLoading = false; this.worksLoading = false; this.worksLoadingMore = false;
     if (pendingInitialWorks) { this.resetWorksState(true); }
-    if ((next === 'library' && !this.libLoaded) || (next === 'discover' && !this.discLoaded)) { this.loadTab(next); }
+    if ((next === 'library' && !this.libLoaded) || (next === 'discover' && !this.discLoaded)
+      || (next === 'feed' && !this.feedLoaded)) { this.loadTab(next); }
   }
   private closeSniff(): void {
     this.sniffSeq++; this.sniffOpen = false; this.sniffTitle = ''; this.sniffLoading = false;
@@ -839,7 +847,37 @@ struct CreatorsPage {
       this.subscribedIds = ids;
     } catch (_err) {}
   }
+  private async loadCnFeed(append: boolean = false): Promise<void> {
+    if (!this.hasSession()) { return; }
+    this.feedLoading = true;
+    const offset: number = append ? this.feedOffset : 0;
+    try {
+      const url: string = `${Store.I.user}/api/v1/creators/cn-feed?scope=${this.feedScope}&length=${this.feedLength}&sort=latest&limit=36&offset=${offset}`;
+      const raw: string = await httpGet(url, Store.I.token);
+      const obj: Record<string, Object> = jsonObj(raw);
+      const arr: Object[] = Array.isArray(obj['items']) ? (obj['items'] as Object[]) : [];
+      const parsed: Record<string, Object>[] = [];
+      for (let i: number = 0; i < arr.length; i++) {
+        if (arr[i] !== undefined && arr[i] !== null && typeof arr[i] === 'object') {
+          parsed.push(arr[i] as Record<string, Object>);
+        }
+      }
+      this.feedItems = append ? this.feedItems.concat(parsed) : parsed;
+      this.feedOffset = offset + parsed.length;
+      this.feedTotal = Math.max(this.feedOffset, safeInt(obj['total']));
+      this.feedLoaded = true;
+    } catch (_err) {
+      this.feedbackText = '加载国产/网黄动态流失败，请稍后重试';
+    } finally {
+      this.feedLoading = false;
+    }
+  }
+
   private async loadTab(tab: string, append: boolean = false): Promise<void> {
+    if (tab === 'feed') {
+      await this.loadCnFeed(append);
+      return;
+    }
     if (!this.hasSession()) { return; }
     const e: number = this.epoch; const t: number = this.tabEpoch; const s: AccountSession = this.boundSession;
     const isLib: boolean = tab === 'library';
@@ -1401,6 +1439,7 @@ struct CreatorsPage {
         }.width('100%').padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, top: this.topInset + 8, bottom: 8 })
         Row({ space: 8 }) {
           this.TabPill('片库', 'library')
+          this.TabPill('最新片源', 'feed')
           this.TabPill('未收录', 'discover')
           Blank()
           Text('刷新').fontSize(12).fontColor(Theme.TEXT_DIM).padding({ left: 10, right: 10, top: 6, bottom: 6 })
@@ -1425,6 +1464,83 @@ struct CreatorsPage {
               if (this.libOffset < this.libTotal) { ListItem() { this.More('library', this.libLoading) } }
             }.width('100%').layoutWeight(1).padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, bottom: Theme.pageBottomSafe() }).scrollBar(BarState.Off)
           }
+        } else if (this.activeTab === 'feed') {
+          Column({ space: 8 }) {
+            Row({ space: 6 }) {
+              ForEach(['all', 'unassigned', 'assigned'], (sc: string) => {
+                Text(sc === 'all' ? '全部' : (sc === 'unassigned' ? '待归属' : '已归属'))
+                  .fontSize(11.5)
+                  .fontColor(this.feedScope === sc ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+                  .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                  .backgroundColor(this.feedScope === sc ? Theme.ACCENT : Theme.CARD)
+                  .borderRadius(10)
+                  .onClick(() => {
+                    if (this.feedScope !== sc) {
+                      this.feedScope = sc;
+                      this.loadCnFeed(false);
+                    }
+                  })
+              }, (sc: string) => `fsc-${sc}-${this.feedScope}`)
+              Blank()
+              ForEach(['all', 'long', 'short'], (ln: string) => {
+                Text(ln === 'all' ? '不限时长' : (ln === 'long' ? '长片' : '短片'))
+                  .fontSize(11.5)
+                  .fontColor(this.feedLength === ln ? Theme.ACCENT_INK : Theme.TEXT_DIM)
+                  .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                  .backgroundColor(this.feedLength === ln ? Theme.accentAlpha(0.18) : Theme.CARD)
+                  .borderRadius(10)
+                  .onClick(() => {
+                    if (this.feedLength !== ln) {
+                      this.feedLength = ln;
+                      this.loadCnFeed(false);
+                    }
+                  })
+              }, (ln: string) => `fln-${ln}-${this.feedLength}`)
+            }
+            .width('100%')
+            .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD })
+
+            if (this.feedLoading && this.feedItems.length === 0) {
+              this.StateBox('正在加载国产/网黄片源…', '', false, 'feed')
+            } else if (this.feedItems.length === 0) {
+              this.StateBox('暂无符合条件的片源', '可切换归属或时长筛选查看。', false, 'feed')
+            } else {
+              List({ space: 10 }) {
+                ForEach(this.feedItems, (fi: Record<string, Object>) => {
+                  ListItem() {
+                    Row({ space: 10 }) {
+                      if (typeof fi['poster'] === 'string' && (fi['poster'] as string).length > 0) {
+                        Image(Store.I.img(fi['poster'] as string))
+                          .width(92).height(58).objectFit(ImageFit.Cover).borderRadius(8).backgroundColor(Theme.BG_RAISED)
+                      }
+                      Column({ space: 3 }) {
+                        Text(typeof fi['title'] === 'string' ? (fi['title'] as string) : '未命名影片')
+                          .fontSize(13).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT)
+                          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+                        Text(`${typeof fi['resolution'] === 'string' && (fi['resolution'] as string).length > 0 ? (fi['resolution'] as string) + ' · ' : ''}${fi['has_creator'] === true ? '已归属博主' : '待归属'}`)
+                          .fontSize(11).fontColor(fi['has_creator'] === true ? Theme.ACCENT_INK : Theme.TEXT_FAINT)
+                      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                    }
+                    .width('100%').padding(10).backgroundColor(Theme.CARD).borderRadius(12)
+                    .border({ width: 0.75, color: Theme.STROKE })
+                    .onClick(() => {
+                      const mid: number = safeInt(fi['id']);
+                      if (mid > 0) {
+                        const dp: DetailParams = { id: mid };
+                        router.pushUrl({ url: 'pages/DetailPage', params: dp });
+                      }
+                    })
+                  }
+                }, (fi: Record<string, Object>, idx: number) => `cnf-${safeInt(fi['id'])}-${idx}`)
+                if (this.feedOffset < this.feedTotal) {
+                  ListItem() { this.More('feed', this.feedLoading) }
+                }
+              }
+              .width('100%').layoutWeight(1)
+              .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, bottom: Theme.pageBottomSafe() })
+              .scrollBar(BarState.Off)
+            }
+          }.width('100%').layoutWeight(1)
         } else {
           if (this.discLoading && this.discItems.length === 0) { this.StateBox('正在加载未收录创作者…', '', false, 'discover') }
           else if (this.discError.length > 0 && this.discItems.length === 0) { this.StateBox(this.discError, '', true, 'discover') }

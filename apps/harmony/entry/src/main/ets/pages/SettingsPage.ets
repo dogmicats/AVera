@@ -5,6 +5,7 @@ import { Personalize } from '../common/Personalize';
 import { setPageFullScreen } from '../common/PageFullscreen';
 import { AppConfig } from '../common/AppConfig';
 import { AppLog } from '../common/AppLog';
+import { fetchAiConfig } from '../common/ChaptersApi';
 import { common } from '@kit.AbilityKit';
 import { GlassSearchBar, PageTitle, GlassBack } from '../view/GlassKit';
 import {
@@ -18,6 +19,8 @@ interface NavRow {
   desc: string;
   url: string;
   selfOnly: boolean;
+  adminOnly?: boolean;
+  aiOnly?: boolean;
   needOk?: boolean;
   needCast?: boolean;
   needTools?: boolean;
@@ -32,63 +35,75 @@ interface NavGroup {
 }
 
 const NAV_KEYWORDS: Record<string, string> = {
-  'conn': '服务器 地址 端口 密码 令牌 token 局域网 外网 连接 重连 ping 测试 fuwuqi lianjie mima dk',
-  'casttoken': '投屏 电视 令牌 只读 画面 touping tp',
-  'appearance': '主题 配色 颜色 皮肤 列数 海报 剧照 光效 触感 震动 深色 浅色 暗色 夜色 日间 夜间 界面 外观 布局 玻璃 毛玻璃 材质 顶栏 沉浸 模糊 算力 waiguan zhuti peise lieshu zt ps boli cailiao',
-  'home': '首页 大图 横幅 banner 推荐 行 排序 显示 刷一刷 筛选 shouye datu tuijian sy',
-  'list': '抽卡 每轮 张数 列表 默认 开关 chouka liebiao ck',
-  'player': '播放 解码 硬解 软解 缓冲 代理 字幕 弹幕 后台 画中画 手势 bofang zimu danmu jiema bf',
-  'shorts': '刷一刷 后台 素材 占用 片段 预取 光晕 shuayishua sys',
-  'ai': 'AI 智能 分析 字幕 剧情 章节 轻小说 回填 llm key api zhineng juqing',
-  'visual_channels': '剧照 图鉴 视觉 频道 向量 预热 找类似 画风 juzhao tujian shijue pindao yure',
-  'preview': '进度条 预览 雪碧图 截帧 预生成 清理 磁盘 jindutiao yulan jdt',
-  'cache': '空间 缓存 清理 容量 上限 占用 磁盘 图片 删除 清空 释放 重置 kongjian huancun qingli kj hc',
-  'subtitlemgr': '字幕 中字 外挂 健康检查 搜索队列 置信度 无字幕 外文 下载 zimu zizhang jiancha jk',
-  'offline': '下载 离线 队列 wifi 限速 上限 空间 删除 xiazai lixian xz',
-  'organize': '标签 系列 别名 检索 资料 自定义 整理 删除 重置 清空 ziliao zhengli biaoqian xilie bq',
-  'backup': '备份 导出 导入 迁移 恢复 还原 收藏 评分 历史 beifen daoru daochu bf',
-  'tools': '入库 还行 队列 清理 管理 后台 ruku guanli rk',
-  'logexport': '日志 导出 txt 排障 反馈 抓日志 诊断 rizhi daochu rz'
+  'conn': '服务器 地址 端口 局域网 外网 连接 重连 ping 测速 切服 短码 fuwuqi lianjie',
+  'account': '账号 个人资料 昵称 头像 密码 在线设备 踢人 切换账号 退出登录 zhanghao mima shebei',
+  'casttoken': '投屏 电视 令牌 口令 只读 画面 touping tp',
+  'appearance': '主题 配色 颜色 皮肤 列数 海报 剧照 光效 触感 震动 深色 外观 布局 玻璃 材质 顶栏 标题模板 waiguan zhuti peise lieshu',
+  'home': '首页 大图 横幅 banner 推荐 行 排序 显示 抽卡 每轮 张数 列表 shouye datu tuijian chouka',
+  'player': '播放 解码 硬解 软解 缓冲 代理 字幕 弹幕 后台 画中画 手势 bofang zimu danmu jiema',
+  'shorts': '刷一刷 后台 素材 占用 片段 预取 光晕 shuayishua',
+  'preview': '进度条 预览 缩略图 截帧 预生成 清理 磁盘 jindutiao yulan',
+  'ai_api': 'AI 大模型 接口 模型 api key base url deepseek openai gemini qwen 服务商 moxing jiekou',
+  'ai': 'AI 智能 分析 字幕 剧情 章节 轻小说 补齐 预算 视觉 引擎 找图 zhineng juqing',
+  'visual_channels': '剧照 图鉴 视觉 频道 向量 找类似 画风 juzhao tujian shijue pindao',
+  'cache': '空间 数据库 缓存 清理 容量 上限 占用 磁盘 图片 删除 清空 释放 kongjian huancun qingli',
+  'subtitlemgr': '字幕 中字 外挂 健康检查 搜索队列 置信度 无字幕 下载 zimu',
+  'organize': '标签 系列 别名 检索 资料 自定义 整理 ziliao zhengli biaoqian xilie',
+  'backup': '备份 导出 导入 迁移 恢复 还原 收藏 评分 历史 beifen daoru daochu',
+  'users': '用户 成员 管理员 权限 媒体库 分库 授权 在线 发现 yonghu quanxian guanliyuan',
+  'site_rules': '站点 网址 修复 换址 规则 刮削 zhandian wangzhi',
+  'web_console': '网页 控制台 刮削 入库 任务 队列 wangye kongzhitai',
+  'pending': '待下载 决策 记录 网盘 进度 daixiazai',
+  'tools': '管理工具 入库 队列 归档 清理 ruku guanli',
+  'update': '检查更新 升级 新版本 安装包 服务端 gengxin shengji',
+  'changelog': '更新日志 版本 记录 变化 rizhi banben',
+  'about': '关于 版本 设备 开源 许可 guanyu banben',
+  'logexport': '日志 导出 txt 排障 反馈 抓日志 诊断 rizhi daochu paizhang'
 };
 
 const GROUPS: NavGroup[] = [
   {
-    key: 'conn', title: '连接与服务', rows: [
-      { key: 'conn', icon: $r('sys.symbol.wifi'), label: '服务器与网络', desc: '双线切换、切换账号与设备授权', url: 'pages/SettingsConnectionPage', selfOnly: false },
-      { key: 'casttoken', icon: $r('sys.symbol.swap'), label: '投屏令牌', desc: '只读投屏钥匙，12 小时有效', url: 'pages/CastTokenPage', selfOnly: false, needCast: true }
+    key: 'account_conn', title: '账号与连接', rows: [
+      { key: 'conn', icon: $r('sys.symbol.wifi'), label: '服务器与连接', desc: '局域网/外网切换、换服与短码授权', url: 'pages/SettingsConnectionPage', selfOnly: false },
+      { key: 'account', icon: $r('sys.symbol.person'), label: '账号与在线设备', desc: '昵称头像、修改密码、在线设备与切号', url: 'pages/AccountProfilePage', selfOnly: false },
+      { key: 'casttoken', icon: $r('sys.symbol.swap'), label: '投屏口令', desc: '只读投屏钥匙，12 小时有效', url: 'pages/CastTokenPage', selfOnly: false, needCast: true }
     ]
   },
   {
-    key: 'look', title: '外观与浏览', rows: [
-      { key: 'appearance', icon: $r('sys.symbol.paintpalette'), label: '外观与布局', desc: '主题色、列数、顶栏材质与触感', url: 'pages/SettingsAppearancePage', selfOnly: false },
-      { key: 'home', icon: $r('sys.symbol.house'), label: '首页内容', desc: '分区排序、大图池与推荐取向', url: 'pages/SettingsHomePage', selfOnly: false },
-      { key: 'list', icon: $r('sys.symbol.rectangle_stack'), label: '列表与抽卡', desc: '剧照瀑布流每轮张数与开关', url: 'pages/SettingsListPage', selfOnly: false }
+    key: 'look_play', title: '外观与播放', rows: [
+      { key: 'appearance', icon: $r('sys.symbol.paintpalette'), label: '外观与布局', desc: '主题色、列数、标题模板与触感', url: 'pages/SettingsAppearancePage', selfOnly: false },
+      { key: 'home', icon: $r('sys.symbol.house'), label: '首页与浏览', desc: '首页分区、推荐取向与抽卡墙设置', url: 'pages/SettingsHomePage', selfOnly: false },
+      { key: 'player', icon: $r('sys.symbol.play_circle'), label: '播放与字幕样式', desc: '解码缓冲、外挂字幕、弹幕与后台播放', url: 'pages/PlayerSettingsPage', selfOnly: false },
+      { key: 'shorts', icon: $r('sys.symbol.wand_and_stars'), label: '刷一刷', desc: '片段范围、预备策略与背景风格', url: 'pages/ShortsSettingsPage', selfOnly: false },
+      { key: 'preview', icon: $r('sys.symbol.film'), label: '进度条预览图', desc: '预览图生成与空间上限', url: 'pages/PreviewSettingsPage', selfOnly: false }
     ]
   },
   {
-    key: 'player', title: '播放', rows: [
-      { key: 'player', icon: $r('sys.symbol.play_circle'), label: '播放设置', desc: '播放方式、字幕弹幕与解码缓冲', url: 'pages/PlayerSettingsPage', selfOnly: false },
-      { key: 'shorts', icon: $r('sys.symbol.wand_and_stars'), label: '刷一刷', desc: '负一屏素材预备、范围与背景', url: 'pages/ShortsSettingsPage', selfOnly: false },
-      { key: 'ai', icon: $r('sys.symbol.wand_and_stars'), label: 'AI 与智能分析', desc: '剧情拆解、回填、预算护栏与视觉引擎', url: 'pages/SettingsAiPage', selfOnly: false },
-      { key: 'visual_channels', icon: $r('sys.symbol.rectangle_stack'), label: '画廊管理', desc: '管理画廊主题与视觉风格频道', url: 'pages/VisualChannelsPage', selfOnly: false },
-      { key: 'preview', icon: $r('sys.symbol.film'), label: '进度条预览', desc: '雪碧图预生成与占用上限', url: 'pages/PreviewSettingsPage', selfOnly: false }
+    key: 'ai_group', title: 'AI 与内容分析', rows: [
+      { key: 'ai_api', icon: $r('sys.symbol.wand_and_stars'), label: 'AI 模型与接口', desc: '服务商、API Key、模型选择与测速', url: 'pages/AiApiConfigPage', selfOnly: false, aiOnly: true },
+      { key: 'ai', icon: $r('sys.symbol.slider_horizontal_2'), label: '剧情拆解与空闲补齐', desc: '拆解策略、预算护栏与本地视觉引擎', url: 'pages/SettingsAiPage', selfOnly: false, aiOnly: true },
+      { key: 'visual_channels', icon: $r('sys.symbol.rectangle_stack'), label: '视觉画廊频道', desc: '管理画廊主题与自定义风格频道', url: 'pages/VisualChannelsPage', selfOnly: false }
     ]
   },
   {
-    key: 'data', title: '存储与数据', rows: [
-      { key: 'cache', icon: $r('sys.symbol.externaldrive'), label: '空间管理', desc: '本机与服务端缓存占用与清理', url: 'pages/CachePage', selfOnly: false },
-      { key: 'subtitlemgr', icon: $r('sys.symbol.translate'), label: '字幕管理', desc: '中文字幕体检与批量队列', url: 'pages/SubtitleManagerPage', selfOnly: false },
-      { key: 'offline', icon: $r('sys.symbol.download'), label: '下载管理', desc: '离线影片队列与上限', url: 'pages/OfflinePage', selfOnly: false },
-      { key: 'organize', icon: $r('sys.symbol.folder'), label: '资料整理', desc: '别名、自建标签与系列', url: 'pages/OrganizePage', selfOnly: false },
-      { key: 'pending', icon: $r('sys.symbol.list_bullet_square'), label: '待下载决策记录', desc: '待下载影片与网盘进度', url: 'pages/PendingHistoryPage', selfOnly: true },
-      { key: 'backup', icon: $r('sys.symbol.cloud_and_arrow_up'), label: '数据备份与迁移', desc: '收藏、评分与历史导入导出', url: 'pages/BackupPage', selfOnly: false }
+    key: 'library_admin', title: '片库与管理', rows: [
+      { key: 'cache', icon: $r('sys.symbol.externaldrive'), label: '空间占用与缓存', desc: '数据库明细、本机与服务端缓存清理', url: 'pages/CachePage', selfOnly: false },
+      { key: 'subtitlemgr', icon: $r('sys.symbol.translate'), label: '字幕管理', desc: '中文字幕体检与批量自动补齐', url: 'pages/SubtitleManagerPage', selfOnly: false },
+      { key: 'organize', icon: $r('sys.symbol.folder'), label: '资料整理', desc: '别名、自建标签与系列管理', url: 'pages/OrganizePage', selfOnly: false },
+      { key: 'backup', icon: $r('sys.symbol.cloud_and_arrow_up'), label: '数据备份与迁移', desc: '收藏、评分与历史导入导出', url: 'pages/BackupPage', selfOnly: false },
+      { key: 'users', icon: $r('sys.symbol.person_2'), label: '用户与权限', desc: '多用户分库授权、能力开关与设备管理', url: 'pages/UserAdminPage', selfOnly: false, adminOnly: true },
+      { key: 'site_rules', icon: $r('sys.symbol.swap'), label: '站点网址修复', desc: '站点换址、检查更新和撤回', url: 'pages/SiteRules', selfOnly: false, adminOnly: true },
+      { key: 'web_console', icon: $r('sys.symbol.doc_text'), label: '网页控制台', desc: '在内置浏览器打开完整刮削与入库后台', url: 'pages/WebPage', selfOnly: false, adminOnly: true },
+      { key: 'pending', icon: $r('sys.symbol.list_bullet_square'), label: '待下载记录', desc: '待下载影片与网盘进度', url: 'pages/PendingHistoryPage', selfOnly: true },
+      { key: 'tools', icon: $r('sys.symbol.slider_horizontal_2'), label: '管理工具', desc: '入库队列与归档清理', url: 'pages/ToolsPage', selfOnly: false, needTools: true }
     ]
   },
   {
-    key: 'ops', title: '维护与排障', rows: [
-      { key: 'site_rules', icon: $r('sys.symbol.swap'), label: '站点网址修复', desc: '站点换址、检查更新和撤回', url: 'pages/SiteRules', selfOnly: false },
-      { key: 'tools', icon: $r('sys.symbol.slider_horizontal_2'), label: '管理工具', desc: '入库队列与归档清理', url: 'pages/ToolsPage', selfOnly: false, needTools: true },
-      { key: 'logexport', icon: $r('sys.symbol.doc_text'), label: '诊断与日志', desc: '导出运行日志用于排查问题', url: '', selfOnly: false, action: '导出' }
+    key: 'about_group', title: '更新与关于', rows: [
+      { key: 'update', icon: $r('sys.symbol.arrow_clockwise'), label: '检查更新', desc: '检测手机端与服务端新版本', url: 'pages/UpdatePage', selfOnly: false },
+      { key: 'changelog', icon: $r('sys.symbol.doc_text'), label: '更新日志', desc: '查看最近版本功能变化', url: 'pages/ChangelogPage', selfOnly: false },
+      { key: 'about', icon: $r('sys.symbol.info_circle'), label: '关于 AVera', desc: '版本信息、设备环境与开源许可', url: 'pages/AboutPage', selfOnly: false },
+      { key: 'logexport', icon: $r('sys.symbol.doc_text'), label: '导出排障日志', desc: '导出本地运行日志用于排查问题', url: '', selfOnly: false, action: '导出' }
     ]
   }
 ];
@@ -109,6 +124,18 @@ struct SettingsPage {
   @State gachaCount: number = 10;
   @State shortsBgLabel: string = '海报底';
   @StorageProp('amaneTopInset') topInset: number = 30;
+  @StorageProp('averaIsAdmin') isAdmin: boolean = true;
+  @StorageProp('averaCanUseAi') canUseAi: boolean = true;
+  @StorageProp('averaDisplayName') displayName: string = '';
+  @StorageProp('averaUserName') userName: string = '';
+  @StorageProp('amaneAiKnown') aiKnown: boolean = false;
+  @StorageProp('amaneAiConfigured') aiConfigured: boolean = false;
+  @StorageProp('amaneAiPaused') aiPaused: boolean = false;
+  @StorageProp('amaneAiModel') aiModel: string = '';
+  @StorageProp('update_dot_client') dotClient: boolean = false;
+  @StorageProp('update_dot_server') dotServer: boolean = false;
+  @StorageProp('update_ver_client') verClient: string = '';
+  @StorageProp('update_ver_server') verServer: string = '';
   private navStack: NavPathStack = new NavPathStack();
 
   private syncSummary(): void {
@@ -132,11 +159,17 @@ struct SettingsPage {
   onPageShow(): void {
     setPageFullScreen(getContext(this), true);
     this.syncSummary();
+    if (this.canUseAi) {
+      fetchAiConfig().catch(() => {});
+    }
   }
 
   private visible(row: NavRow): boolean {
-    if (row.key === 'site_rules') {
-      return Store.I.ready && Store.I.me?.role === 'admin';
+    if (row.adminOnly === true) {
+      return this.isAdmin && Store.I.ready;
+    }
+    if (row.aiOnly === true) {
+      return this.canUseAi;
     }
     if (row.selfOnly && !AppConfig.ENABLE_INGEST) {
       return false;
@@ -162,17 +195,43 @@ struct SettingsPage {
     if (key === 'conn') {
       return `${this.modeLabel} · ${this.onWan ? '外网' : '局域网'}`;
     }
+    if (key === 'account') {
+      return this.displayName.length > 0 ? this.displayName : this.userName;
+    }
     if (key === 'appearance') {
       return `${this.themeName} · ${this.posterCols}列`;
     }
-    if (key === 'list') {
-      return `每轮 ${this.gachaCount} 张`;
+    if (key === 'home') {
+      return `抽卡 ${this.gachaCount} 张`;
     }
     if (key === 'player') {
       return 'mpv';
     }
     if (key === 'shorts') {
       return this.shortsBgLabel;
+    }
+    if (key === 'ai_api') {
+      if (!this.aiKnown) {
+        return '';
+      }
+      if (this.aiConfigured) {
+        return this.aiPaused ? '已暂停' : (this.aiModel.length > 0 ? this.aiModel : '已配置');
+      }
+      return '未配置';
+    }
+    if (key === 'update') {
+      if (this.dotClient) {
+        return this.verClient.length > 0 ? `新版 v${this.verClient}` : '有新版本';
+      }
+      if (this.dotServer) {
+        return this.verServer.length > 0 ? `服务端 ${this.verServer}` : '服务端有更新';
+      }
+      return '已是最新';
+    }
+    if (key === 'about') {
+      const dash: number = AppConfig.APP_VERSION.indexOf('-');
+      const clean: string = dash > 0 ? AppConfig.APP_VERSION.substring(0, dash) : AppConfig.APP_VERSION;
+      return `v${clean}`;
     }
     return '';
   }
@@ -380,11 +439,24 @@ struct SettingsPage {
           })
           .borderRadius(Theme.R_PILL)
       } else {
-        if (this.summaryOf(r.key).length > 0) {
+        if (r.key === 'update' && (this.dotClient || this.dotServer)) {
+          Text(this.summaryOf(r.key))
+            .fontSize(10.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.themeInk)
+            .padding({ left: 8, right: 8, top: 2.5, bottom: 2.5 })
+            .backgroundColor(Theme.alphaOf(this.themeAccent, 0.18))
+            .border({ width: 0.5, color: Theme.alphaOf(this.themeInk, 0.42) })
+            .borderRadius(Theme.R_PILL)
+            .margin({ right: 2 })
+        } else if (this.summaryOf(r.key).length > 0) {
           Text(this.summaryOf(r.key))
             .fontSize(11.5)
             .fontColor(Theme.TEXT_DIM)
             .fontFeature('"tnum" 1')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ maxWidth: 110 })
             .margin({ right: 2 })
         }
         SettingsChevron({ glyphSize: 13 })

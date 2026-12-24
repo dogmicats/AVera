@@ -550,6 +550,7 @@ class DiscoveryDomainService:
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
         allowed_library_keys: set[str] | None = None,
         user_id: int = 1,
+        group_item_ids: set[int] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Aggregate catalog_items into facet buckets keyed by canonical facet name."""
         if allowed_library_keys is not None and len(allowed_library_keys) == 0:
@@ -588,6 +589,8 @@ class DiscoveryDomainService:
 
         for r in rows:
             iid = int(r["id"])
+            if group_item_ids is not None and iid not in group_item_ids:
+                continue
             if allowed_ids is not None and iid not in allowed_ids:
                 continue
             tags = json.loads(r["tags_json"] or "[]")
@@ -666,12 +669,13 @@ class DiscoveryDomainService:
         user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
         allowed_library_keys: set[str] | None = None,
+        group_item_ids: set[int] | None = None,
     ) -> dict[str, Any]:
         if kind not in FACET_KINDS:
             raise ValueError(f"不支持的分类类型：{kind}")
         lim = max(1, min(int(limit or 40), 500))
         off = max(0, int(offset or 0))
-        buckets = self._collect_native_facets(kind, sign_fn=sign_fn, allowed_library_keys=allowed_library_keys, user_id=user_id)
+        buckets = self._collect_native_facets(kind, sign_fn=sign_fn, allowed_library_keys=allowed_library_keys, user_id=user_id, group_item_ids=group_item_ids)
 
         with self.db.user_db() as uconn:
             hidden_keys = {
@@ -1323,6 +1327,7 @@ class DiscoveryDomainService:
         self,
         *,
         allowed_library_keys: set[str] | None = None,
+        group_item_ids: set[int] | None = None,
         offset: int = 0,
         limit: int = 30,
         sort_by: str = "count",
@@ -1357,7 +1362,8 @@ class DiscoveryDomainService:
         )) if has_image is not None else frozenset()
         filters = (offset, limit, sort_by, order, search, gender, has_image, has_person, birthday_min,
                    birthday_max, height_min, height_max, bust_min, bust_max, waist_min, waist_max,
-                   hip_min, hip_max, cup_min, cup_max, birthplace, favorite, rating, content_type, user_id, portraits)
+                   hip_min, hip_max, cup_min, cup_max, birthplace, favorite, rating, content_type, user_id, portraits,
+                   None if group_item_ids is None else frozenset(group_item_ids))
         version = self.db.version("actors", "item_actors", "catalog_items", "actor_gallery",
                                   "actor_favorites", "facet_rating", "personal_works", "personal_cast", "users")
         page = self._actors_pages.get_or_create(
@@ -1404,6 +1410,7 @@ class DiscoveryDomainService:
         content_type: str = "",
         user_id: int = 1,
         portraits: frozenset[int] = frozenset(),
+        group_item_ids: frozenset[int] | None = None,
     ) -> dict[str, Any]:
         lim = max(1, min(int(limit or 30), 200))
         off = max(0, int(offset or 0))
@@ -1417,6 +1424,12 @@ class DiscoveryDomainService:
             counts = Counter()
             for ct in ct_allowed:
                 counts.update(by_type.get(ct, {}))
+        if group_item_ids is not None:
+            counts = Counter()
+            with self.db.catalog_for_user(user_id) as conn:
+                for aid, ct in conn.execute("SELECT ia.actor_id, ci.content_type FROM item_actors ia JOIN catalog_items ci ON ci.id=ia.item_id WHERE ci.id IN (SELECT value FROM json_each(?))", (json.dumps(list(group_item_ids)),)):
+                    if not ct_allowed or catalog_content_type(ct) in ct_allowed:
+                        counts[aid] += 1
         sample_items: dict[int, list[tuple[int, str]]] = {}
         if favorite:
             with self.db.catalog_for_user(user_id) as cconn:
@@ -1424,6 +1437,8 @@ class DiscoveryDomainService:
                     "SELECT ia.actor_id, ci.id, ci.poster_path, ci.content_type FROM item_actors ia "
                     "JOIN catalog_items ci ON ci.id = ia.item_id WHERE (ci.poster_path != '' OR ci.fanart_path != '') ORDER BY ci.release_date DESC"
                 ):
+                    if group_item_ids is not None and int(r["id"]) not in group_item_ids:
+                        continue
                     if ct_allowed and catalog_content_type(r["content_type"]) not in ct_allowed:
                         continue
                     slot = sample_items.setdefault(int(r["actor_id"]), [])
@@ -1453,7 +1468,7 @@ class DiscoveryDomainService:
 
         relevance: dict[int, int] = {}
         for aid, a in actors.items():
-            if ct_allowed and counts.get(aid, 0) <= 0:
+            if (ct_allowed or group_item_ids is not None) and counts.get(aid, 0) <= 0:
                 continue
             nm = str(a["canonical_name"])
             bio, aliases = a["bio"], a["aliases"]

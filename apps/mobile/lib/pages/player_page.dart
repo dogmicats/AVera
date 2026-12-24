@@ -1651,6 +1651,12 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
                   ),
                   const SizedBox(width: 6),
                 ],
+                if ((widget.itemId ?? 0) > 0)
+                  IconButton(
+                    tooltip: '伴读小说',
+                    icon: const Icon(Icons.menu_book_rounded, size: 18, color: Color(0xFFE6BC7B)),
+                    onPressed: _openCompanionStorySheet,
+                  ),
                 IconButton(
                   tooltip: '高光截帧',
                   icon: const Icon(Icons.camera_alt_outlined, size: 18, color: Colors.white),
@@ -1671,6 +1677,168 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
           ),
         ),
       ),
+      ),
+    );
+  }
+
+  Future<void> _startSubtitleTranslation(String mode) async {
+    final mid = widget.itemId ?? 0;
+    if (mid <= 0) return;
+    final app = AveraAppScope.of(context);
+    _flashHud(mode == 'bilingual' ? '正在提交双语字幕翻译…' : '正在提交中文字幕翻译…');
+    try {
+      await app.api.postJson(
+        '/api/v1/subtitles/translation/$mid',
+        body: {'source_sid': _captions.selectedId, 'mode': mode},
+      );
+      if (mounted) {
+        _flashHud(mode == 'bilingual' ? '双语字幕翻译已启动，完成后刷新字幕' : '中文字幕翻译已启动，完成后刷新字幕');
+      }
+    } catch (_) {
+      if (mounted) {
+        _flashHud('字幕翻译启动失败，请确认已配置 AI 模型且有可用源字幕');
+      }
+    }
+  }
+
+  Future<void> _openCompanionStorySheet() async {
+    final mid = widget.itemId ?? 0;
+    if (mid <= 0) return;
+    final app = AveraAppScope.of(context);
+    const gold = Color(0xFFE6BC7B);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xF012101A),
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
+      builder: (ctx) => FutureBuilder<Map<String, dynamic>>(
+        future: app.api.getJson(
+          '/api/user/story/$mid',
+          query: const {'style': 'ultimate', 'auto': '1', 'read_only': '1', 'voices': '1'},
+        ),
+        builder: (ctx, snap) {
+          final nowMs = _player.state.position.inMilliseconds;
+          final data = snap.data;
+          final pages = ((data?['pages'] as List?) ?? const [])
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList();
+          var activeIdx = 0;
+          for (var i = 0; i < pages.length; i++) {
+            final sm = (pages[i]['start_ms'] as num?)?.toInt() ?? 0;
+            if (sm <= nowMs) activeIdx = i;
+          }
+          return DraggableScrollableSheet(
+            expand: false,
+            initialChildSize: 0.62,
+            minChildSize: 0.35,
+            maxChildSize: 0.9,
+            builder: (ctx, scrollCtrl) => Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 10, 8),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.menu_book_rounded, size: 16, color: gold),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '${data?['story_title'] ?? ''}'.trim().isNotEmpty
+                              ? '${data?['story_title']}'
+                              : '同屏伴读小说',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: Color(0xFFFAF6EE)),
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close_rounded, size: 18, color: Colors.white70),
+                        onPressed: () => Navigator.of(ctx).pop(),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1, color: Colors.white12),
+                Expanded(
+                  child: snap.connectionState == ConnectionState.waiting
+                      ? const Center(child: CircularProgressIndicator(color: gold))
+                      : pages.isEmpty
+                          ? const Center(
+                              child: Padding(
+                                padding: EdgeInsets.all(24),
+                                child: Text(
+                                  '这部影片还没有已成书的视觉小说，可先在详情页或故事书架执笔生成。',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(color: AveraTokens.textDim, fontSize: 13),
+                                ),
+                              ),
+                            )
+                          : ListView.separated(
+                              controller: scrollCtrl,
+                              padding: const EdgeInsets.all(14),
+                              itemCount: pages.length,
+                              separatorBuilder: (_, __) => const SizedBox(height: 10),
+                              itemBuilder: (_, idx) {
+                                final pg = pages[idx];
+                                final active = idx == activeIdx;
+                                final startMs = (pg['start_ms'] as num?)?.toInt() ?? 0;
+                                return Container(
+                                  padding: const EdgeInsets.all(12),
+                                  decoration: BoxDecoration(
+                                    color: active ? gold.withValues(alpha: 0.16) : Colors.white.withValues(alpha: 0.05),
+                                    borderRadius: BorderRadius.circular(12),
+                                    border: Border.all(
+                                      color: active ? gold.withValues(alpha: 0.55) : Colors.white12,
+                                      width: 0.75,
+                                    ),
+                                  ),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      GestureDetector(
+                                        onTap: () {
+                                          _player.seek(Duration(milliseconds: startMs));
+                                          Navigator.of(ctx).pop();
+                                          _flashHud('已跳到第 ${idx + 1} 章');
+                                        },
+                                        child: Row(
+                                          children: [
+                                            Expanded(
+                                              child: Text(
+                                                '第 ${idx + 1} 章 · ${pg['title'] ?? ''}',
+                                                style: TextStyle(
+                                                  fontSize: 13,
+                                                  fontWeight: active ? FontWeight.bold : FontWeight.w600,
+                                                  color: active ? gold : Colors.white,
+                                                ),
+                                              ),
+                                            ),
+                                            Text(
+                                              clock(startMs / 1000),
+                                              style: const TextStyle(fontSize: 11, color: Colors.white60),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      const SizedBox(height: 6),
+                                      Text(
+                                        '${pg['narration'] ?? ''}',
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          height: 1.65,
+                                          color: active ? const Color(0xFFF5F0E6) : Colors.white70,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                ),
+              ],
+            ),
+          );
+        },
       ),
     );
   }
@@ -2279,6 +2447,27 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
                               padding: const EdgeInsets.only(top: 6),
                               child: Text(_captions.problem, style: const TextStyle(fontSize: 11.5, color: AveraTokens.textFaint)),
                             ),
+                          if ((widget.itemId ?? 0) > 0) ...[
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              children: [
+                                GlassCapsule(
+                                  label: 'AI 译中文',
+                                  icon: Icons.translate_rounded,
+                                  fontSize: 11,
+                                  onTap: () => _startSubtitleTranslation('zh'),
+                                ),
+                                GlassCapsule(
+                                  label: 'AI 译双语',
+                                  icon: Icons.subtitles_outlined,
+                                  fontSize: 11,
+                                  onTap: () => _startSubtitleTranslation('bilingual'),
+                                ),
+                              ],
+                            ),
+                          ],
                         ]);
                       },
                     ),

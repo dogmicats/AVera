@@ -4,6 +4,7 @@ import { setPageFullScreen } from '../common/PageFullscreen';
 import { httpGet, httpPost } from '../common/Http';
 import { AccountSession, Store } from '../common/Store';
 import { Theme } from '../common/Theme';
+import { DetailParams } from '../common/Types';
 import { GlassBack, PageTitle } from '../view/GlassKit';
 import { RadarShelf } from './RadarShelf';
 
@@ -93,11 +94,28 @@ interface TabOpt {
 
 const RADAR_TABS: TabOpt[] = [
   { k: 'all', l: '全部缺片' },
-  { k: 'upcoming', l: '即将发售' },
+  { k: 'upcoming', l: '待发布新作' },
   { k: 'missing_new', l: '近期新作' },
-  { k: 'missing_old', l: '历史缺片' },
+  { k: 'missing_old', l: '旧作补全' },
   { k: 'wanted', l: '想看' }
 ];
+
+interface CatalogueWork {
+  number?: string;
+  title?: string;
+  release_date?: string;
+  owned?: boolean;
+  metadata_id?: number;
+  poster?: string;
+  cover?: string;
+}
+
+interface CatalogueResp {
+  items?: CatalogueWork[];
+  total?: number;
+  owned_count?: number;
+  missing_count?: number;
+}
 
 /**
  * 零配置多源演员发售雷达（影院画报浏览版）：
@@ -118,6 +136,12 @@ struct RadarPage {
   @State selectedKey: string = '';
   @State syncScope: string = '';
   @State follows: RadarFollow[] = [];
+  @State showCatalogue: boolean = false;
+  @State catalogueActor: string = '';
+  @State catalogueView: string = 'all';
+  @State catalogueItems: CatalogueWork[] = [];
+  @State catalogueTotal: number = 0;
+  @State catalogueLoading: boolean = false;
   @State tabCounts: RadarTabCounts = {};
   @State items: RadarItem[] = [];
   @State noiseItems: RadarItem[] = [];
@@ -184,6 +208,35 @@ struct RadarPage {
 
   private closeShelf(): void {
     this.showShelf = false;
+  }
+
+  private selectedFollowName(): string {
+    for (let i = 0; i < this.follows.length; i++) {
+      if (this.followKeyAt(i) === this.selectedKey) {
+        return this.followName(this.follows[i]);
+      }
+    }
+    return '';
+  }
+
+  private async openCatalogue(name: string, view: string = 'all'): Promise<void> {
+    if (name.length === 0) { return; }
+    this.catalogueActor = name;
+    this.catalogueView = view;
+    this.showCatalogue = true;
+    this.catalogueLoading = true;
+    try {
+      const url: string = `${Store.I.user}/api/v1/radar/catalogue?name=${encodeURIComponent(name)}&view=${view}&offset=0&limit=40`;
+      const raw: string = await httpGet(url, Store.I.token);
+      const data: CatalogueResp = JSON.parse(raw) as CatalogueResp;
+      this.catalogueItems = Array.isArray(data.items) ? data.items : [];
+      this.catalogueTotal = data.total !== undefined ? data.total : this.catalogueItems.length;
+    } catch (_err) {
+      this.catalogueItems = [];
+      this.catalogueTotal = 0;
+    } finally {
+      this.catalogueLoading = false;
+    }
   }
 
   private hasAccount(): boolean {
@@ -834,6 +887,12 @@ struct RadarPage {
             }
             if (!this.unauthenticated && !this.loadError && this.follows.length > 0) {
               if (!this.syncing && !this.isUnlinkedSelected()) {
+                if (this.selectedKey.length > 0 && this.selectedFollowName().length > 0) {
+                  Text('全部作品').fontSize(11).fontColor(Theme.ACCENT_INK).maxLines(1)
+                    .padding({ left: 9, right: 9, top: 6, bottom: 6 }).backgroundColor(Theme.accentAlpha(0.16))
+                    .border({ width: 0.6, color: Theme.inkAlpha(0.35) }).borderRadius(14)
+                    .onClick(() => { this.openCatalogue(this.selectedFollowName(), 'all'); })
+                }
                 Text('全量').fontSize(11).fontColor(Theme.TEXT_DIM).maxLines(1)
                   .padding({ left: 9, right: 9, top: 6, bottom: 6 }).backgroundColor(Theme.STROKE)
                   .border({ width: 0.6, color: Theme.STROKE_HI }).borderRadius(14)
@@ -878,7 +937,9 @@ struct RadarPage {
                     Text(this.followName(f)).fontSize(11.5).fontWeight(FontWeight.Medium)
                       .fontColor(this.selectedKey === this.followKeyAt(idx) ? Theme.ON_ACCENT : Theme.TEXT)
                       .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: 112 })
-                    Text(`${Math.max(0, f.owned_count)}/${Math.max(0, f.total_count)}`).fontSize(10)
+                    Text(f.missing_count !== undefined && f.missing_count >= 0
+                      ? `已有 ${Math.max(0, f.owned_count)} · 缺 ${f.missing_count}`
+                      : `${Math.max(0, f.owned_count)}/${Math.max(0, f.total_count)}`).fontSize(10)
                       .fontColor(this.selectedKey === this.followKeyAt(idx) ? Theme.ON_ACCENT : Theme.ACCENT_INK)
                       .fontFeature('"tnum" 1')
                   }
@@ -1111,6 +1172,82 @@ struct RadarPage {
           .backgroundColor('#E614141C')
           .borderRadius(18)
           .margin({ bottom: 30 })
+      }
+
+      if (this.showCatalogue) {
+        Column() {
+          Blank()
+          Column({ space: 10 }) {
+            Row() {
+              Column({ space: 2 }) {
+                Text(`${this.catalogueActor} · 全部作品目录 (${this.catalogueTotal})`)
+                  .fontSize(15).fontWeight(FontWeight.Bold).fontColor(Theme.TEXT)
+                Text('对比全网已知作品与库内已收清单')
+                  .fontSize(11).fontColor(Theme.TEXT_DIM)
+              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+              Text('关闭').fontSize(13).fontColor(Theme.TEXT_DIM).onClick(() => { this.showCatalogue = false; })
+            }.width('100%')
+
+            Row({ space: 8 }) {
+              ForEach(['all', 'missing', 'owned'], (v: string) => {
+                Text(v === 'all' ? '全部' : (v === 'missing' ? '缺片' : '已有'))
+                  .fontSize(12)
+                  .fontColor(this.catalogueView === v ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+                  .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+                  .backgroundColor(this.catalogueView === v ? Theme.ACCENT : Theme.CARD)
+                  .borderRadius(10)
+                  .onClick(() => { this.openCatalogue(this.catalogueActor, v); })
+              }, (v: string) => `catv-${v}-${this.catalogueView}`)
+            }.width('100%')
+
+            if (this.catalogueLoading) {
+              Column() { LoadingProgress().width(24).height(24).color(Theme.ACCENT) }
+                .width('100%').height(140).justifyContent(FlexAlign.Center)
+            } else if (this.catalogueItems.length === 0) {
+              Text('暂无目录记录').fontSize(12.5).fontColor(Theme.TEXT_DIM).padding({ top: 24, bottom: 24 })
+            } else {
+              Scroll() {
+                Column({ space: 7 }) {
+                  ForEach(this.catalogueItems, (cw: CatalogueWork, idx: number) => {
+                    Row({ space: 8 }) {
+                      Column({ space: 2 }) {
+                        Row({ space: 6 }) {
+                          Text(cw.number || '未知番号').fontSize(12.5).fontWeight(FontWeight.Bold).fontColor(Theme.ACCENT_INK)
+                          Text(cw.owned === true ? '已有' : '缺片')
+                            .fontSize(10)
+                            .fontColor(cw.owned === true ? '#9EF0C8' : '#FCD34D')
+                            .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
+                            .backgroundColor(cw.owned === true ? '#2234D399' : '#22F59E0B')
+                            .borderRadius(6)
+                          if (cw.release_date !== undefined && cw.release_date.length > 0) {
+                            Text(cw.release_date).fontSize(10).fontColor(Theme.TEXT_FAINT)
+                          }
+                        }
+                        Text(cw.title || '').fontSize(12).fontColor(Theme.TEXT)
+                          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                    }
+                    .width('100%').padding(10).backgroundColor(Theme.CARD).borderRadius(10)
+                    .onClick(() => {
+                      if (cw.metadata_id !== undefined && cw.metadata_id > 0) {
+                        this.showCatalogue = false;
+                        const dp: DetailParams = { id: cw.metadata_id };
+                        router.pushUrl({ url: 'pages/DetailPage', params: dp });
+                      }
+                    })
+                  }, (cw: CatalogueWork, idx: number) => `catw-${cw.number || idx}-${idx}`)
+                }.width('100%')
+              }.constraintSize({ maxHeight: 360 }).scrollBar(BarState.Off).width('100%')
+            }
+          }
+          .width('100%').padding({ left: 16, right: 16, top: 16, bottom: 28 })
+          .backgroundColor(Theme.BG_RAISED)
+          .borderRadius({ topLeft: 20, topRight: 20 })
+          .border({ width: { top: 0.75 }, color: Theme.STROKE })
+          .onClick(() => {})
+        }
+        .width('100%').height('100%').backgroundColor('#8C000000')
+        .onClick(() => { this.showCatalogue = false; })
       }
 
       if (this.showShelf) {

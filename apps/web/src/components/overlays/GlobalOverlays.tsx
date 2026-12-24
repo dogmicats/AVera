@@ -68,7 +68,7 @@ import {
   type SearchExpandNearRow,
   type SearchSuggestItem,
 } from '@/api/client';
-import { fetchPublicUsers } from '@/api/averaV1';
+import { fetchPublicUsers, quickAddNumbersV1 } from '@/api/averaV1';
 import { useExperienceCapabilities } from '@/api/firstRun';
 import { useTonight } from '@/components/Tonight';
 import { useApp } from '@/state/appStore';
@@ -182,7 +182,34 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
   const navigate = (to: string) => go(to, { replace: true });
   const dialog = useRef<HTMLDivElement>(null);
   const qc = useQueryClient();
-  const { pushToast } = useApp();
+  const { pushToast, authUser } = useApp();
+  const isAdmin = authUser?.role === 'admin';
+  const [quickAddBusy, setQuickAddBusy] = useState(false);
+  const looksLikeFilmCode = (text: string) => /^[A-Za-z]{2,8}[-_ ]?\d{2,6}[A-Za-z]?$/.test(text.trim());
+  const handleQuickAddNumber = async (rawCode: string) => {
+    const code = rawCode.trim().toUpperCase();
+    if (!code || quickAddBusy) return;
+    setQuickAddBusy(true);
+    try {
+      const res = await quickAddNumbersV1({ number: code, scrape_now: true, add_wanted: false });
+      const first = res.items?.[0];
+      if (res.ok && first && first.item_id > 0) {
+        void qc.invalidateQueries({ queryKey: ['browse'] });
+        void qc.invalidateQueries({ queryKey: ['client-config'] });
+        pushToast(
+          first.status === 'existing' ? `${first.number} 已在片库中` : `已建档并刮削 ${first.number}`,
+          'accent',
+        );
+        navigate(`/item/${first.item_id}`);
+      } else {
+        pushToast('建档未能完成，请检查番号格式或稍后重试', 'danger');
+      }
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : '建档入库失败', 'danger');
+    } finally {
+      setQuickAddBusy(false);
+    }
+  };
   const { data: expCap } = useExperienceCapabilities(undefined, { enabled: searchOpen });
   const canAiSearch = Boolean(expCap?.search);
   const [query, setQuery] = useState('');
@@ -542,15 +569,17 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
 
   const chips = result?.chips ?? result?.parsed?.chip_objs ?? [];
   const scenes = result?.scenes ?? result?.chapters ?? [];
-  const resultUsedAi = Boolean(result?.parsed?.llm_decomposed);
+  const resultUsedAi = Boolean(result?.ai_reranked || result?.parsed?.ai_reranked || result?.parsed?.llm_decomposed);
   const showScenesTab = resultIsSpoken && Boolean(expCap?.plot_split || scenes.length > 0);
   const total = result?.total ?? result?.movies.length ?? 0;
   const multipleWords = query.trim().split(/[\s，,、/]+/).filter(Boolean).length > 1;
   const effectiveTab = !resultIsSpoken ? 'movies' : activeTab === 'scenes' && !showScenesTab ? 'movies' : activeTab;
   const only = result && total === 1 && result.movies.length === 1 ? result.movies[0] : undefined;
   const onlyScene = only && scenes.find((sc) => sc.metadata_id === only.id);
+  const canQuickAddCurrentQuery = Boolean(
+    isAdmin && !transport.isDemoMode() && looksLikeFilmCode(query),
+  );
   const showFewResultsAiHint = Boolean(
-    canAiSearch &&
     result &&
     mode === 'words' &&
     offset === 0 &&
@@ -562,37 +591,40 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
     <div className="p-3 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-dim)]">
       <span>
         {total === 0
-          ? '没找到，试试按意思搜？'
-          : `只找到 ${total} 部，想多找几部相近的？`}
+          ? '片名/标签未命中，可改用本地剧情与剧照语义搜（免费）'
+          : `常规匹配 ${total} 部，想从剧情桥段与剧照画面里深挖？`}
       </span>
-      <div className="flex flex-wrap items-center gap-3 shrink-0">
+      <div className="flex flex-wrap items-center gap-2.5 shrink-0">
         <button
           type="button"
           disabled={loading}
           onClick={() => void executeSearch(query, 'spoken', [], 0)}
-          className="text-[var(--text-dim)] hover:text-white cursor-pointer disabled:opacity-40"
+          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/[0.08] text-white border border-[var(--stroke-hi)] hover:bg-white/[0.14] font-medium cursor-pointer disabled:opacity-40"
         >
-          仅本地按描述找
+          <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />
+          本地搜剧情与剧照
         </button>
-        <button
-          type="button"
-          disabled={loading}
-          onClick={runAiFromHint}
-          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.45)] hover:brightness-110 font-medium cursor-pointer disabled:opacity-40"
-        >
-          <WandSparkles className="w-3.5 h-3.5" />
-          {loading && pendingMode === 'ai' ? 'AI 搜索中…' : '用 AI 再搜一次'}
-        </button>
+        {canAiSearch ? (
+          <button
+            type="button"
+            disabled={loading}
+            onClick={runAiFromHint}
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.45)] hover:brightness-110 font-medium cursor-pointer disabled:opacity-40"
+          >
+            <WandSparkles className="w-3.5 h-3.5" />
+            {loading && pendingMode === 'ai' ? 'AI 精排中…' : 'AI 意境精排'}
+          </button>
+        ) : null}
       </div>
     </div>
   ) : null;
   const offerAI = wandOn ? aiOn : canAiSearch;
   const wandAriaLabel = offerAI
-    ? (wandOn ? '关闭 AI 搜索，回到关键词搜索' : '开启 AI 搜索')
-    : (wandOn ? '关闭本地按描述找，回到关键词搜索' : '开启本地按描述找');
+    ? (wandOn ? '关闭 AI 意境精排，回到本地检索' : '开启 AI 意境精排')
+    : (wandOn ? '关闭本地剧情/剧照检索，回到关键词检索' : '开启本地剧情与剧照检索');
   const wandTooltip = offerAI
-    ? (wandOn ? '已开启 AI 搜索（提交搜索时才调用 AI，点击切回关键词）' : '开启 AI 搜索（点亮后需手动提交搜索才会调用 AI）')
-    : (wandOn ? '已开启本地按描述找（仅本地解析，点击切回关键词）' : '开启本地按描述找（仅本地解析，不调用 AI）');
+    ? (wandOn ? '已开启 AI 意境精排（先本地找剧情与剧照，再由 AI 精选排序并附推荐理由）' : '开启 AI 意境精排（先本地查剧情+剧照+视觉向量，再由 AI 意境精选排序）')
+    : (wandOn ? '已开启本地剧情与剧照检索（本地分词+剧情+剧照+视觉向量，0 额度消耗）' : '开启本地剧情与剧照检索（本地分词+剧情+剧照+视觉向量，不消耗 AI 额度）');
   const groupedSugs = SEARCH_KINDS.map((k) => ({
     ...k,
     items: sugs.filter((s) => s.kind === k.key),
@@ -661,7 +693,7 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
             ].join(' ')}
           >
             <WandSparkles className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden sm:inline">{offerAI ? 'AI' : '描述'}</span>
+            <span className="hidden sm:inline">{offerAI ? 'AI 精排' : '剧情/剧照'}</span>
           </button>
           <PrimaryCta size="sm" type="submit" disabled={loading}>
             {loading && pendingMode === 'ai' ? '搜索中…' : '搜索'}
@@ -676,7 +708,7 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
             <div className="flex flex-wrap items-center gap-1.5">
               {chips.length > 0 || dropChips.length > 0 ? (
                 <>
-                  <span className="text-[11px] text-[var(--text-faint)]">{resultUsedAi ? 'AI 细读' : '匹配条件'}</span>
+                  <span className="text-[11px] text-[var(--text-faint)]">{resultUsedAi ? 'AI 意境精排' : '本地多维匹配'}</span>
                   {chips.map((c) => (
                     <button
                       key={c.id}
@@ -709,7 +741,7 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
               ) : (
                 <span className="text-[11px] text-[var(--text-dim)]">
                   {resultIsSpoken
-                    ? `${resultUsedAi ? 'AI 细读' : '本地按描述找'} · ${total} 部`
+                    ? `${resultUsedAi ? 'AI 意境精排' : '本地剧情与剧照'} · ${total} 部`
                     : !resultScopeHasFilm
                       ? `本地检索 · ${entityHits.length} 项实体`
                       : `${mode === 'any' ? '任一词符合' : multipleWords ? '全部关键词符合' : '本地检索'} · ${total} 部`}
@@ -1013,18 +1045,31 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
               ) : (
                 <div className="py-10 text-center space-y-3">
                   <div className="text-xs text-[var(--text-dim)]">
-                    还没有直接匹配。点「搜索」查看全部结果，或试试本地按描述找。
+                    {canQuickAddCurrentQuery
+                      ? `库内暂未收录「${query.trim().toUpperCase()}」，可直接联网刮削建档入库。`
+                      : '还没有直接匹配。点「搜索」查看全部结果，或本地搜剧情与剧照。'}
                   </div>
                   <div className="flex flex-wrap items-center justify-center gap-3">
-                    <PrimaryCta size="sm" onClick={() => void executeSearch(query, 'words', [], 0)}>
-                      搜索「{query.trim()}」
-                    </PrimaryCta>
+                    {canQuickAddCurrentQuery ? (
+                      <PrimaryCta
+                        size="sm"
+                        disabled={quickAddBusy}
+                        onClick={() => void handleQuickAddNumber(query)}
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        {quickAddBusy ? '正在建档刮削…' : `一键刮削「${query.trim().toUpperCase()}」入库`}
+                      </PrimaryCta>
+                    ) : (
+                      <PrimaryCta size="sm" onClick={() => void executeSearch(query, 'words', [], 0)}>
+                        搜索「{query.trim()}」
+                      </PrimaryCta>
+                    )}
                     <button
                       type="button"
                       onClick={() => void executeSearch(query, 'spoken', [], 0)}
                       className="text-xs text-[var(--ink)] hover:underline cursor-pointer"
                     >
-                      本地按描述找
+                      本地搜剧情与剧照
                     </button>
                   </div>
                 </div>
@@ -1184,9 +1229,14 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
                         <div className="text-xs text-[var(--text-dim)] line-clamp-2">
                           {[(only.release || only.release_date)?.slice(0, 4), only.actors?.join('、'), only.series].filter(Boolean).join(' · ')}
                         </div>
+                        {only.ai_reason ? (
+                          <div className="px-2.5 py-1.5 rounded-xl bg-[rgba(var(--accent-rgb),0.14)] border border-[rgba(var(--ink-rgb),0.3)] text-[11px] sm:text-xs leading-relaxed text-[var(--ink)]">
+                            <span className="font-semibold mr-1">AI 推荐：</span>{only.ai_reason}
+                          </div>
+                        ) : null}
                         {!!only.match_reasons?.length && (
-                          <div className="text-[11px] sm:text-xs leading-relaxed text-[var(--ink)] break-words">
-                            {only.match_reasons.join('　')}
+                          <div className="text-[11px] sm:text-xs leading-relaxed text-[var(--text-dim)] break-words">
+                            {only.match_reasons.join(' · ')}
                           </div>
                         )}
                         {onlyScene ? (
@@ -1228,9 +1278,14 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
                           </div>
                           <div className="text-xs font-bold text-[var(--ink)] tabular-nums">{m.number}</div>
                           <div className="text-xs text-[var(--text-primary)] line-clamp-1">{m.title}</div>
+                          {m.ai_reason ? (
+                            <div className="mt-1 px-1.5 py-1 rounded-lg bg-[rgba(var(--accent-rgb),0.12)] border border-[rgba(var(--ink-rgb),0.24)] text-[10.5px] leading-snug text-[var(--ink)] line-clamp-2">
+                              {m.ai_reason}
+                            </div>
+                          ) : null}
                           {!!m.match_reasons?.length && (
-                            <div className="mt-1 text-[11px] leading-relaxed text-[var(--text-dim)] line-clamp-3">
-                              {m.match_reasons.join('　')}
+                            <div className="mt-1 text-[10.5px] leading-relaxed text-[var(--text-dim)] line-clamp-2">
+                              {m.match_reasons.join(' · ')}
                             </div>
                           )}
                         </div>
@@ -1267,6 +1322,18 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
                                 : '可以换种说法，或改用「高级筛选」精确组合条件')
                               : '可以尝试更换关键词，或改用「高级筛选」精确组合条件'}
                       </div>
+                      {canQuickAddCurrentQuery ? (
+                        <div className="pt-2">
+                          <PrimaryCta
+                            size="sm"
+                            disabled={quickAddBusy}
+                            onClick={() => void handleQuickAddNumber(query)}
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            {quickAddBusy ? '正在建档刮削…' : `库内暂无「${query.trim().toUpperCase()}」· 一键刮削入库`}
+                          </PrimaryCta>
+                        </div>
+                      ) : null}
                       {!canAiSearch && !resultIsSpoken && resultScopeHasFilm ? (
                         <div className="pt-1">
                           <button
@@ -1278,7 +1345,7 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
                             }}
                             className="inline-flex items-center gap-1.5 text-xs text-[var(--ink)] hover:underline cursor-pointer disabled:opacity-40"
                           >
-                            <WandSparkles className="w-3.5 h-3.5" /> 试试本地按描述找
+                            <WandSparkles className="w-3.5 h-3.5" /> 试试本地搜剧情与剧照
                           </button>
                         </div>
                       ) : null}

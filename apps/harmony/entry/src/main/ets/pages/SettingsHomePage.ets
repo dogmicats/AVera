@@ -33,6 +33,8 @@ struct SettingsHomePage {
   @State heroPool: string = 'all';
   @State dailyPreset: string = 'balanced';
   @State dailyNote: string = '';
+  @State gachaAuto: boolean = Store.I.gachaAuto;
+  @State gachaCount: number = Store.I.gachaCount;
   @StorageProp('amaneTopInset') topInset: number = 30;
   private navStack: NavPathStack = new NavPathStack();
 
@@ -209,7 +211,7 @@ struct SettingsHomePage {
             router.back();
           }
         })
-        PageTitle({ text: '首页内容', fs: 18 })
+        PageTitle({ text: '首页与浏览', fs: 18 })
         Blank()
         GlassCapsule({
           label: '恢复默认',
@@ -461,7 +463,92 @@ struct SettingsHomePage {
               }
               .width('100%')
 
-              Text('顶部大图固定置顶，调整后返回首页即刻生效。')
+              // 列表与抽卡偏好（合并原空壳页 SettingsListPage，减少一层无意义跳转）
+              Column({ space: 8 }) {
+                SettingsSectionTitle({ title: '列表与抽卡墙' })
+                Column() {
+                  Row({ space: 10 }) {
+                    Column({ space: 2 }) {
+                      Text('默认开启抽卡墙')
+                        .fontSize(14.5)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(Theme.TEXT)
+                      Text('进入列表页直接以随机剧照瀑布流展示')
+                        .fontSize(11)
+                        .fontColor(Theme.TEXT_FAINT)
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .layoutWeight(1)
+
+                    Toggle({ type: ToggleType.Switch, isOn: this.gachaAuto })
+                      .selectedColor(Theme.ACCENT)
+                      .onChange((isOn: boolean) => {
+                        this.gachaAuto = isOn;
+                        Store.I.gachaAuto = isOn;
+                        Store.I.save();
+                      })
+                  }
+                  .width('100%')
+                  .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+
+                  SettingsRowDivider({ indent: 14 })
+
+                  Column({ space: 10 }) {
+                    Column({ space: 2 }) {
+                      Text('每轮抽卡张数')
+                        .fontSize(14.5)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(Theme.TEXT)
+                      Text('每次抽卡铺开的剧照数量')
+                        .fontSize(11)
+                        .fontColor(Theme.TEXT_FAINT)
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .width('100%')
+
+                    Row({ space: 8 }) {
+                      VelvetChip({
+                        label: '6 张',
+                        active: this.gachaCount === 6,
+                        onTap: () => {
+                          this.gachaCount = 6;
+                          Store.I.gachaCount = 6;
+                          Store.I.save();
+                        }
+                      })
+                      VelvetChip({
+                        label: '10 张',
+                        active: this.gachaCount === 10,
+                        onTap: () => {
+                          this.gachaCount = 10;
+                          Store.I.gachaCount = 10;
+                          Store.I.save();
+                        }
+                      })
+                      VelvetChip({
+                        label: '16 张',
+                        active: this.gachaCount === 16,
+                        onTap: () => {
+                          this.gachaCount = 16;
+                          Store.I.gachaCount = 16;
+                          Store.I.save();
+                        }
+                      })
+                    }
+                    .width('100%')
+                  }
+                  .width('100%')
+                  .padding(14)
+                }
+                .width('100%')
+                .backgroundColor(Theme.CARD)
+                .borderRadius(18)
+                .border({ width: 0.75, color: Theme.STROKE })
+                .clip(true)
+              }
+              .width('100%')
+
+              Text('顶部大图固定置顶，列表与抽卡偏好调整后即刻生效。')
                 .fontSize(10.5)
                 .fontColor(Theme.TEXT_FAINT)
                 .width('100%')

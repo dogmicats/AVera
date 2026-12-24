@@ -348,6 +348,9 @@ struct ShortDramaPage {
   @State feedAddress: string = '';
   @State previewReceipt: string = '';
   @State loggedOut: boolean = false;
+  @State hubLibraryItems: Record<string, Object>[] = [];
+  @State hubUnread: number = 0;
+  @State hubBusyKey: string = '';
 
   private alive: boolean = true;
   private epoch: number = 0;
@@ -358,6 +361,54 @@ struct ShortDramaPage {
   aboutToAppear(): void {
     this.alive = true;
     this.resetForSession();
+    this.loadDramaHub();
+  }
+
+  private async loadDramaHub(): Promise<void> {
+    if (!this.hasActiveSession()) { return; }
+    try {
+      const raw: string = await httpGet(`${Store.I.user}/api/v1/short-dramas/hub`, Store.I.token);
+      const parsed: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+      const list: Object[] = Array.isArray(parsed['library_items']) ? (parsed['library_items'] as Object[]) : [];
+      const out: Record<string, Object>[] = [];
+      for (let i: number = 0; i < list.length; i++) {
+        if (list[i] !== undefined && list[i] !== null && typeof list[i] === 'object') {
+          out.push(list[i] as Record<string, Object>);
+        }
+      }
+      this.hubLibraryItems = out;
+      this.hubUnread = typeof parsed['library_unread'] === 'number' ? (parsed['library_unread'] as number) : 0;
+    } catch (_err) {}
+  }
+
+  private async hubToggleFollow(key: string, enabled: boolean): Promise<void> {
+    if (key.length === 0 || this.hubBusyKey.length > 0) { return; }
+    this.hubBusyKey = key;
+    try {
+      await httpPost(`${Store.I.user}/api/v1/short-dramas/library/follow`, Store.I.token,
+        JSON.stringify({ key: key, enabled: enabled }));
+      await this.loadDramaHub();
+      this.feedbackText = enabled ? '已开启片库短剧追更' : '已取消追更';
+    } catch (_err) {
+      this.feedbackText = '更新追更状态失败';
+    } finally {
+      this.hubBusyKey = '';
+    }
+  }
+
+  private async hubSniffLocal(key: string, title: string): Promise<void> {
+    if (key.length === 0 || this.hubBusyKey.length > 0) { return; }
+    this.hubBusyKey = key;
+    try {
+      await httpPost(`${Store.I.user}/api/v1/short-dramas/library/sniff`, Store.I.token,
+        JSON.stringify({ key: key }));
+      await this.loadDramaHub();
+      this.feedbackText = `已完成《${title}》分集差额嗅探`;
+    } catch (_err) {
+      this.feedbackText = '嗅探新集失败，请稍后重试';
+    } finally {
+      this.hubBusyKey = '';
+    }
   }
 
   onPageShow(): void {
@@ -1457,6 +1508,62 @@ struct ShortDramaPage {
               .padding(14)
               .backgroundColor(Theme.CARD)
               .borderRadius(Theme.R_CARD)
+              .border({ width: 0.75, color: Theme.STROKE })
+            }
+
+            // 片库短剧本地追更中心（来自 /api/v1/short-dramas/hub，与站外榜单严格隔离）
+            if (this.hubLibraryItems.length > 0) {
+              Column({ space: 8 }) {
+                Row() {
+                  Text(`片库短剧追更（${this.hubLibraryItems.length} 部）`)
+                    .fontSize(14).fontWeight(FontWeight.Bold).fontColor(Theme.TEXT)
+                  Blank()
+                  if (this.hubUnread > 0) {
+                    Text(`${this.hubUnread} 部有更新`)
+                      .fontSize(11).fontColor('#E6BC7B')
+                      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                      .backgroundColor('#24E6BC7B').borderRadius(9)
+                  }
+                }.width('100%')
+
+                ForEach(this.hubLibraryItems.slice(0, 12), (hd: Record<string, Object>, idx: number) => {
+                  Row({ space: 10 }) {
+                    Column({ space: 3 }) {
+                      Text(typeof hd['title'] === 'string' ? (hd['title'] as string) : '未命名短剧')
+                        .fontSize(13).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT)
+                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Text(`已收 ${typeof hd['owned_count'] === 'number' ? hd['owned_count'] : (typeof hd['episode_count'] === 'number' ? hd['episode_count'] : 0)} 集${hd['following'] === true ? ' · 追更中' : ''}`)
+                        .fontSize(11).fontColor(Theme.TEXT_DIM)
+                    }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+
+                    Text(hd['following'] === true ? '已追' : '追更')
+                      .fontSize(11.5)
+                      .fontColor(hd['following'] === true ? Theme.ON_ACCENT : Theme.ACCENT_INK)
+                      .padding({ left: 9, right: 9, top: 5, bottom: 5 })
+                      .backgroundColor(hd['following'] === true ? Theme.ACCENT : Theme.accentAlpha(0.18))
+                      .borderRadius(9)
+                      .onClick(() => {
+                        const k: string = typeof hd['key'] === 'string' ? (hd['key'] as string) : '';
+                        this.hubToggleFollow(k, hd['following'] !== true);
+                      })
+
+                    Text('查新集')
+                      .fontSize(11.5)
+                      .fontColor(Theme.TEXT)
+                      .padding({ left: 9, right: 9, top: 5, bottom: 5 })
+                      .backgroundColor(Theme.BG_RAISED)
+                      .borderRadius(9)
+                      .onClick(() => {
+                        const k: string = typeof hd['key'] === 'string' ? (hd['key'] as string) : '';
+                        const t: string = typeof hd['title'] === 'string' ? (hd['title'] as string) : '短剧';
+                        this.hubSniffLocal(k, t);
+                      })
+                  }
+                  .width('100%').padding(10).backgroundColor(Theme.CARD).borderRadius(12)
+                  .border({ width: 0.75, color: Theme.STROKE })
+                }, (hd: Record<string, Object>, idx: number) => `hd-${typeof hd['key'] === 'string' ? hd['key'] : idx}-${hd['following'] === true ? 1 : 0}`)
+              }
+              .width('100%').padding(12).backgroundColor(Theme.BG_RAISED).borderRadius(Theme.R_CARD)
               .border({ width: 0.75, color: Theme.STROKE })
             }
 

@@ -577,23 +577,57 @@ export const HomePage: React.FC = () => {
           </GlassCapsule>
         </div>
 
-        {/* 电影级分屏舞台：宽屏左列竖海报+独立信息 / 右列 16:9 清晰无遮挡动图；窄屏预览在上，下方左海报右信息 */}
+        {/* 电影级通栏环境弥散舞台（适配非标准比例与分辨率素材：全幅柔焦色光铺底消去纯色留白，右侧 68% 羽化融合主画幅不机械死裁，左侧悬浮排布文字与按钮） */}
         {activeHero ? (
-          <div key={activeHero.id} data-hero-panel="" ref={(node) => {
-            if (node && !node.dataset.revealed && node.animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-              node.dataset.revealed = '1';
-              node.animate([{ opacity: 0.35 }, { opacity: 1 }], { duration: 340, easing: 'ease-out' });
-            }
-          }} className="relative z-10 px-0 md:px-5 lg:px-6 pb-4 lg:pb-5 grid grid-cols-1 lg:grid-cols-[minmax(345px,42%)_minmax(0,1fr)] xl:grid-cols-[minmax(404px,42%)_minmax(0,1fr)] gap-3.5 md:gap-4 lg:gap-6 items-center">
-            {/* 右侧（窄屏顶部）横屏动态画幅：手机端满幅 3:2 贴合原生横版海报比例，桌面端保持 16:9 影院分屏 */}
-            <div className="order-1 lg:order-2 min-w-0 flex flex-col justify-center">
+          <div
+            key={activeHero.id}
+            data-hero-panel=""
+            ref={(node) => {
+              if (
+                node &&
+                !node.dataset.revealed &&
+                node.animate &&
+                !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+              ) {
+                node.dataset.revealed = '1';
+                node.animate([{ opacity: 0.38 }, { opacity: 1 }], { duration: 340, easing: 'ease-out' });
+              }
+            }}
+            className="relative z-10 overflow-hidden rounded-2xl md:rounded-[26px] min-h-[390px] lg:min-h-[455px] xl:min-h-[495px] flex flex-col lg:flex-row lg:items-end"
+          >
+            {/* 底层：100% 通栏环境色光弥散（彻底消除纯色死空白，同时零拉糊前景主图） */}
+            {heroBackdropSrc ? (
+              <img
+                src={heroBackdropSrc}
+                alt=""
+                aria-hidden="true"
+                onError={() => markHeroMediaFailed(heroBackdropSrc)}
+                className="pointer-events-none absolute inset-0 w-full h-full object-cover object-center scale-110 blur-3xl opacity-55 brightness-[0.48] saturate-[1.35] transition-all duration-700"
+              />
+            ) : (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0"
+                style={{
+                  background: `radial-gradient(ellipse at 65% 40%, ${activeHero.palette?.dominant || 'var(--accent)'}, transparent 72%)`,
+                }}
+              />
+            )}
+
+            {/* 主视觉画幅层：宽屏右置 70% 羽化融入舞台（宽图克制裁剪，竖图/异形图不粗暴裁脸），手机端顶部通栏 3:2 羽化汇入底部 */}
+            <div className="relative lg:absolute lg:inset-y-0 lg:right-0 w-full lg:w-[70%] xl:w-[72%] aspect-[3/2] md:aspect-[16/10] lg:aspect-auto lg:h-full z-[1]">
               <button
                 type="button"
                 onClick={() => navigate(`/item/${activeHero.id}`)}
                 aria-label={`查看 ${activeHero.title || activeHero.number || '推荐影片'} 详情`}
-                className="group/stage relative block w-full aspect-[3/2] md:aspect-[16/10] lg:aspect-video rounded-t-2xl rounded-b-none md:rounded-2xl overflow-hidden bg-[var(--card)] border-0 border-b md:border border-[var(--stroke-hi)] shadow-[0_18px_46px_rgba(0,0,0,0.45)] cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                className="group/stage relative block w-full h-full overflow-hidden cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                style={{
+                  WebkitMaskImage:
+                    'linear-gradient(to right, transparent 0%, rgba(0,0,0,0.42) 10%, rgba(0,0,0,0.92) 22%, #000 94%, transparent 100%)',
+                  maskImage:
+                    'linear-gradient(to right, transparent 0%, rgba(0,0,0,0.42) 10%, rgba(0,0,0,0.92) 22%, #000 94%, transparent 100%)',
+                }}
               >
-                {/* 常驻静态画幅 / 明确无图兜底 */}
                 {heroBackdropSrc ? (
                   heroBackdropIsFanart ? (
                     <img
@@ -601,34 +635,20 @@ export const HomePage: React.FC = () => {
                       src={heroBackdropSrc}
                       alt={activeHero.title || activeHero.number || ''}
                       onError={() => markHeroMediaFailed(heroBackdropSrc)}
-                      className="w-full h-full object-cover object-[50%_20%] group-hover/stage:scale-[1.015] motion-reduce:transform-none transition-transform duration-700"
+                      className="w-full h-full object-cover object-[50%_18%] group-hover/stage:scale-[1.02] motion-reduce:transform-none transition-transform duration-700"
                     />
                   ) : (
-                    <>
-                      <img
-                        src={heroBackdropSrc}
-                        alt=""
-                        aria-hidden="true"
-                        onError={() => markHeroMediaFailed(heroBackdropSrc)}
-                        className="absolute inset-0 w-full h-full object-cover object-[50%_20%] opacity-35 blur-2xl scale-110 pointer-events-none"
-                      />
-                      <img
-                        key={`${activeHero.id}-backdrop-port`}
-                        src={heroBackdropSrc}
-                        alt={activeHero.title || activeHero.number || ''}
-                        onError={() => markHeroMediaFailed(heroBackdropSrc)}
-                        className="relative z-[1] w-full h-full object-contain group-hover/stage:scale-[1.015] motion-reduce:transform-none transition-transform duration-700"
-                      />
-                    </>
+                    <img
+                      key={`${activeHero.id}-backdrop-port`}
+                      src={heroBackdropSrc}
+                      alt={activeHero.title || activeHero.number || ''}
+                      onError={() => markHeroMediaFailed(heroBackdropSrc)}
+                      className="relative z-[1] w-full h-full object-contain object-center px-6 py-4 group-hover/stage:scale-[1.02] motion-reduce:transform-none transition-transform duration-700"
+                    />
                   )
                 ) : (
-                  <div
-                    className="w-full h-full flex flex-col items-center justify-center gap-2 px-4 text-center"
-                    style={{
-                      background: `radial-gradient(ellipse at 50% 45%, ${activeHero.palette?.dominant || 'var(--accent)'}, transparent 75%)`,
-                    }}
-                  >
-                    <ImageIcon className="w-8 h-8 text-[var(--text-faint)]" />
+                  <div className="w-full h-full flex flex-col items-center justify-center gap-2 px-4 text-center">
+                    <ImageIcon className="w-9 h-9 text-[var(--text-faint)]" />
                     <span className="text-xs font-semibold tracking-wider text-[var(--text-dim)] tabular-nums truncate max-w-full">
                       {activeHero.number || formatDisplayTitle(activeHero, ['title'], true)}
                     </span>
@@ -636,74 +656,73 @@ export const HomePage: React.FC = () => {
                 )}
 
                 {heroLiveEnabled && (
-                  <HeroPreview key={`${activeHero.id}:${replay}`} itemId={activeHero.id}
-                    active={stageActive} canPrepare={activeHero.is_online !== false}
-                    fallback={heroStill} onStatus={(status) => setStageState({ id: activeHero.id, status })} />
+                  <HeroPreview
+                    key={`${activeHero.id}:${replay}`}
+                    itemId={activeHero.id}
+                    active={stageActive}
+                    canPrepare={activeHero.is_online !== false}
+                    fallback={heroStill}
+                    onStatus={(status) => setStageState({ id: activeHero.id, status })}
+                  />
                 )}
-
-                {/* 手机端顶/底轻影院过渡：承托顶沿浮控按钮并让横屏海报自然汇入片名区，桌面端零遮罩 */}
-                <span
-                  aria-hidden="true"
-                  className="md:hidden pointer-events-none absolute inset-x-0 top-0 h-16 z-[3] bg-gradient-to-b from-black/65 via-black/22 to-transparent"
-                />
-                <span
-                  aria-hidden="true"
-                  className="md:hidden pointer-events-none absolute inset-x-0 bottom-0 h-14 z-[3] bg-gradient-to-t from-black/55 via-black/15 to-transparent"
-                />
-
-                {/* 仅保留极细内边框高光，桌面端零暗色遮罩与大段文字干扰 */}
-                <span
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 z-[4] rounded-[inherit] ring-1 ring-inset ring-white/10"
-                />
               </button>
+
+              {/* 移动端底部平滑羽化暗幕，自然汇入标题区 */}
+              <span
+                aria-hidden="true"
+                className="lg:hidden pointer-events-none absolute inset-x-0 top-0 h-16 z-[3] bg-gradient-to-b from-black/60 via-black/20 to-transparent"
+              />
+              <span
+                aria-hidden="true"
+                className="lg:hidden pointer-events-none absolute inset-x-0 bottom-0 h-28 z-[3] bg-gradient-to-t from-[#0A0810] via-[#0A0810]/70 to-transparent"
+              />
             </div>
 
-            {/* 左侧（窄屏下方）真正竖海报（常驻不消失）+ 独立信息与操作栈 */}
-            <div className="order-2 lg:order-1 min-w-0 px-3.5 md:px-0 flex flex-col justify-between gap-3.5" onPointerEnter={(e) => { if (e.pointerType === "mouse") setStageHold(true); }} onPointerLeave={() => setStageHold(false)} onFocus={() => setStageHold(true)} onBlur={() => setStageHold(false)}>
-              <div className="space-y-3 min-w-0">
-                {/* 竖海报 + 核心身份信息并排，宽窄屏均紧凑不留空 */}
-                <div className="flex items-start gap-3 sm:gap-4 min-w-0">
-                  <button
-                    type="button"
-                    onClick={() => navigate(`/item/${activeHero.id}`)}
-                    aria-label={`打开 ${activeHero.title || activeHero.number || '影片'} 详情`}
-                    className="hidden md:block group/poster relative shrink-0 w-[150px] lg:w-[42%] lg:max-w-[260px] aspect-[116/164] rounded-xl overflow-hidden bg-[var(--card)] border border-[var(--stroke-hi)] shadow-[0_14px_34px_rgba(0,0,0,0.5)] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-                  >
-                    {heroPosterSrc ? (
+            {/* 桌面端左半区电影暗角梯度：让文字与按钮悬浮在画面与环境光之上，零生硬矩形边界 */}
+            <span
+              aria-hidden="true"
+              className="hidden lg:block pointer-events-none absolute inset-0 z-[2] bg-gradient-to-r from-[#0A0810]/94 via-[#0A0810]/72 via-[38%] to-transparent"
+            />
+            <span
+              aria-hidden="true"
+              className="hidden lg:block pointer-events-none absolute inset-x-0 bottom-0 h-32 z-[2] bg-gradient-to-t from-[#0A0810]/85 via-[#0A0810]/30 to-transparent"
+            />
+
+            {/* 悬浮文字与操作层（无纯色内框、无冗余大竖图挤占舞台） */}
+            <div
+              className="relative z-[5] w-full lg:w-[48%] xl:w-[45%] px-4 sm:px-6 lg:pl-8 lg:pr-4 pt-2 lg:pt-20 pb-5 lg:pb-7 flex flex-col justify-end gap-3.5"
+              onPointerEnter={(e) => {
+                if (e.pointerType === 'mouse') setStageHold(true);
+              }}
+              onPointerLeave={() => setStageHold(false)}
+              onFocus={() => setStageHold(true)}
+              onBlur={() => setStageHold(false)}
+            >
+              <div className="space-y-2.5 min-w-0">
+                <div className="flex items-start gap-3.5 min-w-0">
+                  {/* 仅当有独立竖海报且大屏时以轻量精致小徽章姿态点缀，不占主视野 */}
+                  {heroPosterSrc && heroBackdropIsFanart ? (
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/item/${activeHero.id}`)}
+                      aria-label={`打开 ${activeHero.title || activeHero.number || '影片'} 详情`}
+                      className="hidden xl:block group/poster relative shrink-0 w-[86px] aspect-[116/164] rounded-xl overflow-hidden bg-black/40 border border-white/15 shadow-[0_12px_28px_rgba(0,0,0,0.55)] cursor-pointer self-end"
+                    >
                       <img
                         key={`${activeHero.id}-poster-${heroPosterSrc}`}
                         src={heroPosterSrc}
                         alt={activeHero.title || activeHero.number || ''}
                         onError={() => markHeroMediaFailed(heroPosterSrc)}
-                        className="w-full h-full object-cover object-[50%_18%] group-hover/poster:scale-[1.03] motion-reduce:transform-none transition-transform duration-500"
+                        className="w-full h-full object-cover object-[50%_18%] group-hover/poster:scale-[1.04] transition-transform duration-500"
                       />
-                    ) : (
-                      <div
-                        className="w-full h-full flex flex-col items-center justify-center gap-1.5 px-2 text-center"
-                        style={{
-                          background: `radial-gradient(circle at 50% 35%, ${activeHero.palette?.dominant || 'var(--accent)'}, transparent 80%)`,
-                        }}
-                      >
-                        <ImageIcon className="w-5 h-5 text-[var(--text-faint)]" />
-                        {activeHero.number ? (
-                          <span className="text-[10px] font-bold tracking-wider text-[var(--text-dim)] tabular-nums truncate max-w-full">
-                            {activeHero.number}
-                          </span>
-                        ) : null}
-                      </div>
-                    )}
-                    <span
-                      aria-hidden="true"
-                      className="pointer-events-none absolute inset-0 rounded-[inherit] ring-1 ring-inset ring-white/10"
-                    />
-                  </button>
+                    </button>
+                  ) : null}
 
-                  <div className="min-w-0 flex-1 space-y-2 xl:space-y-3 self-center">
-                    {/* 眉标行：番号 + 服务端标志（保持克制，推荐理由独立放标题下） */}
+                  <div className="min-w-0 flex-1 space-y-2">
+                    {/* 眉标行：番号 + 服务端标志 */}
                     <div className="flex flex-wrap items-center gap-1.5">
                       {activeHero.number ? (
-                        <span className="px-2.5 py-0.5 rounded-full text-xs xl:text-sm font-extrabold tracking-wider bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.45)] tabular-nums">
+                        <span className="px-2.5 py-0.5 rounded-full text-xs xl:text-sm font-extrabold tracking-wider bg-[var(--soft)]/90 backdrop-blur-md text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.48)] tabular-nums">
                           {activeHero.number}
                         </span>
                       ) : null}
@@ -719,12 +738,12 @@ export const HomePage: React.FC = () => {
                     {/* 电影标题 */}
                     <h1
                       onClick={() => navigate(`/item/${activeHero.id}`)}
-                      className="text-base min-[375px]:text-lg sm:text-2xl lg:text-[21px] xl:text-[26px] 2xl:text-3xl font-extrabold tracking-tight text-[var(--text-primary)] hover:text-[var(--ink)] transition-colors cursor-pointer leading-[1.26] line-clamp-2 sm:line-clamp-3 break-words"
+                      className="text-lg sm:text-2xl lg:text-[26px] xl:text-[30px] font-extrabold tracking-tight text-white drop-shadow-[0_2px_12px_rgba(0,0,0,0.65)] hover:text-[var(--ink)] transition-colors cursor-pointer leading-[1.22] line-clamp-2 sm:line-clamp-3 break-words"
                     >
                       {formatDisplayTitle(activeHero, ['title'], true)}
                     </h1>
 
-                    {/* 推荐理由：去胶囊化，改为轻金色引语行 */}
+                    {/* 推荐理由：轻金色引语行 */}
                     {heroReason ? (
                       <div className="flex items-center gap-1.5 text-xs text-[var(--gold)]/95 leading-snug">
                         <Sparkles className="w-3.5 h-3.5 shrink-0" />
@@ -732,15 +751,15 @@ export const HomePage: React.FC = () => {
                       </div>
                     ) : null}
 
-                    {/* 元数据信息带：纯排版轻量呈现，避免多余描边与折行孤立圆点 */}
-                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px] xl:text-sm text-[var(--text-dim)]">
+                    {/* 元数据信息带 */}
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px] xl:text-sm text-white/80">
                       {heroScore > 0 ? (
                         <span className="inline-flex items-center gap-1 text-[var(--gold)] font-bold tabular-nums">
                           <Star className="w-3.5 h-3.5 fill-current" /> {heroScore.toFixed(1)}
                         </span>
                       ) : null}
                       {heroYear ? (
-                        <span className="tabular-nums font-medium text-[var(--text-primary)]">{heroYear}</span>
+                        <span className="tabular-nums font-medium text-white">{heroYear}</span>
                       ) : null}
                       {durationCaption ? (
                         <span className="tabular-nums" title={fileSeconds ? heroFact?.label : undefined}>{durationCaption}</span>

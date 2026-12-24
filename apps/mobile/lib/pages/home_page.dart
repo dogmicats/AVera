@@ -17,6 +17,8 @@ import '../widgets/poster_card.dart';
 import '../widgets/transfer_tray.dart';
 import 'advanced_filter_page.dart';
 import 'arrivals_page.dart';
+import 'story_bookshelf_page.dart';
+import 'library_page.dart';
 import 'creators_page.dart';
 import 'detail_page.dart';
 import 'my_dramas.dart';
@@ -83,6 +85,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   List<MediaItem> _continueItems = const [];
   List<MediaItem> _dailyFilms = const [];
   List<Map<String, dynamic>> _dailyScenes = const [];
+  List<Map<String, dynamic>> _pinnedGroupRows = const [];
   Color? _heroTint;
   Color? _heroTint2;
 
@@ -265,6 +268,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           home['daily_scenes'] ?? home['scenes'] ?? home['highlights'],
         );
       }
+      final rawCatRows = home['category_rows'];
+      final pinnedGroups = <Map<String, dynamic>>[];
+      if (rawCatRows is List) {
+        for (final row in rawCatRows) {
+          if (row is Map && row['kind'] == 'group' && '${row['group_key'] ?? ''}'.isNotEmpty) {
+            final rowItems = _parseMediaList(row['items']);
+            if (rowItems.isNotEmpty) {
+              pinnedGroups.add({
+                'group_key': '${row['group_key']}',
+                'title': '${row['title'] ?? row['name'] ?? row['group_key']}',
+                'count': (row['count'] as num?)?.toInt() ?? rowItems.length,
+                'items': rowItems,
+              });
+            }
+          }
+        }
+      }
 
       final rawContinue = home['continue_watching'] ?? home['continue'];
       final cont = _parseMediaList(rawContinue)
@@ -332,6 +352,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _continueItems = cont;
         _dailyFilms = nextDaily;
         _dailyScenes = dailyScenes;
+        _pinnedGroupRows = pinnedGroups;
         if (_dailyScenes.isEmpty) {
           _dailySeg = 0;
         } else if (!_dailyFilms.any((item) => item.id > 0)) {
@@ -1359,7 +1380,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               _hasLiveCandidate(item, reducedMotion);
                           final liveFailed = _isLiveFailed(item, app);
                           final cardDecoration = BoxDecoration(
-                            color: pal.card,
+                            color: const Color(0xFF0B0A10),
                             borderRadius:
                                 BorderRadius.circular(AveraTokens.rCard),
                             border: Border.all(
@@ -1421,27 +1442,102 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 child: ClipRRect(
                                   borderRadius:
                                       BorderRadius.circular(AveraTokens.rCard),
-                                  child: isWide
-                                      ? Row(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.stretch,
-                                          children: [
-                                            infoPanel,
-                                            Container(
-                                              width: wideMediaW,
-                                              height: wideSlideH,
-                                              color: pal.cardHi,
-                                              alignment: Alignment.center,
-                                              child: mediaStage,
+                                  child: Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      if (item.fanartUrl.isNotEmpty || item.posterUrl.isNotEmpty)
+                                        Positioned.fill(
+                                          child: Opacity(
+                                            opacity: 0.42,
+                                            child: ImageFiltered(
+                                              imageFilter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+                                              child: AveraCachedImage(
+                                                url: app.api.resolveUrl(
+                                                  item.fanartUrl.isNotEmpty ? item.fanartUrl : item.posterUrl,
+                                                ),
+                                                fit: BoxFit.cover,
+                                              ),
                                             ),
-                                          ],
-                                        )
-                                      : Column(
-                                          children: [
-                                            mediaStage,
-                                            infoPanel,
-                                          ],
+                                          ),
                                         ),
+                                      Positioned.fill(
+                                        child: DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            gradient: LinearGradient(
+                                              begin: isWide ? Alignment.centerLeft : Alignment.topCenter,
+                                              end: isWide ? Alignment.centerRight : Alignment.bottomCenter,
+                                              colors: const [
+                                                Color(0xC20B0A10),
+                                                Color(0xE80B0A10),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      isWide
+                                          ? Row(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.stretch,
+                                              children: [
+                                                infoPanel,
+                                                SizedBox(
+                                                  width: wideMediaW,
+                                                  height: wideSlideH,
+                                                  child: Stack(
+                                                    fit: StackFit.expand,
+                                                    children: [
+                                                      mediaStage,
+                                                      IgnorePointer(
+                                                        child: DecoratedBox(
+                                                          decoration: const BoxDecoration(
+                                                            gradient: LinearGradient(
+                                                              begin: Alignment.centerLeft,
+                                                              end: Alignment.centerRight,
+                                                              stops: [0.0, 0.22, 0.4],
+                                                              colors: [
+                                                                Color(0xCC0B0A10),
+                                                                Color(0x400B0A10),
+                                                                Color(0x000B0A10),
+                                                              ],
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                              ],
+                                            )
+                                          : Column(
+                                              children: [
+                                                Stack(
+                                                  children: [
+                                                    mediaStage,
+                                                    Positioned.fill(
+                                                      child: IgnorePointer(
+                                                        child: DecoratedBox(
+                                                          decoration: const BoxDecoration(
+                                                            gradient: LinearGradient(
+                                                              begin: Alignment.topCenter,
+                                                              end: Alignment.bottomCenter,
+                                                              stops: [0.55, 0.85, 1.0],
+                                                              colors: [
+                                                                Color(0x000B0A10),
+                                                                Color(0x880B0A10),
+                                                                Color(0xE60B0A10),
+                                                              ],
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                                infoPanel,
+                                              ],
+                                            ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),
@@ -2098,6 +2194,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         out.add(SliverToBoxAdapter(child: _buildShortDramaNavStrip(context, pal)));
       } else if (mod == 'libraries' && app.libraries.isNotEmpty) {
         out.add(SliverToBoxAdapter(child: _buildLibrariesRow(context, app, pal)));
+        for (final grp in _pinnedGroupRows) {
+          out.add(SliverToBoxAdapter(child: _buildPinnedGroupRow(context, app, pal, grp)));
+        }
       }
     }
     if (!dailyAdded) {
@@ -2255,6 +2354,55 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     const SizedBox(width: 6),
                     const Text(
                       '离开期间 ›',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        color: AveraTokens.textPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                if (mounted && !_routeCovered) {
+                  setState(() => _routeCovered = true);
+                  _cancelHeroTimer();
+                }
+                Navigator.of(context)
+                    .push(
+                      MaterialPageRoute(builder: (_) => const StoryBookshelfPage()),
+                    )
+                    .then((_) {
+                  if (mounted && _routeCovered) {
+                    setState(() => _routeCovered = false);
+                  }
+                });
+              },
+              child: Container(
+                height: 32,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                decoration: BoxDecoration(
+                  color: pal.card,
+                  borderRadius: BorderRadius.circular(AveraTokens.rPill),
+                  border: Border.all(color: AveraTokens.stroke, width: 0.75),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFE6BC7B),
+                        borderRadius: BorderRadius.circular(3),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    const Text(
+                      '故事书架 ›',
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w500,
@@ -2899,6 +3047,92 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   /// 1:1 from amane-hap HomeTab.ets `LibraryRow`.
+  Widget _buildPinnedGroupRow(
+    BuildContext context,
+    AveraAppState app,
+    AveraPalette pal,
+    Map<String, dynamic> grp,
+  ) {
+    final gkey = '${grp['group_key'] ?? ''}';
+    final title = '${grp['title'] ?? gkey}';
+    final count = (grp['count'] as num?)?.toInt() ?? 0;
+    final items = (grp['items'] as List<MediaItem>?) ?? const <MediaItem>[];
+    if (items.isEmpty) return const SizedBox.shrink();
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: AveraTokens.pagePad),
+            child: Row(
+              children: [
+                Text(title,
+                    style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary)),
+                const SizedBox(width: 8),
+                Text('分组 · $count 部', style: const TextStyle(fontSize: 11.5, color: AveraTokens.textDim)),
+                const Spacer(),
+                GestureDetector(
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => LibraryPage(initialGroupKey: gkey, initialGroupName: title),
+                      ),
+                    );
+                  },
+                  child: Text('全部 ›', style: TextStyle(fontSize: 12, color: pal.ink)),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            height: 196,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: AveraTokens.pagePad),
+              itemCount: items.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 10),
+              itemBuilder: (_, idx) {
+                final it = items[idx];
+                return GestureDetector(
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(builder: (_) => DetailPage(itemId: it.id, seed: it)),
+                  ),
+                  child: SizedBox(
+                    width: 114,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(10),
+                            child: AveraCachedImage(
+                              url: app.api.resolveUrl(it.posterUrl.isNotEmpty ? it.posterUrl : it.fanartUrl),
+                              fit: BoxFit.cover,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 5),
+                        Text(
+                          it.number.isNotEmpty ? it.number : it.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11.5, color: AveraTokens.textPrimary),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildLibrariesRow(BuildContext context, AveraAppState app, AveraPalette pal) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 14),

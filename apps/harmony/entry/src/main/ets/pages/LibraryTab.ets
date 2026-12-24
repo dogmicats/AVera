@@ -8,6 +8,10 @@ import { LibraryInfo } from '../common/Types';
 import { BrowseGrid, TAB_SAFE } from '../view/BrowseGrid';
 import { GlassIcon, GlassSearchBar } from '../view/GlassKit';
 import { IngestTriageApi } from '../ext/ingest/IngestTriage';
+import {
+  deleteSmartGroup, fetchSmartGroups, SmartGroupItem, updateSmartGroup
+} from '../common/SmartGroupsApi';
+import { dropPageCache } from '../common/Http';
 
 /** 媒体库 Tab：顶部一条玻璃工具条（浮在内容上）+ 浏览网格。 */
 
@@ -88,6 +92,9 @@ export struct LibraryTab {
    * 「让用户可以筛选同时出现在哪些媒体库的内容」，所以多选是 AND，不是并集）。
    */
   @State activeIds: number[] = [];
+  @State smartGroups: SmartGroupItem[] = [];
+  @State activeGroupKey: string = '';
+  @State activeGroupName: string = '';
   /**
    * 上半屏横滑（2026-11-15）：Index 在 `onContentWillChange` 里拦下这次翻页，
    * 把「哪个页面该往哪走」写进这个 AppStorage 键 —— 形如 `lib|1|时间戳`。
@@ -177,6 +184,7 @@ export struct LibraryTab {
 
   aboutToAppear(): void {
     this.libs = Store.I.libraries;
+    this.loadSmartGroups();
     if (AppConfig.ENABLE_INGEST) {
       IngestTriageApi.loadTriageLibs().then(() => {
         this.triageReady = true;
@@ -191,6 +199,43 @@ export struct LibraryTab {
 
   onRefresh(): void {
     this.libs = Store.I.libraries;
+    this.loadSmartGroups();
+  }
+
+  private async loadSmartGroups(): Promise<void> {
+    this.smartGroups = await fetchSmartGroups();
+  }
+
+  private selectSmartGroup(g: SmartGroupItem): void {
+    if (this.activeGroupKey === g.group_key) {
+      this.activeGroupKey = '';
+      this.activeGroupName = '';
+      return;
+    }
+    this.activeIds = [];
+    this.activeGroupKey = g.group_key;
+    this.activeGroupName = g.name;
+  }
+
+  private async toggleGroupPin(g: SmartGroupItem): Promise<void> {
+    const nextPinned: boolean = g.pinned === false;
+    const ok: boolean = await updateSmartGroup(g.group_key, { pinned: nextPinned });
+    if (ok) {
+      dropPageCache();
+      await this.loadSmartGroups();
+    }
+  }
+
+  private async removeSmartGroup(g: SmartGroupItem): Promise<void> {
+    const ok: boolean = await deleteSmartGroup(g.group_key);
+    if (ok) {
+      dropPageCache();
+      if (this.activeGroupKey === g.group_key) {
+        this.activeGroupKey = '';
+        this.activeGroupName = '';
+      }
+      await this.loadSmartGroups();
+    }
   }
 
   /**
@@ -199,6 +244,8 @@ export struct LibraryTab {
    * 否则会出现「一个都不选但看起来选了库」的歧义态。
    */
   private toggleLibrary(id: number): void {
+    this.activeGroupKey = '';
+    this.activeGroupName = '';
     if (id <= 0) {
       this.activeIds = [];
       return;
@@ -831,6 +878,9 @@ export struct LibraryTab {
 
   /** 当前选库的一句话说法（顶栏上显示的那几个字）。 */
   private libLabel(): string {
+    if (this.activeGroupKey.length > 0) {
+      return this.activeGroupName.length > 0 ? this.activeGroupName : '我的分组';
+    }
     if (this.activeIds.length === 0) {
       return '全部';
     }
@@ -859,15 +909,62 @@ export struct LibraryTab {
           ForEach(this.libs, (lib: LibraryInfo) => {
             this.Chip(lib.id, lib.name)
           }, (lib: LibraryInfo) => `menu-${lib.id}`)
+
+          if (this.smartGroups.length > 0) {
+            Divider().color(Theme.STROKE).strokeWidth(0.5).margin({ top: 4, bottom: 2 })
+            Text('我的分组（点击切换）')
+              .fontSize(11)
+              .fontColor(Theme.TEXT_FAINT)
+              .width('100%')
+            ForEach(this.smartGroups, (g: SmartGroupItem) => {
+              Row({ space: 6 }) {
+                Text(`${g.name} (${g.item_count})`)
+                  .fontSize(12.5)
+                  .fontWeight(this.activeGroupKey === g.group_key ? FontWeight.Medium : FontWeight.Normal)
+                  .fontColor(this.activeGroupKey === g.group_key ? Theme.ACCENT_INK : Theme.TEXT)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+                  .onClick(() => {
+                    this.selectSmartGroup(g);
+                  })
+
+                Text(g.pinned !== false ? '首页' : '未固')
+                  .fontSize(10.5)
+                  .fontColor(g.pinned !== false ? Theme.ACCENT_INK : Theme.TEXT_FAINT)
+                  .padding({ left: 6, right: 6, top: 3, bottom: 3 })
+                  .backgroundColor(g.pinned !== false ? Theme.accentAlpha(0.18) : Theme.BG_RAISED)
+                  .borderRadius(8)
+                  .onClick(() => {
+                    this.toggleGroupPin(g);
+                  })
+
+                Text('删')
+                  .fontSize(10.5)
+                  .fontColor('#FF7A7A')
+                  .padding({ left: 6, right: 6, top: 3, bottom: 3 })
+                  .backgroundColor('#1FFF5252')
+                  .borderRadius(8)
+                  .onClick(() => {
+                    this.removeSmartGroup(g);
+                  })
+              }
+              .width('100%')
+              .padding({ left: 10, right: 8, top: 7, bottom: 7 })
+              .borderRadius(10)
+              .backgroundColor(this.activeGroupKey === g.group_key ? Theme.accentAlpha(0.18) : Theme.BG_RAISED)
+              .alignItems(VerticalAlign.Center)
+            }, (g: SmartGroupItem) => `grp-${g.group_key}-${g.pinned !== false ? '1' : '0'}`)
+          }
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
       }
-      .constraintSize({ maxHeight: 260 })
+      .constraintSize({ maxHeight: 340 })
       .scrollBar(BarState.Off)
       .width('100%')
     }
-    .width(200)
+    .width(240)
     .padding(14)
     .backgroundColor(Theme.CARD)
     .borderRadius(14)
@@ -903,6 +1000,10 @@ export struct LibraryTab {
       Stack({ alignContent: Alignment.Top }) {
           BrowseGrid({
             libraryIds: this.activeIds,
+            groupKey: this.activeGroupKey,
+            onGroupSaved: () => {
+              this.loadSmartGroups();
+            },
             refreshKey: this.refreshKey,
             tabInset: TAB_SAFE,
             leanMode: true,
