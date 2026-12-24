@@ -254,6 +254,7 @@ def projections(db, uid, names, detail=None, *, transaction=None):
     visible_sql = (f"{owned} AND NOT EXISTS(SELECT 1 FROM group_members gm JOIN smart_groups sg "
                    "ON sg.id=gm.group_id WHERE gm.item_id=ci.id AND sg.visibility_mode='private')")
     local_by_work = defaultdict(set)
+    local_identity = {}
     library_keys = set()
     with db.catalog_db() as c:
         for name, *item in c.execute(
@@ -266,6 +267,7 @@ def projections(db, uid, names, detail=None, *, transaction=None):
         if any(rows.values()) or alerts or linked:
             for iid, num, ck in c.execute(
                     f"SELECT ci.id,ci.number,ci.canonical_key FROM catalog_items ci WHERE {visible_sql}", args):
+                local_identity[iid] = ck
                 for raw in {num, ck}:
                     if raw and (number := _library_number("", raw, _norm_number)):
                         local_by_work[radar_work_key(number)].add(iid)
@@ -286,6 +288,11 @@ def projections(db, uid, names, detail=None, *, transaction=None):
                       for code, source, title, released, folded, version in evidence)
         counts, sites, items = project(normalized, local, choices, hidden, baseline, work_keys=keys,
                                        library_keys=library_keys, details=name == detail)
+        for item in items:
+            hits = local.get(item["number"], set())
+            if item["owned"] and len(hits) == 1:
+                iid = next(iter(hits))
+                item.update(canonical_key=local_identity[iid], metadata_id=iid)
         items.sort(key=lambda r: (r["released"], r["number"]), reverse=True)
         result[name] = dict(mode=mode, baseline=baseline, counts=counts, sites=sites, items=items,
                             has_catalogue=has_catalogue,
@@ -310,7 +317,7 @@ def directory(db, uid, name, view, offset, limit, query, site, *, transaction=No
     def compact(text):
         return re.sub(r"[\s._-]+", "", text).casefold()
     key = compact(query)
-    visible = [r for r in items if (view == "all" or r["state"] == view)
+    visible = [r for r in items if (view == "all" or r["state"] == view or (view == "missing" and r["state"] in ("recent", "history")))
                and (not site or site in r["sources"]) and (not key or key in compact(r["number"]+" "+r["title"]))]
     confirmed = sum(item["owned"] for item in items)
     return dict(in_inventory=confirmed, released_regular=data["released_regular"],

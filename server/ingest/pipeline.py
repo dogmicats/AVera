@@ -1736,6 +1736,8 @@ class AutoIngestPipeline:
         status = health["status"]
         error = {"offline": "无法读取片库目录", "partial": "部分子目录无法读取",
                  "error": "片库扫描未能完成"}.get(status, "")
+        if status == "partial":
+            error = health.get("last_error") or error
         return {"monitor_status": status, "last_error": error, "fix_hint": health["fix_hint"]}
 
     def record_local_result(self, key: str, result: dict[str, Any]) -> None:
