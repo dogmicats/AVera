@@ -1,0 +1,204 @@
+"""Small, local helpers shared by daily recommendation entry points."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+from collections import Counter, defaultdict
+import hashlib
+import random
+from typing import Any
+
+from server.db.connection import utc_now_iso
+
+
+def load_visual_signals(db, user_id: int, candidate_cks) -> dict:
+    """Read observed gallery concepts and owner-scoped positive signals."""
+    from server.ai.gallery.terms import ACTIVE_ONLY, FIXED, GROUPS, TERMS
+
+    valid = {k for k, term in TERMS.items() if term.group in GROUPS and k not in ACTIVE_ONLY | FIXED}
+    ck_terms = defaultdict(set)
+    weights = Counter()
+    with db.user_db() as conn:
+        likes = list(conn.execute("SELECT canonical_key,url FROM still_likes WHERE user_id=?", (user_id,)))
+        liked_cks = {r[0] for r in likes}
+        liked_refs = {(r[0], r[1]) for r in likes}
+        positives = {r[0] for r in conn.execute("SELECT canonical_key FROM favorites WHERE user_id=? UNION SELECT canonical_key FROM user_ratings WHERE user_id=? AND score>=4 UNION SELECT canonical_key FROM history WHERE user_id=? AND (finished=1 OR (duration>0 AND position>=duration*0.4))", (user_id, user_id, user_id))}
+        positives -= {r[0] for r in conn.execute("SELECT canonical_key FROM user_ratings WHERE user_id=? AND score<=2", (user_id,))}
+        keys = set(candidate_cks) | positives | liked_cks
+        for ck, ref, raw in conn.execute("SELECT canonical_key,still_ref,attrs_json FROM still_attrs WHERE canonical_key IN (SELECT value FROM json_each(?))", (json.dumps(list(keys)),)):
+            try:
+                proof = json.loads(raw).get("gallery_v1", {})
+                labels = proof.get("labels", [])
+                subjects = proof.get("subjects", [])
+                values = list(labels) if isinstance(labels, list) else []
+                if isinstance(subjects, list):
+                    for subject in subjects:
+                        if isinstance(subject, list):
+                            values.extend(subject)
+                terms = {v for v in values if isinstance(v, str) and v in valid}
+            except (ValueError, TypeError, AttributeError):
+                continue
+            ck_terms[ck].update(terms)
+            if ck in positives or (ck, ref) in liked_refs:
+                weights.update(terms)
+        row = conn.execute("SELECT value_json,is_secret FROM app_settings WHERE key=?", (f"visual_gallery_v1:{user_id}",)).fetchone()
+        try:
+            state = json.loads(row[0]) if row else {}
+            if not isinstance(state, dict) or (row and (row[1] != 1 or state.get("owner") != user_id)):
+                state = {}
+        except (ValueError, TypeError):
+            state = {}
+        reduced = state.get("reduced") or {}
+        reduced = set(reduced) & valid if isinstance(reduced, dict) else set()
+        prefs = state.get("prefs") if isinstance(state.get("prefs"), dict) else {}
+        if not prefs.get("paused") and prefs.get("personalized") is not False:
+            for bucket in ("visits", "saved"):
+                records = state.get(bucket) or {}
+                if not isinstance(records, dict):
+                    continue
+                for record in records.values():
+                    if not isinstance(record, dict):
+                        continue
+                    query = record.get("query") or {}
+                    groups = query.get("groups", []) if isinstance(query, dict) else []
+                    for group in groups if isinstance(groups, list) else []:
+                        if isinstance(group, list):
+                            weights.update({v for v in group if isinstance(v, str) and v in valid})
+    return {"ck_terms": dict(ck_terms), "liked_cks": liked_cks,
+            "user_term_weights": weights, "reduced_terms": reduced}
+
+
+def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, batch, limit_decks=4) -> list[dict[str, Any]]:
+    """Build small, explainable decks from already permission-filtered rows."""
+    from server.ai.gallery.terms import TERMS
+
+    with db.user_db() as conn:
+        excluded = set(daily_dismissals(conn, user_id))
+        excluded.update(r[0] for r in conn.execute("SELECT canonical_key FROM tombstone_ledger WHERE user_id=?", (user_id,)))
+    ratings = user_ctx.get("ratings", {})
+    excluded.update(k for k, score in ratings.items() if score <= 2)
+    def safe(rows):
+        return [r for r in rows if r.get("canonical_key") not in excluded and str(r.get("content_type") or "").lower() != "clip" and not r.get("home_hidden")]
+    candidates, all_rows = safe(candidates), safe(all_rows)
+    vis = user_ctx.get("visual_signals") or {}
+    ck_terms = vis.get("ck_terms") or {}
+    reduced = set(vis.get("reduced_terms") or ())
+    weights = vis.get("user_term_weights") or Counter()
+    terms = [t for t, w in sorted(weights.items(), key=lambda x: (-x[1], x[0])) if w > 0 and t in TERMS and t not in reduced]
+    plot_w = user_ctx.get("plot_w") or Counter()
+    plots = [t for t, w in sorted(plot_w.items(), key=lambda x: (-x[1], x[0])) if w > 0]
+    chapter_counts = user_ctx.get("chapter_counts") or {}
+    stories = set(user_ctx.get("story_cks") or ())
+    subs = set(user_ctx.get("sub_cks") or ())
+    versions = user_ctx.get("version_tags_by_ck") or {}
+    ready = {"破解", "无码", "LTX", "4K", "中字"}
+    results = []
+    def ck(row): return row["canonical_key"]
+    def has_term(row, term): return term in ck_terms.get(ck(row), set()) and term not in reduced
+    def add(kind, title, rows, save_mode="snapshot", rules=None, tags=None):
+        unique = {ck(r): r for r in rows}
+        if len(unique) < 4:
+            return False
+        rows = list(unique.values())[:14]
+        results.append({"id": kind, "kind": kind, "badge": "每日灵感", "title": title,
+                        "subtitle": f"为你挑选 {len(rows)} 部", "formula_tags": tags or [],
+                        "save_mode": save_mode, "save_rules": rules or {}, "count": len(rows),
+                        "items": [{"canonical_key": ck(r), "id": int(r["id"]), "deck_reason": title} for r in rows]})
+        return True
+    for i, t in enumerate(terms):
+        if any(add("visual_combo", f"{TERMS[t].name} × {TERMS[u].name} · 未看精选", [r for r in candidates if has_term(r, t) and has_term(r, u)], "dynamic", {"visual_terms": [t, u], "unwatched": True}, [TERMS[t].name, TERMS[u].name]) for u in terms[i+1:] if TERMS[u].group != TERMS[t].group):
+            break
+    if not any(d["kind"] == "visual_combo" for d in results):
+        for t in terms:
+            if add("visual_combo", f"{TERMS[t].name} · 未看精选", [r for r in candidates if has_term(r, t)], "dynamic", {"visual_terms": [t], "unwatched": True}, [TERMS[t].name]): break
+    liked = set(vis.get("liked_cks") or ()) | {k for k, v in ratings.items() if v == 5}
+    reference = set().union(*(ck_terms.get(k, set()) for k in liked)) - reduced if liked else set()
+    if reference:
+        twin = [r for r in candidates if (ck_terms.get(ck(r), set()) - reduced) & reference]
+        twin.sort(key=lambda r: (-len((ck_terms.get(ck(r), set()) - reduced) & reference) / len((ck_terms.get(ck(r), set()) - reduced) | reference), ck(r)))
+        add("visual_twin", "像你心动的那组画面 · 视觉同频", twin)
+    for t in terms:
+        if any(add("visual_plot", f"「{TERMS[t].name}」画面 × 「{p}」剧情", [r for r in candidates if has_term(r, t) and p in r.get("ptags", [])], "dynamic", {"visual_terms": [t], "plot_tags": [p], "unwatched": True}, [TERMS[t].name, p]) for p in plots): break
+    for p in plots:
+        if add("plot_night", f"高能剧情夜 · 已拆解「{p}」精选", [r for r in candidates if p in r.get("ptags", []) and chapter_counts.get(ck(r), 0)], "dynamic", {"plot_tags": [p], "has_chapters": True, "unwatched": True}, [p]): break
+    add("story_cinema", "轻小说影院 · 已执笔成书精选", [r for r in all_rows if ck(r) in stories], "dynamic", {"has_story": True})
+    for actor in user_ctx.get("birthday_actors") or []:
+        if add("birthday", f"本周寿星 · {actor} 作品巡礼", [r for r in all_rows if actor in r.get("actors", [])], "dynamic", {"actor": actor}): break
+    people = set(user_ctx.get("followed_actors") or ()) | set((user_ctx.get("actor_w") or {}).keys())
+    if not add("people_universe", "双爱将同框 · 共演精选", [r for r in candidates if len(set(r.get("actors", [])) & people) >= 2]):
+        for director, weight in sorted((user_ctx.get("director_w") or {}).items(), key=lambda x: -x[1]):
+            if weight > 0 and add("people_universe", f"同导演宇宙 · {director} 遗珠", [r for r in candidates if r.get("director") == director], "dynamic", {"director": director, "unwatched": True}): break
+    later = user_ctx.get("watch_later_dates") or {}
+    add("watch_later_ready", "想看清单已就位 · 备好中字与高配", [r for r in candidates if ck(r) in later and (ck(r) in subs or ready.intersection(versions.get(ck(r), ())))])
+    high = {"破解", "无码", "LTX"}
+    add("high_spec", "中字 × 破解高清 · 尚未开封精选", [r for r in candidates if ck(r) in subs and high.intersection(versions.get(ck(r), ()))], "dynamic", {"has_sub": True, "version_tags": list(sorted(high)), "unwatched": True})
+    as_of = dt.date.fromisoformat(str(day))
+    hist = {r["canonical_key"]: r for r in user_ctx.get("hist_rows", [])}
+    def rewatch(r):
+        key = ck(r)
+        if key not in set(user_ctx.get("favs") or ()) and ratings.get(key, 0) < 4: return False
+        h = hist.get(key)
+        if not h: return False
+        try:
+            progress = float(h["position"] or 0) / float(h["duration"] or 1)
+            old = (as_of - dt.date.fromisoformat(str(h["played_at"])[:10])).days >= 45
+            return old or (not h["finished"] and .15 <= progress <= .60)
+        except (ValueError, TypeError, KeyError): return False
+    add("rewatch", "久违重温 · 你的高分私藏回响", [r for r in all_rows if rewatch(r)])
+    for studio, weight in sorted((user_ctx.get("studio_w") or {}).items(), key=lambda x: -x[1]):
+        if weight <= 0: continue
+        years = sorted({int(str(r.get("release_date") or "")[:4]) for r in candidates if r.get("studio") == studio and str(r.get("release_date") or "")[:4].isdigit()}, reverse=True)
+        if any(add("era_capsule", f"{y-3}–{y} 黄金期 · {studio} 未看遗珠", [r for r in candidates if r.get("studio") == studio and str(y-3) <= str(r.get("release_date") or "")[:4] <= str(y)], "dynamic", {"studio": studio, "year_from": y-3, "year_to": y, "unwatched": True}) for y in years): break
+    known = set(user_ctx.get("watched_actors") or ())
+    add("explore_gem", "盲盒破圈 · 尚未邂逅的高分宝藏", [r for r in candidates if float(r.get("rating_val") or 0) >= 7 and r.get("actors") and not set(r["actors"]) & known])
+    priority = {"visual": {"visual_combo", "visual_twin", "visual_plot"}, "plot": {"plot_night", "visual_plot", "story_cinema"}, "explore": {"explore_gem", "birthday", "era_capsule"}}.get(mode, set())
+    rng = random.Random(int(hashlib.sha256(f"{day}:{user_id}:{mode}:b{batch}:decks".encode()).hexdigest(), 16))
+    rng.shuffle(results)
+    results.sort(key=lambda d: d["kind"] not in priority)
+    selected = []
+    for deck in results:
+        keys = {x["canonical_key"] for x in deck["items"]}
+        if all(len(keys & {x["canonical_key"] for x in other["items"]}) / min(len(keys), other["count"]) <= .45 for other in selected):
+            selected.append(deck)
+        if len(selected) >= limit_decks: break
+    return selected
+
+
+def daily_dismissals(conn, user_id: int, *, now: dt.datetime | None = None) -> dict[str, str]:
+    """Read only valid, unexpired dismissals; malformed data never broadens a filter."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    row = conn.execute("SELECT value_json FROM app_settings WHERE key=?", (f"daily_dismiss_v1:{user_id}",)).fetchone()
+    try:
+        data = json.loads(row[0]) if row else {}
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    valid = []
+    for key, value in data.items():
+        try:
+            stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=dt.timezone.utc)
+            age = now - stamp
+            if isinstance(key, str) and key and dt.timedelta(0) <= age < dt.timedelta(days=7):
+                valid.append((stamp, key, value))
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            continue
+    valid.sort(reverse=True)
+    return {key: value for _, key, value in valid[:200]}
+
+
+def dismiss_item(db, user_id: int, canonical_key: str) -> None:
+    with db.user_db() as conn:
+        # Serialize the read/modify/write so concurrent dismissals are retained.
+        conn.execute("BEGIN IMMEDIATE")
+        values = daily_dismissals(conn, user_id)
+        values.pop(canonical_key, None)
+        values = dict(list(values.items())[:199])
+        values[canonical_key] = utc_now_iso()
+        conn.execute(
+            "INSERT INTO app_settings(key,value_json,is_secret,updated_at) VALUES(?,?,1,?) "
+            "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,is_secret=1,updated_at=excluded.updated_at",
+            (f"daily_dismiss_v1:{user_id}", json.dumps(values, ensure_ascii=False), utc_now_iso()),
+        )

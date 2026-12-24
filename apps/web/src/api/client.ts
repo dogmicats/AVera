@@ -94,11 +94,17 @@ export interface HeroPoolFilter {
   pmin_score?: number;
 }
 
-export async function fetchHome(fresh = false, pool?: HeroPoolFilter, dailyBatch = 0): Promise<HomeData> {
+export async function fetchHome(
+  fresh = false,
+  pool?: HeroPoolFilter,
+  dailyBatch = 0,
+  dailyMode: HomeData['daily_mode'] = 'all',
+): Promise<HomeData> {
   if (demo()) return DEMO_HOME;
   const sp = new URLSearchParams();
   if (fresh) sp.set('fresh', '1');
   if (dailyBatch > 0) sp.set('daily_batch', String(dailyBatch));
+  if (dailyMode && dailyMode !== 'all') sp.set('daily_mode', dailyMode);
   if (pool?.plib?.length) sp.set('plib', pool.plib.join(','));
   if (pool?.pstate) sp.set('pstate', pool.pstate);
   if (pool?.pyear_from) sp.set('pyear_from', String(pool.pyear_from));
@@ -135,6 +141,8 @@ export async function fetchHome(fresh = false, pool?: HeroPoolFilter, dailyBatch
     hero,
     continue: cont,
     recommend: rec,
+    daily_decks: (Array.isArray(raw.daily_decks) ? raw.daily_decks : []) as HomeData['daily_decks'],
+    daily_mode: (typeof raw.daily_mode === 'string' ? raw.daily_mode : dailyMode || 'all') as HomeData['daily_mode'],
     banners,
     rows,
     category_rows: categoryRows,

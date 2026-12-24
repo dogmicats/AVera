@@ -1,5 +1,5 @@
 import {
-  CommentItem, CoverHint, HistoryItem, HomeData, HomeRow, IngestTask, ItemDetail, LibraryInfo, LibraryStats,
+  CommentItem, CoverHint, DailyDeck, HistoryItem, HomeData, HomeRow, IngestTask, ItemDetail, LibraryInfo, LibraryStats,
   SourceLabel, MediaFile, MediaItem, MediaPalette, MetadataOrigin, ResumeVersion, StatKV,
   PosterRef, StreamItem, StreamList, SuggestItem, SuggestResult, SuggestTotals, emptySuggestTotals,
   SearchHistoryItem, SearchHistoryList
@@ -773,13 +773,67 @@ export function safeLibraryStats(raw: LibraryStats | undefined): LibraryStats | 
   return s;
 }
 
-export function safeHome(raw: HomeData): HomeData {  const home: HomeData = { hero: [], continue: [], recommend: [], banners: [], rows: [], libraries: [], generated_at: '' };
+export function safeDailyDecks(raw: DailyDeck[] | undefined): DailyDeck[] {
+  const out: DailyDeck[] = [];
+  if (raw === undefined || raw === null || !Array.isArray(raw)) {
+    return out;
+  }
+  for (let i = 0; i < raw.length; i++) {
+    const src: DailyDeck = raw[i];
+    if (src === undefined || src === null) {
+      continue;
+    }
+    const items: MediaItem[] = safeItems(src.items);
+    if (items.length === 0) {
+      continue;
+    }
+    const covers: string[] = [];
+    if (src.covers !== undefined && src.covers !== null && Array.isArray(src.covers)) {
+      for (let j = 0; j < src.covers.length; j++) {
+        const c: string = str(src.covers[j]);
+        if (c.length > 0) {
+          covers.push(c);
+        }
+      }
+    }
+    const tags: string[] = [];
+    if (src.formula_tags !== undefined && src.formula_tags !== null && Array.isArray(src.formula_tags)) {
+      for (let j = 0; j < src.formula_tags.length; j++) {
+        const t: string = str(src.formula_tags[j]);
+        if (t.length > 0) {
+          tags.push(t);
+        }
+      }
+    }
+    const rules: Record<string, Object> = (src.save_rules !== undefined && src.save_rules !== null)
+      ? src.save_rules : {};
+    const deck: DailyDeck = {
+      id: str(src.id),
+      kind: str(src.kind),
+      badge: str(src.badge),
+      title: str(src.title),
+      subtitle: str(src.subtitle),
+      formula_tags: tags,
+      save_mode: str(src.save_mode),
+      save_rules: rules,
+      count: Math.max(items.length, Math.trunc(num(src.count))),
+      covers: covers,
+      items: items
+    };
+    out.push(deck);
+  }
+  return out;
+}
+
+export function safeHome(raw: HomeData): HomeData {  const home: HomeData = { hero: [], continue: [], recommend: [], daily_decks: [], daily_mode: 'all', banners: [], rows: [], libraries: [], generated_at: '' };
   if (raw === undefined || raw === null) {
     return home;
   }
   home.hero = safeItems(raw.hero);
   home.continue = safeItems(raw.continue);
   home.recommend = safeItems(raw.recommend);
+  home.daily_decks = safeDailyDecks(raw.daily_decks);
+  home.daily_mode = raw.daily_mode !== undefined && raw.daily_mode !== null && raw.daily_mode.length > 0 ? raw.daily_mode : 'all';
   home.banners = safeItems(raw.banners === undefined || raw.banners === null ? [] : raw.banners);
   home.generated_at = str(raw.generated_at);
 

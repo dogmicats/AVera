@@ -31,7 +31,12 @@ import {
   uploadCoverAny,
   type HeroPoolFilter,
 } from '@/api/client';
-import { fetchSmartGroupsV1, normalizeHomeModules } from '@/api/averaV1';
+import {
+  dismissDailyItemV1,
+  fetchDailyDecksV1,
+  fetchSmartGroupsV1,
+  normalizeHomeModules,
+} from '@/api/averaV1';
 import { useExperienceCapabilities } from '@/api/firstRun';
 import { formatTime } from '@/adapters/player';
 import { formatFileDuration } from '@/components/FileFacts';
@@ -51,6 +56,7 @@ import { buildPlotTagUrl, capturePlotCardOrigin } from '@/components/discover/Pl
 import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
 import { ArrivalsEntry } from '@/components/Arrivals';
 import { HeroPreview, useOnStage, type StageStatus } from '@/components/home/HeroPreview';
+import { DailyCuratedDecks } from '@/components/home/DailyCuratedDecks';
 import { useTonight } from '@/components/Tonight';
 import { useApp } from '@/state/appStore';
 
@@ -162,11 +168,13 @@ export const HomePage: React.FC = () => {
       return 0;
     }
   });
+  const [dailyMode, setDailyMode] = useState<'all' | 'plot' | 'visual' | 'explore'>('all');
   const [shufflingDaily, setShufflingDaily] = useState(false);
+  const [dismissedDailyIds, setDismissedDailyIds] = useState<Record<number, boolean>>({});
 
   const { data: home, isLoading, isError, refetch, isFetching } = useQuery({
-    queryKey: ['home', heroPool, dailyBatch],
-    queryFn: () => fetchHome(false, heroPool, dailyBatch),
+    queryKey: ['home', heroPool, dailyBatch, dailyMode],
+    queryFn: () => fetchHome(false, heroPool, dailyBatch, dailyMode),
     placeholderData: (prev) => prev,
   });
 
@@ -333,8 +341,8 @@ export const HomePage: React.FC = () => {
 
   const handleRefreshHero = async () => {
     try {
-      const fresh = await fetchHome(true, heroPool, dailyBatch);
-      qc.setQueryData(['home', heroPool, dailyBatch], fresh);
+      const fresh = await fetchHome(true, heroPool, dailyBatch, dailyMode);
+      qc.setQueryData(['home', heroPool, dailyBatch, dailyMode], fresh);
       setReplay((n) => n + 1);
       setHeroIdx(0);
     } catch {
@@ -342,13 +350,24 @@ export const HomePage: React.FC = () => {
     }
   };
 
-  const handleShuffleDaily = async () => {
+  const applyDailyUpdate = async (
+    nextMode: 'all' | 'plot' | 'visual' | 'explore',
+    nextBatch: number,
+  ) => {
     if (shufflingDaily || transport.isDemoMode()) return;
-    const nextBatch = (dailyBatch + 1) % 1000;
     setShufflingDaily(true);
     try {
-      const nextData = await fetchHome(false, heroPool, nextBatch);
-      qc.setQueryData(['home', heroPool, nextBatch], nextData);
+      const pack = await fetchDailyDecksV1(nextMode, nextBatch, 12);
+      const current = qc.getQueryData<typeof home>(['home', heroPool, dailyBatch, dailyMode]) ?? home;
+      if (current) {
+        qc.setQueryData(['home', heroPool, nextBatch, nextMode], {
+          ...current,
+          recommend: pack.recommend ?? current.recommend,
+          daily_decks: pack.decks ?? current.daily_decks,
+          daily_mode: nextMode,
+        });
+      }
+      setDailyMode(nextMode);
       setDailyBatch(nextBatch);
       try {
         window.sessionStorage.setItem(`avera:home:daily_batch:${todayLocalKey}`, String(nextBatch));
@@ -356,9 +375,36 @@ export const HomePage: React.FC = () => {
         // ignore storage quota errors
       }
     } catch {
-      pushToast('换一批推荐失败，请稍后重试', 'danger');
+      try {
+        const nextData = await fetchHome(false, heroPool, nextBatch, nextMode);
+        qc.setQueryData(['home', heroPool, nextBatch, nextMode], nextData);
+        setDailyMode(nextMode);
+        setDailyBatch(nextBatch);
+      } catch {
+        pushToast('切换推荐失败，请稍后重试', 'danger');
+      }
     } finally {
       setShufflingDaily(false);
+    }
+  };
+
+  const handleShuffleDaily = async () => {
+    const nextBatch = (dailyBatch + 1) % 1000;
+    await applyDailyUpdate(dailyMode, nextBatch);
+  };
+
+  const handleDismissDailyItem = async (item: { id: number; canonical_key?: string }) => {
+    setDismissedDailyIds((prev) => ({ ...prev, [item.id]: true }));
+    try {
+      await dismissDailyItemV1({ item_id: item.id, canonical_key: item.canonical_key });
+      pushToast('已暂时跳过，7 天内不再推荐该片', 'info');
+    } catch {
+      setDismissedDailyIds((prev) => {
+        const copy = { ...prev };
+        delete copy[item.id];
+        return copy;
+      });
+      pushToast('操作失败，请稍后重试', 'danger');
     }
   };
 
@@ -1229,11 +1275,31 @@ export const HomePage: React.FC = () => {
           badge={home?.home_date || '今日'}
           action={
             <div className="flex flex-wrap items-center gap-2 max-sm:max-w-full">
-              {activeDeckTab === 'recommend' && (home?.recommend ?? []).length > 0 && !transport.isDemoMode() ? (
+              {activeDeckTab === 'recommend' && !transport.isDemoMode() ? (
+                <div className="flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle edge-light">
+                  {([
+                    { id: 'all', label: '综合' },
+                    { id: 'plot', label: '剧情' },
+                    { id: 'visual', label: '视觉' },
+                    { id: 'explore', label: '破圈' },
+                  ] as const).map((m) => (
+                    <GlassCapsule
+                      key={m.id}
+                      size="sm"
+                      disabled={shufflingDaily}
+                      active={dailyMode === m.id}
+                      onClick={() => void applyDailyUpdate(m.id, 0)}
+                    >
+                      {m.label}
+                    </GlassCapsule>
+                  ))}
+                </div>
+              ) : null}
+              {activeDeckTab === 'recommend' && ((home?.recommend ?? []).length > 0 || (home?.daily_decks ?? []).length > 0) && !transport.isDemoMode() ? (
                 <GlassCapsule
                   size="sm"
                   disabled={shufflingDaily}
-                  title="在不改推荐口味的前提下，立即切换一批新的每日推荐"
+                  title="在不改推荐口味的前提下，立即切换一批新的每日推荐与策划片单"
                   onClick={() => void handleShuffleDaily()}
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${shufflingDaily ? 'animate-spin' : ''}`} />
@@ -1263,7 +1329,7 @@ export const HomePage: React.FC = () => {
                     active={activeDeckTab === 'recommend'}
                     onClick={() => setDeckTab('recommend')}
                   >
-                    推荐影片
+                    每日特调
                   </GlassCapsule>
                   <GlassCapsule
                     size="sm"
@@ -1279,15 +1345,53 @@ export const HomePage: React.FC = () => {
         />
 
         {activeDeckTab === 'recommend' ? (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
-            {(home?.recommend ?? []).slice(0, 12).map((item) => (
-              <PosterCard
-                key={item.id}
-                item={item}
-                list={home?.recommend}
-                showReason
-              />
-            ))}
+          <div className="space-y-4">
+            <DailyCuratedDecks
+              decks={home?.daily_decks ?? []}
+              onSaved={() => {
+                void qc.invalidateQueries({ queryKey: ['v1-smart-cols'] });
+                void qc.invalidateQueries({ queryKey: ['collections'] });
+              }}
+            />
+            {(() => {
+              const visibleRecs = (home?.recommend ?? []).filter((it) => !dismissedDailyIds[it.id]).slice(0, 12);
+              if (!visibleRecs.length) return null;
+              return (
+                <div>
+                  {(home?.daily_decks ?? []).length > 0 ? (
+                    <div className="flex items-center justify-between gap-2 mb-2.5 text-xs font-semibold text-[var(--text-dim)]">
+                      <span>单部精选</span>
+                    </div>
+                  ) : null}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+                    {visibleRecs.map((item) => (
+                      <div key={item.id} className="group/rec relative">
+                        <PosterCard
+                          item={item}
+                          list={visibleRecs}
+                          showReason
+                        />
+                        {!transport.isDemoMode() ? (
+                          <button
+                            type="button"
+                            title="暂时跳过（7 天内不再推荐）"
+                            aria-label={`暂时跳过「${item.title || item.number}」`}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              void handleDismissDailyItem(item);
+                            }}
+                            className="absolute top-2 right-2 z-10 p-1 rounded-full bg-black/65 hover:bg-black/90 border border-white/15 text-white/75 hover:text-white opacity-0 group-hover/rec:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         ) : plotTags.length === 0 ? (
           <EmptyGlassState

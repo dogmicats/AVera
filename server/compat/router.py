@@ -133,6 +133,20 @@ def _fetch_cards_by_cks(cconn: sqlite3.Connection, cks: list[str], ctx: AppConte
     return {r["canonical_key"]: _item_card(r, ctx, marks=marks_map.get(int(r["id"]), [])) for r in rows}
 
 
+def hydrate_daily(ctx, decks, recommendations):
+    keys = [x["canonical_key"] for deck in decks for x in deck["items"]] + [x["canonical_key"] for x in recommendations]
+    with ctx.db.catalog_db() as conn:
+        cards = _fetch_cards_by_cks(conn, keys, ctx)
+    hydrated = []
+    for deck in decks:
+        items = [{**cards[x["canonical_key"]], "deck_reason": x["deck_reason"]} for x in deck["items"] if x["canonical_key"] in cards]
+        covers = list(dict.fromkeys(url for item in items for url in (item.get("poster"), item.get("fanart")) if url))[:3]
+        if len(items) >= 4:
+            hydrated.append({**deck, "items": items, "count": len(items), "covers": covers})
+    recs = [{**cards[x["canonical_key"]], **{k: x.get(k) for k in ("reason", "reason_text", "banner_ok")}, "reason_kind": x.get("reason", "")} for x in recommendations if x["canonical_key"] in cards]
+    return hydrated, recs
+
+
 def _visible_personal_page(conn, user_id, allowed, *, history=False, unfinished=False,
                            order="recent", keyword="", limit, offset):
     """Count and slice the same visible set, before materializing cards or playback details."""
@@ -325,7 +339,7 @@ def build_compat_router() -> APIRouter:
             "source_observations", "local_copy_proofs",
             "favorites", "history", "user_ratings", "watch_later", "cover_override",
             "smart_groups", "group_members", "app_settings", "media_chapters", "story_scripts",
-            "media_plot_tags", "tombstone_ledger", "meta_override", "collection_items", "temp_cover",
+            "media_plot_tags", "tombstone_ledger", "meta_override", "collection_items", "temp_cover", "still_likes", "still_attrs", "collections",
         )
         with ctx._home_snapshot_lock:
             entry = cache.get(cache_key)
@@ -604,6 +618,9 @@ def build_compat_router() -> APIRouter:
             daily_batch = max(0, min(999, int(qp.get("daily_batch") or 0)))
         except (TypeError, ValueError):
             daily_batch = 0
+        daily_mode = qp.get("daily_mode", "all")
+        if daily_mode not in {"all", "plot", "visual", "explore"}:
+            raise HTTPException(status_code=422, detail="无效的每日推荐模式")
         daily_recs = ctx.search_curate.build_daily_recommendations(
             user_id=principal.user_id,
             limit=12,
@@ -611,7 +628,10 @@ def build_compat_router() -> APIRouter:
             explore_ratio=dcfg["explore_ratio"],
             allowed_library_keys=allowed_libs,
             batch=daily_batch,
+            mode=daily_mode,
         )
+        decks = ctx.search_curate.build_daily_decks(user_id=principal.user_id, mode=daily_mode, batch=daily_batch, allowed_library_keys=allowed_libs)
+        daily_decks, _ = hydrate_daily(ctx, decks, [])
         daily_cards: list[dict[str, Any]] = []
         if daily_recs:
             rec_cks = [str(x["canonical_key"]) for x in daily_recs]
@@ -629,7 +649,17 @@ def build_compat_router() -> APIRouter:
                         "banner_ok": bool(rec.get("banner_ok", False)),
                     })
 
-        recommendations = daily_cards or cards
+        # The legacy fallback must not reintroduce items explicitly rejected
+        # by the daily recommender when the remaining candidate pool is empty.
+        from server.ai.daily_curator import daily_dismissals
+        with ctx.db.user_db() as conn:
+            rejected = set(daily_dismissals(conn, principal.user_id))
+            rejected.update(r[0] for r in conn.execute(
+                "SELECT canonical_key FROM tombstone_ledger WHERE user_id=? UNION "
+                "SELECT canonical_key FROM user_ratings WHERE user_id=? AND score<=2",
+                (principal.user_id, principal.user_id),
+            ))
+        recommendations = daily_cards or [c for c in cards if c["canonical_key"] not in rejected and c["canonical_key"] not in hidden_home]
         daily_cards = [dict(card, **collections.get(card["canonical_key"], {}))
                        for card in collection_cards.shelf(recommendations, collections,
                                                           limit=len(recommendations), diverse=True)]
@@ -695,8 +725,10 @@ def build_compat_router() -> APIRouter:
             "continue": cw_items,
             "continue_watching": cw_items,
             "banners": banners,
-            "recommend": daily_cards or cards,
-            "daily": daily_cards or cards,
+            "recommend": daily_cards,
+            "daily": daily_cards,
+            "daily_decks": daily_decks,
+            "daily_mode": daily_mode,
             "libraries": libs,
             "content_categories": content_categories,
             "category_rows": category_rows,

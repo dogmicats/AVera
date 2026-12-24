@@ -1155,7 +1155,7 @@ class _LibraryPageState extends State<LibraryPage> {
                       ),
                     if (widget.onOpenPlaylists != null)
                       VelvetChip(
-                        label: '智能片单 & 片段精选',
+                        label: '我的片单 & 片段精选',
                         onTap: () {
                           Navigator.of(ctx).pop();
                           widget.onOpenPlaylists?.call();

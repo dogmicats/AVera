@@ -1,0 +1,128 @@
+from __future__ import annotations
+
+import datetime as dt
+import json
+from collections import Counter
+
+from server.ai.daily_curator import build_daily_decks, daily_dismissals, load_visual_signals
+from server.providers.base import upsert_catalog_item
+from test_m3_audit_18_fixes import _login_headers, _make_app_client
+
+
+def test_dismiss_filters_recommendations_and_home_fallback(tmp_path):
+    client, ctx = _make_app_client(tmp_path)
+    headers = _login_headers(client)
+    with ctx.db.catalog_db() as conn:
+        upsert_catalog_item(conn, canonical_key="DAILY-1", number="DAILY-1", title="One")
+    before = ctx.search_curate.build_daily_recommendations(user_id=1)
+    assert any(x["canonical_key"] == "DAILY-1" for x in before)
+    assert client.get("/api/home", headers=headers).status_code == 200
+    response = client.post("/api/v1/daily/dismiss", json={"canonical_key": "DAILY-1"}, headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True}
+    assert not ctx.search_curate.build_daily_recommendations(user_id=1)
+    home = client.get("/api/home", headers=headers)
+    assert home.status_code == 200, home.text
+    assert all(x["canonical_key"] != "DAILY-1" for x in home.json()["recommend"])
+
+
+def test_dismiss_expiry_and_account_isolation(tmp_path):
+    _, ctx = _make_app_client(tmp_path)
+    now = dt.datetime.now(dt.timezone.utc)
+    with ctx.db.user_db() as conn:
+        conn.execute("INSERT INTO app_settings(key,value_json,is_secret,updated_at) VALUES(?,?,1,?)", (
+            "daily_dismiss_v1:1", json.dumps({"old": (now - dt.timedelta(days=8)).isoformat(),
+                                              "new": now.isoformat(), "bad": "not-a-date"}), now.isoformat()))
+    with ctx.db.user_db() as conn:
+        assert set(daily_dismissals(conn, 1, now=now)) == {"new"}
+        assert daily_dismissals(conn, 2, now=now) == {}
+
+
+def test_gallery_preferences_and_visual_deck(tmp_path):
+    _, ctx = _make_app_client(tmp_path)
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    with ctx.db.user_db() as conn:
+        for i in range(5):
+            conn.execute("INSERT INTO still_attrs VALUES(?,?,?,?)", (f"V{i}", f"ref{i}", json.dumps({"gallery_v1": {"labels": ["office", "portrait", "neon"], "subjects": [["black-stockings"]]}}), now))
+        state = {"owner": 1, "prefs": {}, "reduced": {"office": True}, "visits": {"v": {"query": {"groups": [["office"], ["black-stockings"]]}}}}
+        conn.execute("INSERT INTO app_settings VALUES(?,?,1,?)", ("visual_gallery_v1:1", json.dumps(state), now))
+    signals = load_visual_signals(ctx.db, 1, [f"V{i}" for i in range(5)])
+    assert signals["ck_terms"]["V0"] == {"office", "black-stockings"}
+    assert signals["reduced_terms"] == {"office"}
+    rows = [{"id": i + 1, "canonical_key": f"V{i}", "actors": []} for i in range(5)]
+    decks = build_daily_decks(ctx.db, rows, rows, {"visual_signals": signals}, "visual", "2026-12-24", 1, 0)
+    assert decks[0]["kind"] == "visual_combo"
+    assert decks[0]["save_rules"]["visual_terms"] == ["black-stockings"]
+    state["prefs"]["paused"] = True
+    with ctx.db.user_db() as conn:
+        conn.execute("UPDATE app_settings SET value_json=? WHERE key='visual_gallery_v1:1'", (json.dumps(state),))
+    assert not load_visual_signals(ctx.db, 1, ["V0"])["user_term_weights"]
+
+
+def test_daily_endpoints_and_saved_rules(tmp_path):
+    client, ctx = _make_app_client(tmp_path)
+    headers = _login_headers(client)
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    ids = []
+    with ctx.db.catalog_db() as conn:
+        for i in range(6):
+            iid = upsert_catalog_item(conn, canonical_key=f"DECK-{i}", number=f"DECK-{i}", title=f"Film {i}")
+            ids.append(iid)
+            conn.execute("INSERT INTO catalog_sources(item_id,provider,external_id,library_key,version_tags_json,has_external_sub,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)", (iid, "test", str(i), "test", '["破解"]', 1, now, now))
+    with ctx.db.user_db() as conn:
+        for i in range(6):
+            ck = f"DECK-{i}"
+            conn.execute("INSERT INTO still_attrs VALUES(?,?,?,?)", (ck, f"r{i}", json.dumps({"gallery_v1": {"labels": ["office"], "subjects": [["black-stockings"]]}}), now))
+            conn.execute("INSERT INTO media_plot_tags VALUES(?,?,1,?)", (ck, "剧情", now))
+        conn.execute("INSERT INTO favorites(user_id,canonical_key,created_at) VALUES(1,'DECK-0',?)", (now,))
+        conn.execute("INSERT INTO history(user_id,canonical_key,position,duration,finished,plays,played_at,client_ts) VALUES(1,'DECK-0',100,100,1,1,?,0)", (now,))
+    home = client.get('/api/home?daily_mode=visual', headers=headers)
+    assert home.status_code == 200, home.text
+    assert home.json()["daily_mode"] == "visual"
+    response = client.get('/api/v1/daily/decks?mode=visual&batch=1', headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["mode"] == "visual"
+    assert any(d["kind"] == "visual_combo" for d in response.json()["decks"])
+    rules = {"visual_terms": ["office", "black-stockings"], "plot_tags": ["剧情"], "has_sub": True, "unwatched": True}
+    saved = client.post('/api/v1/daily/decks/save', headers=headers, json={"title": "Dynamic", "save_rules": rules})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["kind"] == "dynamic"
+    items = client.get(f"/api/v1/collections/smart/{saved.json()['id']}/items", headers=headers)
+    assert items.status_code == 200, items.text
+    assert {x["canonical_key"] for x in items.json()["items"]} == {f"DECK-{i}" for i in range(1, 6)}
+    snapshot = client.post('/api/v1/daily/decks/save', headers=headers, json={"title": "Snapshot", "item_ids": ids[:3]})
+    assert snapshot.status_code == 200, snapshot.text
+    assert snapshot.json()["kind"] == "snapshot" and snapshot.json()["count"] == 3
+
+
+def test_deck_types_filters_and_deterministic_modes(tmp_path):
+    _, ctx = _make_app_client(tmp_path)
+    rows = [{"id": i + 1, "canonical_key": f"K{i:02}", "actors": [f"A{i}"], "ptags": [], "rating_val": 0} for i in range(40)]
+    def group(start): return rows[start:start + 4]
+    for row in group(4) + group(8): row["ptags"] = ["剧情"]
+    for row in group(16): row["actors"] = ["寿星"]
+    for row in group(36): row["rating_val"] = 8
+    ck = lambda r: r["canonical_key"]
+    visual = {ck(r): {"office", "black-stockings"} for r in group(0)}
+    visual.update({ck(r): {"office"} for r in group(4)})
+    context = {
+        "visual_signals": {"ck_terms": visual, "user_term_weights": Counter({"office": 2, "black-stockings": 2}), "reduced_terms": set(), "liked_cks": set()},
+        "plot_w": Counter({"剧情": 1}), "chapter_counts": {ck(r): 2 for r in group(8)},
+        "story_cks": {ck(r) for r in group(12)}, "birthday_actors": ["寿星"],
+        "watch_later_dates": {ck(r): "2026-01-01" for r in group(20)},
+        "sub_cks": {ck(r) for r in group(20) + group(24)},
+        "version_tags_by_ck": {ck(r): {"破解"} for r in group(24)},
+        "favs": {ck(r) for r in group(28)}, "ratings": {}, "watched_actors": set(),
+        "hist_rows": [{"canonical_key": ck(r), "position": 100, "duration": 100, "finished": 1, "played_at": "2026-01-01"} for r in group(28)],
+    }
+    def decks(mode, batch=0):
+        return build_daily_decks(ctx.db, rows, rows, context, mode, "2026-12-24", 1, batch, limit_decks=20)
+    for mode, expected in (("visual", {"visual_combo", "visual_plot"}), ("plot", {"visual_plot", "plot_night", "story_cinema"}), ("explore", {"explore_gem", "birthday"})):
+        out = decks(mode)
+        assert out[0]["kind"] in expected
+        assert out == decks(mode)
+    kinds = {d["kind"] for d in decks("all")}
+    assert {"visual_combo", "visual_plot", "plot_night", "story_cinema", "birthday", "watch_later_ready", "high_spec", "rewatch", "explore_gem"} <= kinds
+    assert decks("all", 0) != decks("all", 1)
+    context["ratings"]["K00"] = 1
+    assert all(item["canonical_key"] != "K00" for d in decks("all") for item in d["items"])

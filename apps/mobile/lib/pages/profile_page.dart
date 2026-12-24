@@ -431,8 +431,8 @@ class _ProfilePageState extends State<ProfilePage> {
                 ),
                 _row(
                   Icons.auto_awesome_mosaic_outlined,
-                  '动态智能片单 & 片段精选',
-                  '按规则自动刷新 · 片段连播',
+                  '我的片单 & 片段精选',
+                  '统一片单管理（含自动更新） · 片段连播',
                   () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const PlaylistsPage())),
                 ),
                 _row(
