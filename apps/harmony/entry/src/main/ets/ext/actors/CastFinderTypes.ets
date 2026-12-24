@@ -1,7 +1,6 @@
 import { CastMember, DirectorHit } from './ActorTypes';
 import { ChipOption, VERSION_OPTIONS } from '../../common/BrowseOptions';
 import { CTYPE_OPTIONS, SCORE_OPTIONS, YEAR_OPTIONS } from '../../view/BrowseGrid';
-import { LibraryInfo } from '../../common/Types';
 
 export const PAGE: number = 24;
 
@@ -12,14 +11,47 @@ export interface FacetLite {
   count: number;
 }
 
+export interface VisualTermFacet {
+  id: string;
+  name: string;
+  count: number;
+}
+
+export interface PlotTagFacet {
+  name: string;
+  count: number;
+}
+
+export interface FilterFacetCounts {
+  has_story?: number;
+  has_chapters?: number;
+  has_visual?: number;
+  no_local?: number;
+  local?: number;
+  satisfied?: number;
+  has_picks?: number;
+}
+
+export interface FilterVisualGroups {
+  outfit?: VisualTermFacet[];
+  look?: VisualTermFacet[];
+  state?: VisualTermFacet[];
+  scene?: VisualTermFacet[];
+}
+
+export interface FilterFacetsResp {
+  ok?: boolean;
+  visual?: FilterVisualGroups;
+  plot_tags?: PlotTagFacet[];
+  counts?: FilterFacetCounts;
+}
+
 /**
- * 甄选条件的快照（2026-11-20 用户：「每次点进来都要重新选」）。
- *
- * 整页条件一次性序列化存进偏好：进来自动恢复上一次，最近几条还能在筛选抽屉里点回来。
- * `savedAt` 只用于展示，不参与「是不是同一套条件」的比较（否则每次都被当成新的）。
+ * 甄选条件的快照（2026-11-20 用户：「每次点进来都要重新选」；v2 新增视觉/剧情/片源/个人维度）。
  */
 export interface CastCond {
   picked: CastMember[];
+  excludedActors?: CastMember[];
   femaleN: number[];
   female5: boolean;
   maleN: number[];
@@ -36,6 +68,7 @@ export interface CastCond {
   fSeries: string;
   fStudio: string;
   tagPicks: FacetLite[];
+  excludedTags?: string[];
   onlySub: boolean;
   mosaic: string;
   fMyRating: string;
@@ -43,6 +76,22 @@ export interface CastCond {
   fLib: string;
   fLibs: number[];
   fSearch: string;
+  fStock?: string;
+  fDuration?: string;
+  fState?: string;
+  fWatchLater?: boolean;
+  hasStory?: boolean;
+  hasChapters?: boolean;
+  hasVisual?: boolean;
+  satisfied?: boolean;
+  minSatisfaction?: number;
+  hasPicks?: boolean;
+  visualTerms?: string[];
+  excludeVisualTerms?: string[];
+  visualMode?: string;
+  plotTags?: string[];
+  excludePlotTags?: string[];
+  plotMode?: string;
   savedAt: number;
 }
 
@@ -67,25 +116,43 @@ export const CTYPE_CHOICES: ChipOption[] = CTYPE_OPTIONS;
 export const VERSION_CHOICES: ChipOption[] = VERSION_OPTIONS;
 export const SCORE_CHOICES: ChipOption[] = SCORE_OPTIONS;
 export const YEAR_CHOICES: ChipOption[] = YEAR_OPTIONS;
-/**
- * 分类维度：标签 / 系列 / 制片商。
- * 没有「不限」——三个维度现在各自独立，「开哪个维度去搜」这件事总得有一个，
- * 默认是标签；要取消条件请点下面已选胶囊上的 ✕。
- */
+
+export const STOCK_CHOICES: ChipOption[] = [
+  { key: '', label: '全部片源' },
+  { key: 'no_local', label: '无本地片源（仅云端）' },
+  { key: 'local', label: '有本地片源' },
+  { key: 'mixed', label: '云端+本地双份' },
+  { key: 'offline', label: '仅离线' }
+];
+
+export const DURATION_CHOICES: ChipOption[] = [
+  { key: '', label: '不限' },
+  { key: 'short', label: '短片 <30分' },
+  { key: 'medium', label: '常规 30–90分' },
+  { key: 'long', label: '长片 90–150分' },
+  { key: 'epic', label: '超长 >150分' }
+];
+
+export const ADV_STATE_CHOICES: ChipOption[] = [
+  { key: '', label: '不限' },
+  { key: 'unwatched', label: '未看' },
+  { key: 'watched', label: '已看' },
+  { key: 'fav', label: '收藏' }
+];
+
+export const VISUAL_SUBTABS: ChipOption[] = [
+  { key: 'outfit', label: '穿搭' },
+  { key: 'look', label: '外观' },
+  { key: 'state', label: '状态' },
+  { key: 'scene', label: '场景' }
+];
+
 export const FACET_KINDS: ChipOption[] = [
   { key: 'tag', label: '标签' },
   { key: 'series', label: '系列' },
   { key: 'studio', label: '制片商' }
 ];
-/**
- * 媒体库那排横滑卡的高度。
- *
- * 横向 `Scroll` **必须显式给高度**，否则它在 Column 里会塌成 0（本项目
- * `HighlightStrip.ets:188` 早就踩过同一个坑：「横向 Scroll 不给高度会把下半页挤扁」）。
- * 2026-11-17 媒体库改成横滑卡时漏了这一条，结果是整排卡一张都不显示，
- * 只剩分组标题右边那句「全部库」——用户看到的就是「媒体库里只有全部库、没得选」。
- * 卡内：封面 64 + 间隙 3 + 名字 15 + 间隙 3 + 片数 14 + 上下 padding 4 ≈ 103（留几 vp 余量防字被切）。
- */
+
 export const LIB_STRIP_H: number = 108;
 
 /** 字幕：与「有字幕」参数（has_subtitle）对应。 */
@@ -99,7 +166,6 @@ export interface LibItem {
   id: number;
   name: string;
   count: number;
-  /** 用户换过的封面；空串 = 没有，用名字首字兜底（与首页媒体库卡同口径）。 */
   cover: string;
 }
 
