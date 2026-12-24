@@ -47,7 +47,7 @@ def test_real_material_reaches_writer_and_a_missing_chapter_can_return_its_id(mo
     requests = []
     def invoke(system, user, **kw):
         if kw.get("planning"):
-            assert "6-16字" in system and "4-11字文学章名" in system
+            assert "6-16字" in system and "2-10字章名" in system and "XX的XX" in system
             assert "只作衔接" in system and "bridge" in system and "linger" in system
             return {"story_title": "邮差最后的投递", "epigraph": "邮差站在门口等了好久。",
                     "chapters": [dict(idx=1, pov="third", tone="tension", beat_plan="犹豫", chapter_title="门口的邮差"),

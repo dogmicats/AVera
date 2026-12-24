@@ -91,7 +91,7 @@ WARDROBE_PROFILES: list[dict] = [
 ]
 # Profile-to-gallery bridge; keys deliberately remain the stable profile keys.
 WARDROBE_GALLERY_TERMS: dict[str, tuple[str, ...]] = {
-    "ol": ("ol", "suit", "white-shirt", "pencil-skirt"),
+    "ol": ("ol", "pencil-skirt"),
     "student": ("uniform", "pleated"), "glasses": ("glasses",),
     "kimono": ("kimono", "yukata"),
     "stockings": ("black-stockings", "pantyhose", "garter", "heels", "hosiery"),
@@ -105,6 +105,10 @@ WARDROBE_GALLERY_TERMS: dict[str, tuple[str, ...]] = {
     "casual": ("dress", "knit", "sweater"), "idol": (),
     "onsen": ("bathrobe", "towel", "spring"), "cosplay": ("cosplay",),
 }
+
+_MALE_PRONE_GALLERY_OUTFITS = frozenset({"suit", "white-shirt"})
+_RELAXED_GALLERY_OUTFITS = frozenset({"swimsuit", "bikini", "one-piece", "lingerie", "lace-lingerie",
+                                     "bra", "pajamas", "nightdress", "bathrobe", "towel"})
 
 _RELAXED_SKIN_OUTFITS = {p["name"] for p in WARDROBE_PROFILES if p.get("relaxed_skin")}
 
@@ -2020,7 +2024,7 @@ class VisionIntelligenceService:
         for item in outfits:
             profile = profiles.get(item["name"], {})
             item.update(group="outfit", term_ids=list(WARDROBE_GALLERY_TERMS.get(profile.get("key", ""), ())))
-        dimensions = self._wardrobe_dimensions(actor_id, name, outfits, scope, user_id)
+        dimensions = self._wardrobe_dimensions(actor_id, name, outfits, scope, user_id, ref)
         return {"ok": True, "actor_id": actor_id, "actor_name": name,
                 "outfits": outfits, "items": outfits, "dimensions": dimensions}
 
@@ -2079,7 +2083,11 @@ class VisionIntelligenceService:
                 if not f or ref not in f["refs"]:
                     continue
                 try:
-                    proof = json.loads(raw or "{}").get("gallery_v1", {})
+                    attrs = json.loads(raw or "{}")
+                    if attrs.get("dup_of") or float(attrs.get("clean_score", 1.0)) < 0.45:
+                        continue
+                    skin_ratio = float(attrs.get("skin_ratio") or 0.0)
+                    proof = attrs.get("gallery_v1", {})
                     labels = proof.get("labels", [])
                     subjects = proof.get("subjects", [])
                     values = list(labels) if isinstance(labels, list) else []
@@ -2089,24 +2097,29 @@ class VisionIntelligenceService:
                                 values.extend(subject)
                     found = {t for t in values if isinstance(t, str) and t in TERMS and
                              TERMS[t].person and TERMS[t].group in ("outfit", "look", "state") and
-                             t not in ACTIVE_ONLY and t not in LAYOUT}
+                             t not in ACTIVE_ONLY and t not in LAYOUT and
+                             (TERMS[t].group != "outfit" or (t not in _MALE_PRONE_GALLERY_OUTFITS and
+                              (t in _RELAXED_GALLERY_OUTFITS or skin_ratio <= 0.38)))}
                 except (ValueError, TypeError, AttributeError):
                     continue
                 if found:
                     observations.append((f, ref, found))
         return observations
 
-    def _wardrobe_dimensions(self, actor_id, name, outfits, scope, user_id):
+    def _wardrobe_dimensions(self, actor_id, name, outfits, scope, user_id, ref):
         from server.ai.gallery.terms import TERMS
         films = [f for f in self._wardrobe_solo_films(scope, user_id) if f["actor_id"] == actor_id]
         observed = {}
+        observed_alternatives = {}
         for f, raw, terms in self._wardrobe_observations(films):
             for term in terms:
                 by_film = observed.setdefault(term, {})
+                observed_alternatives.setdefault((term, f["id"]), []).append((1.0, raw))
                 by_film.setdefault(f["id"], {"still_key": _still_key(f["id"], raw), "metadata_id": f["id"],
-                    "url": self._pub_url(raw), "portrait_url": self._pub_url(raw),
+                    "url": self._pub_url(raw), "portrait_url": self._wardrobe_url(raw, f["id"], ref),
                     "number": str(f["number"] or ""), "title": str(f["title"] or ""), "is_poster": False})
-        dimensions = {"outfit": [dict(o) for o in outfits], "look": [], "state": []}
+        dimensions = {"outfit": [{**o, "stills": [dict(s) for s in o["stills"]]} for o in outfits],
+                      "look": [], "state": []}
         for term, works in observed.items():
             info = TERMS[term]
             entries = dimensions[info.group]
@@ -2125,6 +2138,14 @@ class VisionIntelligenceService:
                             "group": info.group, "count": len(stills), "film_count": len(stills),
                             "cover": stills[0]["portrait_url"], "stills": stills})
         for group in dimensions:
+            alternatives = {}
+            for entry in dimensions[group]:
+                for term in entry.get("term_ids", []):
+                    for still in entry["stills"]:
+                        key = (entry["name"], still["metadata_id"])
+                        alternatives.setdefault(key, []).extend(observed_alternatives.get((term, still["metadata_id"]), []))
+            alternatives = {key: list(dict.fromkeys(values)) for key, values in alternatives.items()}
+            self._prefer_wardrobe_stills(dimensions[group], alternatives, ref)
             dimensions[group].sort(key=lambda o: (-o["film_count"], o["name"]))
             if group != "outfit":
                 dimensions[group] = dimensions[group][:24]
@@ -2154,7 +2175,7 @@ class VisionIntelligenceService:
                                           str(f["original_title"] or ""), str(f["series"] or ""), str(f["plot"] or ""))
                 if cues.get(profile["name"], 0) >= 2.0:
                     entry = hits.setdefault(f["actor_id"], {"film": {}, "stills": set()})
-                    entry["film"].setdefault(f["id"], (f, next(iter(sorted(f["refs"])), "")))
+                    entry["film"].setdefault(f["id"], (f, ""))
         peers = []
         for aid, data in hits.items():
             f, raw = next(iter(data["film"].values()))
