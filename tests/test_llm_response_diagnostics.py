@@ -136,3 +136,12 @@ def test_null_refusal_with_normal_content_is_accepted(core):
             {"finish_reason": "stop", "message": {"refusal": None, "content": "ok"}},
         ]})
     assert call(core, respond, task="story_novel")["text"] == "ok"
+
+
+def test_oversize_input_has_specific_fuse_subclass(core):
+    from server.ai.llm_core import LLMInputTooLargeError
+
+    with pytest.raises(LLMInputTooLargeError) as caught:
+        core.chat_complete("system", "x" * 40000, task_type="plot_split", ignore_window=True)
+    assert isinstance(caught.value, LLMFuseTrippedError)
+    assert not core._circuit_tripped

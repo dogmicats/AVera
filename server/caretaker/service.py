@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from server.ai.idle import TRACKS, llm_gate, record_tick
-from server.ai.llm_core import LLMFuseTrippedError
+from server.ai.llm_core import LLMFuseTrippedError, LLMInputTooLargeError
 from server.ai.palette import PaletteService
 from server.ai.subtitles import NATIVE_CN_TYPES, SubtitlePlotService
 from server.ai.vision import VisionIntelligenceService
@@ -909,6 +909,16 @@ class CaretakerService:
         interrupted = ""
         waiting = False
         failed = False
+        track_status: dict[str, str] = {}
+        track_note: dict[str, str] = {}
+        notes = {"fuse_tripped": "额度/熔断保护已暂停", "disabled": "未配置或已暂停",
+                 "offpeak_wait": "等待空闲时段", "error": "本轮执行异常",
+                 "yielded_playback": "播放中已让出", "stopped": "已停止"}
+
+        def mark(track: str, status: str) -> None:
+            track_status[track] = status
+            if status in notes:
+                track_note[track] = notes[status]
 
         def stopped() -> bool:
             nonlocal interrupted
@@ -922,11 +932,13 @@ class CaretakerService:
         try:
             for track in TRACKS:
                 if stopped():
-                    break
+                    mark(track, interrupted)
+                    continue
                 try:
                     if track == "vision":
                         counts[track], errors = self.vision.idle_vision_batch(stopped)
                         failed |= bool(errors)
+                        mark(track, interrupted or ("error" if errors else "ran" if counts[track] else "idle"))
                         continue
                     if track == "chapters":
                         policy = self.subtitles.get_chapters_policy()
@@ -936,17 +948,21 @@ class CaretakerService:
                         gate = self.translator.idle_gate(policy)
                     if gate != "ready":
                         waiting |= gate == "offpeak_wait"
+                        mark(track, gate if gate in ("offpeak_wait", "disabled") else "disabled")
                         continue
                     if track == "chapters":
                         result = self.subtitles.start_chapters_backfill(
                             limit=10, automatic=True, auto_find_subtitles=False, should_stop=stopped,
                         )
                         if result.get("already_running"):
+                            mark(track, "idle")
                             continue
                         counts[track] = result["ok_count"]
-                        failed |= bool(result["errors"])
-                        if result.get("fuse_tripped"):
+                        errors = bool(result["errors"])
+                        failed |= errors
+                        if result.get("fuse_tripped") or self.subtitles.llm.cfg.paused or self.subtitles.llm._circuit_tripped:
                             interrupted = "fuse_tripped"
+                        mark(track, interrupted or ("error" if errors else "ran" if counts[track] else "idle"))
                     else:
                         def stop_translation():
                             return stopped() or self.translator.idle_gate(self.translator.get_translate_policy()) != "ready"
@@ -955,21 +971,28 @@ class CaretakerService:
                             limit=20, ignore_window=not policy["offpeak_only"], should_stop=stop_translation,
                         )
                         counts[track] = result["translated"] + result["cache_hits"]
-                        failed |= bool(result.get("failed"))
-                        if result.get("stopped_reason") and not interrupted:
-                            if result.get("fuse_tripped"):
-                                interrupted = "fuse_tripped"
-                            elif not result.get("failed"):
-                                interrupted = "paused"
+                        errors = bool(result.get("failed"))
+                        failed |= errors
+                        if result.get("fuse_tripped"):
+                            interrupted = "fuse_tripped"
+                        elif result.get("stopped_reason") and not interrupted and not errors:
+                            interrupted = "paused"
+                        mark(track, "disabled" if interrupted == "paused" else
+                             interrupted or ("error" if errors else "ran" if counts[track] else "idle"))
+                except LLMInputTooLargeError:
+                    failed = True
+                    mark(track, "error")
                 except LLMFuseTrippedError:
                     interrupted = "fuse_tripped"
+                    mark(track, interrupted)
                 except Exception as exc:
                     failed = True
+                    mark(track, "error")
                     logging.getLogger(__name__).warning("Idle %s failed (%s)", track, type(exc).__name__)
             stopped()
             status = interrupted or ("error" if failed else "ran" if any(counts.values())
                                      else "offpeak_wait" if waiting else "idle")
-            stats = record_tick(self.db, counts, status)
+            stats = record_tick(self.db, counts, status, track_status=track_status, track_note=track_note)
             return {"status": status, **counts, "idle_stats": stats}
         finally:
             self._idle_due = time.monotonic() + 900
