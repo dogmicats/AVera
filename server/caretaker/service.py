@@ -276,12 +276,14 @@ class CaretakerService:
         self._idle_lock = threading.Lock()
         self._idle_due = time.monotonic() + 900
         stats = idle_stats(db)
-        if stats["last_status"] == "fuse_tripped" or "fuse_tripped" in stats["track_status"].values():
+        alerts = ("fuse_tripped", "error")
+        if stats["last_status"] in alerts or any(status in alerts for status in stats["track_status"].values()):
             llm = getattr(subtitles, "llm", None) or getattr(translator, "llm", None)
             if llm and not llm.cfg.paused and not llm._circuit_tripped:
                 usage = llm.today_usage("backfill")
                 if usage["tok_total"] < usage["token_limit"] and usage["items_count"] < usage["item_limit"]:
-                    clear_track_alert(db)
+                    tracks = tuple(track for track, status in stats["track_status"].items() if status in alerts)
+                    clear_track_alert(db, tracks or ("chapters", "translate"))
         self.translator.playback_active = self._playing
         self.subtitles.playback_active = self._playing
         self.plugin_manager = plugin_manager
@@ -951,8 +953,8 @@ class CaretakerService:
                 try:
                     if track == "vision":
                         counts[track], errors = self.vision.idle_vision_batch(stopped)
-                        failed |= bool(errors)
-                        mark(track, interrupted or ("error" if errors else "ran" if counts[track] else "idle"))
+                        failed |= bool(errors and not counts[track])
+                        mark(track, interrupted or ("ran" if counts[track] else "error" if errors else "idle"))
                         continue
                     if track == "chapters":
                         policy = self.subtitles.get_chapters_policy()
@@ -973,10 +975,10 @@ class CaretakerService:
                             continue
                         counts[track] = result["ok_count"]
                         errors = bool(result["errors"])
-                        failed |= errors
+                        failed |= bool(errors and not counts[track])
                         if result.get("fuse_tripped") or self.subtitles.llm.cfg.paused or self.subtitles.llm._circuit_tripped:
                             interrupted = "fuse_tripped"
-                        mark(track, interrupted or ("error" if errors else "ran" if counts[track] else "idle"))
+                        mark(track, interrupted or ("ran" if counts[track] else "error" if errors else "idle"))
                     else:
                         def stop_translation():
                             return stopped() or self.translator.idle_gate(self.translator.get_translate_policy()) != "ready"
@@ -986,13 +988,13 @@ class CaretakerService:
                         )
                         counts[track] = result["translated"] + result["cache_hits"]
                         errors = bool(result.get("failed"))
-                        failed |= errors
+                        failed |= bool(errors and not counts[track])
                         if result.get("fuse_tripped"):
                             interrupted = "fuse_tripped"
                         elif result.get("stopped_reason") and not interrupted and not errors:
                             interrupted = "paused"
                         mark(track, "disabled" if interrupted == "paused" else
-                             interrupted or ("error" if errors else "ran" if counts[track] else "idle"))
+                             interrupted or ("ran" if counts[track] else "error" if errors else "idle"))
                 except LLMInputTooLargeError:
                     failed = True
                     mark(track, "error")
