@@ -17,6 +17,9 @@ from collections import Counter
 from contextlib import nullcontext
 from typing import Any, Callable
 
+from server.ai import still_index
+from server.ai.gallery.terms import TERMS, ACTIVE_ONLY
+from server.ai.gallery.curation import LAYOUT
 from server.cache import TTLCache
 from server.db.connection import DatabaseManager
 from server.db.release_year import matches_release_year, year_bounds
@@ -239,6 +242,8 @@ class UnifiedQueryBuilder:
         self.image_url_fn: Callable[[str], str] | None = None
         self._snapshots = TTLCache(300, 1)
         self._results = TTLCache(20, 128)
+        self._visual_index_cache = None
+        self._visual_index_lock = threading.Lock()
 
     def _pub_url(self, raw: str, *, cache_v: str = "") -> str:
         s = (raw or "").strip()
@@ -255,10 +260,40 @@ class UnifiedQueryBuilder:
 
     invalidate_catalog = invalidate_snapshot
 
+    def _visual_term_index(self):
+        version = self.db.version("still_attrs")
+        with self._visual_index_lock:
+            cached = self._visual_index_cache
+            if cached is not None and cached[0] == version:
+                return cached[1], cached[2]
+            terms = {}
+            with self.db.user_db() as conn:
+                for ck, raw in conn.execute("SELECT canonical_key, attrs_json FROM still_attrs WHERE canonical_key != '_dims'"):
+                    try:
+                        data = json.loads(raw or "{}")
+                    except (ValueError, TypeError):
+                        continue
+                    if not still_index.usable(data):
+                        continue
+                    proof = data.get("gallery_v1")
+                    if not isinstance(proof, dict):
+                        continue
+                    labels = proof.get("labels") if isinstance(proof.get("labels"), list) else []
+                    subjects = proof.get("subjects") if isinstance(proof.get("subjects"), list) else []
+                    values = labels + [t for subject in subjects if isinstance(subject, list) for t in subject]
+                    for term in values:
+                        if isinstance(term, str) and term in TERMS and term not in ACTIVE_ONLY and term not in LAYOUT:
+                            terms.setdefault(term, set()).add(str(ck))
+            index = {term: frozenset(cks) for term, cks in terms.items()}
+            all_cks = frozenset(ck for cks in index.values() for ck in cks)
+            self._visual_index_cache = (version, index, all_cks)
+            return index, all_cks
+
     def _catalog_ver_token(self) -> tuple[int, ...]:
         return self.db.version(
             "catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
             "source_observations", "catalog_metadata_changes", "local_copy_proofs",
+            "still_attrs", "media_plot_tags", "story_scripts", "media_chapters", "user_satisfactions", "frame_picks",
             "smart_groups", "group_members", "favorites", "collection_items", "history",
             "user_ratings", "watch_later", "meta_override", "cover_override", "temp_cover",
             "search_alias", "name_pinyin", "name_variant", "personal_tags", "scrape_raw_cache", "personal_hidden_metadata", "personal_works", "personal_cast", "users",
@@ -773,6 +808,41 @@ class UnifiedQueryBuilder:
     # Unified Browse / Catalog / CastFinder Query Executor
     # ------------------------------------------------------------------
 
+    def filter_facets(self, *, user_id: int, allowed_library_keys: set[str] | None):
+        snap = self._catalog_snapshot(allowed=allowed_library_keys, owner=user_id)
+        ids = set(self._query_items_uncached({}, user_id=user_id, allowed_library_keys=allowed_library_keys,
+                                             card_style="membership", snapshot=snap)["items"])
+        rows = [row for row in snap["rows"] if int(row["id"]) in ids]
+        visible = {str(row["canonical_key"]) for row in rows}
+        index, all_visual = self._visual_term_index()
+        visual = {group: [] for group in ("outfit", "look", "state", "scene")}
+        for term, cks in index.items():
+            spec = TERMS[term]
+            count = len(visible & cks)
+            if count and spec.group in visual:
+                visual[spec.group].append({"id": term, "name": spec.name, "count": count})
+        for items in visual.values():
+            items.sort(key=lambda item: (-item["count"], item["name"]))
+        with self.db.user_db() as conn:
+            tags = {}
+            for ck, name in conn.execute("SELECT DISTINCT canonical_key, tag_name FROM media_plot_tags"):
+                if ck in visible:
+                    tags[name] = tags.get(name, 0) + 1
+            plots = sorted(({"name": name, "count": count} for name, count in tags.items()),
+                           key=lambda item: (-item["count"], item["name"]))[:160]
+            counts = {}
+            for name, sql, args in (
+                ("has_story", "SELECT DISTINCT canonical_key FROM story_scripts WHERE pages_json NOT IN ('', '[]')", ()),
+                ("has_chapters", "SELECT DISTINCT canonical_key FROM media_chapters WHERE status = 'ok' AND chapters_json NOT IN ('', '[]')", ()),
+                ("satisfied", "SELECT DISTINCT canonical_key FROM user_satisfactions WHERE user_id = ?", (user_id,)),
+                ("has_picks", "SELECT DISTINCT canonical_key FROM frame_picks WHERE user_id = ?", (user_id,)),
+            ):
+                counts[name] = len(visible.intersection(r[0] for r in conn.execute(sql, args)))
+        counts["has_visual"] = len(visible & all_visual)
+        for key in ("no_local", "local"):
+            counts[key] = sum(stock_matches(key, snap["src_info"].get(int(row["id"])) or {}) for row in rows)
+        return {"ok": True, "visual": visual, "plot_tags": plots, "counts": counts}
+
     def query_items(
         self,
         params: dict[str, Any],
@@ -836,7 +906,60 @@ class UnifiedQueryBuilder:
             nonlocal allowed_cks
             allowed_cks = s if allowed_cks is None else (allowed_cks & s)
 
+        visual = _parse_str_csv(str(params.get("visual_terms") or ""), max_items=12)
+        excluded_visual = _parse_str_csv(str(params.get("exclude_visual_terms") or ""), max_items=12)
+        has_visual = str(params.get("has_visual") or "").lower()
+        if visual or excluded_visual or has_visual in ("1", "true", "0", "false"):
+            index, all_visual = self._visual_term_index()
+            if visual:
+                sets = [set(index.get(t, ())) for t in visual]
+                _intersect_cks(set.union(*sets) if str(params.get("visual_mode") or "").lower() == "or" else set.intersection(*sets))
+            for term in excluded_visual:
+                excluded_cks.update(index.get(term, ()))
+            if has_visual in ("1", "true"):
+                _intersect_cks(set(all_visual))
+            elif has_visual in ("0", "false"):
+                excluded_cks.update(all_visual)
+
         with self.db.user_db() as uconn:
+            plot = _parse_str_csv(str(params.get("plot_tags") or ""), max_items=12)
+            excluded_plot = _parse_str_csv(str(params.get("exclude_plot_tags") or ""), max_items=12)
+            if plot:
+                marks = ",".join("?" for _ in plot)
+                sql = f"SELECT canonical_key FROM media_plot_tags WHERE tag_name IN ({marks})"
+                values = tuple(plot)
+                if str(params.get("plot_mode") or "").lower() != "or":
+                    sql += " GROUP BY canonical_key HAVING COUNT(DISTINCT tag_name) = ?"
+                    values += (len(plot),)
+                _intersect_cks({r[0] for r in uconn.execute(sql, values)})
+            if excluded_plot:
+                marks = ",".join("?" for _ in excluded_plot)
+                excluded_cks.update(r[0] for r in uconn.execute(f"SELECT DISTINCT canonical_key FROM media_plot_tags WHERE tag_name IN ({marks})", tuple(excluded_plot)))
+            for name, sql in (("has_story", "SELECT DISTINCT canonical_key FROM story_scripts WHERE pages_json NOT IN ('', '[]')"),
+                              ("has_chapters", "SELECT DISTINCT canonical_key FROM media_chapters WHERE status = 'ok' AND chapters_json NOT IN ('', '[]')")):
+                value = str(params.get(name) or "").lower()
+                if value in ("1", "true", "0", "false"):
+                    found = {r[0] for r in uconn.execute(sql)}
+                    if value in ("1", "true"):
+                        _intersect_cks(found)
+                    else:
+                        excluded_cks.update(found)
+            sat = str(params.get("satisfied") or "").lower()
+            min_raw = str(params.get("min_satisfaction") or "").strip()
+            if min_raw or sat in ("1", "true", "0", "false"):
+                try:
+                    minimum = int(min_raw) if min_raw else 1
+                    if not 1 <= minimum <= 20:
+                        raise ValueError()
+                except ValueError as exc:
+                    raise BadFilterError("min_satisfaction 必须为 1-20") from exc
+                found = {r[0] for r in uconn.execute("SELECT canonical_key, COUNT(*) FROM user_satisfactions WHERE user_id = ? GROUP BY canonical_key HAVING COUNT(*) >= ?", (user_id, minimum))}
+                if min_raw or sat in ("1", "true"):
+                    _intersect_cks(found)
+                else:
+                    excluded_cks.update(found)
+            if str(params.get("has_picks") or "").lower() in ("1", "true"):
+                _intersect_cks({r[0] for r in uconn.execute("SELECT DISTINCT canonical_key FROM frame_picks WHERE user_id = ?", (user_id,))})
             facet = str(params.get("facet_kind") or "").strip().lower()
             if facet in ("user_tag", "user_tag_id"):
                 name = str(params.get("facet_name") or "").strip()
@@ -999,6 +1122,8 @@ class UnifiedQueryBuilder:
         tag_filter = str(params.get("tag") or "").strip()
         req_actor_ids = _parse_int_csv(str(params.get("actor_id") or ""), max_items=20)
         req_tag_names = _parse_str_csv(str(params.get("tag_names") or ""), max_items=12)
+        exclude_actor_ids = set(_parse_int_csv(str(params.get("exclude_actor_id") or ""), max_items=20))
+        exclude_tag_names = {v.casefold() for v in _parse_str_csv(str(params.get("exclude_tag_names") or ""), max_items=12)}
 
         mosaic_vals = [m.upper() for m in _parse_str_csv(str(params.get("mosaic") or ""), max_items=6)]
         ctype_vals = [c.upper() for c in _parse_str_csv(str(params.get("ctype") or ""), max_items=10)]
@@ -1275,6 +1400,10 @@ class UnifiedQueryBuilder:
                         and not any(actor_filter.lower() in str(a).lower() for a in actors)):
                     continue
                 if tag_filter and tag_filter not in tags:
+                    continue
+                if exclude_actor_ids.intersection(item_actor_ids.get(iid, ())):
+                    continue
+                if exclude_tag_names.intersection(str(t).casefold() for t in tags):
                     continue
                 if req_tag_names and not all(tn in tags for tn in req_tag_names):
                     continue

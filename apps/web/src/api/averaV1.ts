@@ -3585,3 +3585,57 @@ export async function fetchAnalyzedFilmsV1(params: {
     mood_counts: res.mood_counts,
   };
 }
+
+export interface FilterVisualFacetItemV1 {
+  id: string;
+  name: string;
+  count: number;
+}
+
+export interface FilterPlotTagFacetItemV1 {
+  name: string;
+  count: number;
+}
+
+export interface FilterFacetsV1 {
+  ok: boolean;
+  visual: {
+    outfit: FilterVisualFacetItemV1[];
+    look: FilterVisualFacetItemV1[];
+    state: FilterVisualFacetItemV1[];
+    scene: FilterVisualFacetItemV1[];
+  };
+  plot_tags: FilterPlotTagFacetItemV1[];
+  counts: {
+    has_story: number;
+    has_chapters: number;
+    has_visual: number;
+    no_local: number;
+    local: number;
+    satisfied: number;
+    has_picks: number;
+  };
+}
+
+export async function fetchFilterFacetsV1(): Promise<FilterFacetsV1> {
+  const res = await transport.request<Partial<FilterFacetsV1>>('/api/v1/filter/facets');
+  return {
+    ok: Boolean(res.ok ?? true),
+    visual: {
+      outfit: Array.isArray(res.visual?.outfit) ? res.visual.outfit : [],
+      look: Array.isArray(res.visual?.look) ? res.visual.look : [],
+      state: Array.isArray(res.visual?.state) ? res.visual.state : [],
+      scene: Array.isArray(res.visual?.scene) ? res.visual.scene : [],
+    },
+    plot_tags: Array.isArray(res.plot_tags) ? res.plot_tags : [],
+    counts: {
+      has_story: Number(res.counts?.has_story ?? 0),
+      has_chapters: Number(res.counts?.has_chapters ?? 0),
+      has_visual: Number(res.counts?.has_visual ?? 0),
+      no_local: Number(res.counts?.no_local ?? 0),
+      local: Number(res.counts?.local ?? 0),
+      satisfied: Number(res.counts?.satisfied ?? 0),
+      has_picks: Number(res.counts?.has_picks ?? 0),
+    },
+  };
+}
