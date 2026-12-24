@@ -18,7 +18,27 @@ class _DownloadsCenterPageState extends State<DownloadsCenterPage> {
   bool _loading = true;
   bool _batchBusy = false;
   String _busyId = '';
+  int _totalCount = 0;
   List<Map<String, dynamic>> _tasks = const [];
+
+  String _taskIdOf(Map<String, dynamic> t) {
+    final a = '${t['task_id'] ?? ''}'.trim();
+    return a.isNotEmpty ? a : '${t['id'] ?? ''}'.trim();
+  }
+
+  String _actionLabel(String act) {
+    switch (act) {
+      case 'check': return '核对';
+      case 'move_to_backup': return '转备用';
+      case 'dismiss': return '移除';
+      case 'pause': return '暂停';
+      case 'resume': return '继续';
+      case 'cancel': return '取消';
+      case 'prioritize': return '优先';
+      case 'confirm_arrival': return '确认入库';
+      default: return act;
+    }
+  }
 
   @override
   void initState() {
@@ -32,34 +52,46 @@ class _DownloadsCenterPageState extends State<DownloadsCenterPage> {
     final app = AveraAppScope.of(context);
     setState(() => _loading = true);
     try {
-      final res = await app.api.getJson('/api/v1/downloads', query: {'tab': _tab});
+      final res = await app.api.getJson('/api/v1/downloads', query: {'tab': _tab, 'limit': '60'});
       if (!mounted) return;
       final raw = (res['items'] as List?) ?? (res['tasks'] as List?) ?? const [];
+      final list = raw.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+      final total = (res['total'] as num?)?.toInt() ?? list.length;
       setState(() {
-        _tasks = raw.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+        _tasks = list;
+        _totalCount = total > list.length ? total : list.length;
         _loading = false;
       });
     } catch (_) {
       if (mounted) {
         setState(() {
           _tasks = const [];
+          _totalCount = 0;
           _loading = false;
         });
       }
     }
   }
 
-  Future<void> _runTaskAction(Map<String, dynamic> t, String action, String okMsg) async {
-    final id = '${t['id'] ?? ''}';
-    if (id.isEmpty || _busyId.isNotEmpty) return;
+  Future<void> _runTaskAction(Map<String, dynamic> t, String action) async {
+    final id = _taskIdOf(t);
+    if (id.isEmpty || _busyId.isNotEmpty || _batchBusy) {
+      if (id.isEmpty && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('该任务缺少有效标识，无法执行操作')));
+      }
+      return;
+    }
     final app = AveraAppScope.of(context);
     setState(() => _busyId = id);
     try {
       final rev = ((t['revision'] as num?)?.toInt() ?? 1).clamp(1, 1 << 50);
-      await app.api.postJson('/api/v1/downloads/tasks/${Uri.encodeComponent(id)}',
+      final res = await app.api.postJson('/api/v1/downloads/tasks/${Uri.encodeComponent(id)}',
           body: {'action': action, 'revision': rev});
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(okMsg)));
+        final msg = res['ok'] == false
+            ? '${res['error'] ?? '操作未生效，请刷新查看最新状态'}'
+            : '已执行「${_actionLabel(action)}」';
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
       }
     } catch (_) {
       if (mounted) {
@@ -73,18 +105,46 @@ class _DownloadsCenterPageState extends State<DownloadsCenterPage> {
     }
   }
 
-  Future<void> _runBatch(String action, String okMsg) async {
-    if (_batchBusy) return;
+  Future<void> _runBatch(String action, String label) async {
+    if (_batchBusy || _busyId.isNotEmpty) return;
+    if (action == 'dismiss_failed' || action == 'move_to_backup') {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('确认$label'),
+          content: Text('该操作将作用于全部符合条件的待核对记录（当前共 $_totalCount 条），确定继续？'),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+            FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('确认执行')),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+    }
     final app = AveraAppScope.of(context);
     setState(() => _batchBusy = true);
     try {
-      await app.api.postJson('/api/v1/downloads/review-batch', body: {'action': action});
+      final res = await app.api.postJson('/api/v1/downloads/review-batch', body: {'action': action});
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(okMsg)));
+        final count = action == 'move_to_backup'
+            ? ((res['moved'] as num?)?.toInt() ?? 0)
+            : (action == 'confirm_arrivals'
+                ? ((res['confirmed'] as num?)?.toInt() ?? 0)
+                : (action == 'dismiss_failed'
+                    ? ((res['dismissed'] as num?)?.toInt() ?? 0)
+                    : ((res['rechecked'] as num?)?.toInt() ?? 0)));
+        final skipped = (res['skipped'] as num?)?.toInt() ?? 0;
+        final failed = (res['failed'] as num?)?.toInt() ?? 0;
+        final msg = res['ok'] == false
+            ? '${res['error'] ?? '$label失败'}'
+            : (count == 0
+                ? '$label：当前无可处理条目（跳过 $skipped 条）'
+                : '$label完成：成功 $count 条${skipped > 0 ? '，跳过 $skipped 条' : ''}${failed > 0 ? '，失败 $failed 条' : ''}');
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
       }
     } catch (_) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('批量操作失败，请检查备用下载服务')));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$label失败，请检查服务连接')));
       }
     } finally {
       if (mounted) {
@@ -137,19 +197,19 @@ class _DownloadsCenterPageState extends State<DownloadsCenterPage> {
                 children: [
                   ActionChip(
                     label: const Text('全部重查', style: TextStyle(fontSize: 11.5)),
-                    onPressed: _batchBusy ? null : () => _runBatch('recheck_all', '已触发待核对任务全部重查'),
+                    onPressed: _batchBusy ? null : () => _runBatch('recheck_all', '全部重查'),
                   ),
                   ActionChip(
                     label: const Text('失败转备用', style: TextStyle(fontSize: 11.5, color: Color(0xFFE6BC7B))),
-                    onPressed: _batchBusy ? null : () => _runBatch('move_to_backup', '已批量转入备用下载服务'),
+                    onPressed: _batchBusy ? null : () => _runBatch('move_to_backup', '失败转备用'),
                   ),
                   ActionChip(
                     label: const Text('批量确认入库', style: TextStyle(fontSize: 11.5, color: Color(0xFF9EF0C8))),
-                    onPressed: _batchBusy ? null : () => _runBatch('confirm_arrivals', '已批量确认到位任务'),
+                    onPressed: _batchBusy ? null : () => _runBatch('confirm_arrivals', '批量确认入库'),
                   ),
                   ActionChip(
-                    label: const Text('清理失败', style: TextStyle(fontSize: 11.5, color: Color(0xFFFF8FA0))),
-                    onPressed: _batchBusy ? null : () => _runBatch('dismiss_failed', '已清理失败记录'),
+                    label: const Text('清理全部失败', style: TextStyle(fontSize: 11.5, color: Color(0xFFFF8FA0))),
+                    onPressed: _batchBusy ? null : () => _runBatch('dismiss_failed', '清理失败记录'),
                   ),
                 ],
               ),
@@ -172,9 +232,16 @@ class _DownloadsCenterPageState extends State<DownloadsCenterPage> {
                         separatorBuilder: (_, __) => const SizedBox(height: 8),
                         itemBuilder: (_, i) {
                           final t = _tasks[i];
-                          final numStr = '${t['number'] ?? ''}';
-                          final title = numStr.isNotEmpty ? '$numStr · ${t['title'] ?? ''}' : '${t['title'] ?? t['id']}';
-                          final err = '${t['error_text'] ?? ''}';
+                          final code = '${t['canonical_key'] ?? t['number'] ?? ''}'.trim();
+                          final rawTitle = '${t['title'] ?? ''}'.trim();
+                          final title = code.isNotEmpty
+                              ? (rawTitle.isNotEmpty && rawTitle != code ? '$code · $rawTitle' : code)
+                              : (rawTitle.isNotEmpty ? rawTitle : _taskIdOf(t));
+                          final err = '${t['reason'] ?? t['error_text'] ?? ''}'.trim();
+                          final actions = ((t['actions'] as List?) ?? const [])
+                              .map((e) => '$e')
+                              .where((e) => e.isNotEmpty)
+                              .toList();
                           return Container(
                             padding: const EdgeInsets.all(12),
                             decoration: BoxDecoration(
@@ -214,24 +281,26 @@ class _DownloadsCenterPageState extends State<DownloadsCenterPage> {
                                     color: err.isNotEmpty ? const Color(0xFFFF8FA0) : AveraTokens.textDim,
                                   ),
                                 ),
-                                if (_tab != 'completed') ...[
+                                if (_tab != 'completed' && actions.isNotEmpty) ...[
                                   const SizedBox(height: 8),
-                                  Row(
+                                  Wrap(
+                                    spacing: 4,
                                     children: [
-                                      TextButton(
-                                        onPressed: () => _runTaskAction(t, 'check', '已重新核对状态'),
-                                        child: const Text('核对', style: TextStyle(fontSize: 12)),
-                                      ),
-                                      TextButton(
-                                        onPressed: () => _runTaskAction(t, 'move_to_backup', '已转入备用下载服务'),
-                                        child: const Text('转备用',
-                                            style: TextStyle(fontSize: 12, color: Color(0xFFE6BC7B))),
-                                      ),
-                                      TextButton(
-                                        onPressed: () => _runTaskAction(t, 'dismiss', '已移出列表'),
-                                        child: const Text('移除',
-                                            style: TextStyle(fontSize: 12, color: Color(0xFFFF8FA0))),
-                                      ),
+                                      for (final act in actions)
+                                        TextButton(
+                                          onPressed: (_busyId.isNotEmpty || _batchBusy)
+                                              ? null
+                                              : () => _runTaskAction(t, act),
+                                          child: Text(
+                                            _actionLabel(act),
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              color: (act == 'dismiss' || act == 'cancel')
+                                                  ? const Color(0xFFFF8FA0)
+                                                  : (act == 'move_to_backup' ? const Color(0xFFE6BC7B) : null),
+                                            ),
+                                          ),
+                                        ),
                                     ],
                                   ),
                                 ],

@@ -73,19 +73,60 @@ class _ActorLocalCopyBodyState extends State<_ActorLocalCopyBody> {
         query: widget.actorId > 0 ? {'actor_id': '${widget.actorId}'} : {'q': widget.actorName},
       );
       if (!mounted) return;
-      final list = ((res['items'] as List?) ?? const [])
+      final targets = ((res['targets'] as List?) ?? const [])
           .whereType<Map>()
           .map((e) => Map<String, dynamic>.from(e))
           .toList();
+      final defaultTargetKey = targets.isNotEmpty ? '${targets.first['key'] ?? ''}' : '';
+      final defaultTargetName = targets.isNotEmpty
+          ? '${targets.first['name'] ?? targets.first['key'] ?? ''}'
+          : '${res['target_library_name'] ?? ''}';
+      final rawItems = ((res['items'] as List?) ?? const [])
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+      final flattened = <Map<String, dynamic>>[];
       final def = <int>{};
-      for (final it in list) {
-        if (_canSelect(it)) {
-          def.add((it['source_id'] as num).toInt());
+      for (final it in rawItems) {
+        final rawSources = it['sources'];
+        if (rawSources is List && rawSources.isNotEmpty) {
+          var pickedOneForItem = false;
+          for (final s in rawSources.whereType<Map>()) {
+            final sm = Map<String, dynamic>.from(s);
+            final tkeys = ((sm['target_keys'] as List?) ?? const []).map((e) => '$e').where((e) => e.isNotEmpty).toList();
+            final tkey = tkeys.isNotEmpty
+                ? (tkeys.contains(defaultTargetKey) ? defaultTargetKey : tkeys.first)
+                : '${sm['target_library_key'] ?? defaultTargetKey}';
+            final row = <String, dynamic>{
+              ...it,
+              ...sm,
+              'item_id': (it['item_id'] ?? it['id'] ?? sm['item_id'] ?? 0),
+              'number': '${it['number'] ?? it['canonical_key'] ?? ''}',
+              'title': '${it['title'] ?? ''}',
+              'target_library_key': tkey,
+              'choice': '${sm['choice'] ?? it['choice'] ?? ''}',
+              'selectable': sm['selectable'] ?? it['selectable'] ?? true,
+            };
+            flattened.add(row);
+            if (!pickedOneForItem && _canSelect(row)) {
+              def.add((row['source_id'] as num).toInt());
+              pickedOneForItem = true;
+            }
+          }
+        } else {
+          final row = <String, dynamic>{
+            ...it,
+            'target_library_key': '${it['target_library_key'] ?? defaultTargetKey}',
+          };
+          flattened.add(row);
+          if (_canSelect(row)) {
+            def.add((row['source_id'] as num).toInt());
+          }
         }
       }
       setState(() {
-        _items = list;
-        _targetLibName = '${res['target_library_name'] ?? ''}';
+        _items = flattened;
+        _targetLibName = defaultTargetName;
         _selected
           ..clear()
           ..addAll(def);
@@ -124,13 +165,25 @@ class _ActorLocalCopyBodyState extends State<_ActorLocalCopyBody> {
     try {
       final res = await app.api.postJson('/api/v1/local-copies/batch', body: {'items': payload});
       if (!mounted) return;
-      final acc = (res['accepted'] as List?)?.length ?? (res['queued'] as num?)?.toInt() ?? payload.length;
-      final rej = (res['rejected'] as List?)?.length ?? 0;
+      final submitted = (res['submitted'] as num?)?.toInt() ??
+          (res['accepted'] as List?)?.length ??
+          (res['queued'] as num?)?.toInt() ??
+          0;
+      final existing = (res['existing'] as num?)?.toInt() ?? 0;
+      final rej = (res['rejected'] is List)
+          ? (res['rejected'] as List).length
+          : ((res['rejected'] as num?)?.toInt() ?? 0);
       setState(() {
         _submitting = false;
-        _result = rej > 0
-            ? '已加入 $acc 部到本地保存队列（$rej 部已在队列或不符合条件）'
-            : '已成功加入 $acc 部到本地保存队列';
+        if (submitted == 0 && existing == 0 && rej > 0) {
+          _error = '本次提交全部未通过（拒绝 $rej 项），请检查目标片库与片源状态';
+          _result = '';
+        } else {
+          final parts = <String>['新增 $submitted 项'];
+          if (existing > 0) parts.add('已在队列 $existing 项');
+          if (rej > 0) parts.add('跳过/拒绝 $rej 项');
+          _result = '提交完成：${parts.join(' · ')}';
+        }
       });
     } catch (_) {
       if (mounted) {

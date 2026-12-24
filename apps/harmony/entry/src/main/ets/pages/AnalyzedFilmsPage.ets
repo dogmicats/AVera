@@ -55,25 +55,53 @@ struct AnalyzedFilmsPage {
   @State query: string = '';
   @State writingIds: number[] = [];
   @State toastText: string = '';
+  @State loadError: string = '';
   @State lastReadId: number = 0;
   @State lastReadTitle: string = '';
   @State lastReadNum: string = '';
   @State lastReadCover: string = '';
+  @State lastReadVerified: boolean = false;
   @StorageProp('amaneTopInset') topInset: number = 30;
   private searchTimer: number = -1;
   private toastTimer: number = -1;
+  private reqSeq: number = 0;
+  private boundScope: string = '';
+
+  private currentScopePrefix(): string {
+    const uid: number = Store.I.me !== undefined ? Store.I.me.user_id : 0;
+    const srv: string = Store.I.serverId.length > 0 ? Store.I.serverId : Store.I.user;
+    if (uid <= 0 || srv.length === 0 || Store.I.token.trim().length === 0) {
+      return '';
+    }
+    return `story_last_read_v2_${srv}_${uid}_`;
+  }
 
   aboutToAppear(): void {
     setPageFullScreen(getContext(this), true);
+    this.boundScope = this.currentScopePrefix();
     this.loadLastRead();
     this.reload();
   }
 
   onPageShow(): void {
-    this.loadLastRead();
+    const nextScope: string = this.currentScopePrefix();
+    if (nextScope !== this.boundScope) {
+      this.boundScope = nextScope;
+      this.items = [];
+      this.total = 0;
+      this.storyTotal = 0;
+      this.unwrittenTotal = 0;
+      this.writingIds = [];
+      this.lastReadVerified = false;
+      this.loadLastRead();
+      this.reload();
+    } else {
+      this.loadLastRead();
+    }
   }
 
   aboutToDisappear(): void {
+    this.reqSeq++;
     if (this.searchTimer >= 0) {
       clearTimeout(this.searchTimer);
       this.searchTimer = -1;
@@ -85,26 +113,43 @@ struct AnalyzedFilmsPage {
   }
 
   private loadLastRead(): void {
-    const idStr: string = Store.I.prefString(PREF_LAST_STORY_ID, '');
+    const pfx: string = this.currentScopePrefix();
+    if (pfx.length === 0) {
+      this.lastReadId = 0;
+      this.lastReadTitle = '';
+      this.lastReadNum = '';
+      this.lastReadCover = '';
+      this.lastReadVerified = false;
+      return;
+    }
+    const idStr: string = Store.I.prefString(`${pfx}id`, '');
     const idNum: number = Number(idStr);
     this.lastReadId = idNum > 0 ? idNum : 0;
-    this.lastReadTitle = Store.I.prefString(PREF_LAST_STORY_TITLE, '');
-    this.lastReadNum = Store.I.prefString(PREF_LAST_STORY_NUM, '');
-    this.lastReadCover = Store.I.prefString(PREF_LAST_STORY_COVER, '');
+    this.lastReadTitle = Store.I.prefString(`${pfx}title`, '');
+    this.lastReadNum = Store.I.prefString(`${pfx}num`, '');
+    this.lastReadCover = Store.I.prefString(`${pfx}cover`, '');
+    if (this.lastReadId <= 0) {
+      this.lastReadVerified = false;
+    }
   }
 
   private rememberRead(af: AnalyzedFilmItem): void {
+    const pfx: string = this.currentScopePrefix();
+    if (pfx.length === 0) {
+      return;
+    }
     const mid: number = this.midOf(af);
     const title: string = this.bookTitleOf(af);
     const cov: string = af.poster.length > 0 ? af.poster : af.fanart;
-    Store.I.prefSetString(PREF_LAST_STORY_ID, `${mid}`);
-    Store.I.prefSetString(PREF_LAST_STORY_TITLE, title);
-    Store.I.prefSetString(PREF_LAST_STORY_NUM, af.number || '');
-    Store.I.prefSetString(PREF_LAST_STORY_COVER, cov);
+    Store.I.prefSetString(`${pfx}id`, `${mid}`);
+    Store.I.prefSetString(`${pfx}title`, title);
+    Store.I.prefSetString(`${pfx}num`, af.number || '');
+    Store.I.prefSetString(`${pfx}cover`, cov);
     this.lastReadId = mid;
     this.lastReadTitle = title;
     this.lastReadNum = af.number || '';
     this.lastReadCover = cov;
+    this.lastReadVerified = mid > 0;
   }
 
   private midOf(af: AnalyzedFilmItem): number {
@@ -155,41 +200,65 @@ struct AnalyzedFilmsPage {
   }
 
   private async reload(): Promise<void> {
+    const seq: number = ++this.reqSeq;
+    const scope: string = this.currentScopePrefix();
+    const reqTab: string = this.tab;
     this.loading = true;
+    this.loadError = '';
     try {
       const res: AnalyzedFilmsResp = await fetchAnalyzedFilmsEx(
         PAGE_SIZE,
         0,
         this.query,
-        this.tab,
-        this.tab === 'books' ? this.sort : 'recent',
-        this.tab === 'unwritten' ? this.mood : ''
+        reqTab,
+        reqTab === 'books' ? this.sort : 'recent',
+        reqTab === 'unwritten' ? this.mood : ''
       );
+      if (seq !== this.reqSeq || scope !== this.currentScopePrefix()) {
+        return;
+      }
       this.items = res.items;
       this.total = res.total;
       if (res.story_total !== undefined) {
         this.storyTotal = res.story_total;
-      } else if (this.tab === 'books') {
+      } else if (reqTab === 'books') {
         this.storyTotal = res.total;
       }
       if (res.unwritten_total !== undefined) {
         this.unwrittenTotal = res.unwritten_total;
-      } else if (this.tab === 'unwritten') {
+      } else if (reqTab === 'unwritten') {
         this.unwrittenTotal = res.total;
       }
+      if (reqTab === 'books' && this.query.trim().length === 0 && this.lastReadId > 0) {
+        let found: boolean = false;
+        for (let i: number = 0; i < res.items.length; i++) {
+          if (this.midOf(res.items[i]) === this.lastReadId) {
+            found = true;
+            break;
+          }
+        }
+        this.lastReadVerified = found;
+      }
       this.hasMore = res.items.length < res.total;
+      this.loadError = '';
     } catch (_e) {
-      this.items = [];
-      this.total = 0;
+      if (seq !== this.reqSeq || scope !== this.currentScopePrefix()) {
+        return;
+      }
+      this.loadError = '加载书架失败，请检查网络连接后重试';
       this.hasMore = false;
     }
-    this.loading = false;
+    if (seq === this.reqSeq) {
+      this.loading = false;
+    }
   }
 
   private async loadMore(): Promise<void> {
     if (this.loading || this.loadingMore || !this.hasMore) {
       return;
     }
+    const seq: number = this.reqSeq;
+    const scope: string = this.currentScopePrefix();
     this.loadingMore = true;
     try {
       const res: AnalyzedFilmsResp = await fetchAnalyzedFilmsEx(
@@ -200,15 +269,22 @@ struct AnalyzedFilmsPage {
         this.tab === 'books' ? this.sort : 'recent',
         this.tab === 'unwritten' ? this.mood : ''
       );
+      if (seq !== this.reqSeq || scope !== this.currentScopePrefix()) {
+        return;
+      }
       if (res.items.length > 0) {
         this.items = this.items.concat(res.items);
       }
       this.total = res.total;
       this.hasMore = this.items.length < res.total && res.items.length > 0;
     } catch (_e) {
-      this.hasMore = false;
+      if (seq === this.reqSeq) {
+        this.showToast('加载更多失败，请稍后重试');
+      }
     }
-    this.loadingMore = false;
+    if (seq === this.reqSeq) {
+      this.loadingMore = false;
+    }
   }
 
   private scheduleSearch(v: string): void {
@@ -523,8 +599,8 @@ struct AnalyzedFilmsPage {
         .padding({ left: 14, right: 14, top: this.topInset + 8, bottom: 8 })
         .alignItems(VerticalAlign.Center)
 
-        // 案头继续阅读条（仅书架页且有上次阅读记录时显示）
-        if (this.tab === 'books' && this.lastReadId > 0 && this.lastReadTitle.length > 0) {
+        // 案头继续阅读条（仅书架页、且当前账号已核验可见时显示）
+        if (this.tab === 'books' && this.lastReadVerified && this.lastReadId > 0 && this.lastReadTitle.length > 0) {
           Row({ space: 10 }) {
             if (this.lastReadCover.length > 0) {
               Image(Store.I.img(this.lastReadCover))
@@ -632,6 +708,24 @@ struct AnalyzedFilmsPage {
         if (this.loading) {
           Column() {
             LoadingProgress().width(28).height(28).color('#E6BC7B')
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .justifyContent(FlexAlign.Center)
+        } else if (this.loadError.length > 0) {
+          Column({ space: 10 }) {
+            Text(this.loadError)
+              .fontSize(13.5)
+              .fontColor(Theme.TEXT_DIM)
+            Text('重新加载')
+              .fontSize(12.5)
+              .fontColor('#E6BC7B')
+              .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+              .borderRadius(14)
+              .border({ width: 0.75, color: '#55E6BC7B' })
+              .onClick(() => {
+                this.reload();
+              })
           }
           .width('100%')
           .layoutWeight(1)

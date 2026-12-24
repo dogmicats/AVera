@@ -385,16 +385,18 @@ export class SubtitleClient {
     return SubtitleClient.streamUrl(id, asVtt);
   }
 
-  static async list(itemId: number): Promise<SubtitleListResult> {
-    const url: string = `${Store.I.user}/api/user/subtitles?item_id=${itemId}`;
+  static async list(itemId: number, sourceId: number = 0): Promise<SubtitleListResult> {
+    const qs: string = sourceId > 0 ? `item_id=${itemId}&source_id=${sourceId}` : `item_id=${itemId}`;
+    const url: string = `${Store.I.user}/api/user/subtitles?${qs}`;
     const text: string = await httpGet(url, Store.I.token);
     return JSON.parse(text) as SubtitleListResult;
   }
 
   /** 把视频同目录的字幕读进服务端缓存，返回统一的 subtitle_id。 */
-  static async loadLocal(itemId: number, name: string): Promise<SubtitleItem> {
+  static async loadLocal(itemId: number, name: string, sourceId: number = 0): Promise<SubtitleItem> {
+    const srcPart: string = sourceId > 0 ? `&source_id=${sourceId}` : '';
     const url: string = `${Store.I.user}/api/user/subtitles/local` +
-      `?item_id=${itemId}&name=${encodeURIComponent(name)}`;
+      `?item_id=${itemId}&name=${encodeURIComponent(name)}${srcPart}`;
     const text: string = await httpGet(url, Store.I.token);
     return JSON.parse(text) as SubtitleItem;
   }
@@ -435,10 +437,14 @@ export class SubtitleClient {
     return JSON.parse(text) as SubtitleItem;
   }
 
-  /** 记住该片上次选的字幕。 */
-  static async remember(itemId: number, subId: string): Promise<void> {
+  /** 记住该片上次选的字幕（subId 为空且未显式 clear 时，按 disabled=true 持久保存「用户主动关闭」意图）。 */
+  static async remember(itemId: number, subId: string, clear: boolean = false): Promise<void> {
     const url: string = `${Store.I.user}/api/user/subtitles/choice`;
-    const body: string = JSON.stringify({ item_id: itemId, subtitle_id: subId });
+    const body: string = clear
+      ? JSON.stringify({ item_id: itemId, subtitle_id: '', disabled: false })
+      : (subId.length === 0
+        ? JSON.stringify({ item_id: itemId, subtitle_id: '', disabled: true })
+        : JSON.stringify({ item_id: itemId, subtitle_id: subId, disabled: false }));
     await httpPut(url, Store.I.token, body);
   }
 

@@ -77,16 +77,82 @@ export struct ActorLocalCopySheet {
         ? `actor_id=${this.actorId}`
         : `q=${encodeURIComponent(this.actorName)}`;
       const raw: string = await httpGet(`${Store.I.user}/api/v1/local-copies/batch?${qs}`, Store.I.token);
-      const res: BatchPlanResp = JSON.parse(raw) as BatchPlanResp;
-      const list: BatchPlanItem[] = Array.isArray(res.items) ? res.items : [];
-      this.items = list;
-      this.targetLibName = res.target_library_name || '';
-      const defSel: number[] = [];
-      for (let i = 0; i < list.length; i++) {
-        if (this.canSelect(list[i])) {
-          defSel.push(list[i].source_id);
+      const parsed: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+      const targetsArr: Object[] = Array.isArray(parsed['targets']) ? (parsed['targets'] as Object[]) : [];
+      let defTargetKey: string = '';
+      let defTargetName: string = typeof parsed['target_library_name'] === 'string' ? (parsed['target_library_name'] as string) : '';
+      if (targetsArr.length > 0 && typeof targetsArr[0] === 'object' && targetsArr[0] !== null) {
+        const t0: Record<string, Object> = targetsArr[0] as Record<string, Object>;
+        defTargetKey = typeof t0['key'] === 'string' ? (t0['key'] as string) : '';
+        if (typeof t0['name'] === 'string' && (t0['name'] as string).length > 0) {
+          defTargetName = t0['name'] as string;
+        } else if (defTargetKey.length > 0 && defTargetName.length === 0) {
+          defTargetName = defTargetKey;
         }
       }
+      const rawItems: Object[] = Array.isArray(parsed['items']) ? (parsed['items'] as Object[]) : [];
+      const flattened: BatchPlanItem[] = [];
+      const defSel: number[] = [];
+      for (let i = 0; i < rawItems.length; i++) {
+        if (typeof rawItems[i] !== 'object' || rawItems[i] === null) { continue; }
+        const itObj: Record<string, Object> = rawItems[i] as Record<string, Object>;
+        const itemId: number = typeof itObj['item_id'] === 'number'
+          ? (itObj['item_id'] as number)
+          : (typeof itObj['id'] === 'number' ? (itObj['id'] as number) : 0);
+        const numStr: string = typeof itObj['number'] === 'string'
+          ? (itObj['number'] as string)
+          : (typeof itObj['canonical_key'] === 'string' ? (itObj['canonical_key'] as string) : '');
+        const titleStr: string = typeof itObj['title'] === 'string' ? (itObj['title'] as string) : '';
+        const sourcesArr: Object[] = Array.isArray(itObj['sources']) ? (itObj['sources'] as Object[]) : [];
+        if (sourcesArr.length > 0) {
+          let pickedOne: boolean = false;
+          for (let j = 0; j < sourcesArr.length; j++) {
+            if (typeof sourcesArr[j] !== 'object' || sourcesArr[j] === null) { continue; }
+            const sm: Record<string, Object> = sourcesArr[j] as Record<string, Object>;
+            const sid: number = typeof sm['source_id'] === 'number' ? (sm['source_id'] as number) : 0;
+            const tkeys: Object[] = Array.isArray(sm['target_keys']) ? (sm['target_keys'] as Object[]) : [];
+            let tkey: string = typeof sm['target_library_key'] === 'string' ? (sm['target_library_key'] as string) : defTargetKey;
+            if (tkeys.length > 0) {
+              let hasDef: boolean = false;
+              let firstKey: string = '';
+              for (let k = 0; k < tkeys.length; k++) {
+                const tk: string = typeof tkeys[k] === 'string' ? (tkeys[k] as string) : '';
+                if (tk.length > 0) {
+                  if (firstKey.length === 0) { firstKey = tk; }
+                  if (tk === defTargetKey) { hasDef = true; }
+                }
+              }
+              if (hasDef) { tkey = defTargetKey; } else if (firstKey.length > 0) { tkey = firstKey; }
+            }
+            const row: BatchPlanItem = {
+              source_id: sid,
+              item_id: itemId,
+              number: numStr,
+              title: titleStr,
+              file_size: typeof sm['file_size'] === 'number' ? (sm['file_size'] as number) : 0,
+              choice: typeof sm['choice'] === 'string' ? (sm['choice'] as string) : '',
+              target_library_key: tkey,
+              selectable: sm['selectable'] !== false && itObj['selectable'] !== false
+            };
+            flattened.push(row);
+            if (!pickedOne && this.canSelect(row)) {
+              defSel.push(row.source_id);
+              pickedOne = true;
+            }
+          }
+        } else {
+          const fallbackRow: BatchPlanItem = rawItems[i] as BatchPlanItem;
+          if (!fallbackRow.target_library_key && defTargetKey.length > 0) {
+            fallbackRow.target_library_key = defTargetKey;
+          }
+          flattened.push(fallbackRow);
+          if (this.canSelect(fallbackRow)) {
+            defSel.push(fallbackRow.source_id);
+          }
+        }
+      }
+      this.items = flattened;
+      this.targetLibName = defTargetName;
       this.selectedIds = defSel;
     } catch (_err) {
       this.errorText = '无法读取该演员的网盘可转存列表（需要管理员权限）';
@@ -161,12 +227,25 @@ export struct ActorLocalCopySheet {
         Store.I.token,
         JSON.stringify({ items: payloadItems })
       );
-      const res: BatchSubmitResp = JSON.parse(raw) as BatchSubmitResp;
-      const acc: number = Array.isArray(res.accepted) ? res.accepted.length : (res.queued || payloadItems.length);
-      const rej: number = Array.isArray(res.rejected) ? res.rejected.length : 0;
-      this.resultText = rej > 0
-        ? `已加入 ${acc} 部到本地保存队列（${rej} 部已在队列或不符合条件）`
-        : `已成功加入 ${acc} 部到本地保存队列`;
+      const parsed: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+      const submitted: number = typeof parsed['submitted'] === 'number'
+        ? (parsed['submitted'] as number)
+        : (Array.isArray(parsed['accepted'])
+          ? (parsed['accepted'] as Object[]).length
+          : (typeof parsed['queued'] === 'number' ? (parsed['queued'] as number) : 0));
+      const existing: number = typeof parsed['existing'] === 'number' ? (parsed['existing'] as number) : 0;
+      const rej: number = Array.isArray(parsed['rejected'])
+        ? (parsed['rejected'] as Object[]).length
+        : (typeof parsed['rejected'] === 'number' ? (parsed['rejected'] as number) : 0);
+      if (submitted === 0 && existing === 0 && rej > 0) {
+        this.errorText = `本次提交全部未通过（拒绝 ${rej} 项），请检查目标片库与片源状态`;
+        this.resultText = '';
+      } else {
+        const parts: string[] = [`新增 ${submitted} 项`];
+        if (existing > 0) { parts.push(`已在队列 ${existing} 项`); }
+        if (rej > 0) { parts.push(`跳过/拒绝 ${rej} 项`); }
+        this.resultText = `提交完成：${parts.join(' · ')}`;
+      }
     } catch (_err) {
       this.errorText = '批量提交失败，请检查目标片库可用空间或稍后重试';
     } finally {

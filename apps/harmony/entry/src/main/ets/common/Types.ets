@@ -254,6 +254,7 @@ export interface HomeRow {
 
 export interface LibraryInfo {
   id: number;
+  key?: string;
   name: string;
   count: number;
   /** 用户换过的媒体库封面（站内相对路径）；空 = 客户端用海报拼贴（2.5.5.4）。 */

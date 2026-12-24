@@ -3948,6 +3948,8 @@ class DiscoveryDomainService:
     def clear_history(self, *, user_id: int = 1) -> dict[str, Any]:
         with self.db.user_db() as uconn:
             removed = uconn.execute("DELETE FROM history WHERE user_id = ?", (user_id,)).rowcount
+            for table in ("history_versions", "play_progress", "stats_daily", "stats_hour", "stats_heat", "stats_meta"):
+                uconn.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
         return {"ok": True, "removed": removed}
 
     def attach_history_progress(self, cards: list[dict[str, Any]], *, user_id: int) -> None:

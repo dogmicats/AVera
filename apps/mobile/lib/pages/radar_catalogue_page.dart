@@ -19,11 +19,15 @@ class RadarCataloguePage extends StatefulWidget {
 class _RadarCataloguePageState extends State<RadarCataloguePage> {
   bool _loading = true;
   bool _catLoading = false;
+  bool _loadingMore = false;
+  String _catError = '';
+  int _reqSeq = 0;
   List<Map<String, dynamic>> _follows = const [];
   List<Map<String, dynamic>> _items = const [];
   String _selectedActor = '';
-  String _view = 'all'; // 'all' | 'missing' | 'owned'
+  String _view = 'all'; // 'all' | 'recent' | 'history' | 'owned'
   int _total = 0;
+  int _matched = 0;
 
   @override
   void initState() {
@@ -59,35 +63,54 @@ class _RadarCataloguePageState extends State<RadarCataloguePage> {
     }
   }
 
-  Future<void> _loadCatalogue(String name, String view) async {
+  Future<void> _loadCatalogue(String name, String view, {bool append = false}) async {
     if (name.isEmpty) return;
     final app = AveraAppScope.of(context);
+    final seq = append ? _reqSeq : ++_reqSeq;
+    final offset = append ? _items.length : 0;
     setState(() {
       _selectedActor = name;
       _view = view;
-      _catLoading = true;
+      if (append) {
+        _loadingMore = true;
+      } else {
+        _catLoading = true;
+        _catError = '';
+      }
     });
     try {
       final res = await app.api.getJson(
         '/api/v1/radar/catalogue',
-        query: {'name': name, 'view': view, 'offset': '0', 'limit': '50'},
+        query: {'name': name, 'view': view, 'offset': '$offset', 'limit': '50'},
       );
-      if (!mounted) return;
+      if (!mounted || seq != _reqSeq) return;
       final list = ((res['items'] as List?) ?? const [])
           .whereType<Map>()
           .map((e) => Map<String, dynamic>.from(e))
           .toList();
+      final total = (res['total'] as num?)?.toInt() ?? (offset + list.length);
+      final matched = (res['matched'] as num?)?.toInt() ?? total;
       setState(() {
-        _items = list;
-        _total = (res['total'] as num?)?.toInt() ?? list.length;
+        _items = append ? [..._items, ...list] : list;
+        _total = total;
+        _matched = matched;
         _catLoading = false;
+        _loadingMore = false;
+        _catError = '';
       });
-    } catch (_) {
-      if (mounted) {
+    } catch (e) {
+      if (mounted && seq == _reqSeq) {
         setState(() {
-          _items = const [];
-          _total = 0;
+          if (!append) {
+            _items = const [];
+            _total = 0;
+            _matched = 0;
+          }
           _catLoading = false;
+          _loadingMore = false;
+          _catError = '$e'.contains('404')
+              ? '当前账号尚未追更该演员，请先在追更雷达中添加追更后再查看完整目录'
+              : '加载作品目录失败，请检查网络连接后重试';
         });
       }
     }
@@ -165,48 +188,85 @@ class _RadarCataloguePageState extends State<RadarCataloguePage> {
                   ),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(14, 6, 14, 8),
-                  child: Row(
-                    children: [
-                      for (final v in const [('all', '全部作品'), ('missing', '缺片清单'), ('owned', '库内已有')])
-                        Padding(
-                          padding: const EdgeInsets.only(right: 8),
-                          child: ChoiceChip(
-                            label: Text(v.$2, style: const TextStyle(fontSize: 12)),
-                            selected: _view == v.$1,
-                            onSelected: (_) => _loadCatalogue(_selectedActor, v.$1),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (final v in const [('all', '全部'), ('recent', '近期缺片'), ('history', '旧作缺片'), ('owned', '库内已有')])
+                          Padding(
+                            padding: const EdgeInsets.only(right: 8),
+                            child: ChoiceChip(
+                              label: Text(v.$2, style: const TextStyle(fontSize: 12)),
+                              selected: _view == v.$1,
+                              onSelected: (_) => _loadCatalogue(_selectedActor, v.$1),
+                            ),
                           ),
-                        ),
-                      const Spacer(),
-                      Text('共 $_total 部', style: const TextStyle(fontSize: 11.5, color: AveraTokens.textDim)),
-                    ],
+                        const SizedBox(width: 6),
+                        Text('当前 $_matched / 总 $_total 部', style: const TextStyle(fontSize: 11.5, color: AveraTokens.textDim)),
+                      ],
+                    ),
                   ),
                 ),
                 Expanded(
                   child: _catLoading
                       ? const Center(child: CircularProgressIndicator())
-                      : _items.isEmpty
-                          ? const Center(
-                              child: Text('暂无作品目录记录', style: TextStyle(color: AveraTokens.textDim)),
+                      : _catError.isNotEmpty
+                          ? Center(
+                              child: Padding(
+                                padding: const EdgeInsets.all(24),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(_catError, textAlign: TextAlign.center, style: const TextStyle(color: AveraTokens.textDim, fontSize: 13)),
+                                    const SizedBox(height: 10),
+                                    OutlinedButton(
+                                      onPressed: () => _loadCatalogue(_selectedActor, _view),
+                                      child: const Text('重试'),
+                                    ),
+                                  ],
+                                ),
+                              ),
                             )
-                          : ListView.separated(
-                              padding: const EdgeInsets.fromLTRB(14, 4, 14, 28),
-                              itemCount: _items.length,
-                              separatorBuilder: (_, __) => const SizedBox(height: 8),
-                              itemBuilder: (_, i) {
+                          : _items.isEmpty
+                              ? const Center(
+                                  child: Text('暂无符合条件的作品记录', style: TextStyle(color: AveraTokens.textDim)),
+                                )
+                              : ListView.separated(
+                                  padding: const EdgeInsets.fromLTRB(14, 4, 14, 28),
+                                  itemCount: _items.length + (_items.length < _matched ? 1 : 0),
+                                  separatorBuilder: (_, __) => const SizedBox(height: 8),
+                                  itemBuilder: (_, i) {
+                                    if (i == _items.length) {
+                                      return Center(
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(vertical: 8),
+                                          child: OutlinedButton(
+                                            onPressed: _loadingMore
+                                                ? null
+                                                : () => _loadCatalogue(_selectedActor, _view, append: true),
+                                            child: Text(_loadingMore ? '加载中…' : '加载更多（已显示 ${_items.length}/$_matched）'),
+                                          ),
+                                        ),
+                                      );
+                                    }
                                 final it = _items[i];
                                 final owned = it['owned'] == true;
                                 final mid = (it['metadata_id'] as num?)?.toInt() ?? 0;
+                                final ck = '${it['canonical_key'] ?? ''}'.trim();
+                                final numStr = '${it['number'] ?? ''}'.trim();
+                                final key = ck.isNotEmpty ? ck : numStr;
+                                final canOpen = owned && key.isNotEmpty;
                                 return GestureDetector(
-                                  onTap: mid <= 0
+                                  onTap: !canOpen
                                       ? null
                                       : () => Navigator.of(context).push(
                                             MaterialPageRoute<void>(
                                               builder: (_) => DetailPage(
-                                                itemId: mid,
-                                                seed: MediaItem(
+                                                canonicalKey: key,
+                                                previewItem: MediaItem(
                                                   id: mid,
-                                                  canonicalKey: '${it['canonical_key'] ?? ''}',
-                                                  number: '${it['number'] ?? ''}',
+                                                  canonicalKey: key,
+                                                  number: numStr.isNotEmpty ? numStr : key,
                                                   title: '${it['title'] ?? ''}',
                                                 ),
                                               ),
@@ -245,7 +305,7 @@ class _RadarCataloguePageState extends State<RadarCataloguePage> {
                                             ),
                                             const Spacer(),
                                             Text(
-                                              '${it['release_date'] ?? ''}',
+                                              '${it['released'] ?? it['release_date'] ?? ''}',
                                               style: const TextStyle(fontSize: 11, color: AveraTokens.textFaint),
                                             ),
                                           ],

@@ -98,7 +98,7 @@ class Edition:
 
     @classmethod
     def from_tags(cls, tags: list[str], external_sub: bool = False) -> Edition:
-        marks = set(compute_marks(tags, has_external_sub=external_sub))
+        marks = set(compute_marks([*tags, *(["中字"] if external_sub else [])]))
         upper = {str(t).upper() for t in tags}
         quality = 3 if marks & {"无码", "流出"} else 2 if "LTX" in marks else 1 if "破解" in marks else 0
         resolution = 2160 if "4K" in marks else 1080 if "1080P" in upper else 720 if "720P" in upper else 0

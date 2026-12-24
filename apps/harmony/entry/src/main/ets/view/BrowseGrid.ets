@@ -905,6 +905,14 @@ export struct BrowseGrid {
     if (this.savingGroup) {
       return;
     }
+    if (this.groupKey.length > 0) {
+      this.showBatchToast('当前已在分组视图内，请先退回全库筛选再新建分组');
+      return;
+    }
+    if (this.fCollection.length > 0 || this.fMosaic.length > 0) {
+      this.showBatchToast('当前包含暂不支持写入共享分组的筛选（如私人清单或马赛克筛选项），请先清除后再保存');
+      return;
+    }
     const name: string = this.saveGroupName.trim();
     if (name.length === 0) {
       this.showBatchToast('请先输入分组名称');
@@ -914,15 +922,30 @@ export struct BrowseGrid {
     try {
       const libIds: number[] = this.activeLibIds();
       const libKeys: string[] = [];
+      const knownLibs = Store.I.libraries;
       for (let i = 0; i < libIds.length; i++) {
-        libKeys.push(`lib-${libIds[i]}`);
+        const lid: number = libIds[i];
+        let realKey: string = '';
+        for (let j = 0; j < knownLibs.length; j++) {
+          if (knownLibs[j].id === lid) {
+            const k: string = knownLibs[j].key !== undefined ? knownLibs[j].key!.trim() : '';
+            if (k.length > 0) {
+              realKey = k;
+            }
+            break;
+          }
+        }
+        if (realKey.length === 0) {
+          this.showBatchToast('未获取到真实片库标识，请刷新片库后重试');
+          return;
+        }
+        libKeys.push(realKey);
       }
       const lq: Record<string, string> = {};
       if (libKeys.length > 0) {
         lq['libs'] = libKeys.join(',');
       }
-      if (this.fMosaic.length > 0) { lq['mosaic'] = this.fMosaic; }
-      if (this.fCtype.length > 0) { lq['ctype'] = this.fCtype; }
+      if (this.fCtype.length > 0) { lq['content_type'] = this.fCtype; }
       if (this.fSub.length > 0) { lq['sub'] = this.fSub; }
       if (this.fMulti.length > 0) { lq['multi'] = this.fMulti; }
       if (this.fScore.length > 0) { lq['min_score'] = this.fScore; }
@@ -933,17 +956,19 @@ export struct BrowseGrid {
       }
       if (this.fState.length > 0) { lq['state'] = this.fState; }
       if (this.fMyRating.length > 0) { lq['myrating'] = this.fMyRating; }
-      if (this.fCollection.length > 0) { lq['collection'] = this.fCollection; }
       if (this.keyword.trim().length > 0) { lq['q'] = this.keyword.trim(); }
       const ageParts: string[] = ageBandParams(this.fAge);
       for (let i = 0; i < ageParts.length; i++) {
         const kv: string[] = ageParts[i].split('=');
         if (kv.length === 2) {
-          lq[kv[0]] = kv[1];
+          const k: string = kv[0] === 'age_min' ? 'cast_age_min' : (kv[0] === 'age_max' ? 'cast_age_max' : kv[0]);
+          if (k === 'cast_age_min' || k === 'cast_age_max') {
+            lq[k] = kv[1];
+          }
         }
       }
       if (this.fAge.length > 0 || this.sort === 'cast_age') {
-        lq['age_gender'] = this.fAgeGender;
+        lq['cast_age_gender'] = this.fAgeGender;
       }
       const filterObj: Record<string, Object> = {};
       filterObj['library_query'] = lq;
@@ -976,7 +1001,7 @@ export struct BrowseGrid {
           this.onGroupSaved();
         }
       } else {
-        this.showBatchToast('保存分组失败，请检查网络或权限');
+        this.showBatchToast('保存分组失败，请检查管理员权限或筛选条件');
       }
     } catch (_err) {
       this.showBatchToast('保存分组失败，请检查网络或权限');

@@ -7,6 +7,10 @@ import hashlib
 import re
 from collections import Counter
 import json
+import os
+import secrets
+import sqlite3
+import threading
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -16,6 +20,51 @@ from server.domains.playback_history import merge_imported_progress
 from server.db.connection import DatabaseManager, sqlite_hot_copy, utc_now_iso
 
 PORTABLE_BACKUP_FORMAT = "avera.portable.v1"
+_HOT_BACKUP_LOCK = threading.Lock()
+
+# Parent tables precede children so restored rows can satisfy foreign keys.
+_JOURNAL_TABLES = (
+    "favorites", "user_ratings", "history", "history_versions", "watch_later",
+    "collections", "collection_items", "tombstone_ledger", "tier_snapshot",
+    "annotations", "user_comments", "frame_picks", "media_chapters", "smart_collections",
+    "moment_playlists", "moment_playlist_items", "radar_follows", "meta_override", "cover_override",
+)
+
+
+def _journal_state(conn, user_id: int) -> dict[str, dict[str, dict]]:
+    state = {}
+    for table in _JOURNAL_TABLES:
+        if table == "media_chapters":
+            where, args = "", ()
+        elif table == "moment_playlist_items":
+            where, args = " WHERE playlist_id IN (SELECT id FROM moment_playlists WHERE user_id=?)", (user_id,)
+        else:
+            where, args = " WHERE user_id=?", (user_id,)
+        state[table] = {str(row["_journal_rowid"]): {k: row[k] for k in row.keys() if k != "_journal_rowid"}
+                        for row in conn.execute(f'SELECT rowid AS _journal_rowid,* FROM "{table}"{where}', args)}
+    return state
+
+
+def _journal_diff(before, after):
+    return {table: {key: [before[table].get(key), after[table].get(key)]
+                    for key in before[table].keys() | after[table].keys()
+                    if before[table].get(key) != after[table].get(key)}
+            for table in _JOURNAL_TABLES}
+
+
+def _has_references(conn, table: str, row: dict) -> bool:
+    # A later-added child must prevent a cascading delete of its parent.
+    for other in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+        name = other[0]
+        if not name.replace("_", "").isalnum():
+            continue
+        for fk in conn.execute(f'PRAGMA foreign_key_list("{name}")').fetchall():
+            if fk[2] != table or fk[4] not in row:
+                continue
+            column = str(fk[3]).replace('"', '""')
+            if conn.execute(f'SELECT 1 FROM "{name}" WHERE "{column}"=? LIMIT 1', (row[fk[4]],)).fetchone():
+                return True
+    return False
 
 
 class BackupManager:
@@ -27,8 +76,18 @@ class BackupManager:
 
     def create_hot_backup(self, kind: str = "manual", note: str = "") -> dict[str, Any]:
         """Hot backup user.db (via SQLite Online Backup API) + non-secret config + manual locks into a zip."""
-        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        with _HOT_BACKUP_LOCK:
+            return self._create_hot_backup(kind, note)
+
+    def _create_hot_backup(self, kind: str, note: str) -> dict[str, Any]:
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "_" + secrets.token_hex(4)
         tmp_user = self.backups_dir / f".tmp_user_{stamp}.db"
+        try:
+            return self._finish_hot_backup(kind, note, stamp, tmp_user)
+        finally:
+            tmp_user.unlink(missing_ok=True)
+
+    def _finish_hot_backup(self, kind: str, note: str, stamp: str, tmp_user: Path) -> dict[str, Any]:
         sqlite_hot_copy(self.db.user_path, tmp_user)
 
         # Collect non-secret settings & manual locked fields summary
@@ -60,12 +119,17 @@ class BackupManager:
 
         zip_name = f"avera_hot_{kind}_{stamp}.zip"
         zip_path = self.backups_dir / zip_name
+        tmp_zip = self.backups_dir / f".{zip_name}.tmp"
         try:
-            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 zf.write(tmp_user, arcname="user.db")
                 zf.writestr("manifest.json", json.dumps(meta, ensure_ascii=False, indent=2))
+            with zipfile.ZipFile(tmp_zip) as zf:
+                if zf.testzip() is not None:
+                    raise ValueError("Invalid backup archive")
+            os.replace(tmp_zip, zip_path)
         finally:
-            tmp_user.unlink(missing_ok=True)
+            tmp_zip.unlink(missing_ok=True)
 
         size_bytes = zip_path.stat().st_size
         with self.db.user_db() as uconn:
@@ -132,7 +196,7 @@ class BackupManager:
                 refs[row["canonical_key"], f'f{row["id"]}'] = (proof, stamp)
         return refs
 
-    def export_portable(self, user_id: int = 1) -> dict[str, Any]:
+    def export_portable(self, user_id: int = 1, *, allowed_library_keys: set[str] | None = None) -> dict[str, Any]:
         """Portable canonical_key-anchored JSON export (survives NAS/source switches)."""
         with self.db.user_db() as uconn:
             favs = {
@@ -253,6 +317,31 @@ class BackupManager:
                     (user_id,),
                 )
             ]
+
+        if allowed_library_keys is not None:
+            with self.db.catalog_db() as cconn:
+                visible = {r[0] for r in cconn.execute(
+                    "SELECT DISTINCT i.canonical_key FROM catalog_items i JOIN catalog_sources s ON s.item_id=i.id "
+                    "WHERE s.library_key IN (SELECT value FROM json_each(?))",
+                    (json.dumps(sorted(allowed_library_keys)),),
+                )}
+            favs = {k: v for k, v in favs.items() if k in visible}
+            hist = {k: v for k, v in hist.items() if k in visible}
+            later = {k: v for k, v in later.items() if k in visible}
+            rates = {k: v for k, v in rates.items() if k in visible}
+            colls = {k: v for k, v in colls.items() if k in visible}
+            entries = {k: v for k, v in entries.items() if k in visible}
+            tombstones = [r for r in tombstones if r["canonical_key"] in visible]
+            annotations = [r for r in annotations if r["canonical_key"] in visible]
+            user_comments = [r for r in user_comments if r["canonical_key"] in visible]
+            frame_picks = [r for r in frame_picks if r["canonical_key"] in visible]
+            ai_chapters = [r for r in ai_chapters if r["canonical_key"] in visible]
+            meta_overrides = [r for r in meta_overrides if r["canonical_key"] in visible]
+            # These opaque user-defined payloads can embed arbitrary work details.
+            tier_snapshots = []
+            cover_overrides = []
+            for playlist in moment_playlists:
+                playlist["items"] = [r for r in playlist["items"] if r["canonical_key"] in visible]
 
         events = list(hist.values())
         events.extend(v for h in hist.values() for v in h.get("versions", []))
@@ -413,6 +502,7 @@ class BackupManager:
             "frame_picks": 0, "ai_chapters": 0, "smart_collections": 0, "moment_playlists": 0,
             "radar_follows": 0, "meta_overrides": 0,
         }
+        skipped = {"ai_chapters": 0, "meta_overrides": 0}
         snap_name = ""
         if not dry_run and save_snapshot:
             snap_name = self._save_pre_import_snapshot(user_id=user_id)
@@ -460,12 +550,20 @@ class BackupManager:
             return {**record, "file_key": fk, "source_stamp": stamp}
 
         with self.db.user_db() as uconn:
+            if not dry_run and save_snapshot:
+                uconn.execute("BEGIN IMMEDIATE")
+                uconn.execute(
+                    "CREATE TABLE IF NOT EXISTS backup_import_journal "
+                    "(snapshot TEXT PRIMARY KEY, user_id INTEGER NOT NULL, changes_json TEXT NOT NULL)"
+                )
+                journal_before = _journal_state(uconn, user_id)
             if mode == "replace" and not dry_run:
                 # Strictly clear ONLY the kinds selected by the user (never wipe unchecked tables!)
                 kind_table_map = [
                     ("favorites", "favorites"),
                     ("ratings", "user_ratings"),
                     ("history", "history"),
+                    ("history", "history_versions"),
                     ("watch_later", "watch_later"),
                     ("collections", "collection_items"),
                     ("tombstones", "tombstone_ledger"),
@@ -478,11 +576,16 @@ class BackupManager:
                     ("radar_follows", "radar_follows"),
                     ("meta_overrides", "meta_override"),
                 ]
+                item_kinds = {"favorites", "ratings", "history", "watch_later", "collections"}
                 for kname, tbl in kind_table_map:
-                    if on(kname):
+                    present = ("items" in payload or (kname == "collections" and "collection_definitions" in payload)) if kname in item_kinds else kname in payload
+                    if kname == "meta_overrides":
+                        present = "meta_overrides" in payload
+                    if on(kname) and present:
                         uconn.execute(f"DELETE FROM {tbl} WHERE user_id = ?", (user_id,))
-                if on("ai_chapters"):
-                    uconn.execute("DELETE FROM media_chapters")
+                # Chapters are shared across users; a personal import cannot clear them.
+                if on("collections") and ("items" in payload or "collection_definitions" in payload):
+                    uconn.execute("DELETE FROM collections WHERE user_id = ?", (user_id,))
                 if on("meta_overrides") and isinstance(payload.get("cover_overrides"), list):
                     uconn.execute("DELETE FROM cover_override WHERE user_id = ?", (user_id,))
 
@@ -737,6 +840,13 @@ class BackupManager:
                     ck = str(ch.get("canonical_key") or "").strip()
                     if not ck:
                         continue
+                    existing = uconn.execute(
+                        "SELECT updated_at FROM media_chapters WHERE canonical_key=? AND subtitle_sha256=? AND prompt_ver=?",
+                        (ck, str(ch.get("subtitle_sha256") or ""), str(ch.get("prompt_ver") or "v1")),
+                    ).fetchone()
+                    if existing and (not ch.get("updated_at") or str(existing[0] or "") >= str(ch["updated_at"])):
+                        skipped["ai_chapters"] += 1
+                        continue
                     if not dry_run:
                         uconn.execute(
                             "INSERT OR REPLACE INTO media_chapters(canonical_key, subtitle_sha256, prompt_ver, summary, chapters_json, status, updated_at) "
@@ -836,6 +946,10 @@ class BackupManager:
                     kind, key = str(co.get("kind") or ""), str(co.get("key") or "")
                     if not kind or not key:
                         continue
+                    existing = uconn.execute("SELECT updated_at FROM cover_override WHERE user_id=? AND kind=? AND key=?", (user_id, kind, key)).fetchone()
+                    if mode == "merge" and existing and (not co.get("updated_at") or str(existing[0] or "") >= str(co["updated_at"])):
+                        skipped["meta_overrides"] += 1
+                        continue
                     if not dry_run:
                         uconn.execute(
                             "INSERT OR REPLACE INTO cover_override(user_id,kind,key,url,wide,updated_at) VALUES(?,?,?,?,?,?)",
@@ -847,6 +961,10 @@ class BackupManager:
                     ck = str(mo.get("canonical_key") or "").strip()
                     if not ck:
                         continue
+                    existing = uconn.execute("SELECT updated_at FROM meta_override WHERE user_id=? AND canonical_key=?", (user_id, ck)).fetchone()
+                    if mode == "merge" and existing and (not mo.get("updated_at") or str(existing[0] or "") >= str(mo["updated_at"])):
+                        skipped["meta_overrides"] += 1
+                        continue
                     if not dry_run:
                         uconn.execute(
                             "INSERT OR REPLACE INTO meta_override(user_id, canonical_key, fields_json, cover, wide, updated_at) VALUES(?,?,?,?,?,?)",
@@ -855,11 +973,17 @@ class BackupManager:
                         )
                     applied["meta_overrides"] += 1
 
+            if not dry_run and save_snapshot:
+                changes = _journal_diff(journal_before, _journal_state(uconn, user_id))
+                uconn.execute("INSERT INTO backup_import_journal(snapshot,user_id,changes_json) VALUES(?,?,?)",
+                              (snap_name, user_id, json.dumps(changes, ensure_ascii=False)))
+
         return {
             "ok": True,
             "mode": mode,
             "dry_run": dry_run,
             "applied": applied,
+            "skipped": skipped,
             "matched": matched,
             "ghost_retained": ghost_retained,
             "unmatched": [],
@@ -871,13 +995,59 @@ class BackupManager:
         info = self.latest_rollback_info(user_id=user_id)
         if not info["available"]:
             raise FileNotFoundError("No pre-import rollback snapshot available")
-        snap_path = self.backups_dir / info["file"]
-        snap = json.loads(snap_path.read_text(encoding="utf-8"))
-        # Do NOT overwrite the rollback snapshot slot when rolling back!
-        res = self.import_portable(snap, mode="replace", dry_run=False, user_id=user_id, save_snapshot=False)
-        return {
-            "ok": True,
-            "restored_from": info["file"],
-            "taken_at": info["taken_at"],
-            "counts": res["applied"],
-        }
+        with self.db.user_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            has_journal = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='backup_import_journal'").fetchone()
+            row = conn.execute("SELECT changes_json FROM backup_import_journal WHERE snapshot=? AND user_id=?",
+                               (info["file"], user_id)).fetchone() if has_journal else None
+            if not row:
+                raise ValueError("This import has no change journal; automatic rollback is unavailable.")
+            changes = json.loads(row[0])
+            restored = skipped = 0
+
+            def current(table, key):
+                value = conn.execute(f'SELECT * FROM "{table}" WHERE rowid=?', (int(key),)).fetchone()
+                return dict(value) if value is not None else None
+
+            # Undo inserts first, child before parent. Never cascade over later edits.
+            for table in reversed(_JOURNAL_TABLES):
+                for key, (before, after) in changes.get(table, {}).items():
+                    if before is not None or after is None:
+                        continue
+                    if current(table, key) != after or _has_references(conn, table, after):
+                        skipped += 1
+                        continue
+                    conn.execute(f'DELETE FROM "{table}" WHERE rowid=?', (int(key),))
+                    restored += 1
+
+            # Restore removed rows and updates, parents before children. Changes
+            # made since import are left untouched; uniqueness conflicts are skipped.
+            for table in _JOURNAL_TABLES:
+                for key, (before, after) in changes.get(table, {}).items():
+                    if before is None:
+                        continue
+                    if current(table, key) != after:
+                        skipped += 1
+                        continue
+                    columns = list(before)
+                    names = ','.join('"' + c.replace('"', '""') + '"' for c in columns)
+                    conn.execute("SAVEPOINT undo_row")
+                    try:
+                        if after is None:
+                            placeholders = ','.join('?' for _ in columns)
+                            conn.execute(f'INSERT INTO "{table}" (rowid,{names}) VALUES (?,{placeholders})',
+                                         (int(key), *(before[c] for c in columns)))
+                        else:
+                            assigns = ','.join('"' + c.replace('"', '""') + '"=?' for c in columns)
+                            conn.execute(f'UPDATE "{table}" SET {assigns} WHERE rowid=?',
+                                         (*(before[c] for c in columns), int(key)))
+                        conn.execute("RELEASE undo_row")
+                        restored += 1
+                    except sqlite3.IntegrityError:
+                        conn.execute("ROLLBACK TO undo_row")
+                        conn.execute("RELEASE undo_row")
+                        skipped += 1
+            if not skipped:
+                conn.execute("DELETE FROM backup_import_journal WHERE snapshot=? AND user_id=?", (info["file"], user_id))
+            return {"ok": skipped == 0, "restored_from": info["file"], "taken_at": info["taken_at"],
+                    "restored": restored, "skipped": skipped}

@@ -400,10 +400,15 @@ struct ShortDramaPage {
     if (key.length === 0 || this.hubBusyKey.length > 0) { return; }
     this.hubBusyKey = key;
     try {
-      await httpPost(`${Store.I.user}/api/v1/short-dramas/library/sniff`, Store.I.token,
+      const raw: string = await httpPost(`${Store.I.user}/api/v1/short-dramas/library/sniff`, Store.I.token,
         JSON.stringify({ key: key }));
+      const res: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+      const missing: number = typeof res['missing_count'] === 'number' ? (res['missing_count'] as number) : 0;
+      const cands: Object[] = Array.isArray(res['candidates']) ? (res['candidates'] as Object[]) : [];
       await this.loadDramaHub();
-      this.feedbackText = `已完成《${title}》分集差额嗅探`;
+      this.feedbackText = cands.length > 0
+        ? `《${title}》发现 ${cands.length} 条可用新集候选（缺 ${missing} 集），可前往站外补集挑选`
+        : (missing > 0 ? `《${title}》当前缺 ${missing} 集，暂未嗅探到新集源` : `《${title}》分集已齐全，暂无缺失`);
     } catch (_err) {
       this.feedbackText = '嗅探新集失败，请稍后重试';
     } finally {
@@ -1519,20 +1524,20 @@ struct ShortDramaPage {
                     .fontSize(14).fontWeight(FontWeight.Bold).fontColor(Theme.TEXT)
                   Blank()
                   if (this.hubUnread > 0) {
-                    Text(`${this.hubUnread} 部有更新`)
+                    Text(`新增 ${this.hubUnread} 集`)
                       .fontSize(11).fontColor('#E6BC7B')
                       .padding({ left: 8, right: 8, top: 3, bottom: 3 })
                       .backgroundColor('#24E6BC7B').borderRadius(9)
                   }
                 }.width('100%')
 
-                ForEach(this.hubLibraryItems.slice(0, 12), (hd: Record<string, Object>, idx: number) => {
+                ForEach(this.hubLibraryItems, (hd: Record<string, Object>, idx: number) => {
                   Row({ space: 10 }) {
                     Column({ space: 3 }) {
                       Text(typeof hd['title'] === 'string' ? (hd['title'] as string) : '未命名短剧')
                         .fontSize(13).fontWeight(FontWeight.Medium).fontColor(Theme.TEXT)
                         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                      Text(`已收 ${typeof hd['owned_count'] === 'number' ? hd['owned_count'] : (typeof hd['episode_count'] === 'number' ? hd['episode_count'] : 0)} 集${hd['following'] === true ? ' · 追更中' : ''}`)
+                      Text(`已收 ${typeof hd['available'] === 'number' ? hd['available'] : (typeof hd['owned_count'] === 'number' ? hd['owned_count'] : (typeof hd['episode_count'] === 'number' ? hd['episode_count'] : 0))}${typeof hd['total'] === 'number' && (hd['total'] as number) > 0 ? '/' + (hd['total'] as number) : ''} 集${typeof hd['unread'] === 'number' && (hd['unread'] as number) > 0 ? ' · 新 +' + (hd['unread'] as number) : ''}${hd['following'] === true ? ' · 追更中' : ''}`)
                         .fontSize(11).fontColor(Theme.TEXT_DIM)
                     }.alignItems(HorizontalAlign.Start).layoutWeight(1)
 

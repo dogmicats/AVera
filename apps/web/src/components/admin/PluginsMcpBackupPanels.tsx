@@ -1555,10 +1555,14 @@ export const BackupAndStoragePanel: React.FC = () => {
           <PrimaryCta
             size="sm"
             onClick={async () => {
-              await triggerHotBackup();
-              pushToast('备份已创建', 'accent');
-              await refetchBackups();
-              await refetchRb();
+              try {
+                await triggerHotBackup();
+                pushToast('备份已创建', 'accent');
+                await refetchBackups();
+                await refetchRb();
+              } catch (err) {
+                pushToast(err instanceof Error ? err.message : '创建备份失败，请检查服务连接或磁盘空间', 'danger');
+              }
             }}
           >
             <HardDrive className="w-3.5 h-3.5" /> 立即备份
@@ -1566,15 +1570,19 @@ export const BackupAndStoragePanel: React.FC = () => {
           <GlassCapsule
             size="sm"
             onClick={async () => {
-              const data = await exportV1Backup();
-              const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement('a');
-              a.href = url;
-              a.download = `avera-backup-${new Date().toISOString().slice(0, 10)}.json`;
-              a.click();
-              URL.revokeObjectURL(url);
-              pushToast('备份文件已导出', 'accent');
+              try {
+                const data = await exportV1Backup();
+                const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `avera-backup-${new Date().toISOString().slice(0, 10)}.json`;
+                a.click();
+                URL.revokeObjectURL(url);
+                pushToast('备份文件已导出', 'accent');
+              } catch (err) {
+                pushToast(err instanceof Error ? err.message : '导出备份失败，请稍后重试', 'danger');
+              }
             }}
           >
             <Download className="w-3.5 h-3.5" /> 导出备份文件
@@ -1608,9 +1616,13 @@ export const BackupAndStoragePanel: React.FC = () => {
               size="sm"
               onClick={async () => {
                 if (!window.confirm('确认恢复到上次导入前的自动保护备份？')) return;
-                await executeBackupRollback();
-                pushToast('已恢复到导入前的状态', 'accent');
-                await refetchRb();
+                try {
+                  await executeBackupRollback();
+                  pushToast('已恢复到导入前的状态', 'accent');
+                  await refetchRb();
+                } catch (err) {
+                  pushToast(err instanceof Error ? err.message : '撤销导入失败，请稍后重试', 'danger');
+                }
               }}
             >
               <RotateCcw className="w-3.5 h-3.5" /> 撤销上次导入
@@ -1636,7 +1648,10 @@ export const BackupAndStoragePanel: React.FC = () => {
               {visibleBackups.map((bk, idx) => {
                 const row = bk as Record<string, unknown>;
                 const name = String(row.filename || row.name || row.file || `备份 #${idx + 1}`);
-                const ts = String(row.created_at || row.mtime || '');
+                const rawTs = row.created_at ?? row.modified_at ?? row.mtime ?? '';
+                const ts = typeof rawTs === 'number'
+                  ? new Date(rawTs > 1e12 ? rawTs : rawTs * 1000).toISOString()
+                  : String(rawTs || '');
                 const sizeMb =
                   typeof row.size_mb === 'number'
                     ? row.size_mb

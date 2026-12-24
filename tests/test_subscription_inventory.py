@@ -106,11 +106,16 @@ def test_selected_upgrade_requires_one_matching_source_and_no_duplicate_dispatch
     pool.ingest_items([{"number": ck}], source_channel="quality_upgrade")
     row = _item(client, ck)
     assert row["owned"] and row["is_online"] and not row["target_met"] and row["state"] == "wanted"
-    _source(ctx, iid, "high-resolution", ["4K"], sub=True)
+    subtitle_source = _source(ctx, iid, "high-resolution", ["4K"], sub=True)
+    # Presence alone does not identify the subtitle language.
+    with ctx.db.catalog_db() as conn:
+        conn.execute("UPDATE catalog_sources SET media_info_json=? WHERE id=?", ('{"zh_subtitle":1}', subtitle_source))
     assert pool.reconcile_fulfilled(canonical_key="OTHER-921") == 0
     assert pool.reconcile_fulfilled(canonical_key=ck) == 1
     assert pool.reconcile_fulfilled(canonical_key=ck) == 0
-    _source(ctx, iid, "high-resolution", ["4K"], sub=True, online=False)
+    subtitle_source = _source(ctx, iid, "high-resolution", ["4K"], sub=True, online=False)
+    with ctx.db.catalog_db() as conn:
+        conn.execute("UPDATE catalog_sources SET media_info_json=? WHERE id=?", ('{"zh_subtitle":1}', subtitle_source))
     row = _item(client, ck)
     assert row["state"] == "fulfilled" and row["is_online"] and row["target_met"] and not row["target_online"]
 

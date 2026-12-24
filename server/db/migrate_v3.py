@@ -1586,16 +1586,51 @@ class LegacyMigrationEngine:
                     return None
 
                 if "favorites" in tbls:
+                    # A removed favorite has no row in the destination. Record which
+                    # source rows were already imported so a later catch-up cannot
+                    # mistake an intentional removal for an unimported favorite.
+                    uconn.execute(
+                        "CREATE TABLE IF NOT EXISTS legacy_favorite_baseline ("
+                        "user_id INTEGER NOT NULL, origin TEXT NOT NULL, canonical_key TEXT NOT NULL, "
+                        "PRIMARY KEY(user_id, origin, canonical_key))"
+                    )
+                    origin = hashlib.sha256(str(paths["user_db"].resolve()).encode("utf-8")).hexdigest()
+                    has_baseline = bool(uconn.execute(
+                        "SELECT 1 FROM legacy_favorite_baseline WHERE user_id=? AND origin=? AND canonical_key=''",
+                        (user_id, origin),
+                    ).fetchone())
                     rows = lconn.execute("SELECT metadata_id, created_at FROM favorites").fetchall()
                     ghosts = 0
+                    migrated_favorites = 0
                     for r in rows:
                         ck, is_g = resolve_ck(r["metadata_id"])
                         ghosts += int(is_g)
+                        seen = uconn.execute(
+                            "SELECT 1 FROM legacy_favorite_baseline WHERE user_id=? AND origin=? AND canonical_key=?",
+                            (user_id, origin, ck),
+                        ).fetchone()
+                        if incremental and seen:
+                            continue
+                        if incremental and not has_baseline:
+                            uconn.execute(
+                                "INSERT OR IGNORE INTO legacy_favorite_baseline(user_id,origin,canonical_key) VALUES(?,?,?)",
+                                (user_id, origin, ck),
+                            )
+                            continue
                         uconn.execute(
                             "INSERT OR IGNORE INTO favorites(user_id, canonical_key, created_at) VALUES(?,?,?)",
                             (user_id, ck, str(r["created_at"] or now)),
                         )
-                    rec("favorites", len(rows), len(rows), ghosts)
+                        uconn.execute(
+                            "INSERT OR IGNORE INTO legacy_favorite_baseline(user_id,origin,canonical_key) VALUES(?,?,?)",
+                            (user_id, origin, ck),
+                        )
+                        migrated_favorites += 1
+                    uconn.execute(
+                        "INSERT OR IGNORE INTO legacy_favorite_baseline(user_id,origin,canonical_key) VALUES(?,?, '')",
+                        (user_id, origin),
+                    )
+                    rec("favorites", len(rows), migrated_favorites, ghosts, len(rows) - migrated_favorites)
 
                 if "history" in tbls:
                     rows = lconn.execute("SELECT * FROM history").fetchall()
@@ -1930,6 +1965,14 @@ class LegacyMigrationEngine:
                         ghosts += int(is_g)
                         fields_str = str(r["fields"] or "{}")
                         cover = str(r["cover"] or "")
+                        local_override = uconn.execute(
+                            "SELECT updated_at FROM meta_override WHERE user_id=? AND canonical_key=?", (user_id, ck)
+                        ).fetchone()
+                        if local_override and (not r["updated_at"] or str(local_override["updated_at"] or "") >= str(r["updated_at"])):
+                            continue
+                        locked = cconn.execute("SELECT locked_fields_json FROM catalog_items WHERE canonical_key=?", (ck,)).fetchone()
+                        if incremental and locked and json.loads(locked["locked_fields_json"] or "[]"):
+                            continue
                         uconn.execute(
                             "INSERT OR REPLACE INTO meta_override(user_id, canonical_key, fields_json, cover, wide, updated_at) "
                             "VALUES(?,?,?,?,?,?)",
@@ -2085,7 +2128,9 @@ class LegacyMigrationEngine:
                         ck, is_g = resolve_ck(r["item_id"])
                         ghosts += int(is_g)
                         uconn.execute(
-                            "INSERT OR REPLACE INTO subtitle_choice(user_id, canonical_key, subtitle_id, updated_at) VALUES(?,?,?,?)",
+                            "INSERT INTO subtitle_choice(user_id, canonical_key, subtitle_id, updated_at) VALUES(?,?,?,?) "
+                            "ON CONFLICT(user_id,canonical_key) DO UPDATE SET subtitle_id=excluded.subtitle_id, updated_at=excluded.updated_at "
+                            "WHERE subtitle_choice.subtitle_id != '' AND excluded.updated_at > subtitle_choice.updated_at",
                             (user_id, ck, str(r["subtitle_id"]), str(r["updated_at"] or now)),
                         )
                     rec("subtitle_choice", len(rows), len(rows), ghosts)

@@ -1424,6 +1424,17 @@ export const HomePage: React.FC = () => {
       {!hasRenderedHero ? <ArrivalsEntry variant="bar" /> : null}
 
       {emptySetup ? (
+        authUser && authUser.role !== 'admin' ? (
+          <section className="glass-card p-6 md:p-10 space-y-4">
+            <h1 className="text-xl md:text-2xl font-bold tracking-tight">当前账号尚未分配可见片库</h1>
+            <p className="text-sm leading-relaxed text-[var(--text-dim)]">
+              你已登录为 <strong className="text-white">{authUser.username || '普通成员'}</strong>，但管理员尚未为你的账号开放片库浏览权限。请联系管理员在片库权限中授权，授权完成后点击下方刷新即可浏览。
+            </p>
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <PrimaryCta size="sm" onClick={() => void refetch()}>刷新首页</PrimaryCta>
+            </div>
+          </section>
+        ) : (
         <section className="glass-card p-6 md:p-10 space-y-7">
           <h1 className="text-xl md:text-3xl font-bold tracking-tight">
             {canConfigureAi ? '欢迎来到 AVera · 三步开启私人影音库' : '欢迎来到 AVera · 开启私人影音库'}
@@ -1443,19 +1454,14 @@ export const HomePage: React.FC = () => {
               </li>
             ))}
           </ol>
-          {authUser && authUser.role !== 'admin' ? (
-            <div className="flex items-center gap-3 text-sm">请联系管理员接入或分配可见片库。
-              <GlassCapsule size="sm" onClick={() => void refetch()}>刷新首页</GlassCapsule>
-            </div>
-          ) : (
-            <div className="flex flex-wrap gap-3">
-              <PrimaryCta onClick={() => navigate('/admin?tab=sources')}>管理片源</PrimaryCta>
-              {canConfigureAi ? (
-                <GlassCapsule onClick={() => navigate('/admin?tab=ai')}>配置 AI 模型（可选）</GlassCapsule>
-              ) : null}
-            </div>
-          )}
+          <div className="flex flex-wrap gap-3">
+            <PrimaryCta onClick={() => navigate('/admin?tab=sources')}>管理片源</PrimaryCta>
+            {canConfigureAi ? (
+              <GlassCapsule onClick={() => navigate('/admin?tab=ai')}>配置 AI 模型（可选）</GlassCapsule>
+            ) : null}
+          </div>
         </section>
+        )
       ) : (
         /* 按用户在「外观与标题模板」中编排的顺序渲染首页模块 */
         orderedModules.map((key) => (

@@ -1302,14 +1302,27 @@ class _DetailPageState extends State<DetailPage> {
     if (!app.isAdmin) return;
     setState(() => _rescraping = true);
     try {
-      await app.api.postJson(
+      final res = await app.api.postJson(
         '/api/v1/scraper/recompute/${Uri.encodeComponent(d.item.canonicalKey)}',
+        body: const {'persist': true},
       );
+      if (!mounted) return;
+      final ok = res['ok'] == true;
+      if (!ok) {
+        final reason = '${res['reason_human'] ?? res['error'] ?? res['message'] ?? '暂无有效缓存，请改用联网重新刮削'}';
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(reason)));
+        return;
+      }
+      final persisted = res['persisted'] != false;
+      final changed = (res['changed_fields'] is List) ? (res['changed_fields'] as List).length : null;
       await _load();
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('3 秒快速重刮完成，已保留锁定字段')),
-        );
+        final msg = !persisted
+            ? '快速重刮仅生成预览，未写回片库'
+            : (changed != null && changed == 0
+                ? '快速重刮完成：资料已最新，无字段变更'
+                : '快速重刮完成，已保存并保留人工锁定字段');
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
       }
     } catch (e) {
       if (mounted) {

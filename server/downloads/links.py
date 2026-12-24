@@ -40,6 +40,8 @@ def file_marks(name: str, tags=(), subtitles=False) -> tuple[str, ...]:
     """Parse only the concrete leaf. Never infer one file's features from another."""
     leaf = name.replace("\\", "/").rsplit("/", 1)[-1]
     labels = [*tags, *extract_version_tags(leaf.replace("_", "."), filename=leaf)]
+    if subtitles:
+        labels.append("中字")
     if any(t.upper() in ("CHS", "CHT") for t in tags):
         labels.append("中字")
     marks = set(compute_marks(labels, subtitles))
