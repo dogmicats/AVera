@@ -2456,6 +2456,29 @@ function CloudDownloads({
                                 </button>
                               )}
 
+                              {canPairArrival && !canConfirmArrival && (
+                                <button
+                                  type="button"
+                                  disabled={anyActionBusy}
+                                  onClick={() => setExpandedTaskId(isExpanded ? null : task.task_id)}
+                                  className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--gold)] px-2.5 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-50 cursor-pointer"
+                                >
+                                  <FolderOpen className="h-3.5 w-3.5" />
+                                  <span>{isExpanded ? '收起关联' : '关联片库'}</span>
+                                </button>
+                              )}
+
+                              {legacyInboxMapping && !canPairArrival && !canConfirmArrival && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenProviderSettings(task.provider)}
+                                  className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--gold)] px-2.5 text-xs font-semibold text-[var(--bg-root)] cursor-pointer"
+                                >
+                                  <FolderOpen className="h-3.5 w-3.5" />
+                                  <span>关联片库</span>
+                                </button>
+                              )}
+
                               {canOpenMatchedFile && (
                                 <ArrivalLink
                                   task={task}
@@ -2609,6 +2632,7 @@ function CloudDownloads({
                                 <ArrivalLibrary
                                   taskId={task.task_id}
                                   disabled={anyActionBusy}
+                                  autoOpen
                                   onPaired={handleSilentRefresh}
                                   onOpenChange={(isOpen) =>
                                     setArrivalOpenId((prev) =>
