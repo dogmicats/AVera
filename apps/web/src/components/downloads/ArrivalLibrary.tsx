@@ -8,6 +8,7 @@ import { getAccountSessionKey, useApp } from '@/state/appStore';
 export interface ArrivalLibraryProps {
   taskId: string;
   disabled?: boolean;
+  autoOpen?: boolean;
   onPaired: () => void;
   onOpenChange?: (open: boolean) => void;
 }
@@ -33,6 +34,7 @@ function getStatus(err: unknown): number | null {
 export function ArrivalLibrary({
   taskId,
   disabled = false,
+  autoOpen = false,
   onPaired,
   onOpenChange,
 }: ArrivalLibraryProps) {
@@ -44,7 +46,8 @@ export function ArrivalLibrary({
     [authUser, transportCfg],
   );
 
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(autoOpen);
+  const autoLoadedRef = useRef(false);
   const [plan, setPlan] = useState<ArrivalLibraryPlan | null>(null);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
@@ -128,6 +131,14 @@ export function ArrivalLibrary({
       if (mountedRef.current && seq === seqRef.current) setLoading(false);
     }
   }, [authUser, isDemo, captureSession, taskId, clear]);
+
+  useEffect(() => {
+    if (autoOpen && !autoLoadedRef.current && authUser && !isBossMode && !isDemo) {
+      autoLoadedRef.current = true;
+      setOpen(true);
+      void loadPlan();
+    }
+  }, [autoOpen, authUser, isBossMode, isDemo, loadPlan]);
 
   const handleConfirm = async (libraryId: number) => {
     if (!plan || !authUser || isDemo || bossRef.current || disabled || lockRef.current) return;
