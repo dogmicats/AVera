@@ -958,6 +958,13 @@ class _CreatorsPageState extends State<CreatorsPage>
   List<_LibCreator> _libItems = const [];
   List<_CreatorWork> _worksList = const [];
   List<_DiscoverCreator> _discItems = const [];
+  List<Map<String, dynamic>> _feedItems = const [];
+  bool _feedLoading = false;
+  bool _feedLoaded = false;
+  int _feedTotal = 0;
+  int _feedOffset = 0;
+  String _feedScope = 'all';
+  String _feedLength = 'all';
   final Set<int> _subscribedIds = <int>{};
   final Set<String> _subscribedDiscKeys = <String>{};
 
@@ -1135,7 +1142,8 @@ class _CreatorsPageState extends State<CreatorsPage>
       }
     });
     if ((next == 'library' && !_libLoaded) ||
-        (next == 'discover' && !_discLoaded)) {
+        (next == 'discover' && !_discLoaded) ||
+        (next == 'feed' && !_feedLoaded)) {
       _loadTab(next);
     }
   }
@@ -1180,7 +1188,50 @@ class _CreatorsPageState extends State<CreatorsPage>
     } catch (_) {}
   }
 
+  Future<void> _loadCnFeed({bool append = false}) async {
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn) return;
+    setState(() => _feedLoading = true);
+    final offset = append ? _feedOffset : 0;
+    try {
+      final res = await app.api.getJson(
+        '/api/v1/creators/cn-feed',
+        query: {
+          'scope': _feedScope,
+          'length': _feedLength,
+          'sort': 'latest',
+          'limit': '36',
+          'offset': '$offset',
+        },
+      );
+      if (!mounted) return;
+      final list = ((res['items'] as List?) ?? const [])
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+      final total = (res['total'] as num?)?.toInt() ?? (offset + list.length);
+      setState(() {
+        _feedItems = append ? [..._feedItems, ...list] : list;
+        _feedOffset = offset + list.length;
+        _feedTotal = total;
+        _feedLoaded = true;
+        _feedLoading = false;
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _feedLoading = false;
+          _feedbackText = '加载国产/网黄动态流失败，请稍后重试';
+        });
+      }
+    }
+  }
+
   Future<void> _loadTab(String tab, {bool append = false}) async {
+    if (tab == 'feed') {
+      await _loadCnFeed(append: append);
+      return;
+    }
     final app = AveraAppScope.of(context);
     if (!app.isLoggedIn) return;
     final e = _epoch,
@@ -3022,6 +3073,138 @@ class _CreatorsPageState extends State<CreatorsPage>
                       : _buildLibCard(pal, danger, _libItems[idx]),
         );
       }
+    } else if (_activeTab == 'feed') {
+      final app = AveraAppScope.of(context);
+      body = Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(AveraTokens.pagePad, 0, AveraTokens.pagePad, 8),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (final sc in const [('all', '全部'), ('unassigned', '待归属'), ('assigned', '已归属')])
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: ChoiceChip(
+                        label: Text(sc.$2, style: const TextStyle(fontSize: 11.5)),
+                        selected: _feedScope == sc.$1,
+                        onSelected: (_) {
+                          setState(() => _feedScope = sc.$1);
+                          _loadCnFeed();
+                        },
+                      ),
+                    ),
+                  const SizedBox(width: 8),
+                  for (final ln in const [('all', '不限时长'), ('long', '长片'), ('short', '短片')])
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: ChoiceChip(
+                        label: Text(ln.$2, style: const TextStyle(fontSize: 11.5)),
+                        selected: _feedLength == ln.$1,
+                        onSelected: (_) {
+                          setState(() => _feedLength = ln.$1);
+                          _loadCnFeed();
+                        },
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          Expanded(
+            child: _feedLoading && _feedItems.isEmpty
+                ? const Center(child: CircularProgressIndicator())
+                : _feedItems.isEmpty
+                    ? const AveraEmptyState(
+                        icon: Icons.video_library_outlined,
+                        title: '暂无符合条件的片源',
+                        subtitle: '可切换归属或时长筛选查看。',
+                      )
+                    : ListView.separated(
+                        padding: const EdgeInsets.fromLTRB(AveraTokens.pagePad, 2, AveraTokens.pagePad, AveraTokens.bottomSafe),
+                        itemCount: _feedItems.length + (_feedOffset < _feedTotal ? 1 : 0),
+                        separatorBuilder: (_, __) => const SizedBox(height: 10),
+                        itemBuilder: (_, idx) {
+                          if (idx == _feedItems.length) {
+                            return _more('feed', _feedLoading);
+                          }
+                          final fi = _feedItems[idx];
+                          final mid = (fi['id'] as num?)?.toInt() ?? 0;
+                          final poster = '${fi['poster'] ?? ''}';
+                          final resText = '${fi['resolution'] ?? ''}';
+                          final hasCreator = fi['has_creator'] == true;
+                          return GestureDetector(
+                            onTap: mid <= 0
+                                ? null
+                                : () => Navigator.of(context).push(
+                                      MaterialPageRoute<void>(
+                                        builder: (_) => DetailPage(
+                                          itemId: mid,
+                                          seed: MediaItem(
+                                            id: mid,
+                                            canonicalKey: '${fi['canonical_key'] ?? ''}',
+                                            title: '${fi['title'] ?? ''}',
+                                            posterUrl: poster,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                            child: Container(
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: pal.card,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(color: AveraTokens.stroke, width: 0.75),
+                              ),
+                              child: Row(
+                                children: [
+                                  if (poster.isNotEmpty) ...[
+                                    ClipRRect(
+                                      borderRadius: BorderRadius.circular(8),
+                                      child: SizedBox(
+                                        width: 88,
+                                        height: 56,
+                                        child: Image.network(app.api.resolveUrl(poster), fit: BoxFit.cover,
+                                            errorBuilder: (_, __, ___) => Container(color: pal.bgRaised)),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                  ],
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          '${fi['title'] ?? '未命名影片'}',
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w500,
+                                            color: AveraTokens.textPrimary,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 3),
+                                        Text(
+                                          '${resText.isNotEmpty ? '$resText · ' : ''}${hasCreator ? '已归属博主' : '待归属'}',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: hasCreator ? pal.ink : AveraTokens.textFaint,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+          ),
+        ],
+      );
     } else {
       if (_discLoading && _discItems.isEmpty) {
         body = const Center(
@@ -3090,6 +3273,7 @@ class _CreatorsPageState extends State<CreatorsPage>
                         runSpacing: 6,
                         children: [
                           _tabPill('片库', 'library', pal),
+                          _tabPill('最新片源', 'feed', pal),
                           _tabPill('站外热榜', 'discover', pal),
                         ],
                       ),

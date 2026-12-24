@@ -5,6 +5,7 @@ import { Theme } from '../common/Theme';
 import { GlassBack, PageTitle } from '../view/GlassKit';
 import { SettingsAmbientGlow } from '../view/SettingsKit';
 import { LocalCopiesManageCard } from './LocalCopies';
+import { DownloadsCenterCard } from '../view/DownloadsCenterCard';
 
 /**
  * 管理员「本地保存」独立管理页：将服务端网盘片源保存到电脑或 NAS 本地片库。
@@ -18,6 +19,7 @@ struct LocalCopiesPage {
   @StorageProp('averaIsAdmin') @Watch('syncAdmin') adminRole: boolean = false;
 
   @State isAdminNow: boolean = false;
+  @State activeTab: string = 'copies'; // 'copies' | 'downloads'
   @State pageVisible: boolean = true;
   @StorageProp('appBg') appInBackground: boolean = false;
 
@@ -56,8 +58,30 @@ struct LocalCopiesPage {
             router.back();
           }
         })
-        PageTitle({ text: '本地保存', fs: 18 })
+        PageTitle({ text: this.activeTab === 'downloads' ? '下载中心' : '本地保存', fs: 18 })
         Blank()
+        Row({ space: 2 }) {
+          Text('本地保存')
+            .fontSize(12)
+            .fontWeight(this.activeTab === 'copies' ? FontWeight.Bold : FontWeight.Normal)
+            .fontColor(this.activeTab === 'copies' ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+            .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+            .backgroundColor(this.activeTab === 'copies' ? Theme.ACCENT : Color.Transparent)
+            .borderRadius(9)
+            .onClick(() => { this.activeTab = 'copies'; })
+          Text('下载中心')
+            .fontSize(12)
+            .fontWeight(this.activeTab === 'downloads' ? FontWeight.Bold : FontWeight.Normal)
+            .fontColor(this.activeTab === 'downloads' ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+            .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+            .backgroundColor(this.activeTab === 'downloads' ? Theme.ACCENT : Color.Transparent)
+            .borderRadius(9)
+            .onClick(() => { this.activeTab = 'downloads'; })
+        }
+        .padding(3)
+        .backgroundColor(Theme.CARD)
+        .borderRadius(11)
+        .border({ width: 0.75, color: Theme.STROKE })
       }
       .height(46)
       .alignItems(VerticalAlign.Center)
@@ -88,10 +112,14 @@ struct LocalCopiesPage {
             Blank().height(this.barH() + 4)
 
             if (this.isAdminNow) {
-              LocalCopiesManageCard({
-                hostVisible: this.pageVisible && !this.appInBackground,
-                standalone: true
-              })
+              if (this.activeTab === 'downloads') {
+                DownloadsCenterCard()
+              } else {
+                LocalCopiesManageCard({
+                  hostVisible: this.pageVisible && !this.appInBackground,
+                  standalone: true
+                })
+              }
             } else {
               Column({ space: Theme.G_XS }) {
                 Text('仅管理员可管理本地保存')

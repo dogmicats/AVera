@@ -343,7 +343,17 @@ class _MyDramasPageState extends State<MyDramasPage> {
       });
     }
     try {
-      final raw = await app.api.getJson('/api/v1/short-dramas/library');
+      Map<String, dynamic> raw;
+      try {
+        final hub = await app.api.getJson('/api/v1/short-dramas/hub');
+        if (hub['library_items'] is List) {
+          raw = {'items': hub['library_items'], 'ok': true};
+        } else {
+          raw = await app.api.getJson('/api/v1/short-dramas/library');
+        }
+      } catch (_) {
+        raw = await app.api.getJson('/api/v1/short-dramas/library');
+      }
       if (!mounted || seq != _seq || !_sameScope(captured)) return;
       final parsed = _parseMyDramas(raw);
       setState(() {

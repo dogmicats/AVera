@@ -16,8 +16,10 @@ import '../widgets/poster_card.dart';
 import '../widgets/still_motion.dart';
 import '../widgets/stills_wall.dart';
 import '../widgets/transfer_tray.dart';
+import '../widgets/actor_local_copy_sheet.dart';
 import 'detail_page.dart';
 import 'image_viewer_page.dart';
+import 'radar_catalogue_page.dart';
 
 Map<String, dynamic> _asMap(dynamic raw) =>
     raw is Map ? Map<String, dynamic>.from(raw) : const <String, dynamic>{};
@@ -2223,6 +2225,31 @@ class _ActorDetailPageState extends State<ActorDetailPage> with WidgetsBindingOb
                                                 }
                                               },
                                             ),
+                                            GlassCapsule(
+                                              label: '全部作品目录',
+                                              icon: Icons.list_alt_rounded,
+                                              fontSize: 11,
+                                              padH: 10,
+                                              padV: 5,
+                                              onTap: () => Navigator.of(context).push(
+                                                MaterialPageRoute<void>(
+                                                  builder: (_) => RadarCataloguePage(initialActorName: widget.actorName),
+                                                ),
+                                              ),
+                                            ),
+                                            if (app.isLoggedIn && app.isAdmin)
+                                              GlassCapsule(
+                                                label: '网盘转存本地',
+                                                icon: Icons.storage_rounded,
+                                                fontSize: 11,
+                                                padH: 10,
+                                                padV: 5,
+                                                onTap: () => showActorLocalCopySheet(
+                                                  context,
+                                                  actorId: widget.actorId,
+                                                  actorName: widget.actorName,
+                                                ),
+                                              ),
                                             if (hasLivePortraitEntry)
                                               GlassCapsule(
                                                 label: _livePortraitCapsuleLabel(showingLivePortrait),
