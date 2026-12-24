@@ -38,13 +38,26 @@ def idle_stats(db: DatabaseManager) -> dict[str, Any]:
         count = saved.get(f"today_{track}", 0)
         stats[f"today_{track}"] = count if saved.get("today_date") == today and isinstance(count, int) else 0
         stats[f"last_{track}_at"] = saved.get(f"last_{track}_at", "")
+    for field in ("track_status", "track_note"):
+        value = saved.get(field)
+        stats[field] = {k: v for k, v in value.items() if k in TRACKS and isinstance(v, str)} if isinstance(value, dict) else {}
     return stats
 
 
-def record_tick(db: DatabaseManager, counts: dict[str, int], status: str) -> dict[str, Any]:
+_TRACK_STATUSES = {"ran", "idle", "offpeak_wait", "disabled", "fuse_tripped", "error", "yielded_playback", "stopped"}
+_TRACK_NOTES = {"额度/熔断保护已暂停", "未配置或已暂停", "本轮执行异常", "等待空闲时段", "播放中已让出", "已停止"}
+
+
+def record_tick(db: DatabaseManager, counts: dict[str, int], status: str, *,
+                track_status: dict[str, str] | None = None,
+                track_note: dict[str, str] | None = None) -> dict[str, Any]:
     now = utc_now_iso()
     stats = idle_stats(db)
     stats.update(last_tick_at=now, last_status=status)
+    if track_status is not None:
+        stats["track_status"] = {k: v for k, v in track_status.items() if k in TRACKS and v in _TRACK_STATUSES}
+    if track_note is not None:
+        stats["track_note"] = {k: v for k, v in track_note.items() if k in TRACKS and v in _TRACK_NOTES}
     for track, count in counts.items():
         if count:
             stats[f"today_{track}"] += count

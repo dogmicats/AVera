@@ -38,7 +38,10 @@ from server.cache import TTLCache
 from server.ai import chapter_voice, novel, novel_prose, novel_source, story_shelf
 from server.ai.story_jobs import Progress, StoryJobs
 from server.ai.idle import idle_stats, llm_gate
-from server.ai.llm_core import LLMCore, LLMFuseTrippedError, LLMRefusalError
+from server.ai.llm_core import (
+    LLMCore, LLMFuseTrippedError, LLMInputTooLargeError, LLMRefusalError,
+    MAX_INPUT_TOKENS_HARD, estimate_tokens,
+)
 from server.ai.subtitle_providers import (
     META_ONLY_REASON,
     MAX_SUB_BYTES,
@@ -870,34 +873,60 @@ def filter_non_story_edge_chapters(
     return out
 
 
-def compress_cues_for_llm(cues: list[SubtitleCue], max_chars: int = 58000) -> str:
-    """Compress cues into `#line_no text` format with scene/intro transition markers and clock anchors."""
-    lines: list[str] = []
-    total = 0
+def compress_cues_for_llm(cues: list[SubtitleCue], max_chars: int = 32000) -> str:
+    """Keep original line numbers and sample the entire timeline within the budget."""
+    if not cues or max_chars <= 0:
+        return ""
+    entries: list[tuple[str, bool]] = [(f"[--- 开场 {_fmt_ms_clock(int(cues[0].start_ms))} ---]", True)]
+    cue_indices: list[int] = []
     prev_e = 0
-    if cues:
-        head_mark = f"[--- 开场 {_fmt_ms_clock(int(cues[0].start_ms))} ---]"
-        if len(head_mark) + 1 <= max_chars:
-            lines.append(head_mark)
-            total += len(head_mark) + 1
     for c in cues:
         cur_s = int(c.start_ms)
         gap_threshold = 20000 if cur_s <= 480000 else 60000
-        if prev_e > 0 and (cur_s - prev_e) >= gap_threshold:
+        if prev_e > 0 and cur_s - prev_e >= gap_threshold:
             gap_s = int(round((cur_s - prev_e) / 1000.0))
             gap_txt = f"{gap_s // 60}分{gap_s % 60}秒" if gap_s >= 60 else f"{gap_s}秒"
-            marker = f"[--- 转场/静默约 {gap_txt} · 进入 {_fmt_ms_clock(cur_s)} ---]"
-            if total + len(marker) + 1 <= max_chars:
-                lines.append(marker)
-                total += len(marker) + 1
+            entries.append((f"[--- 转场/静默约 {gap_txt} · 进入 {_fmt_ms_clock(cur_s)} ---]", True))
         flat_text = " / ".join(ln.strip() for ln in str(c.text).splitlines() if ln.strip())
-        row = f"#{c.line_no} {flat_text}"
-        if total + len(row) + 1 > max_chars:
-            break
-        lines.append(row)
-        total += len(row) + 1
+        cue_indices.append(len(entries))
+        entries.append((f"#{c.line_no} {flat_text}", False))
         prev_e = int(c.end_ms)
-    return "\n".join(lines)
+    full = "\n".join(line for line, _ in entries)
+    if len(full) <= max_chars:
+        return full
+
+    # Reserve room for opening and ending, even for pathological single long cues.
+    chosen: dict[int, str] = {}
+    used = 0
+    def add(index: int, *, clip: int | None = None) -> None:
+        nonlocal used
+        if index in chosen:
+            return
+        line = entries[index][0]
+        if clip is not None:
+            line = line[:clip]
+        cost = len(line) + (1 if chosen else 0)
+        if line and used + cost <= max_chars:
+            chosen[index] = line
+            used += cost
+
+    endpoint_limit = max(1, (max_chars - 2) // 2)
+    add(cue_indices[0], clip=endpoint_limit)
+    add(cue_indices[-1], clip=endpoint_limit)
+    # Scene markers are retained whenever they fit; a dense set is spread over time.
+    markers = [i for i, (_, marker) in enumerate(entries) if marker]
+    for index in markers:
+        add(index)
+    # Stratified rounds avoid exhausting the budget on the first half of a film.
+    candidates = cue_indices[1:-1]
+    stride = 1
+    while stride < len(candidates):
+        stride *= 2
+    while stride:
+        for pos in range(stride // 2, len(candidates), stride):
+            add(candidates[pos])
+        stride //= 2
+    return "\n".join(chosen[i] for i in sorted(chosen))
 
 
 _SUBTITLE_PROVIDER_LABELS = {
@@ -2033,7 +2062,6 @@ class SubtitlePlotService:
         parsed_data: dict[str, Any] | None = None
 
         if self.llm.is_configured("plot_split"):
-            transcript = compress_cues_for_llm(cues)
             meta = self._full_item_meta(canonical_key)
             vocab = self._active_plot_vocab()
             vocab_str = "、".join(vocab[:80])
@@ -2081,7 +2109,11 @@ class SubtitlePlotService:
             if plot_txt:
                 meta_block.append(f"影片简介：{plot_txt}")
             meta_block.append(f"字幕跨度：约 {dur_min} 分钟，有效台词共 {max_line} 行（#1 ~ #{max_line}）")
-            user_prompt = "\n".join(meta_block) + f"\n--- 字幕台词 ---\n{transcript}"
+            meta_text = "\n".join(meta_block) + "\n--- 字幕台词 ---\n"
+            avail_tokens = MAX_INPUT_TOKENS_HARD - estimate_tokens(sys_prompt) - estimate_tokens(meta_text) - 1500
+            transcript_max_chars = max(6000, min(32000, int(avail_tokens / 0.65)))
+            transcript = compress_cues_for_llm(cues, max_chars=transcript_max_chars)
+            user_prompt = meta_text + transcript
 
             if should_stop and should_stop():
                 return {"ok": False, "status": "paused"}
@@ -2139,6 +2171,9 @@ class SubtitlePlotService:
                             "candidate_tags": [str(x).strip() for x in (obj.get("candidate_tags") or []) if str(x).strip()][:4],
                             "chapters": chapters_out,
                         }
+            except LLMInputTooLargeError as exc:
+                return {"ok": False, "canonical_key": canonical_key, "status": "input_too_large",
+                        "fuse_tripped": False, "reason": "单部台词过长已跳过", "detail": str(exc)}
             except LLMFuseTrippedError as exc:
                 return {
                     "ok": False,
@@ -6229,6 +6264,9 @@ class SubtitlePlotService:
                             if tried_sub_fetch and "字幕" in reason:
                                 reason = "暂无字幕（已尝试在线匹配）"
                             _append_log(f"{num} · 跳过（{reason}）")
+                    except LLMInputTooLargeError:
+                        self._chap_bf_state["skipped"] += 1
+                        _append_log(f"{num} · 跳过（单部台词过长已跳过）")
                     except LLMFuseTrippedError:
                         self._chap_bf_state.update(fuse_tripped=True, current_stage="触发额度保护已暂停")
                         return

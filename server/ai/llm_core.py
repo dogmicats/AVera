@@ -31,6 +31,10 @@ class LLMFuseTrippedError(RuntimeError):
     """Raised when one of the 7 hard LLM safety fuses blocks execution."""
 
 
+class LLMInputTooLargeError(LLMFuseTrippedError):
+    """A single request exceeds the input limit, not a global breaker."""
+
+
 class LLMRefusalError(RuntimeError):
     """A completed request with a provider-declared refusal, not an empty draft."""
 
@@ -787,7 +791,7 @@ class LLMCore:
         # Fuse #5: hard input token limit
         est_in = estimate_tokens(system_prompt) + estimate_tokens(user_prompt)
         if est_in > MAX_INPUT_TOKENS_HARD:
-            raise LLMFuseTrippedError(f"输入预估 {est_in} tokens 超过单次硬上限 {MAX_INPUT_TOKENS_HARD}，已跳过。")
+            raise LLMInputTooLargeError(f"输入预估 {est_in} tokens 超过单次硬上限 {MAX_INPUT_TOKENS_HARD}，已跳过。")
 
         # Limit the output and request reasoning-off when supported. A generic
         # 400 is never sufficient evidence to change that setting or retry.
