@@ -1,13 +1,21 @@
 # AVera 首发前核对与上线顺序
 
-**暂缓转公开。** 本地图文预览可用。转公开前，先确认最终源码、成品与第三方授权，再核对远端是否与候选一致。
+**暂缓转公开。** 本地 README 和官网已接入长短两版产品影片。对外发布前，仍需核准发行候选、第三方授权与远端状态。
 
-## 最近一次本地复核
+## 本轮发布展示
+
+本轮仅调整展示材料。范围到 README 与首页视频可播放、旧入口校正、导览方案可评议为止。沿用已确认的长片剪辑，不改正式应用，不替换功能导览为小视频。详细差异、覆盖条件和后续镜头见[内容核对与拍摄提案](SHOWCASE_REVIEW.md)。
+
+- [仓库首页](../README.md) 先看完整 30 秒静音预览，点击进入有声 MP4。支持减少动态效果的阅读环境使用静帧。保留相对文件路径与命名锚点。
+- [官网首页](../showcase/index.html#film) 横幅下是可跳章的完整版。可切换[30 秒版](../showcase/index.html#trailer)，再用五张功能卡进入导览。第四张卡保留[原片试读](../showcase/index.html#novel)。
+- 演示库的截图和片段只作本地预览。公开发行需单独确认长片、短片、动图、封面、剧照和声音等材料的使用范围，并在目标平台核验实际渲染。权限和发布状态以最新的放行记录为准。
+
+## 前次本地复核记录
 
 香港时间 **2026-12-24 01:05**，在准备正式发布到 GitHub 前完成全量代码门禁审计与交付件更新：
 - **产品与文案同步（12 月 21 日 – 24 日）**：补齐故事书架（已成书 / 选稿台分离与阅读器三档无声高清短动图）、国产/网黄独立频道与片源误识别安全纠错、短剧专注本地片库追更与分集差额嗅探（下线旧外部榜单）、刮削中心重构与过期云盘目录自动清理、下载中心右侧抽屉与通道失败自动转备用、字幕管理实时健康灯与原地解锁、15 分钟统一空闲 AI 自动补齐（观影自动避让）、系统设置台全面白话化与独立「空间占用」页（180 张数据表中文明细）、追更雷达高清封面与全部关注演员真实作品数统计，以及多端同步（Web / Windows 桌面端 / 鸿蒙真机已签装 / Android 源码同步）。
 - **代码、隐私与合规审计**：补齐 `tools/mcp_permissions.json` 全量新增路由审核并通过 `tools/check_mcp_surface.py`；为 5 份可选视觉单测加上 `pytest.importorskip("numpy")` 修复无 `[vision]` 时的 CI 收集报错；清理鸿蒙客户端中遗留的代理占位内网地址、旧外链与过时署名文案；核验全仓 Python / npm / Rust / Dart / ArkTS 依赖零 GPL 静态混入并产出根级 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)；`pyproject.toml`、`deploy/Dockerfile` 与 `tools/release_files.py` 均已对齐 `README.md`。
-- **转公开前仍需用户拍板的 2 项**：① 是否将 `VERSION` 及各端版本号统一升为正式版（如 `1.0.0`）并执行 `publishing/check.py --release`；② 历史提交 `ebc8d19` 中曾包含已从当前工作树清理的鸿蒙代理占位内网地址，公开发布前需决定洗历史或另起干净公开提交线，再执行远端推送、建标签与转公开。所有已核准实拍与视频字节不变。以下首次快照为较早记录，公开前以最新审计为准。
+- **转公开前仍需用户拍板的 2 项**：① 是否将 `VERSION` 及各端版本号统一升为正式版（如 `1.0.0`）并执行 `publishing/check.py --release`；② 历史提交 `ebc8d19` 中曾包含已从当前工作树清理的鸿蒙代理占位内网地址，公开发布前需决定洗历史或另起干净公开提交线，再执行远端推送、建标签与转公开。这份历史记录对应当时的素材清单。本轮新增宣传片及派生文件见[素材记录](ART.md)。以下首次快照为较早记录，公开前以最新审计为准。
 
 **展示范围**　五个内容页、一个旧链接跳转页、一个 404 页和七份文档。总览用播放器、视觉小说和全库搜索实拍介绍 AVera。下方五个功能模块使用四幅正片画面、一幅指定写真和相应的 NAS 操作截图，见[取景清单](ART.md)。全库挑片展示真实结果，单片操作统一用 IPX-643。五段之后单列 [AI Native](../showcase/index.html#ai-native)，给出[接入步骤](../showcase/features.html#mcp)。站点可看大图、读原文和点插图播放。
 
@@ -25,7 +33,7 @@
 
 | 范围 | 当时看到的事实 | 公开前的处理 |
 | --- | --- | --- |
-| GitHub 仓库 | 私有。默认分支 `main` 头为 `2307837`，只有治理入口和 5 份设计文档。本地同一分支领先 145 个提交，远端未识别根许可。 | 明确选定一份经整合验收的候选。复核远端默认分支实际包含源码、MIT 许可、说明、必要声明和文档。仅推一次首页会漏掉其依赖。 |
+| GitHub 仓库 | 私有。默认分支 `main` 头为 `2307837`，只有治理入口和 5 份设计文档。本地同一分支领先 145 个提交，远端未识别根许可。 | 明确选定一份经整合验收的候选。复核远端默认分支实际包含源码、[PolyForm Noncommercial 1.0.0 许可](../LICENSE)、说明、必要声明和文档。仅推一次首页会漏掉其依赖。 |
 | 公开范围 | 还有 `m4/mobile` 开发分支。4 次 Actions 运行，3 次成功、1 次失败，6 份尚未过期的构建附件，含 Android 安装包和未签名 iOS 文件。 | 在私有阶段检查所有分支、PR、历史运行日志、附件、提交信息、议题和外链。转公开会公开 Actions 历史与日志，见 [GitHub 可见性说明](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/managing-repository-settings/setting-repository-visibility#making-a-repository-public)。需清理时先列对象并另外确认。 |
 | 对外入口 | 0 个标签，0 个 Releases，Pages 未开启。仓库有描述，Homepage 未填写，Topics 为空。Issues 开启，Wiki 和 Discussions 未开启。 | 先保留一个教程来源，避免 Wiki 复制过期。正式站验证后填写 Website。仅在有维护人时增加独立讨论区。 |
 | 历史与公开内容 | 本机 pre-push 与仓内脚本相同。159 个本地可达提交的作者和提交者符合项目身份规则。现有规则覆盖核对了 732 个已跟踪路径、2,351 份历史文本对象及提交说明，未命中既有拦截规则。 | 同期 29 份二进制对象、截图内容、地址示例、固定盘符、内部讨论、未提交文件和远端附件仍须按用途复读。规则未命中不代表全部历史都能发布。 |
@@ -39,7 +47,7 @@
 3. `tools/build_portable.py`、`deploy/Dockerfile`（现已通过 `tools/release_files.py` 统一带入 `LICENSE`、`YuNet-MIT.txt`、`tokenizers-Apache-2.0.txt` 及依赖清单）与 `.github/workflows/build-desktop.yml` 仍须在最终正式包产出后逐件复核模型与播放库许可。完整分工见[材料表](NOTICES.md)。
 4. `deploy/compose.standalone.yml:5,26–32` 保留了浮动标签和只读媒体挂载。发布时给出对应固定标签或镜像摘要的说明。对最终镜像另查包可见性，并在未登录环境验证能拉取。[GitHub 容器注册表的权限和可见性](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)可与仓库分开设置。
 
-### 桥段检索复核
+### 早期搜索界面的桥段检索记录
 
 在 NAS 网页全库搜索切到「按描述找」，搜「养育」。[桥段结果](../showcase/assets/dialogue.png)指向 IPX-643 第一幕「姐弟困境」，章首为 00:11，命中的代表台词在 00:14。点进[版本选择](../showcase/assets/pick-version.png)，选定可播放的文件后，[播放器](../showcase/assets/play-14.png)在约 14.14 秒处打开。展示站把这三个原生界面按顺序放在一起。
 
@@ -56,7 +64,7 @@
 
 ## 每个入口只承担一件事
 
-仓内图文用[相对链接和命名锚点](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#custom-anchors)。[仓库首页](../README.md)先回答「干什么，为什么值得试」。[图文站](../showcase/index.html)让读者选场景和学习操作。[仓内上手说明](START.md)为离线下载和未开站阶段提供入口。[首版正文](RELEASE.md)只讲本版的变化、选择文件、升级风险和已知限制。[反馈说明](COMMUNITY.md)给出最少披露的报告方式。[选图说明](ART.md)包含配图用途、来源和后续取景要求。
+仓内图文用[相对链接和命名锚点](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#custom-anchors)。[仓库首页](../README.md)用短片和多版本示例解释作品档案。[官网](../showcase/index.html)用长片展示挑片过程。[导览](../showcase/features.html)保留可查的操作说明。[仓内上手说明](START.md)为离线下载和未开站阶段提供入口。[首版正文](RELEASE.md)只讲本版的变化、选择文件、升级风险和已知限制。[反馈说明](COMMUNITY.md)给出最少披露的报告方式。[选图说明](ART.md)包含配图用途、来源和后续取景要求。
 
 | GitHub 位置 | 建议填写或操作 |
 | --- | --- |
@@ -110,6 +118,8 @@ python -B publishing/check.py --release
 - **导出检查**　例如 `python -B publishing/check.py --export .avera-local/AVera-Pages-export`，目标目录由检查脚本新建。检查通过才复制白名单文件。拒绝未审图片和影片、硬链接、符号链接、悬空引用及额外文件。它不修改 GitHub 设置。
 - **手动启用**　由有权限的整合端审阅[手动工作流模板](pages.yml.example)，经批准放入 `.github/workflows/pages.yml` 并同步主线。按 [GitHub 自定义 Pages 流程](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages)，在 Settings → Pages → Build and deployment 选择 GitHub Actions，确认 `github-pages` 环境只放行主线。模板不响应普通推送。它仅在目标公开仓库的主线手动运行，上传已审核的静态文件。不要选整个 `docs`、仓库根目录或应用构建目录作为发布源。
 - **模板依赖**　本次按 GitHub 发布记录把模板的直接依赖固定到提交，分别是[checkout v7.0.1](https://github.com/actions/checkout/releases/tag/v7.0.1)、[setup-python v7.1.0](https://github.com/actions/setup-python/releases/tag/v7.1.0)、[configure-pages v6.0.0](https://github.com/actions/configure-pages/releases/tag/v6.0.0)、[upload-pages-artifact v5.0.0](https://github.com/actions/upload-pages-artifact/releases/tag/v5.0.0)、[deploy-pages v5.0.1](https://github.com/actions/deploy-pages/releases/tag/v5.0.1)。构建阶段只读仓库和 Pages，部署阶段才声明写 Pages 和签发身份令牌所需的权限。启用前复看上游版本和仓库允许的 Actions。没有在远端运行过此模板。
-- **站点验收**　取得网站发布授权后，在 Actions 的 Publish AVera guide 工作流选主线。退出登录核对项目根路径、子页刷新、各节锚点、手机菜单、问答搜索、旧链接跳转和 404 返回。确认各页顶栏只显示首页、功能导览、上手教程、常见问题和发布进度，切换时位置不变。首屏和 04 看片里的试读入口仍指向第一章。确认总览独立展示，播放器和全库搜索可放大，小说原页能打开试读。下方默认展示建库，逐个切换五项功能，确认总览始终保留，返回总览的链接可用。翻页箭头旁的入口应随模块切换，分别能打开片源筛选、剧情章节、片库筛选、第一章试读和足迹批注。手机上检查这几个入口和返回总览是否保持在同一行，人物画面上没有浮动截图。关闭脚本时，按顺序点击首屏下方的五个文字入口。沿首页 AI 入口打开接入教程，复查桌面与窄屏权限截图。逐张放大演员资料、写真墙、剧照瀑布流、共演结果、字幕评分、组合搜索、全库找图、台词命中、版本、播放器和足迹，对照拍摄记录。用 NAS 原页核对第一章，点击 00:11、01:52、03:32 三张插图，逐段检查原声、字幕、定位、关闭后焦点与加载失败时的直接链接。核对视频只在点击后请求，项目子路径与离线预览均可用，不访问私人服务。
+- **站点验收**　取得发布授权后，在 Actions 中选定已核准的主线提交。退出登录核对项目根路径、子页刷新、各节锚点、手机菜单、旧链接跳转、问答搜索和 404。用无登录窗口看 README 的动图、静帧回退与有声原片入口。核对分享图与发布状态。
+- **播放验收**　首页只展示封面，点击才请求影片。核对实际返回的视频类型和分段请求，分别试首屏按钮、按章跳转、手机全屏、长短切换、无脚本、播放失败时的 MP4 直链。静音时能读懂。核对首次访问不会请求私人地址或原片。
+- **导览验收**　横幅的播放器、小说、剧情章节应能查看原图。切换所有摄影卡，核对入口确实到达对应使用方法。用「看片」打开小说，核对 00:11、01:52、03:32 三张插图的选段、字幕、主片暂停与关闭后焦点。保留问答、教程和按章可查的目录。
 - **正式发布时替换**　README 的筹备提示和本机预览入口换成已验证的教程站、`index.html#novel` 与正式 Release 链接。站点逐页检索「准备」「尚未」「没有公开」「暂未」「仍在验证」「发布进度」「首发预览」「较早」「还没发布」「未开放下载」和英文 `in preparation`，逐项核实内容。更新 `release.html`、教程、问答、分享元数据和下载前提，不做全局文字替换。
 - **回退**　留存上一次已验过的静态导出和提交编号。若站点有误，在准备好的修订提交恢复那套文件，重新检查后按授权手动发布。首次上线无旧版时可由管理员暂停发布。对于隐私材料，要另查仓库、历史和缓存。仅下架站点不能撤回已经被下载的文件。

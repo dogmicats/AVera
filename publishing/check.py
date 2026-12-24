@@ -17,11 +17,13 @@ SITE = ROOT / "showcase"
 PAGES = ("index", "features", "experience", "guide", "help", "release", "404")
 # Approval applies to individual files. Do not bulk-update these values on a directory.
 ART = {
-    # Stills from the reviewed cuts and a muted, reduced-resolution README rendition.
+    # Product films, README rendition, real filter capture and small banner previews.
     "premiere.webp": "0dc64ba262593ac70b17446ad0d779d64acce31abc8e22c76f90032468fd9572",
     "trailer.webp": "c9e9c7e955793b26c8a7624e81e08d0a7154fd3919231f6e529f80cb7a5ef9cf",
     "avera-preview.webp": "197852db7b68879182ff95a18e3dfecf50c3917ca9563514cdd563a88ab91988",
     "joint-filter.webp": "2450662e6d6d7124f0d9d872d34c8c3e535530238d54a523f2bd4d187a9af256",
+    "banner-play-14.webp": "225be42dc95d8b7f649d54072eb070c575c714e12d82969bbd264b341e2d61d6",
+    "banner-novel.webp": "f47c277a71313e88b7696141eccea35843d771aa8337dda5d5985ea30044a232",
     "avera.png": "2a50273741529ff695025fac22015a53585b221491f00e5791cff88d4ea44110",
     "debut.webp": "a0f425114f62948f8caadbc5560f82a0f85467ba075c4601df4b50397f996f1b",
     "glance.webp": "137f020ad1f3dbb524f4a3632c482213861ec64a76849ef2710f1e26973f5a90",
@@ -131,7 +133,7 @@ FILES = {f"{name}.html" for name in PAGES} | {
 }
 MARKDOWN = ("README.md", "publishing/START.md", "publishing/RELEASE.md",
             "publishing/COMMUNITY.md", "publishing/NOTICES.md", "publishing/LAUNCH.md",
-            "publishing/ART.md")
+            "publishing/ART.md", "publishing/SHOWCASE_REVIEW.md")
 PRIVATE = re.compile(
     r"(?i)(?:\.avera-local|\.avera-sandbox|file:///|[a-z]:[\\/]+users[\\/]+|"
     r"\b(?:localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)\b|"
