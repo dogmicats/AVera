@@ -188,6 +188,73 @@ class Gallery:
             self._matches[q] = found, explanation
         return found, explanation
 
+    def actors(self, options):
+        gallery = self
+        try:
+            result = gallery._actor_page(options)
+        except _ChangedProof:
+            library.check_access(self.ctx, self.user, self.membership)
+            gallery = Gallery(self.ctx, self.user, incognito=self.incognito)
+            result = gallery._actor_page(options)
+        library.check_access(self.ctx, self.user, self.membership)
+        return result
+
+    def _actor_page(self, options):
+        q = Query.read(options.query.model_dump())
+        hits, _ = self.matches(q)
+        grouped = defaultdict(list)
+        unattributed = 0
+        for hit in hits:
+            if not self._displayable(hit, focused=bool(options.focus)):
+                continue
+            photo = self.photos[hit.id]
+            if not library.confirm(self.ctx, self.photos, photo):
+                raise _ChangedProof(409, "\u753b\u9762\u5df2\u53d8\u5316\uff0c\u8bf7\u5237\u65b0\u518d\u770b\u3002")
+            if not photo.solo_actor:
+                unattributed += 1
+            else:
+                grouped[photo.solo_actor].append(hit)
+        with self.ctx.db.catalog_db() as conn:
+            actors = {r[1]: (r[0], r[2]) for r in conn.execute(
+                "SELECT id,canonical_name,avatar_path FROM actors")}
+        with self.ctx.db.user_db() as conn:
+            watched = {r[0] for r in conn.execute(
+                "SELECT canonical_key FROM history WHERE user_id=? UNION SELECT canonical_key FROM favorites WHERE user_id=?",
+                (self.user.user_id, self.user.user_id))}
+        items = []
+        for name, group in grouped.items():
+            actor_id, avatar = actors.get(name, (0, ""))
+            group.sort(key=lambda h: (self.photos[h.id].iid, h.id))
+            picked, seen = [], set()
+            for hit in group:
+                iid = self.photos[hit.id].iid
+                if iid not in seen:
+                    picked.append(hit)
+                    seen.add(iid)
+                    if len(picked) == 3:
+                        break
+            if len(picked) < 3:
+                picked.extend(h for h in group if h not in picked and len(picked) < 3)
+            photos = [self.photo(h, q) for h in picked]
+            items.append(dict(actor_id=int(actor_id), name=name,
+                              avatar=self.ctx.vision._pub_url(str(avatar or "")),
+                              works=len({self.photos[h.id].iid for h in group}), photo_count=len(group),
+                              watched_works=len({self.photos[h.id].key for h in group} & watched),
+                              covers=[p["url"] for p in photos], photos=photos))
+        def key(item):
+            base = (-item["works"], -item["photo_count"], item["name"])
+            if options.sort == "favorite":
+                return (-item["watched_works"], *base)
+            if options.sort == "fresh":
+                return (item["watched_works"] > 0, *base)
+            return base
+        items.sort(key=key)
+        total = len(items)
+        page = items[options.offset:options.offset + options.limit]
+        return dict(ok=True, sort=options.sort, total_actors=total,
+                    unattributed_photos=unattributed, items=page,
+                    has_more=options.offset + len(page) < total)
+
     def _affinity_positive_weights(self):
         if self._affinity_positive is not None:
             return self._affinity_positive

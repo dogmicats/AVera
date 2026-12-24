@@ -18,7 +18,9 @@ def seed(ctx, tmp_path, *, video=False):
     folder.mkdir(parents=True, exist_ok=True)
     poster, good, missing = folder / "poster.png", folder / "good.png", folder / "coming.png"
     Image.new("RGB", (300, 430), "red").save(poster)
-    Image.new("RGB", (640, 360), "blue").save(good)
+    image = Image.new("RGB", (640, 360), "blue")
+    ImageDraw.Draw(image).rectangle((320, 0, 639, 359), fill="white")
+    image.save(good)
     printing = Image.new("RGB", (512, 340), "white")
     ImageDraw.Draw(printing).text((150, 150), "NOW PRINTING", fill="black")
     printing.save(missing)
@@ -82,7 +84,7 @@ def test_tag_summary_and_detail_show_scene_or_matching_still_never_poster(api, t
     bare = TestClient(client.app)
     try:
         shot = bare.get(tag["cover"])
-        assert shot.is_success and Image.open(BytesIO(shot.content)).size == (640, 360)
+        assert shot.is_success and Image.open(BytesIO(shot.content)).size == ((960, 540) if video else (640, 360))
         assert shot.headers["content-type"] == ("image/jpeg" if video else "image/png")
         if video:
             assert len(list((ctx.media_exp.frames_dir / "scenes").glob("*.jpg"))) == 1
@@ -121,7 +123,9 @@ def test_actor_flip_shares_still_filter_and_keeps_gallery_per_viewer(api, tmp_pa
     iid, aid = seed(ctx, tmp_path)
     folder = ctx.settings.assets_dir / "stills"
     front = folder / "other.png"
-    Image.new("RGB", (640, 360), "green").save(front)
+    image = Image.new("RGB", (640, 360), "green")
+    ImageDraw.Draw(image).rectangle((320, 0, 639, 359), fill="white")
+    image.save(front)
     # The invalid still has no telltale file name. It would have been ranked first.
     bad = [str(folder / "coming.png"), str(folder / "no-such.png"),
            "https://invalid.example/now%20printing.jpg"]

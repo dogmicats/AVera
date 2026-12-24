@@ -521,10 +521,27 @@ export interface PlotTagSceneItem {
   is_pinned?: boolean;
 }
 
+export interface PlotTagTopActor {
+  actor_id: number;
+  name: string;
+  avatar?: string;
+  count: number;
+  cover?: string;
+}
+
+export interface ActorPlotTagItem {
+  id: number;
+  tag: string;
+  name: string;
+  count: number;
+  hook_quote?: string;
+}
+
 export interface PlotTagMediaResp {
   ok: boolean;
   tag: PlotTagItem;
   scenes?: PlotTagSceneItem[];
+  top_actors?: PlotTagTopActor[];
   items: MediaItem[];
   total: number;
   page?: number;
@@ -666,7 +683,10 @@ export interface WardrobeStill {
   score?: number;
 }
 
+export type WardrobeDimensionKey = 'outfit' | 'look' | 'state';
+
 export interface WardrobeTag {
+  key?: string;
   film_count?: number;
   stills?: WardrobeStill[];
   cover?: string;
@@ -674,9 +694,34 @@ export interface WardrobeTag {
   items?: Array<{ id: number; still_url?: string; number?: string; title?: string; poster?: string }>;
   name: string;
   count: number;
+  group?: WardrobeDimensionKey;
+  term_id?: string;
+  term_ids?: string[];
   category?: string;
   sample_url?: string;
   ratio?: number;
+}
+
+export interface WardrobePeer {
+  actor_id: number;
+  name: string;
+  avatar?: string;
+  film_count: number;
+  still_count: number;
+  cover?: string;
+  sample_item_id?: number;
+  sample_number?: string;
+  sample_title?: string;
+}
+
+export interface WardrobePeersResp {
+  ok: boolean;
+  group: WardrobeDimensionKey | string;
+  name: string;
+  term_ids: string[];
+  total_actors: number;
+  actors: WardrobePeer[];
+  gallery_query?: { groups?: string[][] };
 }
 
 export interface VisualChannel {

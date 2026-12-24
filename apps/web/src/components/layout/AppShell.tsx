@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
 import {
+  BookOpen,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
@@ -11,6 +12,7 @@ import {
   Film,
   Flame,
   Home,
+  Image as ImageIcon,
   Keyboard,
   Layers,
   LogOut,
@@ -64,7 +66,14 @@ const NAV_GROUPS: Array<{
       { to: '/library', label: '片库', icon: Film },
       { to: '/discover', label: '发现', icon: Compass },
       { to: '/shorts', label: '刷一刷', icon: Flame },
+    ],
+  },
+  {
+    key: 'explore',
+    items: [
       { to: '/actors', label: '演员', icon: Users },
+      { to: '/discover?tab=gallery', label: '视觉画廊', icon: ImageIcon },
+      { to: '/discover?tab=plot', label: '故事书架', icon: BookOpen },
       { to: '/facets', label: '分类', icon: Tag },
     ],
   },
@@ -557,16 +566,26 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                       end={end}
                       title={railCollapsed ? label : undefined}
                       className={({ isActive }) => {
+                        const discoverTab = location.pathname === '/discover'
+                          ? (new URLSearchParams(location.search).get('tab') || '')
+                          : '';
                         const active =
-                          to === '/library'
-                            ? isActive &&
-                              !activeGroupKey &&
-                              activeCategoryKey !== 'cn_selfie' &&
-                              !location.pathname.startsWith('/library/picks') &&
-                              !location.pathname.startsWith('/library/dramas')
-                            : to === '/radar'
-                              ? isActive || location.pathname.startsWith('/library/picks')
-                              : isActive;
+                          to === '/discover?tab=gallery'
+                            ? location.pathname === '/discover' && (discoverTab === 'gallery' || discoverTab === 'visual')
+                            : to === '/discover?tab=plot'
+                              ? (location.pathname === '/discover' && (discoverTab === 'plot' || discoverTab === 'analyzed'))
+                                || location.pathname.startsWith('/story/')
+                              : to === '/discover'
+                                ? location.pathname === '/discover' && !['gallery', 'visual', 'plot', 'analyzed'].includes(discoverTab)
+                                : to === '/library'
+                                  ? isActive &&
+                                    !activeGroupKey &&
+                                    activeCategoryKey !== 'cn_selfie' &&
+                                    !location.pathname.startsWith('/library/picks') &&
+                                    !location.pathname.startsWith('/library/dramas')
+                                  : to === '/radar'
+                                    ? isActive || location.pathname.startsWith('/library/picks')
+                                    : isActive;
                         return [
                           'flex items-center gap-3 px-3 py-2.5 rounded-2xl text-[13px] font-medium transition-all',
                           railCollapsed ? 'justify-center px-0' : '',

@@ -126,3 +126,20 @@ def test_deck_types_filters_and_deterministic_modes(tmp_path):
     assert decks("all", 0) != decks("all", 1)
     context["ratings"]["K00"] = 1
     assert all(item["canonical_key"] != "K00" for d in decks("all") for item in d["items"])
+
+
+def test_style_showcase_uses_distinct_actresses_and_honors_reduced(tmp_path):
+    _, ctx = _make_app_client(tmp_path)
+    names = [f'Actress-{i}' for i in range(6)]
+    with ctx.db.catalog_db() as conn:
+        conn.executemany("INSERT INTO actors(canonical_name,gender,updated_at) VALUES(?,'female','2026')", [(n,) for n in names])
+    rows = [{'id': i + 1, 'canonical_key': f'S{i}', 'actors': [names[i % 6]]} for i in range(12)]
+    signals = {'ck_terms': {r['canonical_key']: {'ol'} for r in rows}, 'user_term_weights': Counter({'ol': 5}), 'reduced_terms': set()}
+    decks = build_daily_decks(ctx.db, rows, rows, {'visual_signals': signals}, 'visual', '2026-12-24', 1, 0, limit_decks=20)
+    deck = next(d for d in decks if d['kind'] == 'style_showcase')
+    assert deck['badge'] == '造型群像' and deck['save_mode'] == 'dynamic'
+    assert len(deck['items']) == 6
+    by_key = {r['canonical_key']: r['actors'][0] for r in rows}
+    assert len({by_key[x['canonical_key']] for x in deck['items']}) == 6
+    signals['reduced_terms'] = {'ol'}
+    assert all(d['kind'] != 'style_showcase' for d in build_daily_decks(ctx.db, rows, rows, {'visual_signals': signals}, 'visual', '2026-12-24', 1, 0, limit_decks=20))

@@ -169,6 +169,8 @@ export interface ExplorerSnapshot {
   revision?: string;
   overviewScrollY: number;
   mode: 'overview' | 'results';
+  resultView?: 'actors' | 'photos';
+  actorSort?: GalleryActorSort;
   activeCard: ActiveCardMeta | null;
   editingChannelId: string | null;
 }
@@ -187,7 +189,11 @@ export interface VisualExplorerProps {
   restore: boolean;
   columns: number;
   incognito: boolean;
+  initialView?: GalleryView;
+  initialResultView?: 'actors' | 'photos';
+  initialTerms?: string[];
   onDetail: (metadataId: number) => void;
+  onActor?: (actorId: number) => void;
   onViewer: (photos: Photo[], index: number) => void;
   onSimilar: (url: string) => void;
   onLegacy: () => void;
@@ -576,8 +582,45 @@ export function formatSelectionParts(
   return parts;
 }
 
+export type GalleryActorSort = 'works' | 'favorite' | 'fresh';
+
+export interface GalleryActorCard {
+  actor_id: number;
+  name: string;
+  avatar?: string;
+  works: number;
+  photo_count: number;
+  watched_works?: number;
+  covers: string[];
+  photos?: Photo[];
+}
+
+export interface GalleryActorsRequest {
+  query: Selection;
+  sort?: GalleryActorSort;
+  offset?: number;
+  limit?: number;
+  incognito?: boolean;
+}
+
+export interface GalleryActorsResponse {
+  ok: boolean;
+  sort: GalleryActorSort;
+  total_actors: number;
+  unattributed_photos: number;
+  items: GalleryActorCard[];
+  has_more: boolean;
+}
+
 export function browseGallery(req: BrowseRequest): Promise<BrowseResponse> {
   return transport.request<BrowseResponse>('/api/v1/gallery/browse', {
+    method: 'POST',
+    body: JSON.stringify(req),
+  });
+}
+
+export function fetchGalleryActors(req: GalleryActorsRequest): Promise<GalleryActorsResponse> {
+  return transport.request<GalleryActorsResponse>('/api/v1/gallery/actors', {
     method: 'POST',
     body: JSON.stringify(req),
   });
