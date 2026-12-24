@@ -214,8 +214,14 @@ class Gallery:
             watched = {r[0] for r in conn.execute(
                 "SELECT canonical_key FROM history WHERE user_id=? UNION SELECT canonical_key FROM favorites WHERE user_id=?",
                 (self.user.user_id, self.user.user_id))}
+        with self.ctx.db.catalog_db() as conn:
+            male_names = {r[0] for r in conn.execute("SELECT canonical_name,gender FROM actors")
+                          if str(r[1] or "").strip().lower() in ("male", "m", "\u7537")}
         ranked = []
         for name, group in grouped.items():
+            if name in male_names:
+                unattributed += len(group)
+                continue
             ranked.append(dict(name=name, group=group,
                                works=len({self.photos[h.id].iid for h in group}),
                                photo_count=len(group),
@@ -234,13 +240,15 @@ class Gallery:
         if page_groups:
             names = [item["name"] for item in page_groups]
             with self.ctx.db.catalog_db() as conn:
-                actors = {r[1]: (r[0], r[2]) for r in conn.execute(
-                    "SELECT id,canonical_name,avatar_path FROM actors WHERE canonical_name IN ("
+                actors = {r[1]: (r[0], r[2], r[3]) for r in conn.execute(
+                    "SELECT id,canonical_name,avatar_path,gender FROM actors WHERE canonical_name IN ("
                     + ",".join("?" for _ in names) + ")", names)}
         page = []
         for item in page_groups:
             name, group = item.pop("name"), item.pop("group")
-            actor_id, avatar = actors.get(name, (0, ""))
+            actor_id, avatar, gender = actors.get(name, (0, "", ""))
+            if str(gender or "").strip().lower() in ("male", "m", "\u7537"):
+                continue
             group.sort(key=lambda h: (self.photos[h.id].iid, h.id))
             picked, seen, deferred = [], set(), []
             for hit in group:

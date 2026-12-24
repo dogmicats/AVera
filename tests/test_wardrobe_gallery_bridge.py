@@ -117,3 +117,66 @@ def test_plot_actor_links(api):
     assert r.status_code == 200, r.text
     assert [(x['tag'], x['count']) for x in r.json()['items']] == [('剧情', 1)]
     assert ctx.subtitles.list_actor_plot_tags(alice, allowed_library_keys=set())['items'] == []
+
+
+def test_male_suit_terms_do_not_enter_wardrobe(api):
+    client, ctx = api
+    alice = actor(ctx, "Suit Alice")
+    for i, term in enumerate(("suit", "white-shirt")):
+        iid, path = sample(ctx, f"SUIT-{i}", people=[[term]], i=i)
+        credit(ctx, iid, ["Suit Alice"])
+        with ctx.db.user_db() as conn:
+            row = conn.execute("SELECT attrs_json FROM still_attrs WHERE still_ref=?", (str(path),)).fetchone()
+            attrs = json.loads(row[0])
+            attrs["outfit_tags"] = []
+            attrs["picture_outfits"] = []
+            attrs["tags"] = []
+            conn.execute("UPDATE still_attrs SET attrs_json=? WHERE still_ref=?", (json.dumps(attrs), str(path)))
+    result = client.get(f"/api/user/actors/{alice}/wardrobe").json()
+    assert WARDROBE_GALLERY_TERMS["ol"] == ("ol", "pencil-skirt")
+    assert not ({"\u897f\u88c5", "\u767d\u886c\u886b", "\u804c\u573a OL"} & {o["name"] for o in result["dimensions"]["outfit"]})
+    assert not any({"suit", "white-shirt"} & set(o.get("term_ids", [])) for o in result["dimensions"]["outfit"])
+
+
+def test_dimensions_filter_and_frame_stills(api):
+    client, ctx = api
+    alice = actor(ctx, "Frame Alice")
+    cases = [(["ol", "long-hair", "wet-hair"], {}),
+             (["nurse", "long-hair"], {"clean_score": 0.44}),
+             (["maid"], {"dup_of": "other"}),
+             (["police", "bikini", "wet-hair"], {"skin_ratio": 0.7})]
+    for i, (terms, overrides) in enumerate(cases):
+        iid, path = sample(ctx, f"FRAME-{i}", people=[terms], i=i)
+        credit(ctx, iid, ["Frame Alice"])
+        with ctx.db.user_db() as conn:
+            attrs = json.loads(conn.execute("SELECT attrs_json FROM still_attrs WHERE still_ref=?", (str(path),)).fetchone()[0])
+            attrs.update(overrides)
+            conn.execute("UPDATE still_attrs SET attrs_json=? WHERE still_ref=?", (json.dumps(attrs), str(path)))
+    dimensions = client.get(f"/api/user/actors/{alice}/wardrobe").json()["dimensions"]
+    for group, term in (("outfit", "ol"), ("look", "long-hair"), ("state", "wet-hair")):
+        entry = next(o for o in dimensions[group] if term in o["term_ids"])
+        assert entry["cover"].startswith("/api/user/vision/portrait?") and "mode=wardrobe" in entry["cover"]
+        assert all(s["portrait_url"].startswith("/api/user/vision/portrait?") and "mode=wardrobe" in s["portrait_url"] for s in entry["stills"])
+    outfit_terms = {t for o in dimensions["outfit"] for t in o.get("term_ids", [])}
+    assert not {"nurse", "maid", "police"} & outfit_terms
+    assert "bikini" in outfit_terms
+
+
+def test_gallery_actor_attribution_excludes_men(api):
+    from server.ai.gallery import library
+    client, ctx = api
+    actor(ctx, "Gallery Alice")
+    actor(ctx, "Gallery Man", " M ")
+    actor(ctx, "Gallery Bob")
+    actor(ctx, "Gallery Man Chinese", "\u7537")
+    assert library._solo_actor(json.dumps(["Gallery Man"]), {"Gallery Man"}) == ""
+    assert library._solo_actor(json.dumps(["Gallery Alice", "Gallery Man"]), {"Gallery Man"}) == "Gallery Alice"
+    assert library._solo_actor(json.dumps(["Gallery Alice", "Gallery Bob", "Gallery Man"]), {"Gallery Man"}) == ""
+    for i, names in enumerate((["Gallery Man"], ["Gallery Alice", "Gallery Man"], ["Gallery Alice", "Gallery Bob"], ["Gallery Man Chinese"])):
+        iid, _ = sample(ctx, f"GENDER-{i}", people=[["ol"]], i=i)
+        credit(ctx, iid, names)
+    response = client.post("/api/v1/gallery/actors", json={"query": {"groups": [["ol"]]}})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert [(item["name"], item["works"]) for item in result["items"]] == [("Gallery Alice", 1)]
+    assert result["unattributed_photos"] == 3
