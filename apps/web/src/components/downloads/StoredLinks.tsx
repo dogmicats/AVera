@@ -3,8 +3,8 @@ import {
   AlertTriangle,
   ChevronLeft,
   ChevronRight,
-  Clock,
   Copy,
+  ExternalLink,
   Eye,
   FolderOpen,
   Link2,
@@ -290,9 +290,17 @@ export function StoredLinks({
   const handleSaveManualLink = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!authUser || isBossMode || actionLockRef.current) return;
-    const raw = pasteUri.trim();
-    if (!raw || /[\r\n]/.test(raw) || !SINGLE_URI_RE.test(raw)) {
-      setPasteError('请贴入单条磁力或 ED2K 链接，不支持一次贴入多条。');
+    const rawLines = pasteUri
+      .split(/[\r\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const validLines = rawLines.filter((line) => SINGLE_URI_RE.test(line));
+    if (validLines.length === 0) {
+      setPasteError('请贴入有效的 magnet:? 或 ed2k:// 链接（支持多行批量贴入，每行一条）。');
+      return;
+    }
+    if (validLines.length > 30) {
+      setPasteError('单次最多批量贴入 30 条链接，请分批保存。');
       return;
     }
     const isSameSession = captureSession();
@@ -300,22 +308,43 @@ export function StoredLinks({
     setSavingLink(true);
     setPasteError('');
     try {
-      const res = await saveLink({
-        selected_uri: raw,
-        title: pasteTitle.trim() || undefined,
-        origin: 'manual',
-      });
+      let createdCount = 0;
+      let existedCount = 0;
+      let failedCount = 0;
+      const customTitle = validLines.length === 1 ? (pasteTitle.trim() || undefined) : undefined;
+      for (const uri of validLines) {
+        if (!mountedRef.current || !isSameSession() || bossRef.current) return;
+        try {
+          const res = await saveLink({
+            selected_uri: uri,
+            title: customTitle,
+            origin: 'manual',
+          });
+          if (res.created) createdCount += 1;
+          else existedCount += 1;
+        } catch {
+          failedCount += 1;
+        }
+      }
       if (!mountedRef.current || !isSameSession() || bossRef.current) return;
-      // Clear raw URI immediately so it never lingers in DOM.
+      if (createdCount === 0 && existedCount === 0 && failedCount > 0) {
+        setPasteError('保存链接失败，请检查链接格式后重试。');
+        return;
+      }
       setPasteUri('');
       setPasteTitle('');
-      pushToast(res.created ? '链接已保存，尚未下载' : '该链接已在收藏中，本次没有发送', 'accent');
+      if (validLines.length === 1) {
+        pushToast(createdCount > 0 ? '链接已保存到收藏' : '该链接已在收藏中', 'accent');
+      } else {
+        const parts: string[] = [];
+        if (createdCount > 0) parts.push(`新增 ${createdCount} 条`);
+        if (existedCount > 0) parts.push(`已有 ${existedCount} 条`);
+        if (failedCount > 0) parts.push(`跳过 ${failedCount} 条`);
+        pushToast(`批量保存完成：${parts.join('，')}`, createdCount > 0 ? 'accent' : 'info');
+      }
       transfersChanged();
       onChanged();
       void fetchLinks(appliedQuery, offset);
-    } catch {
-      if (!mountedRef.current || !isSameSession()) return;
-      setPasteError('保存链接失败，请检查链接格式后重试。');
     } finally {
       actionLockRef.current = false;
       if (mountedRef.current) setSavingLink(false);
@@ -660,198 +689,268 @@ export function StoredLinks({
   );
   const canConfirmSingle = Boolean(singleReady && singlePreview?.can_confirm);
 
+  const submittedIds = items.filter((it) => it.submitted).map((it) => it.id);
+  const pendingIds = items.filter((it) => !it.submitted).map((it) => it.id);
+  const allPageSelected = items.length > 0 && items.every((it) => selectedIds.includes(it.id));
+  const detectedPasteCount = pasteUri
+    .split(/[\r\n]+/)
+    .map((s) => s.trim())
+    .filter((s) => SINGLE_URI_RE.test(s)).length;
+
   return (
-    <section aria-label="已存链接" className="rounded-2xl border border-[var(--stroke)] bg-[var(--card)] p-4 space-y-4">
-      {/* Toolbar */}
-      {(() => {
-        const submittedIds = items.filter((it) => it.submitted).map((it) => it.id);
-        const pendingIds = items.filter((it) => !it.submitted).map((it) => it.id);
-        return (
-          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-sm font-semibold text-[var(--ink)] sm:text-base">已存链接</h2>
-              <span className="rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-2 py-0.5 text-xs text-[var(--text-dim)] tabular-nums">
-                待发送 {pendingIds.length}{submittedIds.length > 0 ? ` · 已关联 ${submittedIds.length}` : ''}
-              </span>
-              {!anyUsableProvider && (
+    <section aria-label="链接收藏" className="overflow-hidden rounded-2xl border border-white/[0.08] bg-[var(--card)]">
+      {/* Unified compact toolbar matching Cloud Downloads */}
+      <div className="flex flex-col gap-2.5 border-b border-white/[0.07] bg-white/[0.015] px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {items.length > 0 && (
+              <input
+                type="checkbox"
+                aria-label="全选本页链接"
+                checked={allPageSelected}
+                disabled={busyOp !== null}
+                onChange={() => setSelectedIds(allPageSelected ? [] : items.map((it) => it.id))}
+                className="h-4 w-4 shrink-0 accent-[var(--gold)] cursor-pointer"
+              />
+            )}
+            <h2 className="text-sm font-semibold text-white">链接收藏</h2>
+            <span className="rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] text-white/65 tabular-nums">
+              待下载 {pendingIds.length}{submittedIds.length > 0 ? ` · 已发云盘 ${submittedIds.length}` : ''}
+            </span>
+            {!anyUsableProvider && (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="inline-flex h-6 items-center gap-1 rounded-full border border-[rgba(245,196,105,0.38)] bg-[rgba(245,196,105,0.1)] px-2 text-[11px] text-[var(--gold)] cursor-pointer"
+              >
+                <Settings className="h-3 w-3" />
+                <span>连接云盘</span>
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {/* Compact inline search */}
+            <form
+              className="relative"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const trimmed = queryInput.trim();
+                setOffset(0);
+                setAppliedQuery(trimmed);
+                if (trimmed === appliedQuery && offset === 0) void fetchLinks(trimmed, 0);
+              }}
+            >
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-white/35" />
+              <input
+                type="text"
+                value={queryInput}
+                onChange={(e) => setQueryInput(e.target.value)}
+                placeholder="搜片名或番号…"
+                aria-label="搜索已存链接"
+                className="h-8 w-40 sm:w-48 rounded-xl border border-white/[0.08] bg-black/25 pl-8 pr-7 text-xs text-white placeholder:text-white/35 focus:border-[var(--ink)] focus:outline-none"
+              />
+              {queryInput && (
                 <button
                   type="button"
-                  onClick={onOpenSettings}
-                  className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs text-[var(--gold)]"
-                  style={{
-                    borderColor: 'color-mix(in srgb, var(--gold) 40%, transparent)',
-                    backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
+                  aria-label="清空搜索"
+                  onClick={() => {
+                    setQueryInput('');
+                    setAppliedQuery('');
+                    setOffset(0);
                   }}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-white/40 hover:text-white cursor-pointer"
                 >
-                  <Settings className="h-3 w-3" />
-                  <span>连接云下载服务</span>
+                  <X className="h-3.5 w-3.5" />
                 </button>
               )}
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {submittedIds.length > 0 ? (
-                <button
-                  type="button"
-                  disabled={busyOp !== null}
-                  onClick={() => setConfirmRemoveIds(submittedIds)}
-                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs text-[var(--text-dim)] hover:text-white disabled:opacity-50"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>清理已关联 ({submittedIds.length})</span>
-                </button>
-              ) : null}
-              <button
-                type="button"
-                onClick={() => {
-                  setPasteOpen((v) => !v);
-                  setPasteError('');
-                }}
-                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium text-[var(--gold)] focus-visible:outline-2 focus-visible:outline-[var(--gold)]"
-                style={{
-                  borderColor: 'color-mix(in srgb, var(--gold) 45%, transparent)',
-                  backgroundColor: 'color-mix(in srgb, var(--gold) 12%, transparent)',
-                }}
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>{pasteOpen ? '收起贴入' : '贴入新链接'}</span>
-              </button>
+            </form>
 
+            {pendingIds.length > 0 && (
               <button
                 type="button"
-                disabled={loading || busyOp !== null}
-                onClick={() => void fetchLinks(appliedQuery, offset)}
-                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-3 py-1.5 text-xs text-[var(--text-primary)] disabled:opacity-50"
+                disabled={busyOp !== null}
+                title="一键复制本页全部待下载链接，直接粘贴到迅雷 / 115 / qBittorrent"
+                onClick={() => void handleCopyIds(pendingIds.slice(0, MAX_COPY_BATCH))}
+                className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-white/90 hover:bg-white/[0.08] disabled:opacity-45 cursor-pointer"
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-                <span>刷新</span>
+                <Copy className="h-3.5 w-3.5" />
+                <span>复制全部 ({Math.min(pendingIds.length, MAX_COPY_BATCH)})</span>
               </button>
-            </div>
+            )}
+
+            {submittedIds.length > 0 && (
+              <button
+                type="button"
+                disabled={busyOp !== null}
+                onClick={() => setConfirmRemoveIds(submittedIds)}
+                className="inline-flex h-8 items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.03] px-2.5 text-xs text-white/60 hover:text-white disabled:opacity-45 cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>清已发 ({submittedIds.length})</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setPasteOpen((v) => !v);
+                setPasteError('');
+              }}
+              className="inline-flex h-8 items-center gap-1 rounded-xl bg-[var(--gold)] px-3 text-xs font-semibold text-[var(--bg-root)] hover:brightness-105 cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>{pasteOpen ? '收起' : '贴入链接'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={loading || busyOp !== null}
+              aria-label="刷新链接收藏"
+              title="刷新"
+              onClick={() => void fetchLinks(appliedQuery, offset)}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.09] bg-white/[0.04] text-white/75 hover:bg-white/[0.08] hover:text-white disabled:opacity-45 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            </button>
           </div>
-        );
-      })()}
+        </div>
 
-      {/* Manual paste single link */}
-      {pasteOpen && (
-        <form
-          onSubmit={(e) => void handleSaveManualLink(e)}
-          className="rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3.5 space-y-2.5"
-        >
-          <p className="text-xs text-[var(--text-dim)]">
-            每次粘贴一条磁力或电驴链接。收藏后不会自动下载。
-          </p>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-            <input
-              type="text"
+        {/* Multi-line batch paste drawer */}
+        {pasteOpen && (
+          <form
+            onSubmit={(e) => void handleSaveManualLink(e)}
+            className="rounded-xl border border-white/[0.09] bg-black/25 p-3 space-y-2.5"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-white/75">
+                粘贴 1 条或多条 <span className="font-mono text-[var(--gold)]">magnet:?</span> / <span className="font-mono text-[var(--gold)]">ed2k://</span>（每行一条，仅保存不自动下）
+              </span>
+              {detectedPasteCount > 0 && (
+                <span className="rounded-full bg-[rgba(245,196,105,0.16)] px-2 py-0.5 text-[11px] font-medium text-[var(--gold)] tabular-nums">
+                  已识别 {detectedPasteCount} 条
+                </span>
+              )}
+            </div>
+            <textarea
+              rows={3}
               value={pasteUri}
               disabled={savingLink}
               onChange={(e) => {
                 setPasteUri(e.target.value);
                 setPasteError('');
               }}
-              placeholder="贴入单条 magnet:? 或 ed2k:// 链接"
+              placeholder={'magnet:?xt=urn:btih:...\ned2k://|file|...'}
               aria-label="磁力或 ED2K 链接"
-              className="min-h-[36px] sm:col-span-2 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-3 py-1.5 text-xs text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--gold)]"
+              className="w-full rounded-xl border border-white/[0.1] bg-[var(--card)] px-3 py-2 font-mono text-xs text-white placeholder:text-white/25 focus:border-[var(--gold)] focus:outline-none"
             />
-            <input
-              type="text"
-              value={pasteTitle}
-              disabled={savingLink}
-              onChange={(e) => setPasteTitle(e.target.value)}
-              placeholder="备注片名（可选）"
-              aria-label="备注片名"
-              className="min-h-[36px] rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-3 py-1.5 text-xs text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--gold)]"
-            />
-          </div>
-          {pasteError && (
-            <p role="alert" className="text-xs text-[var(--danger)]">
-              {pasteError}
-            </p>
-          )}
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <button
-              type="button"
-              disabled={savingLink}
-              onClick={() => {
-                setPasteOpen(false);
-                setPasteUri('');
-                setPasteTitle('');
-                setPasteError('');
-              }}
-              className="min-h-[34px] rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-3 py-1 text-xs text-[var(--text-primary)]"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              disabled={savingLink || !pasteUri.trim()}
-              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3.5 py-1 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-45"
-            >
-              {savingLink && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              <span>{savingLink ? '保存中' : '保存链接'}</span>
-            </button>
-          </div>
-        </form>
-      )}
+            {detectedPasteCount <= 1 && (
+              <input
+                type="text"
+                value={pasteTitle}
+                disabled={savingLink}
+                onChange={(e) => setPasteTitle(e.target.value)}
+                placeholder="备注片名或番号（可选，单条时生效）"
+                aria-label="备注片名"
+                className="h-8 w-full rounded-xl border border-white/[0.08] bg-[var(--card)] px-3 text-xs text-white placeholder:text-white/30 focus:border-[var(--gold)] focus:outline-none"
+              />
+            )}
+            {pasteError && (
+              <p role="alert" className="text-xs text-[var(--danger)]">
+                {pasteError}
+              </p>
+            )}
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={savingLink}
+                onClick={() => {
+                  setPasteOpen(false);
+                  setPasteUri('');
+                  setPasteTitle('');
+                  setPasteError('');
+                }}
+                className="h-8 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 text-xs text-white/75 hover:text-white cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={savingLink || detectedPasteCount === 0}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--gold)] px-3.5 text-xs font-semibold text-[var(--bg-root)] disabled:opacity-45 cursor-pointer"
+              >
+                {savingLink && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>{savingLink ? '保存中…' : detectedPasteCount > 1 ? `批量保存 (${detectedPasteCount})` : '保存链接'}</span>
+              </button>
+            </div>
+          </form>
+        )}
 
-      {/* Search bar */}
-      <form
-        className="flex flex-wrap items-center gap-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          const trimmed = queryInput.trim();
-          setOffset(0);
-          setAppliedQuery(trimmed);
-          if (trimmed === appliedQuery && offset === 0) void fetchLinks(trimmed, 0);
-        }}
-      >
-        <div className="relative flex-1 min-w-[180px]">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-dim)]" />
-          <input
-            type="text"
-            value={queryInput}
-            onChange={(e) => setQueryInput(e.target.value)}
-            placeholder="搜索片名、编号或来源…"
-            aria-label="搜索已存链接"
-            className="min-h-[36px] w-full rounded-xl border border-[var(--stroke)] bg-[var(--soft)] pl-8 pr-8 py-1.5 text-xs text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--gold)]"
-          />
-          {queryInput && (
-            <button
-              type="button"
-              aria-label="清空搜索"
-              onClick={() => {
-                setQueryInput('');
-                setAppliedQuery('');
-                setOffset(0);
-              }}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-dim)]"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          )}
-        </div>
-        <button
-          type="submit"
-          disabled={loading}
-          className="min-h-[36px] rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:opacity-50"
-        >
-          搜索
-        </button>
-      </form>
+        {/* Contextual multi-select batch bar */}
+        {selectedIds.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[rgba(245,196,105,0.28)] bg-[rgba(245,196,105,0.07)] px-3 py-2 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="font-medium text-white tabular-nums">已选 {selectedIds.length} 条</span>
+              <button
+                type="button"
+                onClick={() => setSelectedIds([])}
+                className="text-white/55 hover:text-white underline cursor-pointer"
+              >
+                取消选择
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={busyOp !== null || selectedIds.length > MAX_COPY_BATCH}
+                onClick={() => void handleCopyIds(selectedIds)}
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-white/[0.1] bg-[var(--card)] px-2.5 text-xs text-white hover:bg-white/[0.08] disabled:opacity-45 cursor-pointer"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                <span>复制所选</span>
+              </button>
+
+              {selectedLinks.length > 1 && (anyUsableProvider || restricted) && (
+                <button
+                  type="button"
+                  disabled={busyOp !== null || selectedLinks.length > MAX_COPY_BATCH}
+                  onClick={() => openPreviewForLinks('multi', selectedLinks)}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-[rgba(245,196,105,0.4)] bg-[rgba(245,196,105,0.1)] px-2.5 text-xs text-[var(--gold)] disabled:opacity-45 cursor-pointer"
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                  <span>预览去向</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={busyOp !== null}
+                onClick={() => setConfirmRemoveIds(selectedIds)}
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-[rgba(239,68,68,0.4)] bg-[rgba(239,68,68,0.1)] px-2.5 text-xs text-[var(--danger)] disabled:opacity-45 cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>移除所选</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* Manual copy fallback ONLY after clipboard failure */}
       {manualCopyText !== null && (
-        <div className="rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3 space-y-2">
+        <div className="border-b border-white/[0.07] bg-black/25 px-4 py-3 space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[var(--ink)]">
-              手动复制链接（关闭、切页或开启隐私遮罩后立即清除）
+            <span className="text-xs font-medium text-white">
+              请手动复制（关闭或离开页面自动清空）
             </span>
             <button
               type="button"
               onClick={() => setManualCopyText(null)}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2 py-1 text-xs text-[var(--text-primary)]"
+              className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] bg-[var(--card)] px-2 py-1 text-xs text-white/80 cursor-pointer"
             >
               <X className="h-3 w-3" />
-              <span>关闭并清除</span>
+              <span>关闭</span>
             </button>
           </div>
           <textarea
@@ -859,88 +958,29 @@ export function StoredLinks({
             rows={Math.min(5, Math.max(2, manualCopyText.split('\n').length))}
             value={manualCopyText}
             onFocus={(e) => e.currentTarget.select()}
-            className="w-full rounded-lg border border-[var(--stroke)] bg-[var(--card)] p-2 font-mono text-[11px] text-[var(--text-primary)]"
+            className="w-full rounded-lg border border-white/[0.1] bg-[var(--card)] p-2 font-mono text-[11px] text-white"
           />
         </div>
       )}
 
-      {/* Multi-select batch bar */}
-      {selectedIds.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-3 py-2 text-xs">
-          <div className="flex items-center gap-2">
-            <span className="font-medium text-[var(--ink)]">已选 {selectedIds.length} 条</span>
-            <button
-              type="button"
-              onClick={() => setSelectedIds([])}
-              className="text-[var(--text-dim)] underline"
-            >
-              清空
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              disabled={busyOp !== null || selectedIds.length > MAX_COPY_BATCH}
-              title={selectedIds.length > MAX_COPY_BATCH ? `单次最多复制 ${MAX_COPY_BATCH} 条` : undefined}
-              onClick={() => void handleCopyIds(selectedIds)}
-              className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-1 text-xs text-[var(--text-primary)] disabled:opacity-45"
-            >
-              <Copy className="h-3.5 w-3.5" />
-              <span>复制所选</span>
-            </button>
-
-            {selectedLinks.length > 1 && (anyUsableProvider || restricted) && (
-              <button
-                type="button"
-                disabled={busyOp !== null || selectedLinks.length > MAX_COPY_BATCH}
-                onClick={() => openPreviewForLinks('multi', selectedLinks)}
-                className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border px-2.5 py-1 text-xs text-[var(--gold)] disabled:opacity-45"
-                style={{
-                  borderColor: 'color-mix(in srgb, var(--gold) 40%, transparent)',
-                  backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
-                }}
-              >
-                <Eye className="h-3.5 w-3.5" />
-                <span>只读预览去向</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              disabled={busyOp !== null}
-              onClick={() => setConfirmRemoveIds(selectedIds)}
-              className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border px-2.5 py-1 text-xs text-[var(--danger)] disabled:opacity-45"
-              style={{
-                borderColor: 'color-mix(in srgb, var(--danger) 40%, transparent)',
-                backgroundColor: 'color-mix(in srgb, var(--danger) 10%, transparent)',
-              }}
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>移除所选</span>
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Preview / Single-item confirm drawer */}
+      {/* Clean send-to-cloud confirmation panel */}
       {preview && (
-        <div ref={previewBoxRef} className="scroll-mt-20 scroll-mb-24 rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3.5 space-y-3 text-xs">
+        <div ref={previewBoxRef} className="scroll-mt-20 scroll-mb-24 border-b border-[rgba(245,196,105,0.28)] bg-[rgba(245,196,105,0.05)] px-4 py-3.5 space-y-3 text-xs">
           <div className="flex items-center justify-between gap-2">
-            <div className="font-semibold text-[var(--ink)]">
+            <div className="font-semibold text-white">
               {preview.mode === 'single'
-                ? '确认发送去向（单条）'
-                : `只读去向预览（共 ${preview.links.length} 条 · 不支持批量发送）`}
+                ? '发送到云端下载'
+                : `去向预览（共 ${preview.links.length} 条）`}
             </div>
             <button
               type="button"
-              aria-label="关闭预览"
+              aria-label="关闭发送面板"
               onClick={() => {
                 previewSeqRef.current += 1;
                 setFolderPickerOpen(false);
                 setPreview(null);
               }}
-              className="rounded p-1 text-[var(--text-dim)]"
+              className="rounded-lg p-1 text-white/55 hover:bg-white/[0.08] hover:text-white cursor-pointer"
             >
               <X className="h-4 w-4" />
             </button>
@@ -1213,152 +1253,158 @@ export function StoredLinks({
         </div>
       )}
 
-      {/* List */}
+      {/* Compact single-column list matching Cloud Downloads */}
       {loading && items.length === 0 ? (
-        <div className="flex items-center justify-center gap-2 py-10 text-xs text-[var(--text-dim)]">
+        <div className="flex items-center justify-center gap-2 py-12 text-xs text-[var(--text-dim)]">
           <Loader2 className="h-4 w-4 animate-spin text-[var(--gold)]" />
-          <span>加载已存链接…</span>
+          <span>加载链接收藏…</span>
         </div>
       ) : items.length === 0 ? (
-        <div className="rounded-xl border border-[var(--stroke)] bg-[var(--soft)] px-4 py-10 text-center space-y-2">
-          <Link2 className="mx-auto h-5 w-5 text-[var(--text-dim)]" />
-          <p className="text-sm font-medium text-[var(--ink)]">
-            {appliedQuery ? '没有匹配的已存链接' : '还没有已存链接'}
+        <div className="px-4 py-12 text-center space-y-2">
+          <Link2 className="mx-auto h-5 w-5 text-white/30" />
+          <p className="text-sm font-medium text-white/80">
+            {appliedQuery ? '没有匹配的收藏链接' : '还没有收藏的链接'}
           </p>
           <p className="text-xs text-[var(--text-dim)]">
-            可点击上方「贴入新链接」，或在订阅池选好资源后保存到这里。
+            点右上角「贴入链接」可一次存多条磁力或 ED2K，随时复制到本地工具或发往云盘。
           </p>
         </div>
       ) : (
-        <div className="space-y-2.5">
+        <div className="divide-y divide-white/[0.06]">
           {[...items]
             .sort((a, b) => Number(a.submitted) - Number(b.submitted))
             .map((link) => {
-            const { code, text } = formatTitle(link.title, link.number);
-            const checked = selectedIds.includes(link.id);
-            const timeLabel = formatTime(link.created_at);
+              const { code, text } = formatTitle(link.title, link.number);
+              const checked = selectedIds.includes(link.id);
+              const timeLabel = formatTime(link.created_at);
+              const isEd2k = link.protocol === 'ed2k';
 
-            return (
-              <article
-                key={link.id}
-                className={`rounded-xl border border-[var(--stroke)] bg-[var(--soft)] p-3 space-y-2 ${link.submitted ? 'opacity-70' : ''}`}
-              >
-                <div className="flex items-start gap-2.5">
-                  <input
-                    type="checkbox"
-                    aria-label={`选择 ${text}`}
-                    checked={checked}
-                    disabled={busyOp !== null}
-                    onChange={() =>
-                      setSelectedIds((prev) =>
-                        prev.includes(link.id)
-                          ? prev.filter((id) => id !== link.id)
-                          : [...prev, link.id],
-                      )
-                    }
-                    className="mt-1 h-4 w-4 shrink-0"
-                  />
+              return (
+                <article
+                  key={link.id}
+                  className={`flex flex-col gap-2.5 px-4 py-3 transition-colors hover:bg-white/[0.025] sm:flex-row sm:items-center sm:gap-3.5 ${
+                    link.submitted ? 'opacity-65' : ''
+                  }`}
+                >
+                  <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
+                    <input
+                      type="checkbox"
+                      aria-label={`选择 ${text}`}
+                      checked={checked}
+                      disabled={busyOp !== null}
+                      onChange={() =>
+                        setSelectedIds((prev) =>
+                          prev.includes(link.id)
+                            ? prev.filter((id) => id !== link.id)
+                            : [...prev, link.id],
+                        )
+                      }
+                      className="mt-1 sm:mt-0 h-4 w-4 shrink-0 accent-[var(--gold)] cursor-pointer"
+                    />
 
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {code && (
-                        <span className="rounded border border-[var(--stroke)] bg-[var(--card)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--gold)]">
-                          {code}
+                    <span
+                      className={`hidden sm:inline-flex h-8 w-11 shrink-0 items-center justify-center rounded-lg border font-mono text-[10.5px] font-semibold ${
+                        isEd2k
+                          ? 'border-sky-400/25 bg-sky-400/10 text-sky-300'
+                          : 'border-[rgba(var(--ink-rgb),0.28)] bg-[rgba(var(--accent-rgb),0.12)] text-[var(--ink)]'
+                      }`}
+                    >
+                      {isEd2k ? 'ED2K' : '磁力'}
+                    </span>
+
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        {code && (
+                          <span className="shrink-0 rounded-md bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[var(--gold)]">
+                            {code}
+                          </span>
+                        )}
+                        <h3 title={text} className="min-w-0 flex-1 truncate text-[13.5px] font-medium text-white">
+                          {text}
+                        </h3>
+                        {link.marks.map((m) => (
+                          <span
+                            key={m}
+                            className="shrink-0 rounded-full bg-white/[0.07] px-2 py-0.5 text-[10.5px] font-medium text-white/75"
+                          >
+                            {m}
+                          </span>
+                        ))}
+                        {link.submitted && (
+                          <button
+                            type="button"
+                            onClick={onGoQueue}
+                            className="shrink-0 rounded-full bg-[rgba(245,196,105,0.14)] px-2 py-0.5 text-[11px] font-medium text-[var(--gold)] hover:underline cursor-pointer"
+                          >
+                            已发云盘 ›
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-2.5 text-[11.5px] text-white/45">
+                        <span className="sm:hidden font-mono text-[10.5px] text-white/60">
+                          {isEd2k ? 'ED2K' : '磁力'}
                         </span>
-                      )}
-                      <span className="rounded-full border border-[var(--stroke)] bg-[var(--card)] px-2 py-0.5 text-[11px] text-[var(--text-dim)]">
-                        {link.protocol === 'ed2k' ? 'ED2K' : '磁力'}
-                      </span>
-                      {link.marks.map((m) => (
-                        <span
-                          key={m}
-                          className="rounded-full border border-[var(--stroke)] bg-[var(--card)] px-2 py-0.5 text-[11px] text-[var(--text-primary)]"
-                        >
-                          {m}
-                        </span>
-                      ))}
-                      {link.submitted && (
-                        <button
-                          type="button"
-                          onClick={onGoQueue}
-                          className="rounded-full border px-2 py-0.5 text-[11px] font-medium text-[var(--gold)]"
-                          style={{
-                            borderColor: 'color-mix(in srgb, var(--gold) 40%, transparent)',
-                            backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
-                          }}
-                        >
-                          已关联任务 · 去查看
-                        </button>
-                      )}
-                    </div>
-
-                    <h3 className="text-sm font-medium text-[var(--ink)] break-words">{text}</h3>
-
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-dim)]">
-                      {link.source && <span>来源：{link.source}</span>}
-                      {timeLabel && (
-                        <span className="inline-flex items-center gap-1">
-                          <Clock className="h-3 w-3" />
-                          <span>{timeLabel}</span>
-                        </span>
-                      )}
+                        {link.source && <span>{link.source}</span>}
+                        {timeLabel && <span className="tabular-nums">{timeLabel}</span>}
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                <div className="flex flex-wrap items-center gap-2 border-t border-[var(--stroke)] pt-2">
-                  <button
-                    type="button"
-                    disabled={busyOp !== null}
-                    onClick={() => void handleCopyIds([link.id])}
-                    className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-1 text-xs text-[var(--text-primary)] disabled:opacity-45"
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                    <span>复制</span>
-                  </button>
+                  {/* Right fixed-aligned quick actions */}
+                  <div className="flex shrink-0 items-center justify-end gap-1.5">
+                    {!link.submitted && (anyUsableProvider || restricted) && (
+                      <button
+                        type="button"
+                        disabled={busyOp !== null}
+                        onClick={() => openPreviewForLinks('single', [link])}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--gold)] px-2.5 text-xs font-semibold text-[var(--bg-root)] hover:brightness-105 disabled:opacity-45 cursor-pointer"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        <span>发往云盘</span>
+                      </button>
+                    )}
 
-                  <button type="button" disabled={busyOp !== null}
-                    onClick={() => void handleCopyIds([link.id], true)}
-                    className="min-h-[32px] rounded-lg border border-[var(--stroke)] px-2.5 text-xs disabled:opacity-45">
-                    用本机应用打开
-                  </button>
-                  {!link.submitted && (anyUsableProvider || restricted) && (
                     <button
                       type="button"
+                      title="复制链接"
+                      aria-label="复制链接"
                       disabled={busyOp !== null}
-                      onClick={() => openPreviewForLinks('single', [link])}
-                      className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium text-[var(--gold)] disabled:opacity-45"
-                      style={{
-                        borderColor: 'color-mix(in srgb, var(--gold) 42%, transparent)',
-                        backgroundColor: 'color-mix(in srgb, var(--gold) 10%, transparent)',
-                      }}
+                      onClick={() => void handleCopyIds([link.id])}
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03] text-white/75 hover:bg-white/[0.08] hover:text-white disabled:opacity-45 cursor-pointer"
                     >
-                      <Send className="h-3.5 w-3.5" />
-                      <span>预览并发送</span>
+                      <Copy className="h-3.5 w-3.5" />
                     </button>
-                  )}
 
-                  <button
-                    type="button"
-                    disabled={busyOp !== null}
-                    onClick={() => setConfirmRemoveIds([link.id])}
-                    className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border px-2.5 py-1 text-xs text-[var(--danger)] disabled:opacity-45"
-                    style={{
-                      borderColor: 'color-mix(in srgb, var(--danger) 40%, transparent)',
-                      backgroundColor: 'color-mix(in srgb, var(--danger) 8%, transparent)',
-                    }}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span>移除</span>
-                  </button>
-                </div>
-              </article>
-            );
-          })}
+                    <button
+                      type="button"
+                      title="用本机下载软件打开"
+                      aria-label="用本机应用打开"
+                      disabled={busyOp !== null}
+                      onClick={() => void handleCopyIds([link.id], true)}
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03] text-white/75 hover:bg-white/[0.08] hover:text-white disabled:opacity-45 cursor-pointer"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </button>
+
+                    <button
+                      type="button"
+                      title="移出收藏"
+                      aria-label="移除链接"
+                      disabled={busyOp !== null}
+                      onClick={() => setConfirmRemoveIds([link.id])}
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03] text-white/55 hover:border-[rgba(239,68,68,0.4)] hover:bg-[rgba(239,68,68,0.1)] hover:text-[var(--danger)] disabled:opacity-45 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
         </div>
       )}
 
-      {totalPages > 1 && <div className="flex flex-col gap-2 border-t border-[var(--stroke)] pt-3 sm:flex-row sm:items-center sm:justify-between">
+      {totalPages > 1 && <div className="flex flex-col gap-2 border-t border-white/[0.07] px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
         <span className="text-xs text-[var(--text-dim)] tabular-nums">
           共 {total} 条（第 {currentPage} / {totalPages} 页）
         </span>
