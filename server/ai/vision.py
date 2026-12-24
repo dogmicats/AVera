@@ -945,6 +945,11 @@ class VisionIntelligenceService:
                 return siglip.MODEL, vectors
         return "", []
 
+    def _is_ref_locally_readable(self, ref: str) -> bool:
+        if ref.lower().startswith(("http://", "https://")):
+            return self.portrait_cache_path(ref, "", "raw").is_file()
+        return True
+
     def _read_local_or_cached_still_bytes(self, ref: str, *, allow_remote: bool = False) -> bytes | None:
         if not ref:
             return None
@@ -1006,6 +1011,7 @@ class VisionIntelligenceService:
 
         embeddings = []
         attributes = []
+        failures = []
         for idx, url in enumerate(stills[:20]):
             if pending is not None and url not in pending:
                 continue
@@ -1014,11 +1020,18 @@ class VisionIntelligenceService:
             sfw_score = 0.85 if idx < 2 else (0.55 if idx < 5 else 0.25)
             raw_bytes = self._read_local_or_cached_still_bytes(url, allow_remote=allow_remote)
             if not raw_bytes:
+                remote = url.lower().startswith(("http://", "https://"))
+                if raw_bytes is None and ((remote and allow_remote) or (not remote and not Path(url).is_file())) and not (
+                    (cancel is not None and cancel.is_set()) or (should_stop and should_stop())
+                ):
+                    failed_at = utc_now_iso()
+                    failures.append((canonical_key, url, failed_at, failed_at))
                 continue
             vec = []
             model = ""
             attrs: dict[str, Any] = {
                 "still_key": _still_key(mid, url),
+                "fetch_failed_at": None,
                 "content_sha256": hashlib.sha256(raw_bytes).hexdigest(),
                 "mood": mood,
                 "dup_of": None,  # clear a stale relation when the other image has changed
@@ -1094,6 +1107,16 @@ class VisionIntelligenceService:
         # Hold the writer only while flushing. Remote reads can take several seconds per image.
         with self.db.user_db() as uconn:
             uconn.executemany(
+                "INSERT INTO still_attrs(canonical_key,still_ref,attrs_json,updated_at) "
+                "VALUES(?,?,json_object('fetch_failed_at',?,'fetch_fail_count',1),?) "
+                "ON CONFLICT(canonical_key,still_ref) DO UPDATE SET attrs_json=json_patch("
+                "CASE WHEN json_valid(still_attrs.attrs_json) THEN still_attrs.attrs_json ELSE '{}' END, "
+                "json_object('fetch_failed_at',excluded.updated_at,'fetch_fail_count', "
+                "coalesce(CASE WHEN json_valid(still_attrs.attrs_json) THEN "
+                "CAST(json_extract(still_attrs.attrs_json,'$.fetch_fail_count') AS INTEGER) END,0)+1)), "
+                "updated_at=excluded.updated_at", failures,
+            )
+            uconn.executemany(
                 "INSERT INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) "
                 "VALUES(?, ?, ?, ?, ?) ON CONFLICT(canonical_key, still_ref) DO UPDATE SET model=excluded.model, "
                 "vector_blob=excluded.vector_blob, updated_at=excluded.updated_at "
@@ -1146,7 +1169,9 @@ class VisionIntelligenceService:
                 "SELECT id, slug, name, prompt_text AS prompt, is_preset, created_at FROM visual_channels "
                 f"WHERE {scope} ORDER BY is_preset DESC, id ASC", owner
             ).fetchall()
-            attr_cnt = int(uconn.execute("SELECT COUNT(*) FROM still_attrs WHERE canonical_key != '_dims'").fetchone()[0])
+            attr_cnt = int(uconn.execute("SELECT COUNT(*) FROM still_attrs WHERE canonical_key != '_dims' "
+                "AND (NOT json_valid(attrs_json) OR json_extract(attrs_json,'$.fetch_failed_at') IS NULL "
+                "OR json_remove(attrs_json,'$.fetch_failed_at','$.fetch_fail_count') != '{}')").fetchone()[0])
 
         # Gentle one-shot background warmup for local stills if visual index is still cold
         if (with_previews and allowed_library_keys is None and group_item_ids is None and not self._auto_backfill_kicked and attr_cnt < 24
@@ -2640,9 +2665,12 @@ class VisionIntelligenceService:
                 "('local-hsv64-v1','avera-lite-v1','legacy_vec') AND length(vector_blob)>0), "
                 "coalesce(sum(length(vector_blob)),0) FROM still_embeddings"
             ).fetchone()
-            attr_cnt = int(uconn.execute("SELECT COUNT(*) FROM still_attrs WHERE canonical_key!='_dims'").fetchone()[0])
+            counted = ("canonical_key!='_dims' AND (NOT json_valid(attrs_json) OR "
+                       "json_extract(attrs_json,'$.fetch_failed_at') IS NULL OR "
+                       "json_remove(attrs_json,'$.fetch_failed_at','$.fetch_fail_count') != '{}')")
+            attr_cnt = int(uconn.execute("SELECT COUNT(*) FROM still_attrs WHERE " + counted).fetchone()[0])
             indexed_movies = int(
-                uconn.execute("SELECT COUNT(DISTINCT canonical_key) FROM still_attrs WHERE canonical_key!='_dims'").fetchone()[0]
+                uconn.execute("SELECT COUNT(DISTINCT canonical_key) FROM still_attrs WHERE " + counted).fetchone()[0]
             )
         with self.db.catalog_db() as cconn:
             with_stills = int(
@@ -2723,29 +2751,32 @@ class VisionIntelligenceService:
                 return {"ok": True, "scheduled": 0, "paused": True}
             return self._start_vision_batch(limit, automatic=automatic)
 
-    def _indexed_stills(self, preferred: str, keys: list[str] | None = None) -> set[tuple[str, str]]:
+    def _indexed_stills(self, preferred: str, keys: list[str] | None = None, *, include_cooldown: bool = True) -> set[tuple[str, str]]:
         """A partial result or an index from the previous engine still needs work."""
         done: set[tuple[str, str]] = set()
         if keys == []:
             return done
         match = " AND a.canonical_key IN (" + ",".join("?" for _ in keys) + ")" if keys else ""
         with self.db.user_db() as uconn:
-            for ck, ref, complete, model in uconn.execute(
+            for ck, ref, complete, model, cooldown in uconn.execute(
                 "SELECT a.canonical_key,a.still_ref, CASE WHEN json_valid(a.attrs_json) THEN "
                 "CASE WHEN json_extract(a.attrs_json, '$.clean_score')<=0.1 OR "
                 "length(json_extract(a.attrs_json, '$.dup_of'))>0 THEN 2 "
                 "WHEN json_extract(a.attrs_json, '$.crop_ver')=2 "
                 "OR (json_extract(a.attrs_json, '$.gallery_v1.method')='verified_still' "
                 "AND length(json_extract(a.attrs_json, '$.gallery_v1.sha256'))=64) THEN 1 ELSE 0 END ELSE 0 END, "
-                "e.model FROM still_attrs a LEFT JOIN still_embeddings e USING(canonical_key,still_ref) "
+                "e.model, CASE WHEN json_valid(a.attrs_json) THEN "
+                "julianday(json_extract(a.attrs_json,'$.fetch_failed_at')) > "
+                "julianday('now') - CASE WHEN coalesce(json_extract(a.attrs_json,'$.fetch_fail_count'),0)>=2 "
+                "THEN 30 ELSE 7 END ELSE 0 END FROM still_attrs a LEFT JOIN still_embeddings e USING(canonical_key,still_ref) "
                 "WHERE a.canonical_key!='_dims'" + match, keys or (),
             ):
-                if complete == 2 or (complete and (not preferred or still_index.family(model) == preferred)):
+                if (include_cooldown and cooldown) or complete == 2 or (complete and (not preferred or still_index.family(model) == preferred)):
                     done.add((ck, ref))
         return done
 
     def _vision_candidates(
-        self, preferred: str, limit: int, subset: dict[str, int] | None = None,
+        self, preferred: str, limit: int, subset: dict[str, int] | None = None, *, allow_remote: bool = True,
     ) -> tuple[dict[str, tuple[str, list[str]]], dict[str, int], int]:
         """Keep an ordinary queue and only IDs for the rest of the original batch scope."""
         from server.domains.queue_scope import auto_queue_eligible_keys
@@ -2758,6 +2789,9 @@ class VisionIntelligenceService:
             return selected, reserve, 0
         eligible_keys = auto_queue_eligible_keys(self.db) if subset is None else None
         done = self._indexed_stills(preferred, list(subset) if subset else None)
+        done_items = {ck for ck, _ in self._indexed_stills(preferred, list(subset) if subset else None,
+                                                           include_cooldown=False)}
+        buckets: list[list[tuple[str, int, str, list[str]]]] = [[], [], []]
         skipped_cloud = 0
         by_id = " AND id IN (" + ",".join("?" for _ in subset) + ")" if subset else ""
         with self.db.catalog_db() as cconn:
@@ -2772,16 +2806,23 @@ class VisionIntelligenceService:
                     continue
                 if subset is not None and subset.get(ck) != row["id"]:
                     continue
-                if len(selected) >= limit:
-                    reserve[ck] = row["id"]
-                    continue
                 refs = still_refs(row["extrafanart_json"])
                 stills = _usable_stills(refs, cloud_roots)[:20]
                 if refs and not stills:
                     skipped_cloud += 1
                 pending = [ref for ref in stills if (ck, ref) not in done]
+                local_pending = [ref for ref in pending if self._is_ref_locally_readable(ref)]
+                if not allow_remote:
+                    pending = local_pending
                 if pending:
-                    selected[ck] = (str(row["number"] or ck), pending)
+                    priority = 0 if local_pending and ck not in done_items else 1 if local_pending else 2
+                    buckets[priority].append((ck, row["id"], str(row["number"] or ck), pending))
+        for bucket in buckets:
+            for ck, item_id, number, pending in bucket:
+                if len(selected) < limit:
+                    selected[ck] = (number, pending)
+                else:
+                    reserve[ck] = item_id
         return selected, reserve, skipped_cloud
 
     def idle_vision_batch(self, should_stop: Callable[[], bool]) -> tuple[int, int]:
@@ -2829,7 +2870,7 @@ class VisionIntelligenceService:
         preferred = still_index.external_name(cfg["model"]) if cfg["enabled"] else ""
         if not preferred and self.local_encoder.status(self.get_vision_engine_settings()["enabled"])["ready"]:
             preferred = siglip.MODEL
-        targets, reserve, skipped_cloud = self._vision_candidates(preferred, lim)
+        targets, reserve, skipped_cloud = self._vision_candidates(preferred, lim, allow_remote=not automatic)
         batch["total"] = len(targets)
         batch["automatic"] = automatic
         batch["skipped_cloud"] = skipped_cloud
@@ -2859,7 +2900,8 @@ class VisionIntelligenceService:
                             extra = {k: reserve[k] for k in window if k in reserve}
                             if extra:
                                 try:
-                                    possible, _, ignored = self._vision_candidates(preferred, len(extra), extra)
+                                    possible, _, ignored = self._vision_candidates(preferred, len(extra), extra,
+                                                                                   allow_remote=not automatic)
                                 except sqlite3.Error:
                                     # The normal work must remain possible when a read is busy.
                                     break

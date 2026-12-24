@@ -1283,7 +1283,7 @@ export const DiscoverPage: React.FC = () => {
                 <div className="flex items-baseline gap-2.5 min-w-0">
                   <h2 className="text-base font-bold text-white tracking-tight shrink-0 whitespace-nowrap">视觉画廊</h2>
                   <span className="hidden sm:inline text-xs text-[var(--text-faint)] truncate">
-                    按光影、氛围与构图逛片库
+                    按穿搭、外观、状态与场景逛造型墙与剧照
                     {visualChannels.length > 0 ? ` · ${visualChannels.length} 个主题` : ''}
                   </span>
                 </div>
@@ -1310,7 +1310,7 @@ export const DiscoverPage: React.FC = () => {
                     const leadArt = firstArt(...(leadCh.covers || []), leadCh.cover, contactSheetStills[1]?.url);
                     return (
                       <div
-                        onClick={() => switchView('gallery', { ch: String(leadCh.id) })}
+                        onClick={() => switchView('gallery')}
                         className={`group relative aspect-[16/10] lg:aspect-auto lg:h-full min-h-0 rounded-xl overflow-hidden border border-white/[0.09] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer bg-[#16131E] transition-all ${
                           visualChannels.length === 1 ? '' : 'lg:col-span-5'
                         }`}
@@ -1360,7 +1360,7 @@ export const DiscoverPage: React.FC = () => {
                         return (
                           <div
                             key={ch.id}
-                            onClick={() => switchView('gallery', { ch: String(ch.id) })}
+                            onClick={() => switchView('gallery')}
                             className="group relative aspect-[16/10] lg:aspect-auto lg:h-full min-h-0 rounded-xl overflow-hidden border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all bg-[#16131E]"
                           >
                             {art ? (
@@ -1641,7 +1641,7 @@ export const DiscoverPage: React.FC = () => {
                           onClick={() =>
                             c.actorId > 0
                               ? navigate(`/actors/${c.actorId}`)
-                              : switchView('creators')
+                              : navigate('/influencers?tab=hot')
                           }
                           className="group relative aspect-[4/3] rounded-xl overflow-hidden border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer bg-[#171320] transition-all"
                         >
@@ -1673,7 +1673,7 @@ export const DiscoverPage: React.FC = () => {
                   </div>
                 ) : (
                   <div
-                    onClick={() => switchView('creators')}
+                    onClick={() => navigate('/influencers?tab=hot')}
                     className="flex-1 min-h-[140px] rounded-xl border border-white/[0.06] bg-white/[0.015] p-5 flex items-center justify-between gap-4 cursor-pointer hover:border-[rgba(var(--ink-rgb),0.45)] transition-colors"
                   >
                     <div className="space-y-1">
@@ -1741,10 +1741,18 @@ export const DiscoverPage: React.FC = () => {
         <div className="space-y-6" data-testid={`discover-subview-${view}`}>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3">
-              <GlassCapsule size="sm" onClick={() => switchView('hub')}>
-                <ArrowLeft className="w-3.5 h-3.5" /> 返回发现
-              </GlassCapsule>
-              <h1 className="text-xl font-bold text-white tracking-tight">
+              {view !== 'gallery' && view !== 'plot' && view !== 'analyzed' ? (
+                <GlassCapsule size="sm" onClick={() => switchView('hub')}>
+                  <ArrowLeft className="w-3.5 h-3.5" /> 返回发现
+                </GlassCapsule>
+              ) : null}
+              <h1
+                className={
+                  view === 'gallery' || view === 'plot' || view === 'analyzed'
+                    ? 'text-2xl md:text-[26px] font-bold text-white tracking-tight'
+                    : 'text-xl font-bold text-white tracking-tight'
+                }
+              >
                 {VIEW_TITLES[view]}
               </h1>
               {groupKey && (view === 'plot' || view === 'gallery') ? (
@@ -2049,7 +2057,7 @@ export const DiscoverPage: React.FC = () => {
                                       <button
                                         type="button"
                                         title={`进入 ${act.name} 详情页`}
-                                        onClick={() => navigate(`/actor/${act.actor_id}`)}
+                                        onClick={() => navigate(`/actors/${act.actor_id}`)}
                                         className="ml-0.5 text-[11px] opacity-60 hover:opacity-100 hover:text-[var(--ink)] cursor-pointer"
                                       >
                                         <ArrowUpRight className="w-3.5 h-3.5" />
@@ -2154,7 +2162,7 @@ export const DiscoverPage: React.FC = () => {
                     ) : <GlassCapsule onClick={() => navigate('/library')}>去片库浏览</GlassCapsule>
                   ) : (
                     <GlassCapsule size="sm" onClick={() => switchView('analyzed')}>
-                      查看已拆解影片
+                      前往视觉小说书架
                     </GlassCapsule>
                   )
                 }
@@ -2234,7 +2242,7 @@ export const DiscoverPage: React.FC = () => {
                 initialResultView={galleryDeepMode}
                 initialTerms={galleryDeepTerms.length > 0 ? galleryDeepTerms : undefined}
                 onDetail={(metadataId) => navigate(`/item/${metadataId}`)}
-                onActor={(actorId) => navigate(`/actor/${actorId}`)}
+                onActor={(actorId) => navigate(`/actors/${actorId}`)}
                 onViewer={(viewerPhotos: GalleryPhoto[], index: number) =>
                   openLightbox(
                     viewerPhotos.map((p) => ({
