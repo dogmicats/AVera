@@ -11,7 +11,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
-from server.ai.idle import TRACKS, llm_gate, record_tick
+from server.ai.idle import TRACKS, clear_track_alert, idle_stats, llm_gate, record_tick
 from server.ai.llm_core import LLMFuseTrippedError, LLMInputTooLargeError
 from server.ai.palette import PaletteService
 from server.ai.subtitles import NATIVE_CN_TYPES, SubtitlePlotService
@@ -275,6 +275,13 @@ class CaretakerService:
         self.ingest_pipeline = ingest_pipeline
         self._idle_lock = threading.Lock()
         self._idle_due = time.monotonic() + 900
+        stats = idle_stats(db)
+        if stats["last_status"] == "fuse_tripped" or "fuse_tripped" in stats["track_status"].values():
+            llm = getattr(subtitles, "llm", None) or getattr(translator, "llm", None)
+            if llm and not llm.cfg.paused and not llm._circuit_tripped:
+                usage = llm.today_usage("backfill")
+                if usage["tok_total"] < usage["token_limit"] and usage["items_count"] < usage["item_limit"]:
+                    clear_track_alert(db)
         self.translator.playback_active = self._playing
         self.subtitles.playback_active = self._playing
         self.plugin_manager = plugin_manager
@@ -901,6 +908,13 @@ class CaretakerService:
 
     def idle_ai_due(self) -> bool:
         return time.monotonic() >= self._idle_due and not self._idle_lock.locked()
+
+    def trigger_idle_ai_backfill_now(self) -> dict[str, Any]:
+        self._idle_due = 0.0
+        if self._idle_lock.locked():
+            return {"triggered": False, "busy": True, "idle_stats": idle_stats(self.db)}
+        threading.Thread(target=self.run_idle_ai_backfill_tick, name="avera-idle-ai-resume", daemon=True).start()
+        return {"triggered": True, "busy": False, "idle_stats": idle_stats(self.db)}
 
     def run_idle_ai_backfill_tick(self, *, stop_event: threading.Event | None = None) -> dict[str, Any]:
         counts = dict.fromkeys(TRACKS, 0)

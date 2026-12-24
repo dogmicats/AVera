@@ -41,6 +41,29 @@ def idle_stats(db: DatabaseManager) -> dict[str, Any]:
     for field in ("track_status", "track_note"):
         value = saved.get(field)
         stats[field] = {k: v for k, v in value.items() if k in TRACKS and isinstance(v, str)} if isinstance(value, dict) else {}
+    if stats["track_status"].get("vision") == "fuse_tripped":
+        stats["track_status"].pop("vision")
+    if not saved.get("track_status") and stats["last_status"] == "fuse_tripped":
+        stats["track_status"]["vision"] = "idle"
+    return stats
+
+
+def clear_track_alert(db: DatabaseManager, tracks: tuple[str, ...] = ("chapters", "translate")) -> dict[str, Any]:
+    stats = idle_stats(db)
+    for track in tracks:
+        if stats["track_status"].get(track) in ("fuse_tripped", "disabled", "error"):
+            stats["track_status"][track] = "idle"
+        stats["track_note"].pop(track, None)
+    if stats["last_status"] in ("fuse_tripped", "error") and not any(
+        status in ("fuse_tripped", "error") for status in stats["track_status"].values()
+    ):
+        stats["last_status"] = "idle"
+    with db.user_db() as conn:
+        conn.execute(
+            "INSERT INTO app_settings(key,value_json,updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+            (STATS_KEY, json.dumps(stats), utc_now_iso()),
+        )
     return stats
 
 

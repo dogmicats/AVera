@@ -4,6 +4,7 @@ import { CheckCircle2, Languages, Pause, Play, Plus, RefreshCw, Sparkles, Tag } 
 import {
   fetchTranslateBackfillStatus,
   fetchTranslatePlan,
+  resumeV1IdleBackfill,
   saveTranslatePolicy,
   startTranslateBackfillBg,
   stopTranslateBackfillBg,
@@ -60,6 +61,11 @@ function renderIdleStatusLine(
   todayCount: number,
   lastAt: string | undefined,
   unitLabel: string,
+  opts?: {
+    running?: boolean;
+    resuming?: boolean;
+    onResume?: () => void;
+  },
 ): React.ReactNode {
   if (!enabled) {
     return (
@@ -71,12 +77,23 @@ function renderIdleStatusLine(
   const ownTime = formatIdleTime(lastAt);
   const tickTime = formatIdleTime(stats?.last_tick_at);
   const timeSuffix = ownTime ? ` · 上次 ${ownTime}` : tickTime ? ` · 巡检 ${tickTime}` : '';
-  const trackState = stats?.track_status?.[track] || stats?.last_status || 'idle';
-  const note = (stats?.track_note?.[track] || '').trim();
-  const isWarn = trackState === 'fuse_tripped' || trackState === 'disabled';
-  const isErr = trackState === 'error';
-  const statusTag =
-    trackState === 'fuse_tripped'
+  const rawTrackState = stats?.track_status?.[track];
+  const fallbackGlobal =
+    track === 'vision'
+      ? (stats?.last_status === 'yielded_playback' ? 'yielded_playback' : 'idle')
+      : (stats?.last_status || 'idle');
+  let trackState = rawTrackState || fallbackGlobal;
+  // Local vision model is completely decoupled from cloud LLM quota/circuit breaker.
+  if (track === 'vision' && (trackState === 'fuse_tripped' || trackState === 'offpeak_wait')) {
+    trackState = 'idle';
+  }
+  const note = track === 'vision' && rawTrackState === 'fuse_tripped' ? '' : (stats?.track_note?.[track] || '').trim();
+  const isAlert = trackState === 'fuse_tripped' || trackState === 'disabled' || trackState === 'error';
+  const effectiveWarn = !opts?.running && (trackState === 'fuse_tripped' || trackState === 'disabled');
+  const effectiveErr = !opts?.running && trackState === 'error';
+  const statusTag = opts?.running
+    ? '当前批次运行中（空闲值守已开启）'
+    : trackState === 'fuse_tripped'
       ? note || '触发额度或熔断保护，已暂停'
       : trackState === 'error'
         ? note || '本轮自动执行异常，等待重试'
@@ -87,24 +104,37 @@ function renderIdleStatusLine(
             : trackState === 'offpeak_wait'
               ? '等待夜间低价时段'
               : '后台空闲值守中（每 15 分钟）';
-  const boxCls = isErr
+  const boxCls = effectiveErr
     ? 'bg-rose-500/[0.08] border-rose-400/25'
-    : isWarn
+    : effectiveWarn
       ? 'bg-amber-500/[0.08] border-amber-400/25'
       : 'bg-emerald-500/[0.07] border-emerald-400/20';
-  const textCls = isErr ? 'text-rose-200' : isWarn ? 'text-amber-200' : 'text-emerald-200';
-  const countCls = isErr ? 'text-rose-100/90' : isWarn ? 'text-amber-100/90' : 'text-emerald-100/90';
-  const dotCls = isErr ? 'bg-rose-400' : isWarn ? 'bg-amber-400' : 'bg-emerald-400';
+  const textCls = effectiveErr ? 'text-rose-200' : effectiveWarn ? 'text-amber-200' : 'text-emerald-200';
+  const countCls = effectiveErr ? 'text-rose-100/90' : effectiveWarn ? 'text-amber-100/90' : 'text-emerald-100/90';
+  const dotCls = effectiveErr ? 'bg-rose-400' : effectiveWarn ? 'bg-amber-400' : 'bg-emerald-400';
+  const showResumeBtn = track !== 'vision' && isAlert && !opts?.running && Boolean(opts?.onResume);
   return (
     <div className={`flex flex-wrap items-center justify-between gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] tabular-nums ${boxCls}`}>
       <span className={`inline-flex items-center gap-1.5 ${textCls}`}>
         <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${dotCls}`} />
         <span>{statusTag}</span>
       </span>
-      <span className={countCls}>
-        今日自动 +{todayCount} {unitLabel}
-        {timeSuffix}
-      </span>
+      <div className="flex items-center gap-2">
+        <span className={countCls}>
+          今日自动 +{todayCount} {unitLabel}
+          {timeSuffix}
+        </span>
+        {showResumeBtn ? (
+          <button
+            type="button"
+            disabled={opts?.resuming}
+            onClick={opts?.onResume}
+            className="px-2 py-0.5 rounded-full bg-white/12 hover:bg-white/20 border border-white/20 text-white text-[10px] font-medium cursor-pointer disabled:opacity-50"
+          >
+            {opts?.resuming ? '恢复中…' : '解除暂停并巡检'}
+          </button>
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -119,6 +149,7 @@ export const BatchAiBackfillPanels: React.FC = () => {
   const [newTagName, setNewTagName] = useState('');
   const [newTagAliases, setNewTagAliases] = useState('');
   const [tagBusy, setTagBusy] = useState(false);
+  const [resumingIdle, setResumingIdle] = useState(false);
 
   const { data: chapStatus, refetch: refetchChapStatus } = useQuery({
     queryKey: ['admin-chapters-bf-status'],
@@ -177,6 +208,33 @@ export const BatchAiBackfillPanels: React.FC = () => {
   const transIdleStats = ((transStatus as { idle_stats?: IdleBackfillStats } | undefined)?.idle_stats ??
     (transPlan as { idle_stats?: IdleBackfillStats } | undefined)?.idle_stats);
   const visionIdleStats = (vision as { idle_stats?: IdleBackfillStats } | undefined)?.idle_stats;
+
+  const handleResumeIdle = async () => {
+    if (resumingIdle) return;
+    setResumingIdle(true);
+    try {
+      const res = await resumeV1IdleBackfill();
+      pushToast(
+        res?.triggered
+          ? '已解除保护暂停，并立即发起一轮后台巡检'
+          : res?.busy
+            ? '已解除保护暂停，后台正在巡检中'
+            : '已解除保护暂停，将按计划继续推进',
+        'accent',
+      );
+      await Promise.all([
+        refetchChapStatus(),
+        refetchChapEst(),
+        refetchTransStatus(),
+        refetchTransPlan(),
+        refetchVision(),
+      ]);
+    } catch {
+      pushToast('解除暂停失败，请检查模型配置或稍后重试', 'info');
+    } finally {
+      setResumingIdle(false);
+    }
+  };
 
   const showPlotBackfill = (expCap.backfill && expCap.plot_split) || chapRunning;
   const showTranslateBackfill = (expCap.backfill && expCap.translate) || transRunning;
@@ -329,6 +387,7 @@ export const BatchAiBackfillPanels: React.FC = () => {
               Number(chapIdleStats?.today_chapters ?? 0),
               chapIdleStats?.last_chapters_at,
               '部',
+              { running: chapRunning, resuming: resumingIdle, onResume: handleResumeIdle },
             )}
 
             {/* 实时进度条 + 最近记录 */}
@@ -504,6 +563,7 @@ export const BatchAiBackfillPanels: React.FC = () => {
               Number(transIdleStats?.today_translate ?? 0),
               transIdleStats?.last_translate_at,
               '部',
+              { running: transRunning, resuming: resumingIdle, onResume: handleResumeIdle },
             )}
 
             {(transRunning || transDone > 0) && (
@@ -650,6 +710,7 @@ export const BatchAiBackfillPanels: React.FC = () => {
               Number(visionIdleStats?.today_vision ?? 0),
               visionIdleStats?.last_vision_at,
               '部',
+              { running: visionRunning },
             )}
 
             {visionRunning && visionBf && (
