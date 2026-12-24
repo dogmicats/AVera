@@ -502,7 +502,6 @@ class SearchAndCurateService:
 
     def invalidate_daily_recommendations_cache(self, user_id: int | None = None) -> None:
         self._daily_cache.clear(None if user_id is None else lambda key: key[0] == user_id)
-        self._daily_snapshot_cache.clear(None if user_id is None else lambda key: key[0] == user_id)
 
     def _daily_snapshot(self, user_id):
         version = self.db.version("catalog_items", "media_chapters", "personal_works", "favorites", "history", "user_ratings")
