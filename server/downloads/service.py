@@ -227,11 +227,13 @@ class DownloadCenter:
     def change(self, uid, task_id, action, revision):
         if action == "move_to_backup":
             return q.present(self._move_to_backup(uid, task_id, revision))
-        if action in ("check", "confirm_arrival"):
+        if action in ("check", "confirm_arrival", "mark_arrived"):
             if action == "check":
                 self.dispatch.step(uid, task_id, check_revision=revision)
-            else:
+            elif action == "confirm_arrival":
                 inboxes.confirm_arrival(self, uid, task_id, revision)
+            else:
+                inboxes.mark_arrived(self, uid, task_id, revision)
             entries = self.plugins.download_providers()
             with self.db.user_db() as c:
                 c.execute("BEGIN")

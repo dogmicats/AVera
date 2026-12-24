@@ -26,6 +26,79 @@ from server.scraper.quality import quality_score_of
 _RADAR_CHANNELS = ("actor_radar", "western_radar")
 
 
+def dispatch_ready_wanted_items(ctx, user_id: int, *, item_ids: list[int] | None = None,
+                                only_auto_download: bool = False, limit: int = 50) -> dict[str, Any]:
+    """Reserve new wanted downloads through the ordinary selection transaction."""
+    from server.downloads import queue
+    from server.ingest.work_cards import listing, link_matches_wait_target
+
+    limit = max(1, min(100, int(limit)))
+    if item_ids is not None and not item_ids:
+        rows = []
+    else:
+        with ctx.db.user_db() as conn:
+            sql = "SELECT id,canonical_key,meta_json FROM subscription_pool_items WHERE user_id=? AND decision='wanted'"
+            args: list[Any] = [user_id]
+            if item_ids is not None:
+                sql += " AND id IN (SELECT value FROM json_each(?))"
+                args.append(json.dumps(item_ids))
+            rows = [dict(r) for r in conn.execute(sql + " ORDER BY id", args)]
+    candidates = []
+    for row in rows:
+        try:
+            meta = json.loads(row['meta_json'] or '{}')
+            if not isinstance(meta, dict):
+                continue
+        except (ValueError, TypeError):
+            continue
+        if only_auto_download and meta.get('auto_download') is not True:
+            continue
+        candidates.append((row, meta))
+        if len(candidates) >= limit:
+            break
+    dispatched = skipped = failed = 0
+    for row, meta in candidates:
+        try:
+            with ctx.db.user_db() as conn:
+                existing = conn.execute("SELECT 1 FROM download_tasks WHERE user_id=? AND work_key=? AND state!='cancelled' LIMIT 1",
+                                        (user_id, queue.work_key(row['canonical_key']))).fetchone()
+            if existing:
+                skipped += 1
+                continue
+            choices = ctx.downloads.choices(user_id)
+            # Restricted grants authorize explicit one-link confirmations, not automation.
+            if choices.get('restricted'):
+                skipped += 1
+                continue
+            links = listing(ctx.pool, user_id, '', '', 1, 0, '', reveal=row['id']).get('items') or []
+            selected = False
+            for link in links:
+                uri = link.get('uri') or ''
+                proto = str(link.get('protocol') or '').lower()
+                provider = (choices.get('routes') or {}).get(proto)
+                if not uri or not provider or not link_matches_wait_target(link.get('marks') or [], meta.get('wait_target')):
+                    continue
+                pick = dict(item_id=row['id'], selected_uri=uri, provider=provider, use_route=True)
+                preview = ctx.downloads.planning.preview(user_id, [pick]).get('items') or []
+                if not preview or not preview[0].get('can_confirm') or preview[0].get('existing'):
+                    continue
+                result = ctx.downloads.planning.select(user_id, plan_revision=preview[0]['revision'],
+                                                       _wanted_auto=only_auto_download, **pick)
+                dispatched += int(bool(result.get('created')))
+                skipped += int(not result.get('created'))
+                selected = True
+                break
+            if not selected:
+                skipped += 1
+        except (ValueError, LookupError, PermissionError, sqlite3.Error):
+            failed += 1
+        except Exception:
+            # A receiver or its preview can be offline; never retry an uncertain submission.
+            failed += 1
+    return {'ok': True, 'dispatched': dispatched, 'skipped': skipped, 'failed': failed,
+            'total_candidates': len(candidates), 'message': '已检查想看资源和默认下载去向。'}
+
+
 def apply_radar_choice(conn, user_id: int, ck: str, state: str, now: str) -> None:
     """Run inside the radar transaction. A choice never dispatches to a downloader."""
     if state in ("ignored", "new"):
@@ -445,7 +518,7 @@ class SubscriptionPoolService:
             "wait_target": advanced,
         }
 
-    def set_target(self, item_id: int, target: dict | None, *, user_id: int) -> dict:
+    def set_target(self, item_id: int, target: dict | None, *, user_id: int, auto_download: bool | None = None) -> dict:
         """Private opt-in criteria. Updating a wish never hands it to a downloader."""
         if target and not any(target.values()):
             target = None
@@ -458,6 +531,8 @@ class SubscriptionPoolService:
         ck = row["canonical_key"]
         prior = self.reviews.ctx.plugins.review_history(user_id, [ck]) if self.reviews else {}
         meta = json.loads(row["meta_json"] or "{}")
+        if auto_download is not None:
+            meta["auto_download"] = auto_download
         if target:
             meta["wait_target"] = target
         else:
@@ -912,6 +987,7 @@ class SubscriptionPoolService:
         revision: str = "",
         library: tuple[int, str] | None = None,
         target: dict | None = None,
+        auto_download: bool | None = None,
     ) -> dict[str, Any]:
         """Swipe Triage decision: Y ('want') | N ('tombstone') | S ('defer')."""
         decision = self._normalize_decision(decision)
@@ -1015,6 +1091,8 @@ class SubscriptionPoolService:
                         "AND state NOT IN ('ignored','folded_compilation')", (now, user_id, ck),
                     )
                 updated = work_cards.loads(row["meta_json"])
+                if auto_download is not None:
+                    updated["auto_download"] = auto_download
                 if target is not None:
                     if any(target.values()):
                         updated["wait_target"] = target
@@ -1046,6 +1124,10 @@ class SubscriptionPoolService:
                     "ON CONFLICT(user_id, canonical_key) DO UPDATE SET reason=excluded.reason, created_at=excluded.created_at",
                     (user_id, ck, reason, row["channel"], now),
                 )
+            if decision in ("cancel", "undo", "defer", "tombstone"):
+                uconn.execute(
+                    "UPDATE subscription_pool_items SET meta_json=json_remove(meta_json,'$.auto_download') "
+                    "WHERE user_id=? AND canonical_key=? AND json_valid(meta_json)", (user_id, ck))
             can_revert = not created and target is None
             work_index.record(uconn, user_id, ck, item_id, next_state, now, previous=previous if can_revert else None)
             latest = work_index.current_revision(uconn, user_id, ck)

@@ -724,6 +724,7 @@ class VisionIntelligenceService:
         self._wardrobe_matches = TTLCache(1200, 512)
         self.still_vectors = TTLCache(120, 1)
         self.still_looks = TTLCache(120, 1)
+        self._channel_attrs = TTLCache(60, 1)
         self._coverage = TTLCache(30, 8)
         self._wardrobe_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wardrobe")
         self.actor_photos = None
@@ -1422,21 +1423,23 @@ class VisionIntelligenceService:
 
         model, queries = self.text_embeddings([" ".join(raw_terms)]) if raw_terms else ("", [])
         emb_by_ck: dict[str, tuple[float, str]] = {}
-        attrs_by_ck: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         with self.db.user_db() as uconn:
             pal_map = {
                 r["canonical_key"]: r["dominant"]
                 for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes").fetchall()
             }
-            for ar in uconn.execute(
-                "SELECT canonical_key, still_ref, attrs_json FROM still_attrs WHERE canonical_key != '_dims'"
-            ).fetchall():
-                try:
-                    att = json.loads(ar["attrs_json"] or "{}")
-                    if isinstance(att, dict):
-                        attrs_by_ck.setdefault(str(ar["canonical_key"]), []).append((str(ar["still_ref"]), att))
-                except Exception:
-                    continue
+        def load_attrs():
+            attrs = {}
+            with self.db.user_db() as conn:
+                for ck, ref, raw in conn.execute("SELECT canonical_key, still_ref, attrs_json FROM still_attrs WHERE canonical_key != '_dims'"):
+                    try:
+                        att = json.loads(raw or "{}")
+                        if isinstance(att, dict):
+                            attrs.setdefault(str(ck), []).append((str(ref), att))
+                    except (TypeError, ValueError):
+                        continue
+            return attrs
+        attrs_by_ck = self._channel_attrs.get_or_create(("attrs",), load_attrs, version=self.db.version("still_attrs"), shared=True)
         with (self.db.catalog_for_user(user_id) if user_id is not None else self.db.catalog_db()) as cconn:
             items = cconn.execute(
                 "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, poster_path, fanart_path, extrafanart_json "

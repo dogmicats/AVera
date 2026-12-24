@@ -137,18 +137,17 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
                 by_actor.setdefault(names[0], row)
         if len(by_actor) >= 4:
             showcases.append((min(len(by_actor), 12), weights[term], term, list(by_actor.values())[:12]))
-    if showcases:
-        _, _, term, rows = max(showcases, key=lambda x: (x[0], x[1], x[2]))
+    for _, weight, term, rows in showcases:
         title = f"{TERMS[term].name} · 造型精选"
         if add("style_showcase", title, rows, "dynamic", {"visual_terms": [term], "unwatched": True},
                [TERMS[term].name, "\u7fa4\u50cf", "\u672a\u770b"]):
             results[-1]["badge"] = "造型精选"
+            results[-1]["_weight"] = weight
     for i, t in enumerate(terms):
-        if any(add("visual_combo", f"{TERMS[t].name} · {TERMS[u].name}", [r for r in candidates if has_term(r, t) and has_term(r, u)], "dynamic", {"visual_terms": [t, u], "unwatched": True}, [TERMS[t].name, TERMS[u].name]) for u in terms[i+1:] if TERMS[u].group != TERMS[t].group):
-            break
-    if not any(d["kind"] == "visual_combo" for d in results):
-        for t in terms:
-            if add("visual_combo", f"{TERMS[t].name} 精选", [r for r in candidates if has_term(r, t)], "dynamic", {"visual_terms": [t], "unwatched": True}, [TERMS[t].name]): break
+        for u in terms[i+1:]:
+            if TERMS[u].group != TERMS[t].group:
+                add("visual_combo", f"{TERMS[t].name} · {TERMS[u].name}", [r for r in candidates if has_term(r, t) and has_term(r, u)], "dynamic", {"visual_terms": [t, u], "unwatched": True}, [TERMS[t].name, TERMS[u].name])
+        add("visual_combo", f"{TERMS[t].name} 精选", [r for r in candidates if has_term(r, t)], "dynamic", {"visual_terms": [t], "unwatched": True}, [TERMS[t].name])
     liked = set(vis.get("liked_cks") or ()) | {k for k, v in ratings.items() if v == 5}
     reference = set().union(*(ck_terms.get(k, set()) for k in liked)) - reduced if liked else set()
     if reference:
@@ -156,16 +155,18 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
         twin.sort(key=lambda r: (-len((ck_terms.get(ck(r), set()) - reduced) & reference) / len((ck_terms.get(ck(r), set()) - reduced) | reference), ck(r)))
         add("visual_twin", "相似画风推荐", twin)
     for t in terms:
-        if any(add("visual_plot", f"{TERMS[t].name} · {p}", [r for r in candidates if has_term(r, t) and p in r.get("ptags", [])], "dynamic", {"visual_terms": [t], "plot_tags": [p], "unwatched": True}, [TERMS[t].name, p]) for p in plots): break
+        for p in plots:
+            add("visual_plot", f"{TERMS[t].name} · {p}", [r for r in candidates if has_term(r, t) and p in r.get("ptags", [])], "dynamic", {"visual_terms": [t], "plot_tags": [p], "unwatched": True}, [TERMS[t].name, p])
     for p in plots:
-        if add("plot_night", f"{p} 精选", [r for r in candidates if p in r.get("ptags", []) and chapter_counts.get(ck(r), 0)], "dynamic", {"plot_tags": [p], "has_chapters": True, "unwatched": True}, [p]): break
+        add("plot_night", f"{p} 精选", [r for r in candidates if p in r.get("ptags", []) and chapter_counts.get(ck(r), 0)], "dynamic", {"plot_tags": [p], "has_chapters": True, "unwatched": True}, [p])
     add("story_cinema", "已成书视觉小说", [r for r in all_rows if ck(r) in stories], "dynamic", {"has_story": True})
     for actor in user_ctx.get("birthday_actors") or []:
         if add("birthday", f"{actor} 生日特辑", [r for r in all_rows if actor in r.get("actors", [])], "dynamic", {"actor": actor}): break
     people = set(user_ctx.get("followed_actors") or ()) | set((user_ctx.get("actor_w") or {}).keys())
-    if not add("people_universe", "常看演员共演", [r for r in candidates if len(set(r.get("actors", [])) & people) >= 2]):
-        for director, weight in sorted((user_ctx.get("director_w") or {}).items(), key=lambda x: -x[1]):
-            if weight > 0 and add("people_universe", f"{director} 作品精选", [r for r in candidates if r.get("director") == director], "dynamic", {"director": director, "unwatched": True}): break
+    add("people_universe", "常看演员共演", [r for r in candidates if len(set(r.get("actors", [])) & people) >= 2])
+    for director, weight in sorted((user_ctx.get("director_w") or {}).items(), key=lambda x: -x[1]):
+        if weight > 0:
+            add("director_gems", f"{director} 作品精选", [r for r in candidates if r.get("director") == director], "dynamic", {"director": director, "unwatched": True}, [director])
     later = user_ctx.get("watch_later_dates") or {}
     add("watch_later_ready", "稍后再看 · 高清已就位", [r for r in candidates if ck(r) in later and (ck(r) in subs or ready.intersection(versions.get(ck(r), ())))])
     high = {"破解", "无码", "LTX"}
@@ -186,21 +187,41 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
     for studio, weight in sorted((user_ctx.get("studio_w") or {}).items(), key=lambda x: -x[1]):
         if weight <= 0: continue
         years = sorted({int(str(r.get("release_date") or "")[:4]) for r in candidates if r.get("studio") == studio and str(r.get("release_date") or "")[:4].isdigit()}, reverse=True)
-        if any(add("era_capsule", f"{studio} 经典未看", [r for r in candidates if r.get("studio") == studio and str(y-3) <= str(r.get("release_date") or "")[:4] <= str(y)], "dynamic", {"studio": studio, "year_from": y-3, "year_to": y, "unwatched": True}) for y in years): break
+        for y in years:
+            add("era_capsule", f"{studio} {y-3}–{y}", [r for r in candidates if r.get("studio") == studio and str(y-3) <= str(r.get("release_date") or "")[:4] <= str(y)], "dynamic", {"studio": studio, "year_from": y-3, "year_to": y, "unwatched": True}, [studio])
     known = set(user_ctx.get("watched_actors") or ())
     add("explore_gem", "高分冷门推荐", [r for r in candidates if float(r.get("rating_val") or 0) >= 7 and r.get("actors") and not set(r["actors"]) & known])
+    add("cloud_gems", "云端高分未看", [r for r in candidates if r.get("no_local") and float(r.get("rating_val") or 0) >= 7])
     priority = {"visual": {"style_showcase", "visual_combo", "visual_twin", "visual_plot"}, "plot": {"plot_night", "visual_plot", "story_cinema"}, "explore": {"style_showcase", "explore_gem", "birthday", "era_capsule"}}.get(mode, set())
-    rng = random.Random(int(hashlib.sha256(f"{day}:{user_id}:{mode}:b{batch}:decks".encode()).hexdigest(), 16))
-    rng.shuffle(results)
-    results.sort(key=lambda d: (d["kind"] not in priority,
-                                not (mode in ("visual", "all", "explore") and d["kind"] == "style_showcase")))
+    # The previous batch is computed from the same immutable candidate pool. A
+    # scarce pool may return fewer decks rather than silently repeat a theme.
+    previous = set()
     selected = []
-    for deck in results:
-        keys = {x["canonical_key"] for x in deck["items"]}
-        if all(len(keys & {x["canonical_key"] for x in other["items"]}) / min(len(keys), other["count"]) <= .45 for other in selected):
-            selected.append(deck)
-        if len(selected) >= limit_decks: break
-    return selected
+    showcase_themes = {str(d["formula_tags"][0]).casefold() for d in results if d["kind"] == "style_showcase"}
+    for current in range(max(0, int(batch)) + 1):
+        draw = random.Random(int(hashlib.sha256(f"{day}:{user_id}:{mode}:b{current}:decks".encode()).hexdigest(), 16))
+        order = list(results)
+        draw.shuffle(order)
+        order.sort(key=lambda d: (d["kind"] not in priority,
+                                  not (mode in ("visual", "all", "explore") and d["kind"] == "style_showcase"),
+                                  draw.expovariate(max(float(d.get("_weight", 1)), .01))))
+        selected, used = [], set()
+        for deck in order:
+            theme = str((deck.get("formula_tags") or [deck["title"]])[0]).casefold()
+            if theme in previous or theme in used:
+                continue
+            if deck["kind"] == "style_showcase" and any(d["kind"] == "style_showcase" for d in selected):
+                continue
+            if deck["kind"] != "style_showcase" and theme in showcase_themes:
+                continue
+            keys = {x["canonical_key"] for x in deck["items"]}
+            if all(len(keys & {x["canonical_key"] for x in other["items"]}) / min(len(keys), other["count"]) <= .45 for other in selected):
+                selected.append(deck)
+                used.add(theme)
+            if len(selected) >= limit_decks:
+                break
+        previous = used
+    return [{k: v for k, v in deck.items() if k != "_weight"} for deck in selected]
 
 
 def daily_dismissals(conn, user_id: int, *, now: dt.datetime | None = None) -> dict[str, str]:

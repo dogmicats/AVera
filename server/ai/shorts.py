@@ -163,10 +163,6 @@ class ShortsWaveEngine:
                 actor_meta[str(ar["canonical_name"])] = (int(ar["id"]), str(ar["avatar_path"] or ""))
 
         with self.db.user_db() as uconn:
-            chap_map = {
-                r["canonical_key"]: json.loads(r["chapters_json"] or "[]")
-                for r in uconn.execute("SELECT canonical_key, chapters_json FROM media_chapters WHERE status = 'ok'").fetchall()
-            }
             fav_cks = {str(r["canonical_key"]) for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,))}
             liked = fav_cks | {
                 str(r[0]) for r in uconn.execute(
@@ -248,6 +244,15 @@ class ShortsWaveEngine:
             )
         else:
             items = filtered_items
+
+        with self.db.user_db() as uconn:
+            chap_map = {
+                r["canonical_key"]: json.loads(r["chapters_json"] or "[]")
+                for r in uconn.execute(
+                    "SELECT canonical_key, chapters_json FROM media_chapters WHERE status = 'ok' "
+                    "AND canonical_key IN (SELECT value FROM json_each(?))",
+                    (json.dumps([it["canonical_key"] for it in items]),))
+            }
 
         pools: dict[int, list[dict[str, Any]]] = {1: [], 2: [], 3: [], 4: []}
         for it in items:

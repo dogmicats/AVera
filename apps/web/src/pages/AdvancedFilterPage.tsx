@@ -17,6 +17,7 @@ import {
 import {
   createSmartGroupV1,
   fetchFilterFacetsV1,
+  fetchSmartGroupsV1,
   fetchTopFacetSuggestionsPage,
 } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
@@ -27,8 +28,8 @@ import { PosterCard } from '@/components/media/PosterCard';
 import type { ActorItem, MediaItem } from '@/types/amane';
 
 const pageSize = 48;
-const MARKS = ['中字', '无码', '破解', 'LTX', '流出'] as const;
-const STATES = { unwatched: '未看', watched: '已看', fav: '收藏' } as const;
+const MARKS = ['中字', '4K', '无码', '破解', 'LTX', '流出'] as const;
+const STATES = { unwatched: '未看', unfinished: '看到一半', watched: '已看', fav: '收藏' } as const;
 const SORTS = {
   recent: '最新入库',
   release: '发行日期',
@@ -66,7 +67,9 @@ type BuilderTabKey = 'base' | 'visual' | 'plot' | 'cast' | 'meta';
 
 const SOURCES = {
   studio: '厂牌',
+  studioExclude: '排除厂牌',
   series: '系列',
+  seriesExclude: '排除系列',
   director: '导演',
   directorExclude: '排除导演',
 } as const;
@@ -79,6 +82,7 @@ const GRID = 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-
 
 const initialFilters = {
   q: '',
+  groupKey: '',
   sort: 'recent' as keyof typeof SORTS,
   contentType: '',
   stock: '' as '' | 'no_local' | 'local' | 'mixed' | 'offline',
@@ -87,7 +91,10 @@ const initialFilters = {
   state: '' as '' | keyof typeof STATES,
   watchLater: false,
   marks: [] as string[],
+  multiVersion: false,
   minRating: 0,
+  myRatingNone: false,
+  minScore: 0,
   hasStory: false,
   hasChapters: false,
   hasVisual: false,
@@ -112,7 +119,9 @@ const initialFilters = {
   yearFrom: '',
   yearTo: '',
   studio: '',
+  studioExclude: '',
   series: '',
+  seriesExclude: '',
   director: '',
   directorExclude: '',
   libraryIds: [] as number[],
@@ -147,6 +156,7 @@ function toBrowseQuery(f: Filters): BrowseQueryParams {
   const age = AGES.find((a) => a.label === f.age);
   return {
     q: f.q.trim(),
+    groupKey: f.groupKey.trim() || undefined,
     contentType: f.contentType,
     stock: f.stock || undefined,
     sub: f.sub || undefined,
@@ -154,7 +164,10 @@ function toBrowseQuery(f: Filters): BrowseQueryParams {
     state: f.state,
     watchLater: f.watchLater || undefined,
     marks: f.marks,
+    multiVersion: f.multiVersion || undefined,
     minRating: f.minRating,
+    myRatingNone: f.myRatingNone || undefined,
+    minScore: f.minScore || undefined,
     hasStory: f.hasStory || undefined,
     hasChapters: f.hasChapters || undefined,
     hasVisual: f.hasVisual || undefined,
@@ -180,7 +193,9 @@ function toBrowseQuery(f: Filters): BrowseQueryParams {
     yearFrom: f.yearFrom || undefined,
     yearTo: f.yearTo || undefined,
     studio: f.studio.trim(),
+    excludeStudio: f.studioExclude.trim(),
     series: f.series.trim(),
+    excludeSeries: f.seriesExclude.trim(),
     director: f.director.trim(),
     excludeDirector: f.directorExclude.trim(),
     libraryIds: f.libraryIds,
@@ -384,7 +399,62 @@ export const AdvancedFilterPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const queryClient = useQueryClient();
 
-  const [f, setFilters] = useState<Filters>(initialFilters);
+  const [f, setFilters] = useState<Filters>(() => {
+    const groupKey = (searchParams.get('group') || searchParams.get('group_key') || '').trim();
+    const contentType = (searchParams.get('ct') || searchParams.get('content_type') || '').trim();
+    const rawStock = (searchParams.get('stock') || '').trim();
+    const stock: Filters['stock'] =
+      rawStock === 'no_local' || rawStock === 'local' || rawStock === 'mixed' || rawStock === 'offline'
+        ? rawStock
+        : '';
+    const rawState = (searchParams.get('state') || '').trim();
+    const state: Filters['state'] =
+      rawState === 'unwatched' || rawState === 'unfinished' || rawState === 'watched' || rawState === 'fav'
+        ? rawState
+        : '';
+    const rawMarks = (searchParams.get('marks') || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => (MARKS as readonly string[]).includes(s));
+    const rawMyRating = (searchParams.get('myrating') || '').trim();
+    const myRatingNone = rawMyRating === 'none';
+    const parsedMyRating = Number(rawMyRating);
+    const minRating = parsedMyRating === 4 || parsedMyRating === 5 ? parsedMyRating : 0;
+    const parsedScore = Number(searchParams.get('min_score') || 0);
+    const minScore = Number.isFinite(parsedScore) && parsedScore > 0 ? parsedScore : 0;
+    const multiVersion = searchParams.get('multi') === '1';
+    const libraryIds = (searchParams.get('libs') || searchParams.get('library_id') || '')
+      .split(',')
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    const tagNames = (searchParams.get('tag_names') || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return {
+      ...initialFilters,
+      groupKey,
+      contentType,
+      stock,
+      state,
+      marks: rawMarks,
+      multiVersion,
+      minRating,
+      myRatingNone,
+      minScore,
+      libraryIds,
+      tagNames,
+      q: (searchParams.get('q') || '').trim(),
+      yearFrom: (searchParams.get('year_from') || '').replace(/\D/g, ''),
+      yearTo: (searchParams.get('year_to') || '').replace(/\D/g, ''),
+      studio: (searchParams.get('studio') || '').trim(),
+      studioExclude: (searchParams.get('exclude_studio') || '').trim(),
+      series: (searchParams.get('series') || '').trim(),
+      seriesExclude: (searchParams.get('exclude_series') || '').trim(),
+      director: (searchParams.get('director') || '').trim(),
+      directorExclude: (searchParams.get('exclude_director') || '').trim(),
+    };
+  });
   const [panelOpen, setPanelOpen] = useState(true);
   const [activeTab, setActiveTab] = useState<BuilderTabKey>('base');
   const [visualGroup, setVisualGroup] = useState<VisualGroupKey>('outfit');
@@ -402,27 +472,34 @@ export const AdvancedFilterPage: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
 
-  // Support deep links like /advanced-filter?actor_id=123
-  const initActorId = Number(searchParams.get('actor_id') || 0);
+  // Support deep links like /advanced-filter?actor_id=123 or actor_id=123,456
+  const initActorIdsRaw = (searchParams.get('actor_id') || '').trim();
   useEffect(() => {
-    if (!Number.isInteger(initActorId) || initActorId <= 0) return;
+    const ids = initActorIdsRaw
+      .split(',')
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    if (!ids.length) return;
     let alive = true;
-    void fetchActorDetail(initActorId)
-      .then((detail) => {
-        if (!alive || !detail) return;
-        const item: ActorItem = {
-          id: detail.id,
-          name: detail.name,
-          avatar: detail.avatar,
-          count: detail.count,
-        };
-        setFilters((prev) =>
-          prev.actors.some((a) => a.id === item.id) ? prev : { ...prev, actors: [item, ...prev.actors] },
-        );
-      })
-      .catch(() => {});
+    void Promise.all(ids.map((aid) => fetchActorDetail(aid).catch(() => null))).then((details) => {
+      if (!alive) return;
+      const loaded: ActorItem[] = details
+        .filter((d): d is NonNullable<typeof d> => Boolean(d))
+        .map((d) => ({
+          id: d.id,
+          name: d.name,
+          avatar: d.avatar,
+          count: d.count,
+        }));
+      if (!loaded.length) return;
+      setFilters((prev) => {
+        const existing = new Set(prev.actors.map((a) => a.id));
+        const toAdd = loaded.filter((a) => !existing.has(a.id));
+        return toAdd.length ? { ...prev, actors: [...toAdd, ...prev.actors] } : prev;
+      });
+    });
     return () => { alive = false; };
-  }, [initActorId]);
+  }, [initActorIdsRaw]);
 
   function update(patch: Partial<Filters>) {
     setFilters((prev) => ({ ...prev, ...patch }));
@@ -442,11 +519,24 @@ export const AdvancedFilterPage: React.FC = () => {
   const debouncedQ = useDebounced(f.q);
   const debouncedExcludeDir = useDebounced(f.directorExclude);
   const debouncedStudio = useDebounced(f.studio);
+  const debouncedExcludeStudio = useDebounced(f.studioExclude);
   const debouncedSeries = useDebounced(f.series);
+  const debouncedExcludeSeries = useDebounced(f.seriesExclude);
   const debouncedDirector = useDebounced(f.director);
 
   const config = useQuery({ queryKey: ['client-config'], queryFn: fetchClientConfig });
   const cfg = config.data;
+  const smartGroupsQuery = useQuery({
+    queryKey: ['smart-groups'],
+    queryFn: fetchSmartGroupsV1,
+    enabled: !transport.isDemoMode(),
+    staleTime: 60_000,
+  });
+  const smartGroups = smartGroupsQuery.data ?? [];
+  const activeScopeGroup = useMemo(
+    () => smartGroups.find((g) => g.group_key === f.groupKey),
+    [smartGroups, f.groupKey],
+  );
 
   const facets = useQuery({
     queryKey: ['v1-filter-facets'],
@@ -507,11 +597,13 @@ export const AdvancedFilterPage: React.FC = () => {
       ...f,
       q: debouncedQ,
       studio: debouncedStudio,
+      studioExclude: debouncedExcludeStudio,
       series: debouncedSeries,
+      seriesExclude: debouncedExcludeSeries,
       director: debouncedDirector,
       directorExclude: debouncedExcludeDir,
     }),
-    [f, debouncedQ, debouncedStudio, debouncedSeries, debouncedDirector, debouncedExcludeDir],
+    [f, debouncedQ, debouncedStudio, debouncedExcludeStudio, debouncedSeries, debouncedExcludeSeries, debouncedDirector, debouncedExcludeDir],
   );
 
   const page = history.length + 1;
@@ -531,6 +623,7 @@ export const AdvancedFilterPage: React.FC = () => {
   // Per-tab active counts for visual badges
   const tabCounts = useMemo(() => {
     const base =
+      (f.groupKey ? 1 : 0) +
       (f.stock ? 1 : 0) +
       (f.sub ? 1 : 0) +
       (f.durationBucket ? 1 : 0) +
@@ -538,7 +631,9 @@ export const AdvancedFilterPage: React.FC = () => {
       (f.state ? 1 : 0) +
       (f.watchLater ? 1 : 0) +
       f.marks.length +
-      (f.minRating ? 1 : 0) +
+      (f.multiVersion ? 1 : 0) +
+      (f.minRating || f.myRatingNone ? 1 : 0) +
+      (f.minScore ? 1 : 0) +
       (f.hasStory ? 1 : 0) +
       (f.hasChapters ? 1 : 0) +
       (f.hasVisual ? 1 : 0) +
@@ -559,7 +654,9 @@ export const AdvancedFilterPage: React.FC = () => {
       f.excludeTagNames.length +
       (f.yearFrom || f.yearTo ? 1 : 0) +
       (f.studio.trim() ? 1 : 0) +
+      (f.studioExclude.trim() ? 1 : 0) +
       (f.series.trim() ? 1 : 0) +
+      (f.seriesExclude.trim() ? 1 : 0) +
       (f.director.trim() ? 1 : 0) +
       (f.directorExclude.trim() ? 1 : 0) +
       (f.q.trim() ? 1 : 0) +
@@ -573,6 +670,9 @@ export const AdvancedFilterPage: React.FC = () => {
     chips.push({ label, exclude, remove: () => update(patch) });
   }
 
+  if (f.groupKey) {
+    chip(`范围片单: ${activeScopeGroup?.name ?? f.groupKey}`, { groupKey: '' });
+  }
   if (f.stock) {
     const opt = STOCK_OPTIONS.find((o) => o.key === f.stock);
     chip(opt?.label ?? f.stock, { stock: '' });
@@ -587,7 +687,10 @@ export const AdvancedFilterPage: React.FC = () => {
   }
   if (f.state) chip(STATES[f.state], { state: '' });
   if (f.watchLater) chip('稍后再看', { watchLater: false });
-  if (f.minRating) chip(f.minRating === 4 ? '★4+' : '★5', { minRating: 0 });
+  if (f.minRating) chip(f.minRating === 4 ? '我的评分 ≥4★' : '我的评分 5★', { minRating: 0 });
+  if (f.myRatingNone) chip('我的评分: 未评分', { myRatingNone: false });
+  if (f.minScore) chip(`作品评分 ≥${f.minScore}`, { minScore: 0 });
+  if (f.multiVersion) chip('仅多版本', { multiVersion: false });
   if (f.minSatisfaction >= 2) chip(`打卡 ≥ ${f.minSatisfaction} 次`, { minSatisfaction: 0, satisfied: false });
   else if (f.satisfied) chip('已打卡', { satisfied: false });
   if (f.hasPicks) chip('有高光瞬间', { hasPicks: false });
@@ -628,7 +731,8 @@ export const AdvancedFilterPage: React.FC = () => {
   }
   for (const key of Object.keys(SOURCES) as (keyof typeof SOURCES)[]) {
     if (f[key].trim()) {
-      chip(`${SOURCES[key]}: ${f[key].trim()}`, { [key]: '' }, key === 'directorExclude');
+      const isExclude = key === 'directorExclude' || key === 'studioExclude' || key === 'seriesExclude';
+      chip(`${SOURCES[key]}: ${f[key].trim()}`, { [key]: '' }, isExclude);
     }
   }
   if (f.q.trim()) chip(`片名/番号: ${f.q.trim()}`, { q: '' });
@@ -856,6 +960,24 @@ export const AdvancedFilterPage: React.FC = () => {
       </header>
 
       {/* Quick Recipes */}
+      {f.groupKey && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[rgba(var(--ink-rgb),0.4)] bg-[var(--soft)]/60 px-3.5 py-2 text-xs">
+          <div className="flex items-center gap-2 text-[var(--ink)] font-medium">
+            <Layers className="size-3.5 shrink-0" />
+            <span>
+              当前筛选范围：片单「{activeScopeGroup?.name ?? f.groupKey}」
+              {typeof activeScopeGroup?.item_count === 'number' ? `（共 ${activeScopeGroup.item_count} 部）` : ''}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => update({ groupKey: '' })}
+            className="inline-flex items-center gap-1 rounded-full border border-[rgba(var(--ink-rgb),0.35)] px-2.5 py-0.5 text-[11px] text-[var(--ink)] hover:bg-white/10 cursor-pointer"
+          >
+            切换为全库 <X className="size-3" />
+          </button>
+        </div>
+      )}
       <div className={STRIP} role="group" aria-label="快捷筛选">
         <Sparkles className="size-3.5 shrink-0 text-[var(--ink)]" />
         {RECIPES.map((r) => (
@@ -909,6 +1031,23 @@ export const AdvancedFilterPage: React.FC = () => {
           <div className="p-3.5">
             {activeTab === 'base' && (
               <div className="space-y-2.5">
+                {smartGroups.length > 0 && (
+                  <div className={ROW}>
+                    <span className="w-16 shrink-0 text-[var(--text-dim)]">片单范围</span>
+                    <Pill active={!f.groupKey} onClick={() => update({ groupKey: '' })}>全部片库</Pill>
+                    {smartGroups.map((g) => (
+                      <Pill
+                        key={g.group_key}
+                        active={f.groupKey === g.group_key}
+                        onClick={() => update({ groupKey: f.groupKey === g.group_key ? '' : g.group_key })}
+                      >
+                        {g.name}
+                        <span className="ml-1 text-[11px] opacity-65 tabular-nums">{g.item_count}</span>
+                      </Pill>
+                    ))}
+                  </div>
+                )}
+
                 <div className={ROW}>
                   <span className="w-16 shrink-0 text-[var(--text-dim)]">片源位置</span>
                   {STOCK_OPTIONS.map((opt) => {
@@ -973,13 +1112,31 @@ export const AdvancedFilterPage: React.FC = () => {
                     稍后再看
                   </Pill>
                   <span className="mx-0.5 h-3.5 border-l border-[var(--stroke)]" />
+                  <span className="text-[var(--text-dim)]">我的评分</span>
                   {[4, 5].map((n) => (
                     <Pill
                       key={n}
                       active={f.minRating === n}
-                      onClick={() => update({ minRating: f.minRating === n ? 0 : n })}
+                      onClick={() => update({ minRating: f.minRating === n ? 0 : n, myRatingNone: false })}
                     >
-                      {n === 4 ? '★4+' : '★5'}
+                      {n === 4 ? '≥4★' : '5★'}
+                    </Pill>
+                  ))}
+                  <Pill
+                    active={f.myRatingNone}
+                    onClick={() => update({ myRatingNone: !f.myRatingNone, minRating: 0 })}
+                  >
+                    未评分
+                  </Pill>
+                  <span className="mx-0.5 h-3.5 border-l border-[var(--stroke)]" />
+                  <span className="text-[var(--text-dim)]">作品分</span>
+                  {[4, 4.5].map((s) => (
+                    <Pill
+                      key={s}
+                      active={f.minScore === s}
+                      onClick={() => update({ minScore: f.minScore === s ? 0 : s })}
+                    >
+                      ≥{s}
                     </Pill>
                   ))}
                   <span className="mx-0.5 h-3.5 border-l border-[var(--stroke)]" />
@@ -1024,7 +1181,7 @@ export const AdvancedFilterPage: React.FC = () => {
                     )}
                   </div>
                   <div className={ROW}>
-                    <span className="text-[var(--text-dim)]">标记</span>
+                    <span className="text-[var(--text-dim)]">标记与版本</span>
                     {MARKS.map((mark) => (
                       <Pill
                         key={mark}
@@ -1034,6 +1191,12 @@ export const AdvancedFilterPage: React.FC = () => {
                         {mark}
                       </Pill>
                     ))}
+                    <Pill
+                      active={f.multiVersion}
+                      onClick={() => update({ multiVersion: !f.multiVersion })}
+                    >
+                      仅多版本
+                    </Pill>
                   </div>
                   <div className={ROW}>
                     <span className="text-[var(--text-dim)]">片长</span>

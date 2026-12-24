@@ -1040,6 +1040,9 @@ class UnifiedQueryBuilder:
                         str(r["canonical_key"])
                         for r in uconn.execute("SELECT canonical_key FROM history WHERE user_id = ? AND position > 0", (user_id,))
                     })
+                elif state_raw == "unfinished":
+                    _intersect_cks({str(r[0]) for r in uconn.execute(
+                        "SELECT canonical_key FROM history WHERE user_id = ? AND position > 10 AND finished = 0", (user_id,))})
                 elif state_raw == "unwatched":
                     excluded_cks |= {
                         str(r["canonical_key"])
@@ -1103,6 +1106,8 @@ class UnifiedQueryBuilder:
         # Direct named filters (used by v1 & cast/find)
         series_name = str(params.get("series_name") or params.get("series") or "").strip()
         studio_name = str(params.get("studio_name") or params.get("studio") or "").strip()
+        excluded_studios = tuple(norm_query(x.strip()) for x in str(params.get("exclude_studio") or "").split(",") if x.strip())
+        excluded_series = tuple(norm_query(x.strip()) for x in str(params.get("exclude_series") or "").split(",") if x.strip())
         director_name = str(params.get("director_name") or params.get("director") or "").strip()
         publisher_name = str(params.get("publisher_name") or params.get("publisher") or "").strip()
         actor_filter = str(params.get("actor") or "").strip()
@@ -1388,6 +1393,10 @@ class UnifiedQueryBuilder:
                 if series_name and str(r["series"] or "") != series_name:
                     continue
                 if studio_name and str(r["studio"] or "") != studio_name:
+                    continue
+                if any(term in norm_query(str(r["studio"] or "")) for term in excluded_studios):
+                    continue
+                if any(term in norm_query(str(r["series"] or "")) for term in excluded_series):
                     continue
                 if director_name:
                     dir_raw = str(r["director"] or "").strip()

@@ -188,6 +188,7 @@ class PoolDecisionPayload(BaseModel):
     revision: str = Field(default="", max_length=64)
     decision: str  # want | tombstone | defer | cancel | undo
     reason: str = "user_skipped"
+    auto_download: bool | None = None
 
 
 class WaitTarget(BaseModel, extra="forbid"):
@@ -208,6 +209,7 @@ def _dump_wait_target(target: WaitTarget | None) -> dict[str, Any] | None:
 
 class PoolTargetPayload(BaseModel, extra="forbid"):
     target: WaitTarget | None
+    auto_download: bool | None = None
 
 
 class LibraryChoice(BaseModel, extra="forbid"):
@@ -1954,6 +1956,19 @@ def build_m3_router() -> APIRouter:
             "failed_sources": sniff_res.get("failed_sources") or [],
         }
 
+    @router.post("/pool/wanted/dispatch-ready")
+    def dispatch_ready_wanted(response: Response, body: dict[str, Any] | None = Body(default=None),
+                              principal: AuthPrincipal = Depends(require_user),
+                              ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        from server.ingest.pool import dispatch_ready_wanted_items
+        if principal.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请登录本人的账号后再下载。")
+        assert_can_download(principal)
+        response.headers["Cache-Control"] = "private, no-store"
+        value = (body or {}).get("limit", 50)
+        limit = max(1, min(100, value)) if type(value) is int else 50
+        return dispatch_ready_wanted_items(ctx, principal.user_id, limit=limit)
+
     @router.post("/pool/wanted/recheck")
     def recheck_wanted_pool(
         response: Response,
@@ -1990,6 +2005,7 @@ def build_m3_router() -> APIRouter:
                 break
         checked_items = []
         newly_matched = 0
+        newly_matched_ids = []
         for it in candidates:
             ck = it["canonical_key"]
             rel = str(it.get("release_date") or "")
@@ -2002,16 +2018,29 @@ def build_m3_router() -> APIRouter:
             match_cnt = sum(1 for r in ranked if link_matches_wait_target(r.get("marks") or [], wait_target))
             if match_cnt > 0:
                 newly_matched += 1
+                newly_matched_ids.append(it["id"])
             checked_items.append({
                 "id": it["id"],
                 "canonical_key": ck,
                 "resource_count": len(ranked),
                 "matching_resource_count": match_cnt,
             })
+        auto_dispatched = 0
+        if newly_matched_ids:
+            try:
+                assert_can_download(principal)
+                from server.ingest.pool import dispatch_ready_wanted_items
+                auto_dispatched = dispatch_ready_wanted_items(
+                    ctx, principal.user_id, item_ids=newly_matched_ids, only_auto_download=True
+                )["dispatched"]
+            except Exception:
+                # Resource discovery remains useful even when downloading is unavailable.
+                pass
         return {
             "ok": True,
             "checked": len(checked_items),
             "newly_matched": newly_matched,
+            "auto_dispatched": auto_dispatched,
             "still_waiting": max(0, len(checked_items) - newly_matched),
             "skipped_cooldown": skipped_cooldown,
             "items": checked_items,
@@ -2022,7 +2051,7 @@ def build_m3_router() -> APIRouter:
                         ctx: AppContext = Depends(get_ctx)) -> dict:
         try:
             target = _dump_wait_target(payload.target)
-            return ctx.pool.set_target(item_id, target, user_id=principal.user_id)
+            return ctx.pool.set_target(item_id, target, user_id=principal.user_id, auto_download=payload.auto_download)
         except ValueError as exc:
             raise HTTPException(409, detail=str(exc)) from exc
 
@@ -2035,7 +2064,7 @@ def build_m3_router() -> APIRouter:
     ) -> dict[str, Any]:
         try:
             res = ctx.pool.decide(item_id, payload.decision, reason=payload.reason, user_id=principal.user_id,
-                                  revision=payload.revision)
+                                  revision=payload.revision, auto_download=payload.auto_download)
             # An ordinary choice conveys interest only. Only an explicit handoff may call a receiver.
             return res
         except (ValueError, FileNotFoundError) as exc:
