@@ -251,16 +251,27 @@ export const ActorLocalCopyModal: React.FC<{
       title={`网盘转存本地 · ${actorName}`}
       onClose={onClose}
       tools={
-        <GlassCapsule
-          size="sm"
-          disabled={isFetching || submitting}
-          onClick={() => {
-            setInitialized(false);
-            void refetch();
-          }}
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? 'animate-spin' : ''}`} /> 刷新
-        </GlassCapsule>
+        <div className="flex items-center gap-1.5">
+          <GlassCapsule
+            size="sm"
+            onClick={() => {
+              onClose();
+              navigate('/downloads?tab=local');
+            }}
+          >
+            本地保存队列
+          </GlassCapsule>
+          <GlassCapsule
+            size="sm"
+            disabled={isFetching || submitting}
+            onClick={() => {
+              setInitialized(false);
+              void refetch();
+            }}
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? 'animate-spin' : ''}`} /> 刷新
+          </GlassCapsule>
+        </div>
       }
     >
       <div className="space-y-4">
@@ -382,10 +393,10 @@ export const ActorLocalCopyModal: React.FC<{
                   size="sm"
                   onClick={() => {
                     onClose();
-                    navigate('/downloads');
+                    navigate('/downloads?tab=local');
                   }}
                 >
-                  查看传输进度 →
+                  查看本地保存队列 →
                 </GlassCapsule>
               </div>
             )}
