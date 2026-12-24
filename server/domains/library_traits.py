@@ -5,7 +5,7 @@ from typing import Any
 
 from server.media.cloud_guard import is_path_on_cloud_mount
 
-STOCK = frozenset({"all", "owned", "missing", "online", "offline", "local", "remote", "strm", "mixed"})
+STOCK = frozenset({"all", "owned", "missing", "online", "offline", "local", "no_local", "remote", "strm", "mixed"})
 DETAIL_FLAGS = ("has_cover", "has_stills", "has_plot", "has_cast", "has_tags", "has_episode", "has_trailer")
 LIBRARY_PARAMS = frozenset({
     "q", "qmode", "content_type", "content_types", "libs", "marks", "myrating", "min_score",
@@ -15,16 +15,24 @@ LIBRARY_PARAMS = frozenset({
     "stock", "has_metadata", "sub", "orientation", "duration_bucket", "non_standard",
     "file_min_bytes", "file_max_bytes", "file_min_seconds", "file_max_seconds",
     "file_size_known", "file_duration_known",
+    "exclude_director", "exclude_actor_id", "exclude_tag_names",
+    "visual_terms", "visual_mode", "exclude_visual_terms",
+    "plot_tags", "plot_mode", "exclude_plot_tags", "has_story", "has_chapters", "has_visual",
     *DETAIL_FLAGS,
 })
 
 
-def saved_params(flt: dict) -> dict | None:
+PERSONAL_LIBRARY_PARAMS = frozenset({"satisfied", "min_satisfaction", "has_picks", "watchlater"})
+
+def saved_params(flt: dict, *, allow_personal: bool = False) -> dict | None:
     """Only new library groups opt in. No group recursion or transfer of personal tags/lists."""
     if "library_query" not in flt:
         return None
     params = flt["library_query"]
-    if (not isinstance(params, dict) or not params or not set(params) <= LIBRARY_PARAMS
+    if isinstance(params, dict) and not allow_personal and set(params) & PERSONAL_LIBRARY_PARAMS:
+        raise ValueError("包含个人记录条件，请勾选「设为私密」后保存。")
+    allowed = LIBRARY_PARAMS | PERSONAL_LIBRARY_PARAMS if allow_personal else LIBRARY_PARAMS
+    if (not isinstance(params, dict) or not params or not set(params) <= allowed
             or not all(isinstance(v, str) and 0 < len(v) <= 2048 for v in params.values())
             or params.get("facet_kind", "").startswith("user_")):
         raise ValueError("这组条件不能共享，请清除私人条件后重试。")
@@ -54,6 +62,8 @@ def stock_matches(key: str, info: dict) -> bool:
     if key in ("online", "offline"):
         return bool(count) and bool(info.get("online")) == (key == "online")
     kinds = info.get("kinds") or set()
+    if key == "no_local":
+        return bool(count) and "local" not in kinds
     if key == "strm":
         return "strm" in kinds
     if key == "local":
