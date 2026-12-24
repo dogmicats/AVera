@@ -166,7 +166,7 @@ class _LibraryPageState extends State<LibraryPage> {
       builder: (dctx) => StatefulBuilder(
         builder: (dctx, setDlg) => AlertDialog(
           backgroundColor: AveraThemeScope.paletteOf(context).bgRaised,
-          title: const Text('将当前筛选存为分组', style: TextStyle(fontSize: 16, color: AveraTokens.textPrimary)),
+          title: const Text('将当前筛选存为我的片单', style: TextStyle(fontSize: 16, color: AveraTokens.textPrimary)),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -174,8 +174,8 @@ class _LibraryPageState extends State<LibraryPage> {
                 controller: nameCtrl,
                 style: const TextStyle(color: AveraTokens.textPrimary),
                 decoration: const InputDecoration(
-                  labelText: '分组名称',
-                  hintText: '如：本地破解、高分中字',
+                  labelText: '片单名称',
+                  hintText: '如：仅云端高分、本地破解',
                 ),
               ),
               const SizedBox(height: 8),
@@ -725,7 +725,7 @@ class _LibraryPageState extends State<LibraryPage> {
                 if (_smartGroups.isNotEmpty) ...[
                   const SizedBox(height: 16),
                   const Text(
-                    '我的分组（筛选保存）',
+                    '我的片单（动态筛选）',
                     style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary),
                   ),
                   const SizedBox(height: 8),
@@ -897,12 +897,15 @@ class _LibraryPageState extends State<LibraryPage> {
           children: [
             if (!_isUserTagMode) ...[
               ChipGroup(
-                title: '片源',
+                title: '片源位置',
                 current: _stock,
                 options: const [
-                  ChipOption('owned', '有片源'),
-                  ChipOption('missing', '仅资料'),
                   ChipOption('', '全部条目'),
+                  ChipOption('no_local', '无本地片源（仅云端）'),
+                  ChipOption('local', '有本地片源'),
+                  ChipOption('mixed', '云端+本地双份'),
+                  ChipOption('owned', '全部有片源'),
+                  ChipOption('missing', '仅资料'),
                 ],
                 onPick: (value) {
                   setModal(() {
@@ -1043,7 +1046,7 @@ class _LibraryPageState extends State<LibraryPage> {
                 width: double.infinity,
                 child: OutlinedButton.icon(
                   icon: const Icon(Icons.bookmark_add_outlined, size: 17),
-                  label: Text('将当前筛选存为分组（匹配 $_total 部）'),
+                  label: Text('将当前筛选存为我的片单（匹配 $_total 部）'),
                   onPressed: () {
                     Navigator.of(ctx).pop();
                     _openSaveGroupDialog();
