@@ -1681,6 +1681,26 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     );
   }
 
+  Future<void> _startSubtitleTranslation(String mode) async {
+    final mid = widget.itemId ?? 0;
+    if (mid <= 0) return;
+    final app = AveraAppScope.of(context);
+    _flashHud(mode == 'bilingual' ? '正在提交双语字幕翻译…' : '正在提交中文字幕翻译…');
+    try {
+      await app.api.postJson(
+        '/api/v1/subtitles/translation/$mid',
+        body: {'source_sid': _captions.selectedId, 'mode': mode},
+      );
+      if (mounted) {
+        _flashHud(mode == 'bilingual' ? '双语字幕翻译已启动，完成后刷新字幕' : '中文字幕翻译已启动，完成后刷新字幕');
+      }
+    } catch (_) {
+      if (mounted) {
+        _flashHud('字幕翻译启动失败，请确认已配置 AI 模型且有可用源字幕');
+      }
+    }
+  }
+
   Future<void> _openCompanionStorySheet() async {
     final mid = widget.itemId ?? 0;
     if (mid <= 0) return;
@@ -2427,6 +2447,27 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
                               padding: const EdgeInsets.only(top: 6),
                               child: Text(_captions.problem, style: const TextStyle(fontSize: 11.5, color: AveraTokens.textFaint)),
                             ),
+                          if ((widget.itemId ?? 0) > 0) ...[
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              children: [
+                                GlassCapsule(
+                                  label: 'AI 译中文',
+                                  icon: Icons.translate_rounded,
+                                  fontSize: 11,
+                                  onTap: () => _startSubtitleTranslation('zh'),
+                                ),
+                                GlassCapsule(
+                                  label: 'AI 译双语',
+                                  icon: Icons.subtitles_outlined,
+                                  fontSize: 11,
+                                  onTap: () => _startSubtitleTranslation('bilingual'),
+                                ),
+                              ],
+                            ),
+                          ],
                         ]);
                       },
                     ),

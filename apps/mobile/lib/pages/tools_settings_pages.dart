@@ -17,6 +17,7 @@ import 'account_workbench_page.dart';
 import 'connection_page.dart';
 import 'player_page.dart';
 import 'site_rules.dart';
+import 'storage_usage_page.dart';
 
 /// Online Subtitle Workbench Page (1:1 from amane-hap SubtitleManagerPage.ets).
 class SubtitleWorkbenchPage extends StatefulWidget {
@@ -28,6 +29,7 @@ class SubtitleWorkbenchPage extends StatefulWidget {
 
 class _SubtitleWorkbenchPageState extends State<SubtitleWorkbenchPage> {
   bool _loading = true;
+  bool _clearing = false;
   Map<String, dynamic> _health = const {};
   List<Map<String, dynamic>> _owned = const [];
   List<Map<String, dynamic>> _tasks = const [];
@@ -81,9 +83,50 @@ class _SubtitleWorkbenchPageState extends State<SubtitleWorkbenchPage> {
                             borderRadius: BorderRadius.circular(14),
                             border: Border.all(color: AveraTokens.stroke),
                           ),
-                          child: Text(
-                            '库内影片：${_health['total'] ?? 0} 部 · 已有外挂字幕：${_owned.length} 份 · 最近任务：${_tasks.length} 次',
-                            style: const TextStyle(fontSize: 13, color: AveraTokens.textPrimary),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '库内影片：${_health['total'] ?? 0} 部 · 已有外挂字幕：${_owned.length} 份 · 最近任务：${_tasks.length} 次',
+                                style: const TextStyle(fontSize: 13, color: AveraTokens.textPrimary),
+                              ),
+                              if (_tasks.isNotEmpty) ...[
+                                const SizedBox(height: 10),
+                                Row(
+                                  children: [
+                                    OutlinedButton.icon(
+                                      icon: const Icon(Icons.cleaning_services_outlined, size: 15),
+                                      label: Text(_clearing ? '清理中…' : '清理已结束任务记录'),
+                                      onPressed: _clearing
+                                          ? null
+                                          : () async {
+                                              final app = AveraAppScope.of(context);
+                                              setState(() => _clearing = true);
+                                              try {
+                                                await app.api.postJson('/api/v1/subtitles/auto/tasks/clear', body: const {});
+                                                if (mounted) {
+                                                  ScaffoldMessenger.of(context).showSnackBar(
+                                                    const SnackBar(content: Text('已清理自动字幕任务记录')),
+                                                  );
+                                                }
+                                                await _load();
+                                              } catch (_) {
+                                                if (mounted) {
+                                                  ScaffoldMessenger.of(context).showSnackBar(
+                                                    const SnackBar(content: Text('清理失败，请检查管理员权限')),
+                                                  );
+                                                }
+                                              } finally {
+                                                if (mounted) setState(() => _clearing = false);
+                                              }
+                                            },
+                                    ),
+                                    const SizedBox(width: 8),
+                                    TextButton(onPressed: _load, child: const Text('刷新')),
+                                  ],
+                                ),
+                              ],
+                            ],
                           ),
                         ),
                         const SizedBox(height: 16),
@@ -501,9 +544,16 @@ class SettingsHubPage extends StatelessWidget {
                     if (app.isLoggedIn && app.isAdmin) ...[
                       _item(
                         context,
+                        Icons.pie_chart_outline_rounded,
+                        '空间占用与数据表',
+                        '缓存安全清理与数据库 180 张表中文明细',
+                        () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const StorageUsagePage())),
+                      ),
+                      _item(
+                        context,
                         Icons.auto_awesome_outlined,
-                        'AI 视觉与媒体预热',
-                        '本地语义找图引擎与封面/剧照补齐',
+                        'AI 模型配置与空闲补齐',
+                        '大模型 API 接口、15 分钟空闲自动补齐与视觉引擎',
                         () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const AiWarmupSettingsPage())),
                       ),
                       _item(
@@ -546,27 +596,208 @@ class SettingsHubPage extends StatelessWidget {
   }
 }
 
-/// Dedicated Admin AI Vision & Media Warmup Subpage.
-class AiWarmupSettingsPage extends StatelessWidget {
+/// Dedicated Admin AI Model Config, 15-min Idle Auto-Fill & Vision/Media Warmup Subpage.
+class AiWarmupSettingsPage extends StatefulWidget {
   const AiWarmupSettingsPage({super.key});
 
   @override
+  State<AiWarmupSettingsPage> createState() => _AiWarmupSettingsPageState();
+}
+
+class _AiWarmupSettingsPageState extends State<AiWarmupSettingsPage> {
+  final TextEditingController _baseUrlCtrl = TextEditingController();
+  final TextEditingController _modelCtrl = TextEditingController();
+  final TextEditingController _apiKeyCtrl = TextEditingController();
+  final TextEditingController _dailyMaxCtrl = TextEditingController(text: '30');
+  bool _loading = true;
+  bool _saving = false;
+  bool _paused = false;
+  bool _offpeakOnly = false;
+  String _warmMode = 'idle';
+  String _keyHint = '';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _loadConfig();
+    });
+  }
+
+  @override
+  void dispose() {
+    _baseUrlCtrl.dispose();
+    _modelCtrl.dispose();
+    _apiKeyCtrl.dispose();
+    _dailyMaxCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadConfig() async {
+    final app = AveraAppScope.of(context);
+    setState(() => _loading = true);
+    try {
+      final res = await app.api.getJson('/api/user/ai/config');
+      if (!mounted) return;
+      final cfg = (res['config'] is Map ? Map<String, dynamic>.from(res['config'] as Map) : res);
+      setState(() {
+        _baseUrlCtrl.text = '${cfg['llm_base_url'] ?? ''}';
+        _modelCtrl.text = '${cfg['llm_model'] ?? ''}';
+        _dailyMaxCtrl.text = '${cfg['daily_max_films'] ?? 30}';
+        _warmMode = '${cfg['warm_mode'] ?? 'idle'}';
+        _paused = cfg['paused'] == true;
+        _offpeakOnly = cfg['backfill_offpeak_only'] == true;
+        _keyHint = cfg['llm_api_key_set'] == true ? '已配置 (${cfg['llm_api_key_hint'] ?? '***'})' : '未配置密钥';
+        _loading = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _saveConfig() async {
+    if (_saving) return;
+    final app = AveraAppScope.of(context);
+    setState(() => _saving = true);
+    try {
+      final patch = <String, dynamic>{
+        'llm_base_url': _baseUrlCtrl.text.trim(),
+        'llm_model': _modelCtrl.text.trim().isNotEmpty ? _modelCtrl.text.trim() : 'deepseek-chat',
+        'daily_max_films': int.tryParse(_dailyMaxCtrl.text.trim()) ?? 30,
+        'warm_mode': _warmMode,
+        'backfill_offpeak_only': _offpeakOnly,
+        'paused': _paused,
+        if (_apiKeyCtrl.text.trim().isNotEmpty) 'llm_api_key': _apiKeyCtrl.text.trim(),
+      };
+      await app.api.putJson('/api/user/ai/config', body: patch);
+      _apiKeyCtrl.clear();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('AI 模型与空闲补齐配置已保存')));
+      }
+      await _loadConfig();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('保存配置失败，请检查接口地址与权限')));
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final pal = AveraThemeScope.paletteOf(context);
     return Scaffold(
       backgroundColor: AveraTokens.bgRoot,
       body: DynamicAmbientBackdrop(
         child: Column(
           children: [
-            const NavHeader(title: 'AI 视觉与媒体预热', subtitle: '本地语义找图与剧照封面补齐'),
+            const NavHeader(title: 'AI 模型配置与空闲补齐', subtitle: '接口密钥、15 分钟空闲自动补齐与视觉引擎'),
             Expanded(
               child: ListView(
                 padding: const EdgeInsets.fromLTRB(16, 6, 16, 40),
-                children: const [
-                  VisionEngineCard(),
-                  SizedBox(height: 12),
-                  MediaWarmupCard(),
-                  SizedBox(height: 12),
-                  LocalCopiesEntryCard(),
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: pal.card,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: AveraTokens.stroke, width: 0.75),
+                    ),
+                    child: _loading
+                        ? const SizedBox(height: 100, child: Center(child: CircularProgressIndicator()))
+                        : Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text('大模型接口配置',
+                                  style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary)),
+                              const SizedBox(height: 10),
+                              TextField(
+                                controller: _baseUrlCtrl,
+                                style: const TextStyle(fontSize: 13, color: AveraTokens.textPrimary),
+                                decoration: const InputDecoration(
+                                  labelText: '接口地址 (Base URL)',
+                                  hintText: 'https://api.deepseek.com/v1',
+                                  isDense: true,
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              TextField(
+                                controller: _modelCtrl,
+                                style: const TextStyle(fontSize: 13, color: AveraTokens.textPrimary),
+                                decoration: const InputDecoration(
+                                  labelText: '模型名称',
+                                  hintText: 'deepseek-chat',
+                                  isDense: true,
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              TextField(
+                                controller: _apiKeyCtrl,
+                                obscureText: true,
+                                style: const TextStyle(fontSize: 13, color: AveraTokens.textPrimary),
+                                decoration: InputDecoration(
+                                  labelText: 'API Key（留空保持不变）',
+                                  hintText: _keyHint,
+                                  isDense: true,
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              TextField(
+                                controller: _dailyMaxCtrl,
+                                keyboardType: TextInputType.number,
+                                style: const TextStyle(fontSize: 13, color: AveraTokens.textPrimary),
+                                decoration: const InputDecoration(
+                                  labelText: '每日最多自动处理片数',
+                                  isDense: true,
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              const Text('空闲自动补齐策略（剧照视觉 / 剧情拆解 / 中文补译）',
+                                  style: TextStyle(fontSize: 12, color: AveraTokens.textDim)),
+                              const SizedBox(height: 6),
+                              Wrap(
+                                spacing: 8,
+                                children: [
+                                  for (final m in const [('idle', '空闲 15 分钟自动补齐'), ('manual', '仅手动触发'), ('off', '暂停后台补齐')])
+                                    ChoiceChip(
+                                      label: Text(m.$2, style: const TextStyle(fontSize: 11.5)),
+                                      selected: _warmMode == m.$1,
+                                      onSelected: (_) => setState(() => _warmMode = m.$1),
+                                    ),
+                                ],
+                              ),
+                              SwitchListTile(
+                                contentPadding: EdgeInsets.zero,
+                                dense: true,
+                                title: const Text('仅在夜间低谷期批量补齐', style: TextStyle(fontSize: 13, color: AveraTokens.textPrimary)),
+                                value: _offpeakOnly,
+                                onChanged: (v) => setState(() => _offpeakOnly = v),
+                              ),
+                              SwitchListTile(
+                                contentPadding: EdgeInsets.zero,
+                                dense: true,
+                                title: const Text('全局暂停 AI 自动任务', style: TextStyle(fontSize: 13, color: AveraTokens.textPrimary)),
+                                value: _paused,
+                                onChanged: (v) => setState(() => _paused = v),
+                              ),
+                              const SizedBox(height: 8),
+                              SizedBox(
+                                width: double.infinity,
+                                child: FilledButton(
+                                  onPressed: _saving ? null : _saveConfig,
+                                  child: Text(_saving ? '保存中…' : '保存 AI 配置'),
+                                ),
+                              ),
+                            ],
+                          ),
+                  ),
+                  const SizedBox(height: 12),
+                  const VisionEngineCard(),
+                  const SizedBox(height: 12),
+                  const MediaWarmupCard(),
+                  const SizedBox(height: 12),
+                  const LocalCopiesEntryCard(),
                 ],
               ),
             ),

@@ -129,6 +129,7 @@ struct PlayerPage {
   @Local storyLoading: boolean = false;
   @Local storyLoaded: boolean = false;
   @Local storyError: string = '';
+  @Local subTranslating: boolean = false;
 
   /**
    * 播放中保持屏幕常亮（用户 2.6.1.4：「播放状态下会自动息屏，没有保护」）。
@@ -652,6 +653,27 @@ struct PlayerPage {
     }
   }
 
+
+  private async translateSubtitle(mode: string): Promise<void> {
+    if (this.subTranslating || this.metaId <= 0) {
+      return;
+    }
+    this.subTranslating = true;
+    this.toast(mode === 'bilingual' ? '正在提交双语字幕翻译…' : '正在提交中文字幕翻译…');
+    try {
+      await httpPost(
+        `${Store.I.user}/api/v1/subtitles/translation/${this.metaId}`,
+        Store.I.token,
+        JSON.stringify({ source_sid: this.currentSubId || '', mode: mode })
+      );
+      this.toast(mode === 'bilingual' ? '双语字幕翻译已启动，完成后刷新字幕列表' : '中文字幕翻译已启动，完成后刷新字幕列表');
+      await this.loadSubSources();
+    } catch (_err) {
+      this.toast('启动字幕翻译失败，请确认已配置 AI 模型且有可用源字幕');
+    } finally {
+      this.subTranslating = false;
+    }
+  }
 
   private openCompanionStory(): void {
     this.panelKind = 'story';
@@ -1493,6 +1515,28 @@ struct PlayerPage {
                 // Scroll 在高度有限的父容器里必须给高度，否则会把整块空间吃掉
                 .height(120)
                 .scrollBar(BarState.Off)
+              }
+
+              // ---- AI 翻译当前字幕（中文 / 双语）----
+              if (this.metaId > 0) {
+                Row({ space: 8 }) {
+                  Text(this.subTranslating ? '翻译中…' : 'AI 译中文')
+                    .fontSize(11)
+                    .fontColor(Theme.ACCENT_INK)
+                    .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                    .backgroundColor(Theme.accentAlpha(0.18))
+                    .borderRadius(10)
+                    .onClick(() => { this.translateSubtitle('zh'); })
+                  Text('AI 译双语')
+                    .fontSize(11)
+                    .fontColor('#E6BC7B')
+                    .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                    .backgroundColor('#22E6BC7B')
+                    .borderRadius(10)
+                    .onClick(() => { this.translateSubtitle('bilingual'); })
+                }
+                .width('100%')
+                .padding({ left: 16, right: 16, top: 8, bottom: 4 })
               }
 
               // ---- 已下载到库的：只列旁挂写的，点「删」就删这个文件 ----

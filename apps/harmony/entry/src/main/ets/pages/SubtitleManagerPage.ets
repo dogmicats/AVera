@@ -2,6 +2,8 @@ import { router } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import { Theme } from '../common/Theme';
+import { Store } from '../common/Store';
+import { httpPost } from '../common/Http';
 import { SimpleDataSource } from '../common/SimpleDataSource';
 import { setPageFullScreen } from '../common/PageFullscreen';
 import { DetailParams } from '../common/Types';
@@ -2574,7 +2576,25 @@ struct SubtitleManagerPage {
 
         Blank()
 
-        if (this.taskSub === 'manual' && this.showSunkQueue && this.deadQueueCount() > 0) {
+        if (this.taskSub === 'progress' && this.allTasks().length > 0 && Store.I.isAdmin()) {
+          Text('清理记录')
+            .fontSize(11)
+            .fontColor('#FF8FA0')
+            .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+            .backgroundColor(Theme.CARD)
+            .borderRadius(10)
+            .onClick(async () => {
+              if (!this.busy) {
+                try {
+                  await httpPost(`${Store.I.user}/api/v1/subtitles/auto/tasks/clear`, Store.I.token, '{}');
+                  this.note = '已清理已结束的自动字幕任务记录';
+                  await this.loadTasks(true);
+                } catch (_err) {
+                  this.note = '清理记录失败，请稍后重试';
+                }
+              }
+            })
+        } else if (this.taskSub === 'manual' && this.showSunkQueue && this.deadQueueCount() > 0) {
           Text('重置沉底')
             .fontSize(11)
             .fontColor(Theme.DANGER)
