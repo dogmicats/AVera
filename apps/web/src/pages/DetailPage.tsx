@@ -4,6 +4,7 @@ import { ResourceFinder } from '@/components/ResourceFinder';
 import { PersonalMemory, useChapterJump, useMemoryAccess, useReplayMoment, useSaveBookmark } from '@/components/PersonalMemory';
 import { parseMemorySourceId } from '@/api/personalMemory';
 import { PersonalTags } from '@/components/PersonalTags';
+import { SatisfactionButton } from '@/components/ui/SatisfactionButton';
 import { LibraryCoverHint, normalizeCoverHint } from '@/components/media/LibraryCoverHint';
 import { MetadataRemoval } from '@/components/media/MetadataRemoval';
 import { SourceCorrectionSheet, type SourceOptionItem } from '@/components/media/SourceCorrectionSheet';
@@ -1994,6 +1995,8 @@ export const DetailPage: React.FC = () => {
                 <Heart className={`w-4 h-4 ${detail.favorite ? 'fill-current' : ''}`} />
                 {detail.favorite ? '已收藏' : '收藏'}
               </GlassCapsule>
+
+              {canonicalKey ? <SatisfactionButton canonicalKey={canonicalKey} size="md" /> : null}
 
               <GlassCapsule size="md" onClick={() => openTagModal(detail)}>
                 <FolderPlus className="w-4 h-4" /> 收藏夹

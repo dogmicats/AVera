@@ -2595,6 +2595,23 @@ BEGIN
 END;
 """
 
+USER_SCHEMA_V46 = """
+CREATE TABLE IF NOT EXISTS user_satisfactions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    canonical_key TEXT NOT NULL,
+    marked_date   TEXT NOT NULL,
+    local_hour    INTEGER NOT NULL DEFAULT -1,
+    position_sec  REAL NOT NULL DEFAULT 0,
+    duration_sec  REAL NOT NULL DEFAULT 0,
+    source_id     INTEGER NOT NULL DEFAULT 0,
+    note          TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_satisfactions_user_ck ON user_satisfactions(user_id, canonical_key, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_user_satisfactions_user_date ON user_satisfactions(user_id, marked_date DESC);
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -2641,4 +2658,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (43, "Reversible gallery evidence and owner maintenance", USER_SCHEMA_V43),
     (44, "Keep actor catalogue evidence separate from alert decisions", USER_SCHEMA_V44),
     (45, "Retain bounded actor card artwork with the source catalogue", USER_SCHEMA_V45),
+    (46, "Personal satisfaction cumulative check-ins for stats and short-watch calibration", USER_SCHEMA_V46),
 ]

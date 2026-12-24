@@ -1633,6 +1633,342 @@ class SearchStatsTierService:
         return _stats_env(bool(opened), "full" if len(opened) >= 10 else "sparse", {"high_low": high_low[:8], "repeats": repeats[:8], "vs_upstream": vs_up, "opened": len(opened)}, date_from=f, date_to=t, scope=sc)
 
     # ==================================================================
+    # 2b. Personal Satisfaction Check-ins ("社保" / Cumulative High-Water Marks)
+    # ==================================================================
+
+    def _satisfaction_summary(self, uconn: Any, canonical_key: str, user_id: int) -> dict[str, Any]:
+        rows = uconn.execute(
+            "SELECT id, marked_date, local_hour, position_sec, duration_sec, source_id, note, created_at "
+            "FROM user_satisfactions WHERE user_id = ? AND canonical_key = ? ORDER BY id DESC LIMIT 50",
+            (user_id, canonical_key),
+        ).fetchall()
+        cnt_row = uconn.execute(
+            "SELECT COUNT(*) AS cnt, MAX(created_at) AS last_at FROM user_satisfactions WHERE user_id = ? AND canonical_key = ?",
+            (user_id, canonical_key),
+        ).fetchone()
+        return {
+            "canonical_key": canonical_key,
+            "count": int(cnt_row["cnt"] or 0) if cnt_row else 0,
+            "last_at": str(cnt_row["last_at"] or "") if cnt_row else "",
+            "events": [
+                {
+                    "id": int(r["id"]),
+                    "marked_date": str(r["marked_date"]),
+                    "local_hour": int(r["local_hour"]),
+                    "position_sec": round(float(r["position_sec"] or 0.0), 1),
+                    "duration_sec": round(float(r["duration_sec"] or 0.0), 1),
+                    "source_id": int(r["source_id"] or 0),
+                    "note": str(r["note"] or ""),
+                    "created_at": str(r["created_at"]),
+                }
+                for r in rows
+            ],
+        }
+
+    def get_satisfaction(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
+        ck = str(canonical_key or "").strip()
+        if not ck:
+            raise ValueError("canonical_key 不能为空")
+        with self.db.user_db() as uconn:
+            return {"ok": True, **self._satisfaction_summary(uconn, ck, user_id)}
+
+    def record_satisfaction(
+        self,
+        canonical_key: str,
+        *,
+        user_id: int = 1,
+        position_sec: float = 0.0,
+        duration_sec: float = 0.0,
+        source_id: int = 0,
+        local_hour: int = -1,
+        marked_date: str = "",
+        note: str = "",
+    ) -> dict[str, Any]:
+        ck = str(canonical_key or "").strip()
+        if not ck:
+            raise ValueError("canonical_key 不能为空")
+        now_iso = utc_now_iso()
+        md = _clean_date(marked_date) or dt.date.today().isoformat()
+        hr = int(local_hour) if local_hour is not None else -1
+        if hr < 0 or hr > 23:
+            hr = dt.datetime.now().hour
+        pos = max(0.0, float(position_sec or 0.0))
+        dur = max(0.0, float(duration_sec or 0.0))
+        sid = max(0, int(source_id or 0))
+        clean_note = str(note or "").strip()[:160]
+        with self.db.user_db() as uconn:
+            cur = uconn.execute(
+                "INSERT INTO user_satisfactions "
+                "(user_id, canonical_key, marked_date, local_hour, position_sec, duration_sec, source_id, note, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (user_id, ck, md, hr, pos, dur, sid, clean_note, now_iso),
+            )
+            ev_id = int(cur.lastrowid or 0)
+            uconn.commit()
+            summary = self._satisfaction_summary(uconn, ck, user_id)
+        return {"ok": True, "id": ev_id, **summary}
+
+    def undo_satisfaction(
+        self,
+        canonical_key: str = "",
+        *,
+        event_id: int | None = None,
+        user_id: int = 1,
+    ) -> dict[str, Any]:
+        ck = str(canonical_key or "").strip()
+        with self.db.user_db() as uconn:
+            removed_id = 0
+            if event_id is not None and int(event_id) > 0:
+                row = uconn.execute(
+                    "SELECT id, canonical_key FROM user_satisfactions WHERE id = ? AND user_id = ?",
+                    (int(event_id), user_id),
+                ).fetchone()
+                if row:
+                    removed_id = int(row["id"])
+                    ck = str(row["canonical_key"])
+                    uconn.execute("DELETE FROM user_satisfactions WHERE id = ? AND user_id = ?", (removed_id, user_id))
+                    uconn.commit()
+            elif ck:
+                row = uconn.execute(
+                    "SELECT id FROM user_satisfactions WHERE user_id = ? AND canonical_key = ? ORDER BY id DESC LIMIT 1",
+                    (user_id, ck),
+                ).fetchone()
+                if row:
+                    removed_id = int(row["id"])
+                    uconn.execute("DELETE FROM user_satisfactions WHERE id = ? AND user_id = ?", (removed_id, user_id))
+                    uconn.commit()
+            else:
+                raise ValueError("需要指定 canonical_key 或 event_id")
+            summary = self._satisfaction_summary(uconn, ck, user_id) if ck else {"canonical_key": "", "count": 0, "last_at": "", "events": []}
+        return {"ok": True, "removed_id": removed_id, **summary}
+
+    def clear_satisfaction(self, canonical_key: str = "", *, user_id: int = 1) -> dict[str, Any]:
+        ck = str(canonical_key or "").strip()
+        with self.db.user_db() as uconn:
+            if ck:
+                cur = uconn.execute(
+                    "DELETE FROM user_satisfactions WHERE user_id = ? AND canonical_key = ?",
+                    (user_id, ck),
+                )
+            else:
+                cur = uconn.execute("DELETE FROM user_satisfactions WHERE user_id = ?", (user_id,))
+            deleted = int(cur.rowcount or 0)
+            uconn.commit()
+        return {"ok": True, "deleted": deleted, "canonical_key": ck, "count": 0}
+
+    def stats_satisfaction(
+        self,
+        *,
+        date_from: str = "",
+        date_to: str = "",
+        year: int = 0,
+        limit: int = 12,
+        user_id: int = 1,
+        allowed_library_keys: set[str] | None = None,
+    ) -> dict[str, Any]:
+        lim = max(1, min(30, int(limit or 12)))
+        f, t = _date_range(date_from, date_to)
+        if year and 1990 <= int(year) <= 2100 and not f and not t:
+            f = f"{int(year)}-01-01"
+            t = f"{int(year)}-12-31"
+
+        sql = (
+            "SELECT id, canonical_key, marked_date, local_hour, position_sec, duration_sec, created_at "
+            "FROM user_satisfactions WHERE user_id = ?"
+        )
+        params: list[Any] = [user_id]
+        if f:
+            sql += " AND marked_date >= ?"
+            params.append(f)
+        if t:
+            sql += " AND marked_date <= ?"
+            params.append(t)
+        sql += " ORDER BY marked_date ASC, id ASC"
+
+        with self.db.user_db() as uconn:
+            raw_rows = [dict(r) for r in uconn.execute(sql, tuple(params)).fetchall()]
+            ratings = {
+                str(r["canonical_key"]): int(r["score"])
+                for r in uconn.execute("SELECT canonical_key, score FROM user_ratings WHERE user_id = ?", (user_id,)).fetchall()
+            }
+
+        allowed_cks: set[str] | None = None
+        if allowed_library_keys is not None:
+            if not allowed_library_keys:
+                allowed_cks = set()
+            else:
+                lkeys = sorted(allowed_library_keys)
+                ph = ",".join("?" * len(lkeys))
+                with self.db.catalog_db() as cconn:
+                    allowed_cks = {
+                        str(r["canonical_key"])
+                        for r in cconn.execute(
+                            f"SELECT DISTINCT ci.canonical_key FROM catalog_items ci "
+                            f"JOIN catalog_sources cs ON cs.item_id = ci.id WHERE cs.library_key IN ({ph})",
+                            tuple(lkeys),
+                        ).fetchall()
+                    }
+
+        rows = [r for r in raw_rows if allowed_cks is None or str(r["canonical_key"]) in allowed_cks]
+        if not rows:
+            empty_data = {
+                "total_count": 0,
+                "unique_films": 0,
+                "active_days": 0,
+                "current_streak": 0,
+                "longest_streak": 0,
+                "best_day": None,
+                "months": [0] * 12,
+                "hours": [0] * 24,
+                "peak_hour": -1,
+                "position_buckets": [0] * 10,
+                "avg_minute": 0.0,
+                "top_films": [],
+                "top_actors": [],
+                "top_tags": [],
+                "top_studios": [],
+                "paradox": {"honest_body": [], "paper_five_star": []},
+                "daily_calendar": [],
+            }
+            return _stats_env(False, "estimate", empty_data, reason="还没有留下社保打卡记录", date_from=f, date_to=t)
+
+        by_ck: dict[str, dict[str, Any]] = {}
+        day_counts: Counter[str] = Counter()
+        months = [0] * 12
+        hours = [0] * 24
+        pos_buckets = [0] * 10
+        pos_minutes: list[float] = []
+
+        for r in rows:
+            ck = str(r["canonical_key"])
+            md = str(r["marked_date"] or "")[:10]
+            if len(md) == 10:
+                day_counts[md] += 1
+                try:
+                    mi = int(md[5:7]) - 1
+                    if 0 <= mi < 12:
+                        months[mi] += 1
+                except ValueError:
+                    pass
+            hr = int(r["local_hour"] if r["local_hour"] is not None else -1)
+            if 0 <= hr < 24:
+                hours[hr] += 1
+            pos = float(r["position_sec"] or 0.0)
+            dur = float(r["duration_sec"] or 0.0)
+            if pos > 0:
+                pos_minutes.append(pos / 60.0)
+                if dur > 0:
+                    b = min(9, max(0, int((pos / dur) * 10)))
+                    pos_buckets[b] += 1
+            ent = by_ck.setdefault(ck, {"count": 0, "last_at": "", "pos_sum": 0.0, "pos_n": 0})
+            ent["count"] += 1
+            ent["last_at"] = max(ent["last_at"], str(r["created_at"] or ""))
+            if pos > 0:
+                ent["pos_sum"] += pos
+                ent["pos_n"] += 1
+
+        meta_keys = list(set(by_ck.keys()) | {ck for ck, sc in ratings.items() if sc >= 5 and (allowed_cks is None or ck in allowed_cks)})
+        meta: dict[str, dict[str, Any]] = {}
+        with self.db.catalog_db() as cconn:
+            for i in range(0, len(meta_keys), 500):
+                chunk = meta_keys[i : i + 500]
+                ph = ",".join("?" * len(chunk))
+                for mr in cconn.execute(
+                    f"SELECT id, canonical_key, number, title, poster_path, actors_json, tags_json, studio "
+                    f"FROM catalog_items WHERE canonical_key IN ({ph})",
+                    tuple(chunk),
+                ).fetchall():
+                    meta[str(mr["canonical_key"])] = dict(mr)
+
+        actor_cnt: Counter[str] = Counter()
+        actor_films: dict[str, set[str]] = defaultdict(set)
+        tag_cnt: Counter[str] = Counter()
+        tag_films: dict[str, set[str]] = defaultdict(set)
+        studio_cnt: Counter[str] = Counter()
+        studio_films: dict[str, set[str]] = defaultdict(set)
+        top_films: list[dict[str, Any]] = []
+        honest_body: list[dict[str, Any]] = []
+
+        for ck, ent in by_ck.items():
+            m = meta.get(ck) or {}
+            cnt = int(ent["count"])
+            my_rating = int(ratings.get(ck, 0))
+            avg_pos = round(ent["pos_sum"] / ent["pos_n"], 1) if ent["pos_n"] else 0.0
+            film_obj = {
+                "id": int(m.get("id") or 0),
+                "canonical_key": ck,
+                "number": str(m.get("number") or ck),
+                "title": str(m.get("title") or ck),
+                "poster_url": self._pub_url(str(m.get("poster_path") or "")),
+                "count": cnt,
+                "last_at": ent["last_at"],
+                "avg_pos_sec": avg_pos,
+                "user_rating": my_rating,
+            }
+            top_films.append(film_obj)
+            if cnt >= 2 and my_rating <= 3:
+                honest_body.append(film_obj)
+            for a in json.loads(m.get("actors_json") or "[]"):
+                if a:
+                    actor_cnt[a] += cnt
+                    actor_films[a].add(ck)
+            for tg in json.loads(m.get("tags_json") or "[]"):
+                if tg:
+                    tag_cnt[tg] += cnt
+                    tag_films[tg].add(ck)
+            st = str(m.get("studio") or "").strip()
+            if st:
+                studio_cnt[st] += cnt
+                studio_films[st].add(ck)
+
+        paper_five_star: list[dict[str, Any]] = []
+        for ck, sc in ratings.items():
+            if sc >= 5 and ck not in by_ck and (allowed_cks is None or ck in allowed_cks):
+                m = meta.get(ck)
+                if m:
+                    paper_five_star.append({
+                        "id": int(m.get("id") or 0),
+                        "canonical_key": ck,
+                        "number": str(m.get("number") or ck),
+                        "title": str(m.get("title") or ck),
+                        "user_rating": sc,
+                        "count": 0,
+                    })
+
+        top_films.sort(key=lambda x: (-x["count"], x["last_at"]), reverse=False)
+        top_films.sort(key=lambda x: (x["count"], x["last_at"]), reverse=True)
+        honest_body.sort(key=lambda x: (x["count"], -x["user_rating"]), reverse=True)
+
+        sorted_days = sorted(day_counts.keys())
+        cur_streak, max_streak = _longest_streak(sorted_days)
+        best_date, best_cnt = max(day_counts.items(), key=lambda kv: (kv[1], kv[0]))
+        peak_hour = max(range(24), key=lambda h: hours[h]) if any(hours) else -1
+
+        data = {
+            "total_count": len(rows),
+            "unique_films": len(by_ck),
+            "active_days": len(day_counts),
+            "current_streak": cur_streak,
+            "longest_streak": max_streak,
+            "best_day": {"date": best_date, "count": best_cnt},
+            "months": months,
+            "hours": hours,
+            "peak_hour": peak_hour,
+            "position_buckets": pos_buckets,
+            "avg_minute": round(sum(pos_minutes) / len(pos_minutes), 1) if pos_minutes else 0.0,
+            "top_films": top_films[:lim],
+            "top_actors": [{"name": n, "count": c, "films": len(actor_films[n])} for n, c in actor_cnt.most_common(lim)],
+            "top_tags": [{"name": n, "count": c, "films": len(tag_films[n])} for n, c in tag_cnt.most_common(lim)],
+            "top_studios": [{"name": n, "count": c, "films": len(studio_films[n])} for n, c in studio_cnt.most_common(8)],
+            "paradox": {
+                "honest_body": honest_body[:6],
+                "paper_five_star": paper_five_star[:6],
+            },
+            "daily_calendar": [{"date": d, "count": day_counts[d]} for d in sorted_days],
+        }
+        return _stats_env(True, "full" if len(rows) >= 5 else "sparse", data, date_from=f, date_to=t)
+
+    # ==================================================================
     # 3. Tier List Engine (`TIER_VERSION = 1`)
     # ==================================================================
 

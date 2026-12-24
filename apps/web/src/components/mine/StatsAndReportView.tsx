@@ -1,16 +1,19 @@
 import React, { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { BarChart3, Calendar, Clock, EyeOff, Flame, Sparkles, Tag, TrendingUp, Trophy } from 'lucide-react';
-import { fetchStatsReport, hideFacetTagV1 } from '@/api/averaV1';
+import { BarChart3, Calendar, Clock, EyeOff, Flame, Share2, Sparkles, Tag, Trash2, TrendingUp, Trophy } from 'lucide-react';
+import { clearSatisfactionV1, fetchStatsReport, hideFacetTagV1 } from '@/api/averaV1';
 import { transport } from '@/adapters/transport';
 import { useApp } from '@/state/appStore';
 import { EmptyGlassState, GlassCapsule, SectionHeader } from '@/components/ui/GlassKit';
+import { useSatisfactionLabelMode } from '@/components/ui/SatisfactionButton';
+import { ShareableReportCardModal, type ShareReportPayload } from '@/components/mine/ShareableReportCardModal';
 
-type StatsKind = 'annual' | 'trend' | 'when' | 'heat' | 'top' | 'funnel' | 'dropoff' | 'idle' | 'tag-hygiene' | 'conflict';
+type StatsKind = 'annual' | 'satisfaction' | 'trend' | 'when' | 'heat' | 'top' | 'funnel' | 'dropoff' | 'idle' | 'tag-hygiene' | 'conflict';
 
-const REPORT_TABS: Array<{ key: StatsKind; label: string }> = [
+const REPORT_TABS: Array<{ key: StatsKind; label: string; subtleLabel?: string }> = [
   { key: 'annual', label: '年度观影报告' },
+  { key: 'satisfaction', label: '社保战绩', subtleLabel: '心动战绩' },
   { key: 'trend', label: '周度趋势' },
   { key: 'when', label: '活跃时段' },
   { key: 'heat', label: '片内热度' },
@@ -21,6 +24,53 @@ const REPORT_TABS: Array<{ key: StatsKind; label: string }> = [
   { key: 'tag-hygiene', label: '标签卫生' },
   { key: 'conflict', label: '评分反差' },
 ];
+
+function derivePersona(params: {
+  satCount: number;
+  satUnique: number;
+  peakHour: number;
+  maxStreak: number;
+  totalHours: number;
+  subtle: boolean;
+}): { title: string; subtitle: string } {
+  const { satCount, satUnique, peakHour, maxStreak, totalHours, subtle } = params;
+  const repeatRatio = satUnique > 0 ? satCount / satUnique : 0;
+  const lateNight = peakHour >= 23 || (peakHour >= 0 && peakHour <= 4);
+  if (satCount >= 20 && repeatRatio >= 2) {
+    return {
+      title: subtle ? '专一重温 · 心动典藏家' : '专一战神 · 反复重温党',
+      subtitle: `同一批神作能反复用出火花（均片 ${repeatRatio.toFixed(1)} 次），身体比评分更诚实`,
+    };
+  }
+  if (satCount >= 10 && lateNight) {
+    return {
+      title: subtle ? '午夜逐光 · 深夜鉴赏家' : '凌晨战神 · 深夜实战派',
+      subtitle: `火力最旺集中在 ${String(peakHour).padStart(2, '0')}:00 档，越夜越懂自己要什么`,
+    };
+  }
+  if (satCount >= 1) {
+    return {
+      title: subtle ? '节奏恰好 · 灵感收藏家' : '精准出击 · 效率鉴赏派',
+      subtitle: `已留下 ${satCount} 次实战认证，不靠完播率装正经，只认真正戳中的瞬间`,
+    };
+  }
+  if (maxStreak >= 7) {
+    return {
+      title: '日更打卡 · 长情影迷',
+      subtitle: `最长连续 ${maxStreak} 天点亮观影日历，保持着令人羡慕的稳定节奏`,
+    };
+  }
+  if (totalHours >= 20) {
+    return {
+      title: '沉浸漫游 · 深夜影院常客',
+      subtitle: `已累计沉浸 ${totalHours.toFixed(1)} 小时，去给最戳你的那部点亮第一次打卡吧`,
+    };
+  }
+  return {
+    title: '新晋藏家 · 旅程刚启程',
+    subtitle: '多看几部或随手点亮一次打卡，这里会自动长出你的专属观影人格',
+  };
+}
 
 const RANGE_PRESETS: Array<{ key: number; label: string }> = [
   { key: 0, label: '全部' },
@@ -56,6 +106,10 @@ export const StatsAndReportView: React.FC<{
   const [topKind, setTopKind] = useState<'actor' | 'tag' | 'studio'>('actor');
   const [dropKind, setDropKind] = useState<'actor' | 'tag'>('actor');
   const [idleDays, setIdleDays] = useState<number>(30);
+  const [labelMode, setLabelMode] = useSatisfactionLabelMode();
+  const [shareOpen, setShareOpen] = useState(false);
+  const [confirmClearSat, setConfirmClearSat] = useState(false);
+  const satWord = labelMode === 'subtle' ? '心动高光' : '社保';
 
   // Full 371-day (53x7) padded calendar grid normalizing both {d,s,f} and {date,count,seconds}
   const calGrid = useMemo(() => {
@@ -104,7 +158,9 @@ export const StatsAndReportView: React.FC<{
   const queryStr = useMemo(() => {
     const parts: string[] = [];
     if (kind === 'annual') parts.push(`year=${annualYear}`);
-    else if (kind === 'top') parts.push(`kind=${topKind}&limit=12`);
+    else if (kind === 'satisfaction') {
+      if (dateRangeQs) parts.push(dateRangeQs);
+    } else if (kind === 'top') parts.push(`kind=${topKind}&limit=12`);
     else if (kind === 'dropoff') parts.push(`kind=${dropKind}&limit=12`);
     else if (kind === 'idle') parts.push(`days=${idleDays}`);
     if (dateRangeQs && ['trend', 'when', 'heat', 'top', 'dropoff', 'conflict'].includes(kind)) {
@@ -119,6 +175,18 @@ export const StatsAndReportView: React.FC<{
     enabled: !transport.isDemoMode(),
   });
 
+  const { data: satHeroResp } = useQuery({
+    queryKey: ['v1-stats-satisfaction', 'hero'],
+    queryFn: () => fetchStatsReport('satisfaction', 'limit=12'),
+    enabled: !transport.isDemoMode(),
+  });
+
+  const { data: annualHeroResp } = useQuery({
+    queryKey: ['v1-stats-annual-hero', currentYear],
+    queryFn: () => fetchStatsReport('annual', `year=${currentYear}`),
+    enabled: !transport.isDemoMode(),
+  });
+
   const { data: dropCurveResp } = useQuery({
     queryKey: ['v1-stats-dropcurve', dateRangeQs],
     queryFn: () => fetchStatsReport('dropcurve', dateRangeQs),
@@ -129,8 +197,147 @@ export const StatsAndReportView: React.FC<{
   const reason = String((resp as Record<string, unknown> | undefined)?.reason || '');
   const d = ((resp as Record<string, unknown> | undefined)?.data ?? resp ?? {}) as Record<string, unknown>;
 
+  const satHero = ((satHeroResp as Record<string, unknown> | undefined)?.data ?? {}) as Record<string, unknown>;
+  const annualHero = ((annualHeroResp as Record<string, unknown> | undefined)?.data ?? {}) as Record<string, unknown>;
+
+  const heroData = useMemo<ShareReportPayload>(() => {
+    const satCount = Number(satHero.total_count || 0);
+    const satUniqueFilms = Number(satHero.unique_films || 0);
+    const satHours = Array.isArray(satHero.hours) ? (satHero.hours as number[]) : [];
+    const annualHours = Array.isArray(annualHero.hour_secs) ? (annualHero.hour_secs as number[]) : [];
+    const hourCurve = satHours.some((x) => x > 0) ? satHours : annualHours.length === 24 ? annualHours : Array(24).fill(0);
+    const peakHour =
+      typeof satHero.peak_hour === 'number' && satHero.peak_hour >= 0
+        ? satHero.peak_hour
+        : hourCurve.some((x) => x > 0)
+          ? hourCurve.indexOf(Math.max(...hourCurve))
+          : -1;
+    const totalHours = Number(annualHero.hours || 0);
+    const totalFilms = Number(annualHero.films || 0);
+    const activeDays = Math.max(calGrid.activeDays, Number(annualHero.days || 0), Number(satHero.active_days || 0));
+    const maxStreak = Math.max(calGrid.maxStreak, Number(annualHero.max_streak || 0), Number(satHero.longest_streak || 0));
+    const avgMinute = Number(satHero.avg_minute || 0);
+    const satTagNames = Array.isArray(satHero.top_tags)
+      ? (satHero.top_tags as Array<{ name: string }>).map((x) => x.name)
+      : [];
+    const annualTagNames = Array.isArray(annualHero.top_tags)
+      ? (annualHero.top_tags as Array<{ name: string }>).map((x) => x.name)
+      : [];
+    const topTags = Array.from(new Set([...satTagNames, ...annualTagNames])).slice(0, 6);
+    const persona = derivePersona({
+      satCount,
+      satUnique: satUniqueFilms,
+      peakHour,
+      maxStreak,
+      totalHours,
+      subtle: labelMode === 'subtle',
+    });
+    return {
+      year: currentYear,
+      personaTitle: persona.title,
+      personaSubtitle: persona.subtitle,
+      totalHours,
+      totalFilms,
+      activeDays,
+      maxStreak,
+      satCount,
+      satUniqueFilms,
+      avgMinute,
+      peakHour,
+      hourCurve,
+      topTags,
+    };
+  }, [satHero, annualHero, calGrid, currentYear, labelMode]);
+
   return (
     <div className="space-y-6">
+      {/* 0. 黑曜石 Bento 观影人格总览 + 一键脱敏战报 */}
+      {!transport.isDemoMode() ? (
+        <div
+          className="glass-card p-6 relative overflow-hidden border border-[rgba(var(--accent-rgb),0.28)] space-y-5"
+          style={{
+            background:
+              'radial-gradient(circle at 12% 15%, rgba(var(--accent-rgb), 0.16), transparent 48%), radial-gradient(circle at 90% 85%, rgba(139, 92, 246, 0.12), transparent 48%), var(--surface)',
+          }}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1.5 min-w-0">
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/[0.08] border border-white/10 text-[10px] font-semibold text-[var(--ink)]">
+                {labelMode === 'subtle' ? <Sparkles className="w-3 h-3 text-[var(--gold)]" /> : <Flame className="w-3 h-3 text-rose-400" />}
+                {currentYear} 私人观影人格总览
+              </div>
+              <h2 className="text-xl sm:text-2xl font-extrabold text-white tracking-tight">
+                {heroData.personaTitle}
+              </h2>
+              <p className="text-xs text-[var(--text-dim)] max-w-xl">{heroData.personaSubtitle}</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <GlassCapsule
+                size="sm"
+                active={labelMode === 'direct'}
+                onClick={() => setLabelMode(labelMode === 'direct' ? 'subtle' : 'direct')}
+                title="一键切换「社保」与「心动高光」称呼（全站同步）"
+              >
+                {labelMode === 'subtle' ? <Sparkles className="w-3 h-3 text-[var(--gold)]" /> : <Flame className="w-3 h-3 text-rose-400" />}
+                {labelMode === 'subtle' ? '隐晦模式：心动高光' : '直球模式：社保'}
+              </GlassCapsule>
+              <GlassCapsule size="sm" edgeLight onClick={() => setShareOpen(true)}>
+                <Share2 className="w-3.5 h-3.5 text-[var(--ink)]" /> 生成脱敏战报
+              </GlassCapsule>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10">
+              <div className="text-[11px] text-[var(--text-dim)]">{currentYear} 年度沉浸</div>
+              <div className="text-2xl font-extrabold text-white mt-1 tabular-nums">{heroData.totalHours.toFixed(1)} h</div>
+              <div className="text-[11px] text-[var(--text-faint)] mt-0.5">看过 {heroData.totalFilms} 部作品</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setKind('satisfaction')}
+              className="text-left p-4 rounded-2xl bg-[rgba(var(--accent-rgb),0.14)] border border-[rgba(var(--accent-rgb),0.38)] hover:bg-[rgba(var(--accent-rgb),0.2)] transition-colors cursor-pointer"
+            >
+              <div className="text-[11px] text-[var(--ink)] flex items-center gap-1">
+                {labelMode === 'subtle' ? <Sparkles className="w-3 h-3" /> : <Flame className="w-3 h-3 text-rose-400" />}
+                累计{satWord}打卡
+              </div>
+              <div className="text-2xl font-extrabold text-white mt-1 tabular-nums">{heroData.satCount} 次</div>
+              <div className="text-[11px] text-white/70 mt-0.5">
+                {heroData.satCount > 0 ? `覆盖 ${heroData.satUniqueFilms} 部 · 点此看战神榜` : '在详情页或播放页一键打卡'}
+              </div>
+            </button>
+            <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10">
+              <div className="text-[11px] text-[var(--text-dim)]">近一年活跃纪录</div>
+              <div className="text-2xl font-extrabold text-white mt-1 tabular-nums">{heroData.activeDays} 天</div>
+              <div className="text-[11px] text-[var(--text-faint)] mt-0.5">最长连续 {heroData.maxStreak} 天</div>
+            </div>
+            <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10">
+              <div className="text-[11px] text-[var(--text-dim)]">
+                {labelMode === 'subtle' ? '黄金高光时刻' : '黄金交卷时刻'}
+              </div>
+              <div className="text-2xl font-extrabold text-[var(--gold)] mt-1 tabular-nums">
+                {heroData.avgMinute > 0
+                  ? `第 ${Math.round(heroData.avgMinute)} 分`
+                  : heroData.peakHour >= 0
+                    ? `${String(heroData.peakHour).padStart(2, '0')}:00`
+                    : '—'}
+              </div>
+              <div className="text-[11px] text-[var(--text-faint)] mt-0.5">
+                {heroData.peakHour >= 0 ? `火力峰值 ${String(heroData.peakHour).padStart(2, '0')}:00 档` : '积累记录后自动揭晓'}
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      <ShareableReportCardModal
+        open={shareOpen}
+        onClose={() => setShareOpen(false)}
+        data={heroData}
+        defaultMode={labelMode}
+      />
+
       {/* 1. 年度观影热力日历（完整 53 周网格 + 活跃天数与连续纪录） */}
       <div className="glass-card p-6 space-y-4">
         <SectionHeader
@@ -183,7 +390,7 @@ export const StatsAndReportView: React.FC<{
           subtitle="多维度观影行为洞察，支持按时间范围动态筛选"
           action={
             <div className="flex flex-wrap items-center gap-1.5">
-              {['trend', 'when', 'heat', 'top', 'dropoff', 'conflict'].includes(kind) ? (
+              {['satisfaction', 'trend', 'when', 'heat', 'top', 'dropoff', 'conflict'].includes(kind) ? (
                 <div className="flex items-center gap-1">
                   {RANGE_PRESETS.map((rp) => (
                     <GlassCapsule key={rp.key} size="sm" active={rangeDays === rp.key} onClick={() => setRangeDays(rp.key)}>
@@ -232,7 +439,7 @@ export const StatsAndReportView: React.FC<{
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1 [&>button]:shrink-0">
           {visibleReportTabs.map((r) => (
             <GlassCapsule key={r.key} size="sm" active={kind === r.key} onClick={() => setKind(r.key)}>
-              {r.label}
+              {labelMode === 'subtle' && r.subtleLabel ? r.subtleLabel : r.label}
             </GlassCapsule>
           ))}
         </div>
@@ -247,6 +454,241 @@ export const StatsAndReportView: React.FC<{
             title={reason || '当前区间暂无足够观影数据'}
             desc="正常观看影片并积累评分与收藏后，此处将自动呈现完整趋势与偏好分析。"
           />
+        ) : kind === 'satisfaction' ? (
+          /* === 社保 / 心动实战战绩 === */
+          (() => {
+            const topFilms = Array.isArray(d.top_films)
+              ? (d.top_films as Array<{ id: number; canonical_key: string; number: string; title: string; count: number; avg_pos_sec: number; user_rating: number }>)
+              : [];
+            const topActors = Array.isArray(d.top_actors)
+              ? (d.top_actors as Array<{ name: string; count: number; films: number }>)
+              : [];
+            const topTags = Array.isArray(d.top_tags)
+              ? (d.top_tags as Array<{ name: string; count: number; films: number }>)
+              : [];
+            const hours = Array.isArray(d.hours) ? (d.hours as number[]) : Array(24).fill(0);
+            const maxHr = Math.max(1, ...hours);
+            const posBuckets = Array.isArray(d.position_buckets) ? (d.position_buckets as number[]) : Array(10).fill(0);
+            const maxPos = Math.max(1, ...posBuckets);
+            const paradox = (d.paradox || {}) as {
+              honest_body?: Array<{ id: number; number: string; title: string; count: number; user_rating: number }>;
+              paper_five_star?: Array<{ id: number; number: string; title: string; user_rating: number }>;
+            };
+            const honestBody = Array.isArray(paradox.honest_body) ? paradox.honest_body : [];
+            const paperFive = Array.isArray(paradox.paper_five_star) ? paradox.paper_five_star : [];
+            const bestDay = d.best_day as { date?: string; count?: number } | null;
+
+            return (
+              <div className="space-y-5">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <div className="p-4 rounded-2xl bg-[rgba(var(--accent-rgb),0.14)] border border-[rgba(var(--accent-rgb),0.36)]">
+                    <div className="text-[11px] text-[var(--ink)]">区间{satWord}总计</div>
+                    <div className="text-2xl font-extrabold text-white mt-1 tabular-nums">{Number(d.total_count || 0)} 次</div>
+                    <div className="text-[11px] text-[var(--text-dim)] mt-0.5">分布于 {Number(d.unique_films || 0)} 部作品</div>
+                  </div>
+                  <div className="p-4 rounded-2xl bg-white/[0.04] border border-[var(--stroke)]">
+                    <div className="text-[11px] text-[var(--text-dim)]">实战活跃天数</div>
+                    <div className="text-2xl font-extrabold text-white mt-1 tabular-nums">{Number(d.active_days || 0)} 天</div>
+                    <div className="text-[11px] text-[var(--text-faint)] mt-0.5">最长连续 {Number(d.longest_streak || 0)} 天</div>
+                  </div>
+                  <div className="p-4 rounded-2xl bg-white/[0.04] border border-[var(--stroke)]">
+                    <div className="text-[11px] text-[var(--text-dim)]">{labelMode === 'subtle' ? '平均高光时刻' : '平均交卷时刻'}</div>
+                    <div className="text-2xl font-extrabold text-[var(--gold)] mt-1 tabular-nums">
+                      {Number(d.avg_minute || 0) > 0 ? `第 ${Math.round(Number(d.avg_minute))} 分` : '未记秒数'}
+                    </div>
+                    <div className="text-[11px] text-[var(--text-faint)] mt-0.5">
+                      {typeof d.peak_hour === 'number' && d.peak_hour >= 0 ? `最高频 ${String(d.peak_hour).padStart(2, '0')}:00 档` : '播放页打卡自动记秒'}
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-2xl bg-white/[0.04] border border-[var(--stroke)]">
+                    <div className="text-[11px] text-[var(--text-dim)]">火力最强单日</div>
+                    <div className="text-lg font-extrabold text-white mt-1 tabular-nums">{bestDay?.date || '—'}</div>
+                    <div className="text-[11px] text-[var(--text-faint)] mt-0.5">
+                      {bestDay ? `当日 ${bestDay.count || 0} 次` : '暂无峰值日'}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 战神榜：作品 / 演员 / 题材 */}
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                  <div className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-2.5">
+                    <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                      <Trophy className="w-3.5 h-3.5 text-[var(--gold)]" /> {labelMode === 'subtle' ? '年度心动 Top 作品' : '年度真·战神作品榜'}
+                    </div>
+                    {topFilms.length === 0 ? (
+                      <div className="text-[11px] text-[var(--text-faint)]">暂无记录</div>
+                    ) : (
+                      topFilms.slice(0, 8).map((f, idx) => (
+                        <button
+                          key={f.canonical_key}
+                          type="button"
+                          onClick={() => f.id && navigate(`/item/${f.id}`)}
+                          className="w-full flex items-center justify-between gap-2 text-xs hover:text-[var(--ink)] cursor-pointer text-left"
+                        >
+                          <span className="truncate">
+                            <span className="text-[var(--text-faint)] mr-1.5 tabular-nums">{idx + 1}.</span>
+                            <span className="font-mono text-[var(--ink)] mr-1">{f.number}</span>
+                            {f.title}
+                          </span>
+                          <span className="text-rose-300 font-bold shrink-0 tabular-nums">×{f.count}</span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-2.5">
+                    <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                      <Flame className="w-3.5 h-3.5 text-rose-400" /> {labelMode === 'subtle' ? '最戳你的演员' : '实战 Top 演员'}
+                    </div>
+                    {topActors.length === 0 ? (
+                      <div className="text-[11px] text-[var(--text-faint)]">暂无演员分布</div>
+                    ) : (
+                      topActors.slice(0, 8).map((a, idx) => (
+                        <button
+                          key={a.name}
+                          type="button"
+                          onClick={() => navigate(`/actors?q=${encodeURIComponent(a.name)}`)}
+                          className="w-full flex items-center justify-between gap-2 text-xs hover:text-[var(--ink)] cursor-pointer"
+                        >
+                          <span className="truncate">
+                            <span className="text-[var(--text-faint)] mr-1.5 tabular-nums">{idx + 1}.</span>
+                            {a.name}
+                          </span>
+                          <span className="text-[var(--ink)] shrink-0 tabular-nums">{a.count} 次 · {a.films} 部</span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-2.5">
+                    <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                      <Tag className="w-3.5 h-3.5 text-[var(--ink)]" /> 身体最诚实的题材
+                    </div>
+                    {topTags.length === 0 ? (
+                      <div className="text-[11px] text-[var(--text-faint)]">暂无题材分布</div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {topTags.slice(0, 12).map((tg) => (
+                          <span
+                            key={tg.name}
+                            className="px-2.5 py-1 rounded-full bg-white/[0.06] border border-white/10 text-[11px] text-white/90"
+                          >
+                            {tg.name} <span className="text-rose-300 font-semibold tabular-nums">×{tg.count}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* 24小时作息 + 10段片长进度热区 */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-3">
+                    <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5 text-[var(--ink)]" /> 24 小时火力分布
+                    </div>
+                    <div className="grid grid-cols-24 gap-1 items-end h-20">
+                      {hours.map((v, hr) => (
+                        <div key={hr} className="flex flex-col items-center gap-1 h-full justify-end" title={`${hr}:00 · ${v} 次`}>
+                          <div
+                            className="w-full rounded-t-sm"
+                            style={{
+                              height: `${v > 0 ? Math.max(12, Math.round((v / maxHr) * 100)) : 5}%`,
+                              background: v > 0 ? 'linear-gradient(180deg, #fb7185, #8b5cf6)' : 'rgba(255,255,255,0.08)',
+                            }}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-3">
+                    <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                      <TrendingUp className="w-3.5 h-3.5 text-[var(--gold)]" /> {labelMode === 'subtle' ? '片内高光进度热区（0%–100%）' : '片内交卷进度热区（0%–100%）'}
+                    </div>
+                    <div className="grid grid-cols-10 gap-1.5 items-end h-20">
+                      {posBuckets.map((v, idx) => (
+                        <div key={idx} className="flex flex-col items-center gap-1 h-full justify-end" title={`${idx * 10}%–${(idx + 1) * 10}% · ${v} 次`}>
+                          <div
+                            className="w-full rounded-t-md"
+                            style={{
+                              height: `${v > 0 ? Math.max(14, Math.round((v / maxPos) * 100)) : 6}%`,
+                              background: v > 0 ? 'linear-gradient(180deg, var(--gold), var(--accent))' : 'rgba(255,255,255,0.08)',
+                            }}
+                          />
+                          <span className="text-[9px] text-[var(--text-faint)] tabular-nums">{idx * 10}%</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 口嫌体正直双栏反差榜 */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-2">
+                    <div className="text-xs font-semibold text-white">口嫌体正直（评分 ≤ 3★ 或未评分，却实战 ≥ 2 次）</div>
+                    {honestBody.length === 0 ? (
+                      <div className="text-[11px] text-[var(--text-faint)]">暂时非常表里如一</div>
+                    ) : (
+                      honestBody.map((it) => (
+                        <button key={it.number} type="button" onClick={() => it.id && navigate(`/item/${it.id}`)} className="w-full flex justify-between text-xs hover:text-[var(--ink)] cursor-pointer">
+                          <span className="truncate"><span className="font-mono text-[var(--ink)] mr-1">{it.number}</span>{it.title}</span>
+                          <span className="text-rose-300 shrink-0 tabular-nums">{it.user_rating ? `★${it.user_rating}` : '未评'} · ×{it.count}</span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                  <div className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-2">
+                    <div className="text-xs font-semibold text-white">嘴上打五星，身体却很老实（5★ 但 0 次）</div>
+                    {paperFive.length === 0 ? (
+                      <div className="text-[11px] text-[var(--text-faint)]">你的五星私藏全都名副其实</div>
+                    ) : (
+                      paperFive.map((it) => (
+                        <button key={it.number} type="button" onClick={() => it.id && navigate(`/item/${it.id}`)} className="w-full flex justify-between text-xs hover:text-[var(--ink)] cursor-pointer">
+                          <span className="truncate"><span className="font-mono text-[var(--ink)] mr-1">{it.number}</span>{it.title}</span>
+                          <span className="text-[var(--gold)] shrink-0">★{it.user_rating} · 0 次</span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                {/* 隐私清理控制（E01） */}
+                <div className="flex justify-end">
+                  {confirmClearSat ? (
+                    <div className="inline-flex items-center gap-2 text-xs">
+                      <span className="text-rose-300">确认清空本账号全部{satWord}记录？此操作不可撤销</span>
+                      <GlassCapsule
+                        size="sm"
+                        onClick={async () => {
+                          try {
+                            await clearSatisfactionV1();
+                            setConfirmClearSat(false);
+                            void qc.invalidateQueries({ queryKey: ['v1-stats-visual'] });
+                            void qc.invalidateQueries({ queryKey: ['v1-stats-satisfaction'] });
+                            void qc.invalidateQueries({ queryKey: ['satisfaction'] });
+                            pushToast(`已清空全部${satWord}记录`, 'info');
+                          } catch {
+                            pushToast('清空失败', 'danger');
+                          }
+                        }}
+                      >
+                        确认清空
+                      </GlassCapsule>
+                      <GlassCapsule size="sm" onClick={() => setConfirmClearSat(false)}>取消</GlassCapsule>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearSat(true)}
+                      className="inline-flex items-center gap-1 text-[11px] text-[var(--text-faint)] hover:text-rose-300 cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" /> 清空我的{satWord}记录
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()
         ) : kind === 'annual' ? (
           /* === 年度观影故事报告（对照鸿蒙 YearReportPage 7 屏主题） === */
           (() => {
