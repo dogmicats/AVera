@@ -161,7 +161,7 @@ struct ToolsPage {
               .border({ width: 0.75, color: Theme.STROKE })
               .clip(true)
 
-              Text('这些队列跑在服务器上，改完立刻按新状态重试；本页不删影片文件。')
+              Text('这些任务在服务端自动执行，修改后会立刻按新状态重试；本页不会删除影片文件。')
                 .fontSize(10)
                 .fontColor(Theme.TEXT_FAINT)
                 .width('100%')
@@ -171,7 +171,7 @@ struct ToolsPage {
                 Text('这个版本没有开放管理工具')
                   .fontSize(13)
                   .fontColor(Theme.TEXT_DIM)
-                Text('入库队列与「归档」清理属于自用版功能，公开版不带这两项。')
+                Text('当前暂未启用额外的服务端整理工具。')
                   .fontSize(10)
                   .fontColor(Theme.TEXT_FAINT)
                   .lineHeight(16)

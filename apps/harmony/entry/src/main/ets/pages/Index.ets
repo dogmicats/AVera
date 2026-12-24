@@ -11,12 +11,11 @@ import { NavBarWatch } from '../common/NavBarWatch';
 import { uploadCrashLog } from '../common/CrashReporter';
 import { HomeTab } from './HomeTab';
 import { LibraryTab } from './LibraryTab';
-import { FavoritesTab } from './FavoritesTab';
+import { DiscoverTab } from './DiscoverTab';
 import { ProfileTab } from './ProfileTab';
 import { AppConfig } from '../common/AppConfig';
 import { UpdateWatch } from '../common/UpdateWatch';
 import { ActorsTab } from '../ext/actors/ActorsTab';
-import { FacetsTab } from '../ext/facets/FacetsTab';
 import { ShortsView, prefetchShorts } from '../view/ShortsView';
 import { GlowOrb, ParticleField, setFxLow } from '../view/Fx';
 import { Motion, HOME_BOOT_CACHE_KEY } from '../common/Motion';
@@ -108,10 +107,11 @@ struct Index {
   @State homeRefresh: number = 0;
   /** 只驱动「静默换一批推荐」（不动骨架屏）。 */
   @State homeResume: number = 0;
-  @State favRefresh: number = 0;
+  @State discoverRefresh: number = 0;
   @State libRefresh: number = 0;
   @State actorsRefresh: number = 0;
-  @State facetsRefresh: number = 0;
+  /** 实测每个 Tab 居中盒子的屏幕 X 起点，确保共享玻璃光环像素级严丝合缝。 */
+  @State tabLefts: number[] = [-1, -1, -1, -1, -1];
   /**
    * 主题版本号（2.5.2）：设置页换色时 +1。
    *
@@ -135,13 +135,10 @@ struct Index {
   @State resumeTick: number = 0;
   /** 每次主页面不可见（切后台/进二级页）+1；负一屏据此立即暂停播放。 */
   @State pauseTick: number = 0;
-  // 「我的」永远固定在最后：扩展开关会把前面的 Tab 数量改掉，
-  // 用写死的 index 判断会把「我的」和 extension Tab 混在一起。
+  // 黄金 5-Tab 结构：首页(0) · 片库(1) · 发现(2) · 演员(3) · 我的(4)
+  private readonly discoverIndex: number = 2;
   private readonly actorIndex: number = 3;
-  private readonly facetIndex: number = AppConfig.ENABLE_ACTORS ? 4 : 3;
-  private readonly profileIndex: number = 3
-    + (AppConfig.ENABLE_ACTORS ? 1 : 0)
-    + (AppConfig.ENABLE_FACETS ? 1 : 0);
+  private readonly profileIndex: number = AppConfig.ENABLE_ACTORS ? 4 : 3;
 
   aboutToAppear(): void {
     // 负一屏跟手层要用屏宽（vp）算位移上限
@@ -325,9 +322,8 @@ struct Index {
   private refreshTabs(): void {
     this.homeRefresh++;
     this.libRefresh++;
-    this.favRefresh++;
+    this.discoverRefresh++;
     this.actorsRefresh++;
-    this.facetsRefresh++;
   }
 
   onPageShow(): void {
@@ -353,22 +349,21 @@ struct Index {
           this.homeResume++;
         }
       }
-      this.favRefresh++;
-      // 详情页把本地文件夹删了：媒体库 / 搜索里那张卡要跟着消失
+      // 详情页把本地文件夹删了：片库 / 搜索里那张卡要跟着消失
       if (Store.I.itemRemoved) {
         Store.I.itemRemoved = false;
         this.libRefresh++;
+        this.discoverRefresh++;
       }
-      // 改过元数据 / 换过封面：媒体库与标签列表都得重拉，否则还是旧图旧名
+      // 改过元数据 / 换过封面：片库与发现页重拉，否则还是旧图旧名
       if (Store.I.coverDirty) {
         Store.I.coverDirty = false;
         this.libRefresh++;
-        this.facetsRefresh++;
+        this.discoverRefresh++;
       }
-      // 分类页里改了收藏 / 隐藏才重拉标签列表：无条件重拉会把滚动位置也一起清掉
       if (Store.I.facetDirty) {
         Store.I.facetDirty = false;
-        this.facetsRefresh++;
+        this.discoverRefresh++;
       }
       if (SwipeSession.actorDirty) {
         SwipeSession.actorDirty = false;
@@ -393,8 +388,20 @@ struct Index {
     this.timers.clearAll();
   }
 
+  private recordTabBox(index: number, area: Area): void {
+    const gx: number = Number(area.globalPosition.x);
+    if (isNaN(gx) || gx <= 0 || index < 0 || index >= this.tabLefts.length) {
+      return;
+    }
+    if (Math.abs(this.tabLefts[index] - gx) >= 0.5) {
+      const next: number[] = this.tabLefts.slice();
+      next[index] = gx;
+      this.tabLefts = next;
+    }
+  }
+
   @Builder
-  TabBarItem(index: number, label: string, icon: Resource) {
+  TabBarItem(index: number, label: string, icon: Resource, isSymbol: boolean = false) {
     Column() {
       // 选中项背后垫一团柔光（不呼吸：底栏常驻，呼吸光会一直在余光里闪）。
       // 玻璃胶囊本身不动，光只从胶囊边上溢出来一点，配合系统沉浸材质才像「亮着的灯」。
@@ -456,12 +463,18 @@ struct Index {
 
         Column({ space: 2 }) {
           Stack({ alignContent: Alignment.TopEnd }) {
-            Image(icon)
-              .width(20)
-              .height(20)
-              .objectFit(ImageFit.Contain)
-              // 暗底玻璃用高明度 ACCENT_INK，避免高饱和荧光图标刺眼发毛
-              .fillColor(this.currentTab === index ? Theme.ACCENT_INK : Theme.TAB_IDLE)
+            if (isSymbol) {
+              SymbolGlyph(icon)
+                .fontSize(20)
+                .fontColor([this.currentTab === index ? Theme.ACCENT_INK : Theme.TAB_IDLE])
+            } else {
+              Image(icon)
+                .width(20)
+                .height(20)
+                .objectFit(ImageFit.Contain)
+                // 暗底玻璃用高明度 ACCENT_INK，避免高饱和荧光图标刺眼发毛
+                .fillColor(this.currentTab === index ? Theme.ACCENT_INK : Theme.TAB_IDLE)
+            }
             if (index === this.profileIndex && (this.dotClient || this.dotServer)) {
               Row()
                 .width(6.5)
@@ -487,6 +500,9 @@ struct Index {
       }
       .width(this.spotW())
       .height(44)
+      .onAreaChange((_old: Area, area: Area) => {
+        this.recordTabBox(index, area);
+      })
     }
     .width('100%')
     .height(52)
@@ -584,13 +600,13 @@ struct Index {
     } catch (e) {
       w = 390;
     }
-    const visible: number = AppConfig.ENABLE_ACTORS && AppConfig.ENABLE_FACETS ? 6 : 5;
+    const visible: number = AppConfig.ENABLE_ACTORS ? 5 : 4;
     return (w - 24) / visible;
   }
 
-  /** 单个 Tab 选中玻璃胶囊的自适应宽度：6 Tab 下既舒展又不互相碰边。 */
+  /** 单个 Tab 选中玻璃胶囊的自适应宽度：5 Tab 下舒展不拥挤。 */
   private spotW(): number {
-    return Math.min(54, Math.max(46, Math.floor(this.tabCenterStep() - 6)));
+    return Math.min(60, Math.max(50, Math.floor(this.tabCenterStep() - 10)));
   }
 
   /**
@@ -618,13 +634,13 @@ struct Index {
       TabContent() {
         LibraryTab({ refreshKey: this.libRefresh })
       }
-      .tabBar(this.TabBarItem(1, '媒体库', $r('app.media.ic_tab_lib')))
+      .tabBar(this.TabBarItem(1, '片库', $r('app.media.ic_tab_lib')))
       .backgroundColor(Theme.BG)
 
       TabContent() {
-        FavoritesTab({ refreshKey: this.favRefresh })
+        DiscoverTab({ refreshKey: this.discoverRefresh })
       }
-      .tabBar(this.TabBarItem(2, '收藏', $r('app.media.ic_tab_fav')))
+      .tabBar(this.TabBarItem(this.discoverIndex, '发现', $r('sys.symbol.wand_and_stars'), true))
       .backgroundColor(Theme.BG)
 
       // 公开扩展 actors：演员网格。关掉 ENABLE_ACTORS 时后面的 Tab index 会自动前移
@@ -633,15 +649,6 @@ struct Index {
           ActorsTab({ refreshKey: this.actorsRefresh })
         }
         .tabBar(this.TabBarItem(this.actorIndex, '演员', $r('app.media.ic_tab_actor')))
-        .backgroundColor(Theme.BG)
-      }
-
-      // 公开扩展 facets：标签 / 系列 / 制片商 分类浏览
-      if (AppConfig.ENABLE_FACETS) {
-        TabContent() {
-          FacetsTab({ refreshKey: this.facetsRefresh })
-        }
-        .tabBar(this.TabBarItem(this.facetIndex, '标签', $r('app.media.ic_tab_tag')))
         .backgroundColor(Theme.BG)
       }
 
@@ -731,12 +738,10 @@ struct Index {
         this.homeResume++;
       } else if (index === 1) {
         this.libRefresh++;
-      } else if (index === 2) {
-        this.favRefresh++;
+      } else if (index === this.discoverIndex) {
+        this.discoverRefresh++;
       } else if (index === this.actorIndex) {
         this.actorsRefresh++;
-      } else if (index === this.facetIndex) {
-        this.facetsRefresh++;
       }
     })
   }
@@ -979,8 +984,11 @@ struct Index {
     .backgroundColor(Theme.BG)
   }
 
-  /** 共享弹簧滑动底栏指示器（DESIGN_UI_RULES.md §3.5）：单实体连续沿 currentTab 滑移。 */
+  /** 共享弹簧滑动底栏指示器：优先使用 onAreaChange 实测坐标，100% 精准对齐每个 Tab 图标。 */
   private indicatorLeftX(): number {
+    if (this.currentTab >= 0 && this.currentTab < this.tabLefts.length && this.tabLefts[this.currentTab] > 0) {
+      return this.tabLefts[this.currentTab];
+    }
     const step: number = this.tabCenterStep();
     const w: number = this.spotW();
     return 12 + this.currentTab * step + (step - w) / 2;
@@ -1168,13 +1176,7 @@ struct Index {
    */
   private tabKey(index: number): string {
     if (index === 1) {
-      return 'lib';                       // 媒体库：切库
-    }
-    if (index === 2) {
-      return 'fav';                       // 收藏：切影片/剧照/演员…
-    }
-    if (AppConfig.ENABLE_FACETS && index === this.facetIndex) {
-      return 'facet';                     // 标签：切标签/系列/导演/制片商
+      return 'lib';                       // 片库：切库
     }
     return '';
   }

@@ -84,7 +84,7 @@ export struct CaretakerDigestCard {
           }
           .alignItems(VerticalAlign.Center)
 
-          Text('SLA 守护 · 异常分诊 · 定时维护')
+          Text('定时巡检 · 异常整理 · 自动维护')
             .fontSize(10.5)
             .fontColor(Theme.TEXT_FAINT)
             .maxLines(1)
@@ -108,7 +108,7 @@ export struct CaretakerDigestCard {
       Row({ space: 8 }) {
         if (this.digest !== undefined && this.digest.open_triage_count > 0) {
           Row({ space: 4 }) {
-            Text(`刮削收件箱 ${this.digest.open_triage_count}`)
+            Text(`待处理异常 ${this.digest.open_triage_count}`)
               .fontSize(11)
               .fontWeight(FontWeight.Medium)
               .fontColor(Theme.ON_ACCENT)
@@ -122,7 +122,7 @@ export struct CaretakerDigestCard {
             router.pushUrl({ url: 'pages/TriageInboxPage' });
           })
         } else {
-          Text('刮削收件箱')
+          Text('待处理异常')
             .fontSize(11)
             .fontWeight(FontWeight.Medium)
             .fontColor(Theme.ACCENT_INK)
@@ -136,7 +136,7 @@ export struct CaretakerDigestCard {
             })
         }
 
-        Text('分来源订阅池')
+        Text('追更片单池')
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
           .fontColor(Theme.TEXT)

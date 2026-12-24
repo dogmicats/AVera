@@ -1185,7 +1185,7 @@ struct CachePage {
 
               // 页面快照
               Row() {
-                Text('页面快照（冷启与切页秒开）')
+                Text('页面缓存（启动与切页更快）')
                   .fontSize(12.5)
                   .fontColor(Theme.TEXT)
                   .layoutWeight(1)

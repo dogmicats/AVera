@@ -1043,7 +1043,7 @@ struct MetaEditPage {
                 this.confirmReset();
               })
 
-            Text('改动存在服务端旁挂库，换设备不丢；换封面请到详情页。')
+            Text('改动会保存在服务端，换设备不丢；换封面请到详情页。')
               .fontSize(9)
               .fontColor(Theme.TEXT_FAINT)
               .width('100%')

@@ -29,7 +29,7 @@ import {
   YEAR_OPTIONS
 } from '../view/BrowseGrid';
 import { MarkBadges } from '../view/MarkBadges';
-import { GlassGlyph, GlassCapsule, GlassBox, GlassIcon, PageTitle } from '../view/GlassKit';
+import { GlassBack, GlassGlyph, GlassCapsule, GlassBox, GlassIcon, PageTitle } from '../view/GlassKit';
 import { ImmersiveGlass } from '../common/ImmersiveGlass';
 
 /** 收藏页顶部的一个分类标签。 */
@@ -71,6 +71,7 @@ export struct FavoritesTab {
   /** 海报列数：设置页与双指捏合共用同一个值（2.5.2）。 */
   @StorageProp('amaneCols') posterCols: number = 3;
   @Prop @Watch('onRefresh') refreshKey: number = 0;
+  @Prop showBack: boolean = false;
   /** 顶部状态栏高度（真全屏下顶栏要让出这么多，见 Index.readInsets）。 */
   @StorageProp('amaneTopInset') topInset: number = 30;
   /** 顶栏材质档位（四十一改）：与媒体库顶栏同一来源，两条栏不能一厚一薄。 */
@@ -362,9 +363,14 @@ export struct FavoritesTab {
   @Builder
   Header() {
     Row({ space: 8 }) {
-      // ★ 四十四改：左上角这一颗的**规范** ★
-      // 「位置和大小参考媒体库这一颗」= 20 号 / Bold / 白 / 暗投影，装在 46 高的玻璃胶囊里。
-      // 收藏页现在整页也在 Navigation 标题栏里，所以这颗胶囊是真的系统材质（`mat: true`）。
+      if (this.showBack) {
+        GlassBack({
+          mat: true,
+          onTap: () => {
+            router.back();
+          }
+        })
+      }
       GlassBox({ radius: 23, padH: 14, padV: 9, mat: true }) {
         PageTitle({ text: '我的收藏' })
       }

@@ -686,7 +686,7 @@ struct UpdatePage {
         .width('100%')
 
         if (!this.upPersistent) {
-          Text('提示：这台的代码目录不是单独挂载的卷，升级后重建容器会回退到镜像版本。')
+          Text('提示：当前服务端未开启独立更新目录，请直接在 NAS 上更新镜像。')
             .fontSize(9)
             .fontColor(Theme.TEXT_FAINT)
             .width('100%')
@@ -1136,13 +1136,13 @@ struct UpdatePage {
                 .width('100%')
               }
 
-              Text('发布版默认按 GitHub Release → 仓库镜像 → CDN 镜像 → 自有服务端 依次找清单；' +
+              Text('更新时会依次尝试最快的可用下载源检查新版本；' +
                 '自测版可在上面手填任意地址，连不上会自动回退到下一个源。')
                 .fontSize(9)
                 .fontColor(Theme.TEXT_FAINT)
                 .width('100%')
                 .lineHeight(14)
-              Text('这个 App 是自己签名侧载安装的，系统不允许 App 自己装自己 —— ' +
+              Text('当前安装包需手动覆盖安装，系统暂不支持应用内自动安装 —— ' +
                 '公开接口里没有安装能力。所以最后一步必须你点一下。' +
                 '下载的包会做 sha256 校验，对不上自动删掉。')
                 .fontSize(9)

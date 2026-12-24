@@ -995,7 +995,7 @@ struct TierPage {
             .fontSize(12)
             .fontColor(Theme.TEXT_DIM)
             .textAlign(TextAlign.Center)
-          Text('需要 1.4.4 以上的服务端；这一版页面已经就位')
+          Text('当前服务端暂不支持榜单功能，请更新 AVera 服务端')
             .fontSize(10)
             .fontColor(Theme.TEXT_FAINT)
         }
@@ -1325,7 +1325,7 @@ struct TierPage {
                 .width('100%')
             }
 
-            Text('每次生成都会存一张快照：之后改评分不会改已存的老图，要更新就再点一次生成。')
+            Text('每次生成都会保存当前榜单图片：之后改评分不会影响已存的老图，要更新请重新生成。')
               .fontSize(9)
               .fontColor(Theme.TEXT_FAINT)
               .width('100%')

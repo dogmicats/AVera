@@ -64,10 +64,10 @@ const TITLE_SIZE: number = 20;
 const ARROW_W: number = 16;
 
 /** 顶栏内容的横向间隙（vp）。三十二改 6 → 8：拆块之后要的就是「松」。 */
-const BAR_GAP: number = 8;
+const BAR_GAP: number = 6;
 
-/** 右侧三颗小胶囊之间的间隙（vp）。比 BAR_GAP 略小，一眼能看出是「一组三颗」。 */
-const RIGHT_GAP: number = 6;
+/** 右侧三颗小胶囊之间的间隙（vp）。 */
+const RIGHT_GAP: number = 4;
 
 
 @Component
@@ -632,8 +632,8 @@ export struct LibraryTab {
   @Builder
   LeftGlass() {
     Row({ space: BAR_GAP }) {
-      Text('媒体库')
-        .fontSize(TITLE_SIZE)
+      Text('片库')
+        .fontSize(19)
         .fontWeight(FontWeight.Bold)
         .fontColor('#FFFFFF')
         .maxLines(1)
@@ -797,9 +797,9 @@ export struct LibraryTab {
       .fontColor(this.sortCustom ? Theme.ACCENT_INK : '#FFFFFF')
       .maxLines(1)
       .textOverflow({ overflow: TextOverflow.Ellipsis })
-      .constraintSize({ maxWidth: 74 })
+      .constraintSize({ maxWidth: 64 })
       .textAlign(TextAlign.Center)
-      .padding({ left: 9, right: 9, top: 7, bottom: 7 })
+      .padding({ left: 8, right: 8, top: 7, bottom: 7 })
       .borderRadius(16)
       // 2026-11-18 三十六改：官方材质（interactive + lightEffect）。
       // 选中态走材质的 `materialColor` —— 材质生效后 `backgroundColor` 会被系统复位成透明，
@@ -874,7 +874,7 @@ export struct LibraryTab {
       // 三十四改：54 → 58，并且 `maxLines(1)`。
       // 「抽卡中」三个字 13fp Medium 实测约 39vp，54 减去左右各 8 的内边距只剩 38 ——
       // 差 1vp 就换行了（用户报「变成抽卡中以后会分行」）。宽度仍写死，切开关时布局不跳。
-      .width(58)
+      .width(50)
       .maxLines(1)
       .padding({ left: 4, right: 4, top: 7, bottom: 7 })
       .borderRadius(16)
@@ -892,7 +892,7 @@ export struct LibraryTab {
   /** 当前选库的一句话说法（顶栏上显示的那几个字）。 */
   private libLabel(): string {
     if (this.activeGroupKey.length > 0) {
-      return this.activeGroupName.length > 0 ? this.activeGroupName : '我的分组';
+      return this.activeGroupName.length > 0 ? this.activeGroupName : '我的片单';
     }
     if (this.activeIds.length === 0) {
       return '全部';
@@ -925,7 +925,7 @@ export struct LibraryTab {
 
           if (this.smartGroups.length > 0) {
             Divider().color(Theme.STROKE).strokeWidth(0.5).margin({ top: 4, bottom: 2 })
-            Text('我的分组（点击切换）')
+            Text('我的片单（点击切换）')
               .fontSize(11)
               .fontColor(Theme.TEXT_FAINT)
               .width('100%')

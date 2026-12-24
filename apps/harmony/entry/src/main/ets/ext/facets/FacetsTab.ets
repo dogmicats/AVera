@@ -10,7 +10,7 @@ import { ChipOption, SortOption } from '../../common/BrowseOptions';
 import { MergeBar } from '../merge/MergeBar';
 import { KeywordBox } from '../../view/KeywordBox';
 import { BottomSheet, ChipGroup, ChipRow, SortSheet, ToolPill } from '../../view/ListSheets';
-import { GlassBox, GlassCapsule, GlassSearchBar, PageTitle } from '../../view/GlassKit';
+import { GlassBack, GlassBox, GlassCapsule, GlassSearchBar, PageTitle } from '../../view/GlassKit';
 import { ImmersiveGlass } from '../../common/ImmersiveGlass';
 import {
   FacetItem, FacetList, FacetParams, FacetPick, facetLabel, pickOf, safeFacetList
@@ -59,6 +59,7 @@ export struct FacetsTab {
   /** 海报列数：设置页与双指捏合共用同一个值（2.5.2）。 */
   @StorageProp('amaneCols') posterCols: number = 3;
   @Prop @Watch('onRefresh') refreshKey: number = 0;
+  @Prop showBack: boolean = false;
   /** 顶部状态栏高度（真全屏下顶栏要让出这么多，见 Index.readInsets）。 */
   @StorageProp('amaneTopInset') topInset: number = 30;
   @State items: FacetItem[] = [];
@@ -926,6 +927,14 @@ export struct FacetsTab {
     Column({ space: 4 }) {
       // 第一行：左上角标题胶囊（46 / 20 Bold，与媒体库同规范）+ 右侧三颗真材质胶囊
       Row({ space: 6 }) {
+        if (this.showBack) {
+          GlassBack({
+            mat: true,
+            onTap: () => {
+              router.back();
+            }
+          })
+        }
         GlassBox({ radius: 23, padH: 14, padV: 9, mat: true }) {
           PageTitle({ text: facetLabel(this.kind) })
         }
