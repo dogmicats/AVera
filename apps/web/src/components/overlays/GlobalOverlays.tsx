@@ -232,6 +232,7 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
   const [harnessCfg, setHarnessCfg] = useState<ExternalHarnessConfig>(() => loadExternalHarnessConfig());
   const [harnessMenuOpen, setHarnessMenuOpen] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [enrichingSmart, setEnrichingSmart] = useState(false);
   const [pendingMode, setPendingMode] = useState<SearchMode | null>(null);
   const [result, setResult] = useState<SmartSearchResponse | null>(null);
   const [resultScopeHasFilm, setResultScopeHasFilm] = useState(true);
@@ -330,6 +331,7 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
     setQuery(value);
     setMode('words');
     setLoading(false);
+    setEnrichingSmart(false);
     setPendingMode(null);
     setFailure('');
     setResult(null);
@@ -354,6 +356,7 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
       setMode('words');
       setResult(null);
       setResultScopeHasFilm(true);
+      setEnrichingSmart(false);
       setFailure('');
       setDropChips([]);
       setOffset(0);
@@ -389,6 +392,7 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
     ++sugSeqRef.current;
     inFlightRef.current = { seq, mode: effectiveNext, query: trimmed, start, dropsKey, scopeKey: reqScopeKey };
     setLoading(true);
+    setEnrichingSmart(false);
     setPendingMode(effectiveNext);
     setFailure('');
     setSugs([]);
@@ -411,44 +415,81 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
           return;
         }
       } else {
-        // 一步到位统一基座搜索：并行执行片名/番号/演员检索 + 本地剧情/剧照/语义检索（零 AI 额度），合并去重不漏结果
+        // 两阶段无阻塞极速搜索：先在 ~30ms 内立显片名/番号/演员结果，同时后台静默合并剧情与剧照匹配
         const browsePromise = reqScopeHasFilm
           ? fetchBrowse({ q: trimmed, qmode: effectiveNext === 'any' ? 'or' : 'and', limit: searchPage, offset: start })
               .catch(() => null)
           : Promise.resolve({ items: [] as SmartSearchResponse['movies'], total: 0 });
-        const smartPromise = !start && reqScopeHasFilm
+        const wantSmart = !start && reqScopeHasFilm;
+        const smartPromise = wantSmart
           ? runSmartSearch(trimmed, drops, false).catch(() => null)
           : Promise.resolve(null);
-        const [page, smart] = await Promise.all([browsePromise, smartPromise]);
+
+        const page = await browsePromise;
         if (seq !== searchSeqRef.current) return;
-        if (!page && !smart) throw new Error('search unavailable');
-        const seenIds = new Set<number>();
-        const mergedMovies: SmartSearchResponse['movies'] = [];
-        for (const m of page?.items ?? []) {
-          if (!seenIds.has(m.id)) {
-            seenIds.add(m.id);
-            mergedMovies.push(m);
-          }
-        }
-        for (const m of smart?.movies ?? []) {
-          if (!seenIds.has(m.id)) {
-            seenIds.add(m.id);
-            mergedMovies.push(m);
-          }
-        }
-        const mergedTotal = Math.max(page?.total ?? 0, smart?.total ?? 0, mergedMovies.length);
-        response = {
+
+        const baseMovies: SmartSearchResponse['movies'] = [...(page?.items ?? [])];
+        const baseResponse: SmartSearchResponse = {
           ok: true,
           q: trimmed,
-          total: mergedTotal,
-          movies: mergedMovies,
-          stills: smart?.stills ?? [],
-          scenes: smart?.scenes ?? smart?.chapters ?? [],
-          chapters: smart?.chapters ?? [],
-          chips: smart?.chips ?? smart?.parsed?.chip_objs ?? [],
-          parsed: smart?.parsed,
-          notice: mergedMovies.length === 0 ? smart?.notice : undefined,
+          total: Math.max(page?.total ?? 0, baseMovies.length),
+          movies: baseMovies,
+          stills: [],
+          scenes: [],
+          chapters: [],
+          chips: [],
         };
+
+        if (wantSmart) {
+          // Immediately paint browse hits if we already have them (or non-film scope) so users never wait on smart search
+          if (baseMovies.length > 0) {
+            setMode(effectiveNext);
+            setOffset(start);
+            setDropChips(drops);
+            setResultScopeHasFilm(reqScopeHasFilm);
+            setResult(baseResponse);
+            setActiveTab('movies');
+            setLoading(false);
+            setPendingMode(null);
+            setEnrichingSmart(true);
+            resultsPane.current?.scrollTo(0, 0);
+          }
+
+          const smart = await smartPromise;
+          if (seq !== searchSeqRef.current) return;
+          setEnrichingSmart(false);
+          if (!page && !smart) throw new Error('search unavailable');
+          const seenIds = new Set<number>();
+          const mergedMovies: SmartSearchResponse['movies'] = [];
+          for (const m of baseMovies) {
+            if (!seenIds.has(m.id)) {
+              seenIds.add(m.id);
+              mergedMovies.push(m);
+            }
+          }
+          for (const m of smart?.movies ?? []) {
+            if (!seenIds.has(m.id)) {
+              seenIds.add(m.id);
+              mergedMovies.push(m);
+            }
+          }
+          const mergedTotal = Math.max(page?.total ?? 0, smart?.total ?? 0, mergedMovies.length);
+          response = {
+            ok: true,
+            q: trimmed,
+            total: mergedTotal,
+            movies: mergedMovies,
+            stills: smart?.stills ?? [],
+            scenes: smart?.scenes ?? smart?.chapters ?? [],
+            chapters: smart?.chapters ?? [],
+            chips: smart?.chips ?? smart?.parsed?.chip_objs ?? [],
+            parsed: smart?.parsed,
+            notice: mergedMovies.length === 0 ? smart?.notice : undefined,
+          };
+        } else {
+          if (!page) throw new Error('search unavailable');
+          response = baseResponse;
+        }
       }
       if (seq !== searchSeqRef.current) return;
       setMode(effectiveNext);
@@ -512,6 +553,7 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
     } finally {
       if (seq === searchSeqRef.current) {
         setLoading(false);
+        setEnrichingSmart(false);
         setPendingMode(null);
         inFlightRef.current = null;
       }
@@ -774,6 +816,11 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
                       : `${mode === 'any' ? '任一词符合' : '综合搜索'} · ${total} 部`}
                 </span>
               )}
+              {enrichingSmart ? (
+                <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ink)]">
+                  <RefreshCw className="w-3 h-3 animate-spin" /> 正在补充剧情与剧照匹配…
+                </span>
+              ) : null}
               {aiOn && !resultIsAi ? (
                 <span className="text-[11px] text-[var(--ink)]">· 已开启 AI，提交后用 AI 重查</span>
               ) : wandOn && !aiOn && !resultIsSpoken ? (

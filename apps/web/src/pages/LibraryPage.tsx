@@ -15,7 +15,6 @@ import {
   ChevronUp,
   BookmarkPlus,
   Columns3,
-  Compass,
   Eye,
   Grid2x2,
   Image as ImageIcon,
@@ -244,26 +243,6 @@ export const LibraryPage: React.FC = () => {
   const [expandedLibraries, setExpandedLibraries] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
   const [manageGroupsOpen, setManageGroupsOpen] = useState(false);
-  const [groupExploreOpen, setGroupExploreOpen] = useState(false);
-  const groupExploreRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    if (!groupExploreOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (groupExploreRef.current && !groupExploreRef.current.contains(e.target as Node)) {
-        setGroupExploreOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setGroupExploreOpen(false);
-    };
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [groupExploreOpen]);
-  useEffect(() => { setGroupExploreOpen(false); }, [activeGroupKey]);
 
   const [quickScrapeOpen, setQuickScrapeOpen] = useState(false);
   const [quickScrapeInput, setQuickScrapeInput] = useState('');
@@ -1402,69 +1381,6 @@ export const LibraryPage: React.FC = () => {
                   : `${total} ${seriesCollapse ? '个系列' : browseQuery.seriesCollapse ? '项' : '部'}`}
               </span>
             ) : null}
-            {activeGroup ? (
-              <div ref={groupExploreRef} className="relative">
-                <GlassCapsule
-                  size="sm"
-                  active={groupExploreOpen}
-                  aria-expanded={groupExploreOpen}
-                  onClick={() => setGroupExploreOpen((v) => !v)}
-                  title="仅在此片单范围内查看演员、剧情桥段、视觉画廊或导演与分类"
-                >
-                  <Compass className="w-3.5 h-3.5 text-[var(--ink)]" />
-                  <span>探索此片单</span>
-                  <ChevronDown className={`w-3 h-3 transition-transform ${groupExploreOpen ? 'rotate-180' : ''}`} />
-                </GlassCapsule>
-                {groupExploreOpen ? (
-                  <div className="absolute left-0 mt-2 w-52 p-1.5 rounded-2xl bg-[var(--bg-raised)] backdrop-blur-2xl border border-[var(--stroke-hi)] edge-light z-50 shadow-2xl space-y-0.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setGroupExploreOpen(false);
-                        navigate(`/actors?group=${encodeURIComponent(activeGroup.group_key)}`);
-                      }}
-                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-white/90 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer text-left"
-                    >
-                      <Users className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
-                      <span>片单内的演员</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setGroupExploreOpen(false);
-                        navigate(`/discover?tab=plot&group=${encodeURIComponent(activeGroup.group_key)}`);
-                      }}
-                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-white/90 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer text-left"
-                    >
-                      <Sparkles className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
-                      <span>片单内的剧情桥段</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setGroupExploreOpen(false);
-                        navigate(`/discover?tab=gallery&group=${encodeURIComponent(activeGroup.group_key)}`);
-                      }}
-                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-white/90 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer text-left"
-                    >
-                      <ImageIcon className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
-                      <span>片单内的视觉画廊</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setGroupExploreOpen(false);
-                        navigate(`/facets?kind=director&group=${encodeURIComponent(activeGroup.group_key)}`);
-                      }}
-                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-white/90 hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer text-left"
-                    >
-                      <Tag className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
-                      <span>片单内的导演与分类</span>
-                    </button>
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
             {canShowPicks && !activeGroupKey ? (
               <div className="flex flex-wrap items-center gap-1.5">
                 <div
@@ -1790,6 +1706,38 @@ export const LibraryPage: React.FC = () => {
               </GlassCapsule>
             );
           })()}
+          <GlassCapsule
+            size="sm"
+            onClick={() => {
+              const sp = new URLSearchParams();
+              if (activeGroupKey) sp.set('group', activeGroupKey);
+              if (contentType) sp.set('ct', contentType);
+              if (libraryIds.length) sp.set('libs', libraryIds.join(','));
+              if (q.trim()) sp.set('q', q.trim());
+              if (stock && stock !== 'all' && stock !== 'owned') sp.set('stock', stock);
+              if (marks.length) sp.set('marks', marks.join(','));
+              if (watchState) sp.set('state', watchState);
+              if (minRating > 0) sp.set('myrating', String(minRating));
+              if (minScore > 0) sp.set('min_score', String(minScore));
+              if (multiOnly) sp.set('multi', '1');
+              if (yearFrom.trim()) sp.set('year_from', yearFrom.trim());
+              if (yearTo.trim()) sp.set('year_to', yearTo.trim());
+              if (studio.trim()) sp.set('studio', studio.trim());
+              if (series.trim()) sp.set('series', series.trim());
+              if (director.trim()) sp.set('director', director.trim());
+              if (tagNames.length) sp.set('tag_names', tagNames.join(','));
+              const qs = sp.toString();
+              navigate(qs ? `/advanced-filter?${qs}` : '/advanced-filter');
+            }}
+            title={
+              activeGroup
+                ? `带入片单「${activeGroup.name}」与当前条件进入高级筛选`
+                : '带入当前范围与条件进入多维高级筛选（支持造型、剧情、排除等）'
+            }
+          >
+            <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />
+            <span>高级筛选</span>
+          </GlassCapsule>
 
           {isAdmin && !transport.isDemoMode() && !bossMode ? (
             <div ref={quickScrapeRef} className="relative">

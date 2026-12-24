@@ -180,7 +180,7 @@ export interface BrowseQueryParams {
   series?: string;
   director?: string;
   tagNames?: string[];
-  state?: '' | 'unwatched' | 'watched' | 'fav' | 'rated';
+  state?: '' | 'unwatched' | 'unfinished' | 'watched' | 'fav' | 'rated';
   collectionId?: number;
   watchLater?: boolean;
   multiVersion?: boolean;
@@ -212,6 +212,8 @@ export interface BrowseQueryParams {
   satisfied?: boolean;
   minSatisfaction?: number;
   hasPicks?: boolean;
+  excludeStudio?: string;
+  excludeSeries?: string;
   myRatingNone?: boolean;
   singleVersion?: boolean;
   criteria?: Record<string, string>;
@@ -297,6 +299,8 @@ export function browseParams(params: BrowseQueryParams): URLSearchParams {
   else if (params.myRatingNone) sp.set('myrating', 'none');
   if (params.singleVersion) sp.set('multi', '0');
   if (params.excludeDirector?.trim()) sp.set('exclude_director', params.excludeDirector.trim());
+  if (params.excludeStudio?.trim()) sp.set('exclude_studio', params.excludeStudio.trim());
+  if (params.excludeSeries?.trim()) sp.set('exclude_series', params.excludeSeries.trim());
   if (params.excludeActorIds && params.excludeActorIds.length > 0) sp.set('exclude_actor_id', params.excludeActorIds.join(','));
   if (params.excludeTagNames && params.excludeTagNames.length > 0) sp.set('exclude_tag_names', params.excludeTagNames.join(','));
   if (params.stock && params.stock !== 'all') sp.set('stock', params.stock);

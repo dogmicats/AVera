@@ -1664,10 +1664,12 @@ export interface WaitTarget {
   min_edition?: WaitTargetEdition;
 }
 
-export function setPoolTarget(itemId: number, target: WaitTarget | null) {
+export function setPoolTarget(itemId: number, target: WaitTarget | null, autoDownload?: boolean) {
+  const payload: Record<string, unknown> = { target };
+  if (autoDownload !== undefined) payload.auto_download = autoDownload;
   return transport.request<{ state: 'wanted' | 'fulfilled'; target_met: boolean; target_online: boolean }>(
     '/api/v1/pool/items/' + itemId + '/target',
-    { method: 'PUT', body: JSON.stringify({ target }) },
+    { method: 'PUT', body: JSON.stringify(payload) },
   );
 }
 
@@ -1723,6 +1725,23 @@ export interface WantedRecheckResult {
 
 export function recheckWantedPool(limit = 6): Promise<WantedRecheckResult> {
   return transport.request<WantedRecheckResult>('/api/v1/pool/wanted/recheck', {
+    method: 'POST',
+    body: JSON.stringify({ limit }),
+    timeoutMs: 60000,
+  });
+}
+
+export interface WantedDispatchReadyResult {
+  ok: boolean;
+  dispatched: number;
+  skipped: number;
+  failed: number;
+  total_candidates: number;
+  message?: string;
+}
+
+export function dispatchReadyWantedPool(limit = 50): Promise<WantedDispatchReadyResult> {
+  return transport.request<WantedDispatchReadyResult>('/api/v1/pool/wanted/dispatch-ready', {
     method: 'POST',
     body: JSON.stringify({ limit }),
     timeoutMs: 60000,

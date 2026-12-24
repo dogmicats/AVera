@@ -59,6 +59,73 @@ def test_gallery_preferences_and_visual_deck(tmp_path):
     assert not load_visual_signals(ctx.db, 1, ["V0"])["user_term_weights"]
 
 
+def test_showcase_rotates_between_adjacent_batches(tmp_path):
+    _, ctx = _make_app_client(tmp_path)
+    rows = [{"id": i + 1, "canonical_key": f"ROT-{i}", "actors": [f"Actor-{i}"]} for i in range(10)]
+    with ctx.db.catalog_db() as conn:
+        for i in range(10):
+            conn.execute("INSERT INTO actors(canonical_name,gender,updated_at) VALUES(?,'female','now')", (f"Actor-{i}",))
+    terms = {r["canonical_key"]: ({"ol"} if i < 5 else {"black-stockings"}) for i, r in enumerate(rows)}
+    context = {"visual_signals": {"ck_terms": terms, "user_term_weights": {"ol": 8, "black-stockings": 4}}}
+    def selected(batch):
+        return next(d for d in build_daily_decks(ctx.db, rows, rows, context, "visual", "2026-12-24", 1, batch) if d["kind"] == "style_showcase")
+    assert selected(0)["title"] != selected(1)["title"]
+    assert selected(1)["title"] != selected(2)["title"]
+    assert selected(0) == selected(0)
+
+
+def test_daily_entry_points_share_snapshot(tmp_path, monkeypatch):
+    _, ctx = _make_app_client(tmp_path)
+    with ctx.db.catalog_db() as conn:
+        upsert_catalog_item(conn, canonical_key="SNAP-1", number="SNAP-1", title="Snapshot")
+    cache = ctx.search_curate._daily_snapshot_cache
+    get = cache.get_or_create
+    loads = []
+    def instrument(key, load, **kwargs):
+        def counted():
+            loads.append(1)
+            return load()
+        return get(key, counted, **kwargs)
+    monkeypatch.setattr(cache, "get_or_create", instrument)
+    ctx.search_curate.build_daily_recommendations(user_id=1, date_iso="2026-12-24")
+    ctx.search_curate.build_daily_decks(user_id=1, date_iso="2026-12-24")
+    assert len(loads) == 1
+    with ctx.db.catalog_db() as conn:
+        upsert_catalog_item(conn, canonical_key="SNAP-2", number="SNAP-2", title="Second")
+    ctx.search_curate.build_daily_decks(user_id=1, date_iso="2026-12-24")
+    assert len(loads) == 2
+
+
+def test_consecutive_batches_never_repeat_primary_themes(tmp_path):
+    _, ctx = _make_app_client(tmp_path)
+    rows = [{"id": i + 1, "canonical_key": f"THEME-{i}", "actors": [f"ThemeActor-{i}"]} for i in range(15)]
+    with ctx.db.catalog_db() as conn:
+        conn.executemany("INSERT INTO actors(canonical_name,gender,updated_at) VALUES(?,'female','now')",
+                         [(f"ThemeActor-{i}",) for i in range(15)])
+    terms = ("ol", "black-stockings", "maid")
+    signals = {"ck_terms": {row["canonical_key"]: {terms[i // 5]} for i, row in enumerate(rows)},
+               "user_term_weights": Counter({term: 5 for term in terms})}
+    batches = [build_daily_decks(ctx.db, rows, rows, {"visual_signals": signals}, "all",
+                                "2026-12-24", 1, batch, limit_decks=4) for batch in range(3)]
+    tokens = [[(deck.get("formula_tags") or [deck["title"]])[0].casefold() for deck in batch] for batch in batches]
+    assert all(tokens)
+    assert all(len(t) == len(set(t)) for t in tokens)
+    assert not set(tokens[0]) & set(tokens[1])
+    assert not set(tokens[1]) & set(tokens[2])
+
+
+def test_director_and_cloud_recipes_use_real_signals(tmp_path):
+    _, ctx = _make_app_client(tmp_path)
+    rows = [{"id": i + 1, "canonical_key": f"GEM-{i}", "actors": [],
+             "director": "Director" if i < 4 else "", "rating_val": 8,
+             "no_local": 4 <= i < 8} for i in range(12)]
+    decks = build_daily_decks(ctx.db, rows, rows, {"director_w": {"Director": 2}},
+                              "all", "2026-12-24", 1, 0, limit_decks=20)
+    by_kind = {d["kind"]: d for d in decks}
+    assert {"director_gems", "cloud_gems"} <= set(by_kind)
+    assert {x["canonical_key"] for x in by_kind["cloud_gems"]["items"]} == {f"GEM-{i}" for i in range(4, 8)}
+
+
 def test_daily_endpoints_and_saved_rules(tmp_path):
     client, ctx = _make_app_client(tmp_path)
     headers = _login_headers(client)

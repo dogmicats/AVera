@@ -18,6 +18,22 @@ def received(client, ctx, *, mapped=True):
     return remote, item, _catalog(ctx, KEY)
 
 
+def test_mark_arrived_requires_revision_and_records_receipt(api):
+    client, ctx = api
+    remote, task, _ = received(client, ctx)
+    calls = list(remote.calls)
+    assert "mark_arrived" in client.get(BASE).json()["items"][0]["actions"]
+    with pytest.raises(ValueError):
+        ctx.downloads.change(1, task["task_id"], "mark_arrived", task["revision"] - 1)
+    response = client.post(BASE + "/tasks/" + task["task_id"], json={"action": "mark_arrived", "revision": task["revision"]})
+    assert response.is_success, response.text
+    result = response.json()
+    assert result["state"] == "completed" and result["progress"] == 100
+    with txn(ctx) as c:
+        assert c.execute("SELECT event FROM download_receipts WHERE task_id=? ORDER BY revision DESC LIMIT 1", (task["task_id"],)).fetchone()[0] == "marked_arrived"
+    assert remote.calls == calls
+
+
 def test_reconcile_existing_receipt_once_without_receiver(api):
     client, ctx = api
     service, old, iid = received(client, ctx)
