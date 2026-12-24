@@ -2807,6 +2807,56 @@ export async function resumeV1IdleBackfill(): Promise<{
   return transport.request('/api/v1/llm/resume-idle', { method: 'POST', body: '{}' });
 }
 
+export async function fetchDailyDecksV1(
+  mode: 'all' | 'plot' | 'visual' | 'explore' = 'all',
+  batch = 0,
+  limit = 12,
+): Promise<{
+  ok: boolean;
+  mode: 'all' | 'plot' | 'visual' | 'explore';
+  batch: number;
+  decks: import('@/types/amane').DailyDeck[];
+  recommend: import('@/types/amane').MediaItem[];
+}> {
+  const sp = new URLSearchParams();
+  if (mode && mode !== 'all') sp.set('mode', mode);
+  if (batch > 0) sp.set('batch', String(batch));
+  if (limit !== 12) sp.set('limit', String(limit));
+  const qs = sp.toString();
+  return transport.request(`/api/v1/daily/decks${qs ? `?${qs}` : ''}`);
+}
+
+export async function saveDailyDeckV1(payload: {
+  title: string;
+  subtitle?: string;
+  save_mode?: 'auto' | 'dynamic' | 'snapshot';
+  save_rules?: Record<string, unknown>;
+  item_ids?: number[];
+}): Promise<{
+  ok: boolean;
+  kind: 'dynamic' | 'snapshot';
+  id: number;
+  name: string;
+  count?: number;
+  auto_updating?: boolean;
+  message?: string;
+}> {
+  return transport.request('/api/v1/daily/decks/save', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function dismissDailyItemV1(payload: {
+  canonical_key?: string;
+  item_id?: number;
+}): Promise<{ ok: boolean }> {
+  return transport.request('/api/v1/daily/dismiss', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function fetchLlmProfiles(): Promise<Array<Record<string, unknown>>> {
   const res = await transport.request<{ items?: Array<Record<string, unknown>>; profiles?: Array<Record<string, unknown>> }>('/api/v1/llm/profiles');
   return res.items || res.profiles || [];
@@ -3029,7 +3079,7 @@ export async function fetchTierSnapshotDetailV1(sid: number): Promise<Record<str
   return transport.request(`/api/v1/tier/snapshots/${sid}`);
 }
 
-// --- 13. Full 14-Report Stats, Annual Report, Cast Tokens, Virtual Facets, Update Manifest ---
+// --- 13. Full 14-Report Stats, Annual Report, Satisfaction Check-ins, Cast Tokens, Virtual Facets, Update Manifest ---
 export async function fetchStatsReport(
   endpoint:
     | 'overview'
@@ -3044,11 +3094,70 @@ export async function fetchStatsReport(
     | 'dropcurve'
     | 'idle'
     | 'funnel'
-    | 'conflict',
+    | 'conflict'
+    | 'satisfaction',
   query = '',
 ): Promise<Record<string, unknown>> {
   const qs = query ? `?${query}` : '';
   return transport.request(`/api/v1/stats/${endpoint}${qs}`);
+}
+
+export interface SatisfactionEvent {
+  id: number;
+  marked_date: string;
+  local_hour: number;
+  position_sec: number;
+  duration_sec: number;
+  source_id: number;
+  note: string;
+  created_at: string;
+}
+
+export interface SatisfactionSummary {
+  ok?: boolean;
+  id?: number;
+  removed_id?: number;
+  canonical_key: string;
+  count: number;
+  last_at: string;
+  events: SatisfactionEvent[];
+}
+
+export async function fetchSatisfactionV1(canonicalKey: string): Promise<SatisfactionSummary> {
+  return transport.request(`/api/v1/satisfaction/${encodeURIComponent(canonicalKey)}`);
+}
+
+export async function recordSatisfactionV1(
+  canonicalKey: string,
+  payload: {
+    position_sec?: number;
+    duration_sec?: number;
+    source_id?: number;
+    local_hour?: number;
+    marked_date?: string;
+    note?: string;
+  } = {},
+): Promise<SatisfactionSummary> {
+  return transport.request(`/api/v1/satisfaction/${encodeURIComponent(canonicalKey)}`, {
+    method: 'POST',
+    body: JSON.stringify({
+      local_hour: new Date().getHours(),
+      ...payload,
+    }),
+  });
+}
+
+export async function undoLatestSatisfactionV1(canonicalKey: string): Promise<SatisfactionSummary> {
+  return transport.request(`/api/v1/satisfaction/${encodeURIComponent(canonicalKey)}/latest`, {
+    method: 'DELETE',
+  });
+}
+
+export async function clearSatisfactionV1(canonicalKey = ''): Promise<{ ok: boolean; deleted: number }> {
+  const path = canonicalKey
+    ? `/api/v1/satisfaction/${encodeURIComponent(canonicalKey)}`
+    : '/api/v1/satisfaction';
+  return transport.request(path, { method: 'DELETE' });
 }
 
 export async function fetchCastTokens(): Promise<Array<Record<string, unknown>>> {

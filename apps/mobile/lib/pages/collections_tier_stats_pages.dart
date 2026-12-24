@@ -341,20 +341,14 @@ class PlaylistsPage extends StatefulWidget {
 
 class _PlaylistsPageState extends State<PlaylistsPage>
     with WidgetsBindingObserver {
-  static const List<String> _endpoints = [
-    '/api/v1/collections/smart',
-    '/api/v1/collections/moments',
-    '/api/v1/collections',
-  ];
-  static const List<String> _tabLabels = ['动态智能片单', '片段精选', '静态收藏夹'];
-  static const List<String> _emptyTitles = ['暂无动态智能片单', '暂无片段精选', '暂无静态收藏夹'];
+  static const List<String> _tabLabels = ['我的片单', '片段精选'];
+  static const List<String> _emptyTitles = ['暂无片单', '暂无片段精选'];
   static const List<String> _emptySubtitles = [
-    '按规则自动归类的片单会显示在这里。',
+    '从首页「今日策划片单」一键收藏，或手动创建的片单都会统一显示在这里。',
     '在作品详情或播放器中收藏章节与片段后，会整理在这里。',
-    '创建或加入静态收藏夹后，会显示在这里。',
   ];
 
-  int _seg = 0; // 0: 智能片单, 1: 片段精选, 2: 静态收藏夹
+  int _seg = 0; // 0: 我的片单（统一收口）, 1: 片段精选
   String _loadedScopeKey = '';
   bool _inForeground = true;
   int _epoch = 0;
@@ -367,12 +361,12 @@ class _PlaylistsPageState extends State<PlaylistsPage>
   bool _confirmingRemove = false;
   final Set<String> _removingKeys = <String>{};
 
-  final List<int> _tabSeq = [0, 0, 0];
-  final List<bool> _tabLoading = [false, false, false];
-  final List<bool> _tabLoaded = [false, false, false];
-  final List<String> _tabError = ['', '', ''];
-  final List<int> _tabStatus = [0, 0, 0];
-  final List<List<Map<String, dynamic>>> _tabItems = [const [], const [], const []];
+  final List<int> _tabSeq = [0, 0];
+  final List<bool> _tabLoading = [false, false];
+  final List<bool> _tabLoaded = [false, false];
+  final List<String> _tabError = ['', ''];
+  final List<int> _tabStatus = [0, 0];
+  final List<List<Map<String, dynamic>>> _tabItems = [const [], const []];
 
   String _scopeKey(AveraAppState app) =>
       '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
@@ -441,7 +435,7 @@ class _PlaylistsPageState extends State<PlaylistsPage>
   void _resetState() {
     _epoch++;
     _playSeq++;
-    for (var i = 0; i < 3; i++) {
+    for (var i = 0; i < 2; i++) {
       _tabSeq[i]++;
       _tabLoading[i] = false;
       _tabLoaded[i] = false;
@@ -457,7 +451,7 @@ class _PlaylistsPageState extends State<PlaylistsPage>
   }
 
   void _scheduleLoadAll() {
-    for (var i = 0; i < 3; i++) {
+    for (var i = 0; i < 2; i++) {
       _tabLoading[i] = true;
     }
     final epoch = _epoch;
@@ -506,7 +500,7 @@ class _PlaylistsPageState extends State<PlaylistsPage>
         _loadedScopeKey = nextScope;
         _resetState();
         if (app.isLoggedIn) {
-          for (var i = 0; i < 3; i++) {
+          for (var i = 0; i < 2; i++) {
             _tabLoading[i] = true;
           }
         }
@@ -528,7 +522,7 @@ class _PlaylistsPageState extends State<PlaylistsPage>
     super.dispose();
   }
 
-  Future<void> _loadAll() => Future.wait([_loadTab(0), _loadTab(1), _loadTab(2)]);
+  Future<void> _loadAll() => Future.wait([_loadTab(0), _loadTab(1)]);
 
   Future<void> _loadTab(int seg, {bool silent = false}) async {
     if (!mounted) return;
@@ -543,20 +537,38 @@ class _PlaylistsPageState extends State<PlaylistsPage>
       if (!silent) _tabStatus[seg] = 0;
     });
     try {
-      final res = await app.api.getJson(_endpoints[seg]);
-      if (!_tabAlive(epoch, scope, seg, seq)) return;
-      if ((res.containsKey('raw') && !res.containsKey('items')) ||
-          (res.containsKey('items') && res['items'] is! List)) {
-        throw const FormatException('invalid payload');
+      final List<Map<String, dynamic>> list;
+      if (seg == 0) {
+        final results = await Future.wait([
+          app.api.getJson('/api/v1/collections/smart').catchError((_) => <String, dynamic>{'items': const []}),
+          app.api.getJson('/api/v1/collections'),
+        ]);
+        if (!_tabAlive(epoch, scope, seg, seq)) return;
+        final smartList = ((results[0]['items'] as List?) ?? const [])
+            .whereType<Map>()
+            .map((e) => <String, dynamic>{...Map<String, dynamic>.from(e), '_auto_updating': true})
+            .toList();
+        final staticList = ((results[1]['items'] as List?) ?? const [])
+            .whereType<Map>()
+            .map((e) => <String, dynamic>{...Map<String, dynamic>.from(e), '_auto_updating': false})
+            .toList();
+        list = [...smartList, ...staticList];
+      } else {
+        final res = await app.api.getJson('/api/v1/collections/moments');
+        if (!_tabAlive(epoch, scope, seg, seq)) return;
+        if ((res.containsKey('raw') && !res.containsKey('items')) ||
+            (res.containsKey('items') && res['items'] is! List)) {
+          throw const FormatException('invalid payload');
+        }
+        final rawItems = res['items'] as List?;
+        if (rawItems == null) {
+          throw const FormatException('missing items');
+        }
+        list = rawItems
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
       }
-      final rawItems = res['items'] as List?;
-      if (seg == 1 && rawItems == null) {
-        throw const FormatException('missing items');
-      }
-      final list = (rawItems ?? const [])
-          .whereType<Map>()
-          .map((e) => Map<String, dynamic>.from(e))
-          .toList();
       setState(() {
         _tabItems[seg] = list;
         _tabLoaded[seg] = true;
@@ -890,6 +902,11 @@ class _PlaylistsPageState extends State<PlaylistsPage>
   Widget _buildSimplePlaylistCard(Map<String, dynamic> item, AveraPalette pal) {
     final name = _trimStr(item['name']);
     final desc = _trimStr(item['description']);
+    final autoUpdating = item['_auto_updating'] == true;
+    final count = _strictIntVal(item['matched_count']) ??
+        _strictIntVal(item['match_count']) ??
+        _strictIntVal(item['count']) ??
+        _strictIntVal(item['n']);
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
@@ -900,13 +917,41 @@ class _PlaylistsPageState extends State<PlaylistsPage>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            name.isNotEmpty ? name : '未命名片单',
-            style: const TextStyle(
-              fontSize: 15,
-              fontWeight: FontWeight.w600,
-              color: AveraTokens.textPrimary,
-            ),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  name.isNotEmpty ? name : '未命名片单',
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: AveraTokens.textPrimary,
+                  ),
+                ),
+              ),
+              if (autoUpdating)
+                Container(
+                  margin: const EdgeInsets.only(left: 6),
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: const Color(0x2634D399),
+                    borderRadius: BorderRadius.circular(99),
+                    border: Border.all(color: const Color(0x5534D399), width: 0.6),
+                  ),
+                  child: const Text(
+                    '自动更新',
+                    style: TextStyle(fontSize: 10, color: Color(0xFF6EE7B7), fontWeight: FontWeight.w500),
+                  ),
+                ),
+              if (count != null)
+                Padding(
+                  padding: const EdgeInsets.only(left: 8),
+                  child: Text(
+                    '$count 部',
+                    style: TextStyle(fontSize: 12, color: pal.ink),
+                  ),
+                ),
+            ],
           ),
           if (desc.isNotEmpty) ...[
             const SizedBox(height: 4),
@@ -1349,7 +1394,7 @@ class _PlaylistsPageState extends State<PlaylistsPage>
       body: DynamicAmbientBackdrop(
         child: Column(
           children: [
-            const NavHeader(title: '片单与片段精选', subtitle: '动态规则片单 · 片段回看 · 收藏夹'),
+            const NavHeader(title: '我的片单与片段精选', subtitle: '收藏与自动更新片单统一收纳 · 片段回看'),
             Padding(
               padding: const EdgeInsets.fromLTRB(AveraTokens.pagePad, 0, AveraTokens.pagePad, 10),
               child: SizedBox(

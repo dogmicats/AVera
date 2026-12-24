@@ -497,6 +497,79 @@ class SearchAndCurateService:
     def invalidate_daily_recommendations_cache(self, user_id: int | None = None) -> None:
         self._daily_cache.clear(None if user_id is None else lambda key: key[0] == user_id)
 
+    def build_daily_decks(self, *, user_id=1, mode="all", batch=0, date_iso="", allowed_library_keys=None, limit_decks=4):
+        from server.ai.daily_curator import build_daily_decks, daily_dismissals, load_visual_signals
+        if allowed_library_keys is not None and not allowed_library_keys:
+            return []
+        day = date_iso or dt.date.today().isoformat()
+        libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
+        key = (user_id, "decks", day, mode, batch, libs, limit_decks)
+        version = self.db.version("catalog_items", "catalog_sources", "favorites", "history", "user_ratings", "tombstone_ledger", "smart_groups", "group_members", "app_settings", "still_attrs", "still_likes", "watch_later", "media_plot_tags", "media_chapters", "story_scripts", "actors", "radar_follows")
+        def compute():
+            with self.db.user_db() as conn:
+                favs = {r[0] for r in conn.execute("SELECT canonical_key FROM favorites WHERE user_id=?", (user_id,))}
+                hist = [dict(r) for r in conn.execute("SELECT canonical_key,position,duration,finished,played_at FROM history WHERE user_id=?", (user_id,))]
+                ratings = dict(conn.execute("SELECT canonical_key,score FROM user_ratings WHERE user_id=?", (user_id,)))
+                later = dict(conn.execute("SELECT canonical_key,created_at FROM watch_later WHERE user_id=?", (user_id,)))
+                follows = {r[0] for r in conn.execute("SELECT actor_key FROM radar_follows WHERE user_id=?", (user_id,))}
+                excluded = set(daily_dismissals(conn, user_id)) | {r[0] for r in conn.execute("SELECT canonical_key FROM tombstone_ledger WHERE user_id=?", (user_id,))} | {k for k, v in ratings.items() if v <= 2}
+                plot_map = {}
+                for ck, tag in conn.execute("SELECT canonical_key,tag_name FROM media_plot_tags"):
+                    plot_map.setdefault(ck, []).append(tag)
+                chapters = {}
+                for ck, raw in conn.execute("SELECT canonical_key,chapters_json FROM media_chapters WHERE status='ok'"):
+                    try: chapters[ck] = max(chapters.get(ck, 0), len(json.loads(raw or "[]")))
+                    except (ValueError, TypeError): pass
+                stories = set()
+                from server.ai.story_shelf import decode
+                for ck, raw in conn.execute("SELECT canonical_key,pages_json FROM story_scripts"):
+                    if decode(raw): stories.add(ck)
+            hidden = self.smart_groups.get_hidden_item_ids(scope="home", user_id=user_id) if getattr(self, "smart_groups", None) else set()
+            with self.db.catalog_for_user(user_id) as conn:
+                sources = {}
+                for s in conn.execute("SELECT item_id,library_key,version_tags_json,has_external_sub FROM catalog_sources"):
+                    if allowed_library_keys is not None and s["library_key"] not in allowed_library_keys: continue
+                    tags, sub = sources.setdefault(s["item_id"], (set(), False))
+                    try: tags.update(json.loads(s["version_tags_json"] or "[]"))
+                    except (ValueError, TypeError): pass
+                    sources[s["item_id"]] = (tags, sub or bool(s["has_external_sub"]))
+                rows = []
+                for row in conn.execute("SELECT id,canonical_key,content_type,actors_json,tags_json,studio,series,director,release_date,scores_json FROM catalog_items"):
+                    r = dict(row)
+                    if r["id"] in hidden or r["canonical_key"] in excluded or (allowed_library_keys is not None and r["id"] not in sources) or str(r["content_type"] or "").lower() == "clip": continue
+                    try:
+                        r["actors"] = json.loads(r.pop("actors_json") or "[]")
+                        r["tags"] = json.loads(r.pop("tags_json") or "[]")
+                        scores = json.loads(r.pop("scores_json") or "{}")
+                        r["rating_val"] = max((float(v) for v in scores.values() if str(v).replace('.', '', 1).isdigit()), default=0)
+                    except (ValueError, TypeError, AttributeError): continue
+                    r["ptags"] = plot_map.get(r["canonical_key"], [])
+                    rows.append(r)
+                today = dt.date.fromisoformat(day)
+                days = {(today + dt.timedelta(days=i)).strftime("%m-%d") for i in range(8)}
+                birthday = [r[0] for r in conn.execute("SELECT canonical_name,birthday FROM actors") if str(r[1] or "")[-5:] in days]
+            seen = {r["canonical_key"] for r in hist}
+            positive = favs | seen | {k for k, v in ratings.items() if v >= 4}
+            actor_w, studio_w, director_w, plot_w = Counter(), Counter(), Counter(), Counter()
+            watched_actors = set()
+            versions, subs = {}, set()
+            for r in rows:
+                ck = r["canonical_key"]
+                tags, has_sub = sources.get(r["id"], (set(), False))
+                versions[ck] = tags
+                if has_sub or "中字" in tags: subs.add(ck)
+                if ck in seen: watched_actors.update(r["actors"])
+                if ck in positive:
+                    actor_w.update(r["actors"]); studio_w.update([r["studio"]] if r["studio"] else [])
+                    director_w.update([r["director"]] if r["director"] else []); plot_w.update(r["ptags"])
+            context = {"favs": favs, "seen": seen, "hist_rows": hist, "ratings": ratings, "watch_later_dates": later,
+                       "actor_w": actor_w, "studio_w": studio_w, "director_w": director_w, "plot_w": plot_w,
+                       "visual_signals": load_visual_signals(self.db, user_id, [r["canonical_key"] for r in rows]),
+                       "story_cks": stories, "chapter_counts": chapters, "sub_cks": subs, "version_tags_by_ck": versions,
+                       "birthday_actors": birthday, "watched_actors": watched_actors, "followed_actors": follows}
+            return build_daily_decks(self.db, [r for r in rows if r["canonical_key"] not in seen], rows, context, mode, day, user_id, batch, limit_decks)
+        return self._daily_cache.get_or_create(key, compute, version=version)
+
     def build_daily_recommendations(
         self,
         *,
@@ -507,20 +580,21 @@ class SearchAndCurateService:
         user_id: int = 1,
         allowed_library_keys: set[str] | None = None,
         batch: int = 0,
+        mode: str = "all",
     ) -> list[dict[str, Any]]:
         day = date_iso or dt.date.today().isoformat()
         eff_batch = max(0, int(batch or 0))
         libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
-        key = (user_id, day, preset, round(explore_ratio, 3) if explore_ratio is not None else None, libs, eff_batch)
+        key = (user_id, day, preset, round(explore_ratio, 3) if explore_ratio is not None else None, libs, eff_batch, mode)
         # Limit affects the quota allocation, not just the final slice.
         version = (limit, self.db.version(
             "favorites", "history", "user_ratings", "tombstone_ledger", "media_plot_tags",
-            "catalog_items", "catalog_sources", "smart_groups", "group_members",
+            "catalog_items", "catalog_sources", "smart_groups", "group_members", "app_settings", "still_attrs", "still_likes", "watch_later", "media_chapters", "story_scripts",
         ))
         return self._daily_cache.get_or_create(
             key, lambda: self._compute_daily_recommendations(
                 limit=limit, preset=preset, explore_ratio=explore_ratio, date_iso=day,
-                user_id=user_id, allowed_library_keys=allowed_library_keys, batch=eff_batch,
+                user_id=user_id, allowed_library_keys=allowed_library_keys, batch=eff_batch, mode=mode,
             ), version=version,
         )
 
@@ -534,20 +608,30 @@ class SearchAndCurateService:
         user_id: int = 1,
         allowed_library_keys: set[str] | None = None,
         batch: int = 0,
+        mode: str = "all",
     ) -> list[dict[str, Any]]:
         """Inherited legacy logic.py:4316 daily recommender fused with AVera dual-axis taste (Plot × Visual)."""
         if allowed_library_keys is not None and len(allowed_library_keys) == 0:
             return []
         day = date_iso or dt.date.today().isoformat()
         with self.db.user_db() as uconn:
+            from server.ai.daily_curator import daily_dismissals
+            dismissed = set(daily_dismissals(uconn, user_id))
             favs = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,)).fetchall()}
             hist_rows = uconn.execute("SELECT canonical_key, position, duration, finished, plays, played_at FROM history WHERE user_id = ?", (user_id,)).fetchall()
             ratings = {r["canonical_key"]: int(r["score"]) for r in uconn.execute("SELECT canonical_key, score FROM user_ratings WHERE user_id = ?", (user_id,)).fetchall()}
+            sat_counts = {
+                str(r["canonical_key"]): int(r["cnt"])
+                for r in uconn.execute(
+                    "SELECT canonical_key, COUNT(*) AS cnt FROM user_satisfactions WHERE user_id = ? GROUP BY canonical_key",
+                    (user_id,),
+                ).fetchall()
+            }
             tombstones = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM tombstone_ledger WHERE user_id = ?", (user_id,)).fetchall()}
             pal_map = {r["canonical_key"]: r["dominant"] for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes").fetchall()}
 
         seen = {r["canonical_key"] for r in hist_rows}
-        disliked = {ck for ck, sc in ratings.items() if sc <= 2} | tombstones
+        disliked = {ck for ck, sc in ratings.items() if sc <= 2} | tombstones | dismissed
         exclude = seen | disliked
 
         as_of = dt.date.fromisoformat(day)
@@ -555,10 +639,16 @@ class SearchAndCurateService:
         for ck in favs:
             ck_weight[ck] += 3.0
         for h in hist_rows:
-            ck_weight[h["canonical_key"]] += watch_weight(h, as_of)
+            hw = watch_weight(h, as_of)
+            if sat_counts.get(h["canonical_key"], 0) > 0 and hw < 0:
+                hw = 0.0
+            ck_weight[h["canonical_key"]] += hw
         for ck, sc in ratings.items():
             if sc >= 4:
                 ck_weight[ck] += float(sc)
+        for ck, cnt in sat_counts.items():
+            if cnt > 0:
+                ck_weight[ck] += min(4.5, 2.0 + 0.8 * (cnt - 1))
 
         with self.db.catalog_db() as cconn:
             allowed_item_ids: set[int] | None = None
@@ -675,6 +765,25 @@ class SearchAndCurateService:
         if not candidates:
             return []
 
+        from server.ai.daily_curator import load_visual_signals
+        visual = load_visual_signals(self.db, user_id, [r["canonical_key"] for r in candidates])
+        with self.db.user_db() as conn:
+            later = {r[0] for r in conn.execute("SELECT canonical_key FROM watch_later WHERE user_id=?", (user_id,))}
+            chapters = {r[0] for r in conn.execute("SELECT canonical_key FROM media_chapters WHERE status='ok' AND json_valid(chapters_json) AND json_array_length(chapters_json)>0")}
+            from server.ai.story_shelf import decode
+            stories = {ck for ck, raw in conn.execute("SELECT canonical_key,pages_json FROM story_scripts") if decode(raw)}
+        ready_ids = set()
+        with self.db.catalog_db() as conn:
+            for item_id, library_key, raw, has_sub in conn.execute("SELECT item_id,library_key,version_tags_json,has_external_sub FROM catalog_sources"):
+                if allowed_library_keys is not None and library_key not in allowed_library_keys:
+                    continue
+                try:
+                    tags = set(json.loads(raw or "[]"))
+                except (ValueError, TypeError):
+                    continue
+                if has_sub or tags & {"破解", "无码", "LTX", "4K", "中字"}:
+                    ready_ids.add(item_id)
+
         eff_batch = max(0, int(batch or 0))
 
         def _seed_rng(salt: str) -> random.Random:
@@ -717,11 +826,19 @@ class SearchAndCurateService:
             tag_scores = sorted((tag_w.get(t, 0.0) for t in item["tags"]), reverse=True)[:4]
             s += sum(tag_scores)
             plot_scores = sorted((plot_w.get(pt, 0.0) for pt in item["ptags"]), reverse=True)[:3]
-            s += sum(plot_scores) * 1.5
+            s += sum(plot_scores) * (3.0 if mode == "plot" else 1.5)
             if item["mood"]:
                 s += mood_w.get(item["mood"], 0.0) * 0.8
             s += era_w[item["era"]] * 0.3 + prefix_w[item["prefix"]] * 0.6
             s += item["rating_val"] * 0.5
+            vt = visual["ck_terms"].get(item["canonical_key"], set())
+            visual_score = sum(visual["user_term_weights"].get(t, 0) for t in vt - visual["reduced_terms"])
+            s += visual_score * (2.0 if mode == "visual" else 0.6)
+            s -= 3 * len(vt & visual["reduced_terms"])
+            s += (2.0 if mode == "plot" else 0.5) * (item["canonical_key"] in chapters or item["canonical_key"] in stories)
+            s += 1.5 * (item["canonical_key"] in later and item["id"] in ready_ids)
+            if mode == "explore" and not set(item["actors"]) & known_actors:
+                s += 4
             if len(item["actors"]) >= 6:
                 s *= 0.6
             return s
@@ -743,6 +860,16 @@ class SearchAndCurateService:
             return f"{label} · {item['rating_val']:g} 分" if item["rating_val"] else label
 
         def taste_reason(item: dict[str, Any]) -> str:
+            from server.ai.gallery.terms import TERMS
+            matched = sorted(visual["ck_terms"].get(item["canonical_key"], set()) - visual["reduced_terms"], key=lambda t: -visual["user_term_weights"].get(t, 0))
+            if matched and visual["user_term_weights"].get(matched[0], 0) > 0:
+                return f"画面偏好 · {TERMS[matched[0]].name}"
+            if item["ptags"] and mode == "plot":
+                return f"剧情线索 · {item['ptags'][0]}"
+            if item["canonical_key"] in later and item["id"] in ready_ids:
+                return "想看清单 · 字幕或版本已就位"
+            if item["canonical_key"] in chapters:
+                return "已拆解剧情章节 · 尚未看过"
             for actor in item["actors"]:
                 if actor in actor_ratings:
                     stars, title, source = actor_ratings[actor]
@@ -854,6 +981,13 @@ class SearchAndCurateService:
             favs = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,)).fetchall()}
             hist = uconn.execute("SELECT canonical_key, position, duration, finished, plays, played_at FROM history WHERE user_id = ?", (user_id,)).fetchall()
             ratings = {r["canonical_key"]: int(r["score"]) for r in uconn.execute("SELECT canonical_key, score FROM user_ratings WHERE user_id = ?", (user_id,)).fetchall()}
+            sat_counts = {
+                str(r["canonical_key"]): int(r["cnt"])
+                for r in uconn.execute(
+                    "SELECT canonical_key, COUNT(*) AS cnt FROM user_satisfactions WHERE user_id = ? GROUP BY canonical_key",
+                    (user_id,),
+                ).fetchall()
+            }
             pal_map = {r["canonical_key"]: r["dominant"] for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes").fetchall()}
             plot_tags = uconn.execute(
                 "SELECT mpt.canonical_key, pt.name FROM media_plot_tags mpt JOIN plot_tags pt ON pt.name = mpt.tag_name"
@@ -863,10 +997,16 @@ class SearchAndCurateService:
         for ck in favs:
             weights[ck] += 3.0
         for h in hist:
-            weights[h["canonical_key"]] += watch_weight(h, dt.date.today())
+            hw = watch_weight(h, dt.date.today())
+            if sat_counts.get(h["canonical_key"], 0) > 0 and hw < 0:
+                hw = 0.0
+            weights[h["canonical_key"]] += hw
         for ck, sc in ratings.items():
             if sc >= 4:
                 weights[ck] += float(sc)
+        for ck, cnt in sat_counts.items():
+            if cnt > 0:
+                weights[ck] += min(4.5, 2.0 + 0.8 * (cnt - 1))
 
         actor_scores: Counter[str] = Counter()
         tag_scores: Counter[str] = Counter()
@@ -1012,12 +1152,14 @@ class SearchAndCurateService:
         min_score = float(rules.get("min_score") or 0)
         actor = str(rules.get("actor") or "").strip()
         tag = str(rules.get("tag") or "").strip()
-        req_marks = rules.get("marks") or []
+        req_marks = rules.get("marks") or ([rules["mark"]] if rules.get("mark") else [])
         if isinstance(req_marks, str):
             req_marks = [m.strip() for m in req_marks.split(",") if m.strip()]
         mood_want = str(rules.get("mood") or "").strip()
         unwatched = bool(rules.get("unwatched", False))
         min_year = int(rules.get("min_year") or 0)
+        year_from = int(rules.get("year_from") or 0)
+        year_to = int(rules.get("year_to") or 0)
 
         with self.db.user_db() as uconn:
             ratings = dict(uconn.execute(
@@ -1025,11 +1167,29 @@ class SearchAndCurateService:
             )) if min_rating else {}
             watched = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM history WHERE user_id = ?", (user_id,)).fetchall()}
             pal_map = {r["canonical_key"]: r["dominant"] for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes").fetchall()}
+            plot_map: dict[str, set[str]] = {}
+            if rules.get("plot_tags"):
+                for ck, tag_name in uconn.execute("SELECT canonical_key,tag_name FROM media_plot_tags"):
+                    plot_map.setdefault(ck, set()).add(tag_name)
+            chapter_cks = set()
+            if rules.get("has_chapters"):
+                for ck, raw in uconn.execute("SELECT canonical_key,chapters_json FROM media_chapters WHERE status='ok'"):
+                    try:
+                        if json.loads(raw or "[]"):
+                            chapter_cks.add(ck)
+                    except (TypeError, ValueError):
+                        continue
+            story_cks = set()
+            if rules.get("has_story"):
+                from server.ai.story_shelf import decode
+                for ck, raw in uconn.execute("SELECT canonical_key,pages_json FROM story_scripts"):
+                    if decode(raw):
+                        story_cks.add(ck)
 
         with self.db.catalog_for_user(user_id) as cconn:
             items = cconn.execute(
                 "SELECT id, canonical_key, number, title, actors_json, tags_json, release_date, scores_json, "
-                "content_type, poster_path FROM catalog_items ORDER BY updated_at DESC"
+                "content_type, poster_path, studio, director, series FROM catalog_items ORDER BY updated_at DESC"
             ).fetchall()
             vmap: dict[int, tuple[list[str], bool]] = {}
             for s in cconn.execute("SELECT item_id, library_key, version_tags_json, has_external_sub FROM catalog_sources"):
@@ -1040,6 +1200,12 @@ class SearchAndCurateService:
                 pt.extend(json.loads(s["version_tags_json"] or "[]"))
                 vmap[iid] = (pt, ps or bool(s["has_external_sub"]))
 
+        visual_terms = set(rules.get("visual_terms") or [])
+        if visual_terms:
+            from server.ai.daily_curator import load_visual_signals
+            visual_map = load_visual_signals(self.db, user_id, [r["canonical_key"] for r in items])["ck_terms"]
+        else:
+            visual_map = {}
         matched = []
         for r in items:
             ck = r["canonical_key"]
@@ -1054,6 +1220,19 @@ class SearchAndCurateService:
                 continue
             rel = str(r["release_date"] or "")
             if min_year and (len(rel) < 4 or not rel[:4].isdigit() or int(rel[:4]) < min_year):
+                continue
+            year = int(rel[:4]) if len(rel) >= 4 and rel[:4].isdigit() else 0
+            if (year_from and year < year_from) or (year_to and (not year or year > year_to)):
+                continue
+            if any(rules.get(field) and rules[field] != r[field] for field in ("studio", "director", "series")):
+                continue
+            if rules.get("plot_tags") and not set(rules["plot_tags"]).issubset(plot_map.get(ck, set())):
+                continue
+            if visual_terms and not visual_terms.issubset(visual_map.get(ck, set())):
+                continue
+            if rules.get("has_chapters") and ck not in chapter_cks:
+                continue
+            if rules.get("has_story") and ck not in story_cks:
                 continue
             actors = json.loads(r["actors_json"] or "[]")
             tags = json.loads(r["tags_json"] or "[]")
@@ -1072,6 +1251,10 @@ class SearchAndCurateService:
                 continue
             vt, hs = vmap.get(int(r["id"]), ([], False))
             marks = compute_marks(vt, has_external_sub=hs)
+            if rules.get("has_sub") and not (hs or "中字" in vt or "中字" in marks):
+                continue
+            if rules.get("version_tags") and not set(rules["version_tags"]).intersection(vt):
+                continue
             if any(m not in marks for m in req_marks):
                 continue
             if mood_want and classify_palette_mood(pal_map.get(ck, "")) != mood_want:

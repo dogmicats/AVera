@@ -34,6 +34,19 @@ class StoryRequest(BaseModel):
     regenerate: bool = False
 
 
+class DailyDismissPayload(BaseModel):
+    canonical_key: str = Field(default="", max_length=512)
+    item_id: int | None = Field(default=None, gt=0)
+
+
+class DailyDeckSavePayload(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    subtitle: str = Field(default="", max_length=500)
+    save_mode: Literal["auto", "dynamic", "snapshot"] = "auto"
+    save_rules: dict[str, Any] = Field(default_factory=dict)
+    item_ids: list[int] = Field(default_factory=list, max_length=500)
+
+
 class ShortsFeedbackPayload(BaseModel):
     canonical_key: str
     action: str
@@ -929,6 +942,79 @@ def build_m3_router() -> APIRouter:
     def _m3_sign_fn(ctx: AppContext):
         from server.compat.m35_compat import _sign_fn
         return _sign_fn(ctx)
+
+    @router.get("/daily/decks")
+    def daily_decks(mode: Literal["all", "plot", "visual", "explore"] = "all", batch: int = Query(0, ge=0, le=999),
+                    limit: int = Query(12, ge=6, le=24), principal: AuthPrincipal = Depends(require_user),
+                    ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        from server.compat.router import hydrate_daily
+        allowed = resolve_allowed_library_keys(ctx, principal)
+        config = ctx.discovery.get_daily_config(user_id=principal.user_id)
+        recs = ctx.search_curate.build_daily_recommendations(user_id=principal.user_id, mode=mode, batch=batch, limit=limit,
+                  preset=config["preset"], explore_ratio=config["explore_ratio"], allowed_library_keys=allowed)
+        decks = ctx.search_curate.build_daily_decks(user_id=principal.user_id, mode=mode, batch=batch, allowed_library_keys=allowed)
+        decks, recs = hydrate_daily(ctx, decks, recs)
+        return {"ok": True, "mode": mode, "batch": batch, "decks": decks, "recommend": recs}
+
+    @router.post("/daily/decks/save")
+    def save_daily_deck(payload: DailyDeckSavePayload, principal: AuthPrincipal = Depends(require_user),
+                        ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        name = payload.title.strip()
+        if not name:
+            raise HTTPException(422, "片单名称不能为空")
+        allowed = resolve_allowed_library_keys(ctx, principal)
+        if payload.save_rules and payload.save_mode != "snapshot":
+            supported = {"min_rating", "mark", "marks", "tag", "actor", "year_from", "year_to", "min_year", "min_score", "content_type", "mood", "plot_tags", "visual_terms", "studio", "director", "series", "has_sub", "has_chapters", "has_story", "unwatched", "version_tags"}
+            if set(payload.save_rules) - supported:
+                raise HTTPException(422, "片单包含不支持的条件")
+            for field in ("plot_tags", "visual_terms", "version_tags"):
+                if field in payload.save_rules and (not isinstance(payload.save_rules[field], list) or not payload.save_rules[field] or any(not isinstance(x, str) or not x.strip() for x in payload.save_rules[field])):
+                    raise HTTPException(422, "片单条件必须包含有效的标签")
+            for field in ("has_sub", "has_chapters", "has_story", "unwatched"):
+                if field in payload.save_rules and type(payload.save_rules[field]) is not bool:
+                    raise HTTPException(422, "请检查片单条件")
+            try:
+                ctx.search_curate.evaluate_smart_collection(payload.save_rules, user_id=principal.user_id, allowed_library_keys=allowed)
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise HTTPException(422, "请检查片单条件") from exc
+            with ctx.db.user_db() as conn:
+                row = conn.execute("SELECT id FROM smart_collections WHERE user_id=? AND name=? ORDER BY id LIMIT 1", (principal.user_id, name)).fetchone()
+            if row:
+                result = ctx.search_curate.update_smart_collection(int(row[0]), user_id=principal.user_id, name=name, rules=payload.save_rules)
+            else:
+                result = ctx.search_curate.create_smart_collection(name, payload.save_rules, description=payload.subtitle, user_id=principal.user_id)
+            return {"ok": True, "kind": "dynamic", "id": result["id"], "name": name, "auto_updating": True, "message": "已存入「我的片单」（新片入库自动更新）"}
+        hidden = ctx.smart_groups.get_hidden_item_ids(scope="home", user_id=principal.user_id) | ctx.smart_groups.get_hidden_item_ids(scope="catalog", user_id=principal.user_id)
+        with ctx.db.catalog_for_user(principal.user_id) as conn:
+            rows = conn.execute("SELECT id,canonical_key FROM catalog_items WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(payload.item_ids),)).fetchall()
+            scoped = None if allowed is None else {r[0] for r in conn.execute("SELECT DISTINCT item_id FROM catalog_sources WHERE library_key IN (SELECT value FROM json_each(?))", (json.dumps(list(allowed)),))}
+            keys = [r["canonical_key"] for r in rows if r["id"] not in hidden and (scoped is None or r["id"] in scoped)]
+        try:
+            result = ctx.discovery.create_collection(name, user_id=principal.user_id)
+        except (ValueError, FileExistsError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        with ctx.db.user_db() as conn:
+            conn.executemany("INSERT INTO collection_items(user_id,collection_id,canonical_key,created_at) VALUES(?,?,?,?)", [(principal.user_id, result["id"], ck, utc_now_iso()) for ck in keys])
+        return {"ok": True, "kind": "snapshot", "id": result["id"], "name": result["name"], "count": len(keys), "auto_updating": False, "message": f"已存入「我的片单」（共 {len(keys)} 部）"}
+
+    @router.post("/daily/dismiss")
+    def dismiss_daily_item(
+        payload: DailyDismissPayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        with ctx.db.catalog_for_user(principal.user_id) as conn:
+            if payload.item_id is not None:
+                row = conn.execute("SELECT id, canonical_key FROM catalog_items WHERE id=?", (payload.item_id,)).fetchone()
+            else:
+                row = conn.execute("SELECT id, canonical_key FROM catalog_items WHERE canonical_key=?", (payload.canonical_key.strip(),)).fetchone()
+        if not row or (payload.canonical_key and payload.canonical_key.strip() != row["canonical_key"]):
+            raise HTTPException(status_code=404, detail="影片不存在")
+        assert_item_allowed(ctx, principal, item_id=int(row["id"]))
+        from server.ai.daily_curator import dismiss_item
+        dismiss_item(ctx.db, principal.user_id, str(row["canonical_key"]))
+        ctx.search_curate.invalidate_daily_recommendations_cache(principal.user_id)
+        return {"ok": True}
 
     @router.get("/collections/smart")
     def list_smart_collections(

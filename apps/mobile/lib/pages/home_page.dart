@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import '../core/app_state.dart';
@@ -84,6 +85,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   List<MediaItem> _heroItems = const [];
   List<MediaItem> _continueItems = const [];
   List<MediaItem> _dailyFilms = const [];
+  List<Map<String, dynamic>> _dailyDecks = const [];
+  String _dailyMode = 'all';
+  int _dailyBatch = 0;
+  bool _shufflingDaily = false;
   List<Map<String, dynamic>> _dailyScenes = const [];
   List<Map<String, dynamic>> _pinnedGroupRows = const [];
   Color? _heroTint;
@@ -153,6 +158,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _continueItems = const [];
       _dailyFilms = const [];
       _dailyScenes = const [];
+      _dailyDecks = const [];
+      _dailyMode = 'all';
+      _dailyBatch = 0;
+      _shufflingDaily = false;
       _heroTint = null;
       _heroTint2 = null;
       _heroIdx = 0;
@@ -224,6 +233,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _heroItems = const [];
         _continueItems = const [];
         _dailyFilms = const [];
+        _dailyDecks = const [];
         _dailyScenes = const [];
         _heroTint = null;
         _heroTint2 = null;
@@ -351,6 +361,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _firstHeroId = nextFirstId;
         _continueItems = cont;
         _dailyFilms = nextDaily;
+        _dailyDecks = _parseMapList(home['daily_decks']);
         _dailyScenes = dailyScenes;
         _pinnedGroupRows = pinnedGroups;
         if (_dailyScenes.isEmpty) {
@@ -2612,7 +2623,404 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  /// 1:1 from amane-hap BannerRow.ets: 168vp landscape banner cards + 「每天固定」 + 「快选」 + 「影片 | 桥段」.
+  Future<void> _switchDaily(String nextMode, int nextBatch) async {
+    if (_shufflingDaily || !mounted) return;
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn) return;
+    setState(() => _shufflingDaily = true);
+    try {
+      final qp = <String, String>{};
+      if (nextMode != 'all') qp['mode'] = nextMode;
+      if (nextBatch > 0) qp['batch'] = '$nextBatch';
+      final qs = qp.entries.map((e) => '${e.key}=${Uri.encodeQueryComponent(e.value)}').join('&');
+      final res = await app.api.getJson('/api/v1/daily/decks${qs.isNotEmpty ? '?$qs' : ''}');
+      if (!mounted) return;
+      final nextRecs = _parseMediaList(res['recommend']);
+      final nextDecks = _parseMapList(res['decks']);
+      setState(() {
+        _dailyMode = nextMode;
+        _dailyBatch = nextBatch;
+        if (nextRecs.isNotEmpty) _dailyFilms = nextRecs;
+        _dailyDecks = nextDecks;
+      });
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('切换推荐失败，请稍后重试')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _shufflingDaily = false);
+    }
+  }
+
+  void _openDailyDeckSheet(Map<String, dynamic> deck, AveraAppState app, AveraPalette pal) {
+    final title = '${deck['title'] ?? '今日策划片单'}';
+    final subtitle = '${deck['subtitle'] ?? ''}'.trim();
+    final badge = '${deck['badge'] ?? '今日策划'}';
+    final saveMode = '${deck['save_mode'] ?? 'auto'}';
+    final saveRules = deck['save_rules'] is Map ? Map<String, dynamic>.from(deck['save_rules'] as Map) : <String, dynamic>{};
+    final tags = ((deck['formula_tags'] as List?) ?? const []).map((e) => '$e').where((e) => e.isNotEmpty).toList();
+    final items = _parseMediaList(deck['items']);
+    final itemReasons = <int, String>{};
+    if (deck['items'] is List) {
+      for (final raw in (deck['items'] as List)) {
+        if (raw is Map) {
+          final id = (raw['id'] as num?)?.toInt() ?? 0;
+          final r = '${raw['deck_reason'] ?? raw['reason_text'] ?? ''}'.trim();
+          if (id > 0 && r.isNotEmpty) itemReasons[id] = r;
+        }
+      }
+    }
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) {
+        var saving = false;
+        var saved = false;
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) => DraggableScrollableSheet(
+            initialChildSize: 0.78,
+            maxChildSize: 0.94,
+            minChildSize: 0.45,
+            builder: (_, scrollCtrl) => Container(
+              decoration: BoxDecoration(
+                color: const Color(0xF5141019),
+                borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+                border: Border.all(color: AveraTokens.stroke),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 36,
+                      height: 4,
+                      margin: const EdgeInsets.only(top: 10, bottom: 8),
+                      decoration: BoxDecoration(
+                        color: const Color(0x40FFFFFF),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: pal.accent.withValues(alpha: 0.22),
+                                borderRadius: BorderRadius.circular(99),
+                                border: Border.all(color: pal.ink.withValues(alpha: 0.4), width: 0.6),
+                              ),
+                              child: Text(badge, style: TextStyle(fontSize: 10.5, color: pal.ink, fontWeight: FontWeight.w600)),
+                            ),
+                            const SizedBox(width: 8),
+                            Text('${items.length} 部', style: const TextStyle(fontSize: 11.5, color: AveraTokens.textDim)),
+                            if (saveMode == 'dynamic')
+                              const Text(' · 收藏后可自动更新', style: TextStyle(fontSize: 11, color: Color(0xFF6EE7B7))),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          title,
+                          style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: AveraTokens.textPrimary),
+                        ),
+                        if (subtitle.isNotEmpty) ...[
+                          const SizedBox(height: 3),
+                          Text(subtitle, style: const TextStyle(fontSize: 12, color: AveraTokens.textDim)),
+                        ],
+                        if (tags.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: tags
+                                .map((t) => Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                      decoration: BoxDecoration(
+                                        color: pal.cardHi,
+                                        borderRadius: BorderRadius.circular(99),
+                                        border: Border.all(color: AveraTokens.stroke, width: 0.5),
+                                      ),
+                                      child: Text(t, style: const TextStyle(fontSize: 10.5, color: AveraTokens.textDim)),
+                                    ))
+                                .toList(),
+                          ),
+                        ],
+                        const SizedBox(height: 12),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            if (items.isNotEmpty)
+                              GlassPrimaryButton(
+                                label: '随机挑一部开看',
+                                height: 34,
+                                onTap: () {
+                                  final pick = items[math.Random().nextInt(items.length)];
+                                  Navigator.of(sheetCtx).pop();
+                                  _openDetail(pick);
+                                },
+                              ),
+                            GlassCapsule(
+                              label: saved ? '已存入我的片单' : (saving ? '保存中…' : '存为我的片单'),
+                              active: saved,
+                              onTap: saving
+                                  ? null
+                                  : () async {
+                                      setSheetState(() => saving = true);
+                                      try {
+                                        final res = await app.api.postJson('/api/v1/daily/decks/save', body: {
+                                          'title': title,
+                                          'subtitle': subtitle,
+                                          'save_mode': saveMode,
+                                          'save_rules': saveRules,
+                                          'item_ids': items.map((e) => e.id).where((id) => id > 0).toList(),
+                                        });
+                                        if (ctx.mounted) setSheetState(() => saved = true);
+                                        if (mounted) {
+                                          ScaffoldMessenger.of(context).showSnackBar(
+                                            SnackBar(content: Text('${res['message'] ?? '已存入「我的片单」'}')),
+                                          );
+                                        }
+                                      } catch (_) {
+                                        if (mounted) {
+                                          ScaffoldMessenger.of(context).showSnackBar(
+                                            const SnackBar(content: Text('保存片单失败，请稍后重试')),
+                                          );
+                                        }
+                                      } finally {
+                                        if (ctx.mounted) setSheetState(() => saving = false);
+                                      }
+                                    },
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Divider(height: 1, color: AveraTokens.stroke),
+                  Expanded(
+                    child: ListView.separated(
+                      controller: scrollCtrl,
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+                      itemCount: items.length,
+                      separatorBuilder: (_, __) => const SizedBox(height: 10),
+                      itemBuilder: (_, idx) {
+                        final item = items[idx];
+                        final rawThumb = item.bestPoster.isNotEmpty ? item.bestPoster : item.bestBanner;
+                        final thumbUrl = rawThumb.isNotEmpty ? app.api.resolveUrl(rawThumb) : '';
+                        final reason = itemReasons[item.id] ?? '';
+                        return GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () {
+                            Navigator.of(sheetCtx).pop();
+                            _openDetail(item);
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: pal.card,
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: AveraTokens.stroke, width: 0.6),
+                            ),
+                            child: Row(
+                              children: [
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(9),
+                                  child: Container(
+                                    width: 54,
+                                    height: 76,
+                                    color: pal.cardHi,
+                                    child: thumbUrl.isNotEmpty
+                                        ? Image.network(thumbUrl, fit: BoxFit.cover, errorBuilder: (_, __, ___) => const SizedBox.shrink())
+                                        : null,
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        item.number.isNotEmpty ? item.number : item.displayTitle,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: pal.ink),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        item.title.isNotEmpty ? item.title : item.displayTitle,
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(fontSize: 12.5, color: AveraTokens.textPrimary),
+                                      ),
+                                      if (reason.isNotEmpty) ...[
+                                        const SizedBox(height: 3),
+                                        Text(
+                                          reason,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 11, color: AveraTokens.textDim),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                                const Icon(Icons.chevron_right_rounded, size: 18, color: AveraTokens.textFaint),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildDailyDeckStrip(AveraAppState app, AveraPalette pal) {
+    if (_dailyDecks.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: SizedBox(
+        height: 152,
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: AveraTokens.pagePad),
+          itemCount: _dailyDecks.length,
+          separatorBuilder: (_, __) => const SizedBox(width: 10),
+          itemBuilder: (_, idx) {
+            final deck = _dailyDecks[idx];
+            final title = '${deck['title'] ?? '今日策划片单'}';
+            final subtitle = '${deck['subtitle'] ?? ''}'.trim();
+            final badge = '${deck['badge'] ?? '今日策划'}';
+            final count = (deck['count'] as num?)?.toInt() ?? ((deck['items'] as List?)?.length ?? 0);
+            final covers = ((deck['covers'] as List?) ?? const [])
+                .map((e) => '$e'.trim())
+                .where((e) => e.isNotEmpty)
+                .map((e) => app.api.resolveUrl(e))
+                .toList();
+            return GestureDetector(
+              onTap: () => _openDailyDeckSheet(deck, app, pal),
+              child: Container(
+                width: 248,
+                decoration: BoxDecoration(
+                  color: pal.card,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: AveraTokens.stroke, width: 0.75),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    if (covers.length >= 3)
+                      Row(
+                        children: [
+                          Expanded(
+                            flex: 6,
+                            child: Image.network(covers[0], fit: BoxFit.cover, height: double.infinity, errorBuilder: (_, __, ___) => Container(color: pal.cardHi)),
+                          ),
+                          const SizedBox(width: 1.5),
+                          Expanded(
+                            flex: 4,
+                            child: Column(
+                              children: [
+                                Expanded(child: Image.network(covers[1], fit: BoxFit.cover, width: double.infinity, errorBuilder: (_, __, ___) => Container(color: pal.cardHi))),
+                                const SizedBox(height: 1.5),
+                                Expanded(child: Image.network(covers[2], fit: BoxFit.cover, width: double.infinity, errorBuilder: (_, __, ___) => Container(color: pal.cardHi))),
+                              ],
+                            ),
+                          ),
+                        ],
+                      )
+                    else if (covers.isNotEmpty)
+                      Image.network(covers.first, fit: BoxFit.cover, errorBuilder: (_, __, ___) => Container(color: pal.cardHi))
+                    else
+                      Container(color: pal.cardHi),
+                    const DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [Color(0x33000000), Color(0x66000000), Color(0xE60B0810)],
+                        ),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.all(10),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: const Color(0x9916101E),
+                                  borderRadius: BorderRadius.circular(99),
+                                  border: Border.all(color: const Color(0x40FFFFFF), width: 0.5),
+                                ),
+                                child: Text(badge, style: TextStyle(fontSize: 9.5, color: pal.ink, fontWeight: FontWeight.w600)),
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: const Color(0x99000000),
+                                  borderRadius: BorderRadius.circular(99),
+                                ),
+                                child: Text('$count 部', style: const TextStyle(fontSize: 9.5, color: Colors.white)),
+                              ),
+                            ],
+                          ),
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: Colors.white),
+                              ),
+                              if (subtitle.isNotEmpty) ...[
+                                const SizedBox(height: 2),
+                                Text(
+                                  subtitle,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 10.5, color: Color(0xCCFFFFFF)),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  /// 1:1 from amane-hap BannerRow.ets: 168vp landscape banner cards + 「今日策划片单」 + 4情景快切 + 「快选」 + 「影片 | 桥段」.
   Widget _buildDailyBannerRow(BuildContext context, AveraAppState app, AveraPalette pal) {
     final hasFilms = _dailyFilms.any((item) => item.id > 0);
     final theme = AveraThemeScope.of(context);
@@ -2717,6 +3125,38 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ],
             ),
           ),
+
+          if (_dailySeg == 0 && app.isLoggedIn) ...[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(AveraTokens.pagePad, 0, AveraTokens.pagePad, 10),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (final entry in const [
+                      ('all', '综合'),
+                      ('plot', '剧情'),
+                      ('visual', '视觉'),
+                      ('explore', '破圈'),
+                    ])
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: GlassCapsule(
+                          label: entry.$2,
+                          active: _dailyMode == entry.$1,
+                          onTap: _shufflingDaily ? null : () => _switchDaily(entry.$1, 0),
+                        ),
+                      ),
+                    GlassCapsule(
+                      label: _shufflingDaily ? '切换中…' : '换一批',
+                      onTap: _shufflingDaily ? null : () => _switchDaily(_dailyMode, (_dailyBatch + 1) % 1000),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            _buildDailyDeckStrip(app, pal),
+          ],
 
           if (_dailySeg == 0 || _dailyScenes.isEmpty)
             SizedBox(

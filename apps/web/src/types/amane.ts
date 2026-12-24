@@ -368,12 +368,34 @@ export interface HomeRow {
   items: MediaItem[];
 }
 
+export type DailyMode = 'all' | 'plot' | 'visual' | 'explore';
+
+export interface DailyDeckItem extends MediaItem {
+  deck_reason?: string;
+}
+
+export interface DailyDeck {
+  id: string;
+  kind: string;
+  badge?: string;
+  title: string;
+  subtitle?: string;
+  formula_tags?: string[];
+  save_mode?: 'dynamic' | 'snapshot' | 'auto';
+  save_rules?: Record<string, unknown>;
+  count: number;
+  covers?: string[];
+  items: DailyDeckItem[];
+}
+
 export interface HomeData {
   latest?: MediaItem[];
   is_empty_setup?: boolean;
   hero: MediaItem[];
   continue: MediaItem[];
   recommend: MediaItem[];
+  daily_decks?: DailyDeck[];
+  daily_mode?: DailyMode;
   banners: MediaItem[];
   rows: HomeRow[];
   category_rows?: HomeRow[];
