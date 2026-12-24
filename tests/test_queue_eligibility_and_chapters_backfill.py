@@ -426,6 +426,7 @@ def test_input_too_large_skips_item_and_continues(tmp_path):
 @pytest.mark.parametrize("chapter_result", [
     {"ok_count": 0, "errors": 0, "skipped": 1},
     {"ok_count": 0, "errors": 1, "skipped": 0},
+    {"ok_count": 1, "errors": 1, "skipped": 0},
 ])
 def test_idle_tracks_continue_and_persist_status(tmp_path, chapter_result):
     from server.ai.idle import idle_stats
@@ -439,10 +440,21 @@ def test_idle_tracks_continue_and_persist_status(tmp_path, chapter_result):
     tr.backfill_batch.assert_called_once()
     stats = idle_stats(db)
     assert stats == result["idle_stats"]
-    assert stats["track_status"]["chapters"] == ("error" if chapter_result["errors"] else "idle")
+    assert stats["track_status"]["chapters"] == ("ran" if chapter_result["ok_count"] else "error" if chapter_result["errors"] else "idle")
     assert stats["track_status"]["translate"] == "ran"
-    if chapter_result["errors"]:
+    if chapter_result["errors"] and not chapter_result["ok_count"]:
         assert stats["track_note"]["chapters"] == "本轮执行异常"
+
+
+def test_idle_partial_success_reports_ran(tmp_path):
+    db, llm, subs, vision, tr, caretaker = _make_services(tmp_path)
+    _enable_idle(db, llm)
+    vision.idle_vision_batch = MagicMock(return_value=(1, 1))
+    subs.start_chapters_backfill = MagicMock(return_value={"ok_count": 1, "errors": 1})
+    tr.backfill_batch = MagicMock(return_value={"translated": 18, "cache_hits": 0, "failed": 2})
+    result = caretaker.run_idle_ai_backfill_tick()
+    assert result["status"] == "ran"
+    assert result["idle_stats"]["track_status"] == {"vision": "ran", "chapters": "ran", "translate": "ran"}
 
 
 def test_idle_global_fuse_marks_both_llm_tracks(tmp_path):
@@ -546,3 +558,17 @@ def test_startup_clears_fuse_only_below_quota(tmp_path):
     llm.today_usage.return_value["tok_total"] = 9
     CaretakerService(**args)
     assert idle_stats(db)["last_status"] == "idle"
+
+
+def test_startup_clears_stale_errors_when_llm_healthy(tmp_path):
+    from server.ai.idle import idle_stats
+    db, llm, subs, vision, tr, caretaker = _make_services(tmp_path)
+    _save_idle_stats(db, last_status="error", track_status={"vision": "error", "translate": "error"},
+                     track_note={"vision": "old", "translate": "old"})
+    llm.today_usage = MagicMock(return_value={"tok_total": 0, "token_limit": 10, "items_count": 0, "item_limit": 10})
+    CaretakerService(db=db, rules=caretaker.rules, quality=caretaker.quality, translator=tr,
+                     palettes=caretaker.palettes, subtitles=subs, vision=vision)
+    stats = idle_stats(db)
+    assert stats["last_status"] == "idle"
+    assert stats["track_status"] == {"vision": "idle", "translate": "idle"}
+    assert stats["track_note"] == {} and stats["today_translate"] == 5
