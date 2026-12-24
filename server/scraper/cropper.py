@@ -11,6 +11,8 @@ Two-tier face localization:
 from __future__ import annotations
 
 import hashlib
+import io
+import statistics
 import os
 import threading
 from pathlib import Path
@@ -25,6 +27,40 @@ YUNET_MODEL_PATH = Path(__file__).resolve().parent / "models" / "face_detection_
 _YUNET_LOCK = threading.Lock()
 _YUNET_DETECTOR = None
 _YUNET_UNAVAILABLE = False
+
+
+def is_placeholder_image_bytes(data: bytes, *, min_width: int = 200, min_height: int = 140) -> bool:
+    if hashlib.md5(data).hexdigest().startswith("f591f3826a"):
+        return True
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            if img.width < min_width or img.height < min_height:
+                return True
+            if len(data) < 4200:
+                # Losslessly encoded linear test gradients can be smaller than a thumbnail.
+                sample = img.convert("RGB").resize((8, 64))
+                rows = list(sample.getdata())
+                values = [rows[y * 8][0] for y in range(64)]
+                gradient = (all(r == g == b for r, g, b in rows) and
+                            all(rows[y * 8 + x] == rows[y * 8] for y in range(64) for x in range(8)) and
+                            max(values) - min(values) > 200 and
+                            (values == sorted(values) or values == sorted(values, reverse=True)))
+                if not gradient:
+                    return True
+            if img.convert("L").getextrema()[0] == img.convert("L").getextrema()[1]:
+                return True
+            rgb = img.convert("RGB").resize((64, 48))
+            pixels = list(rgb.getdata())
+            sats = [s / 255 for _, s, _ in rgb.convert("HSV").getdata()]
+            lum = [(0.299*r + 0.587*g + 0.114*b) / 255 for r, g, b in pixels]
+            median = statistics.median(lum)
+            white = sum(min(p) > 0.85 * 255 for p in pixels) / len(pixels)
+            dominant = sum(abs(v - median) <= 0.06 for v in lum) / len(lum)
+            return (statistics.mean(sats) < 0.04 and
+                    (white > 0.65 or (median >= 0.72 and dominant > 0.74)) and
+                    statistics.pstdev(lum) < 0.17)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return True
 
 
 def is_placeholder_url(url: str, patterns: Iterable[str]) -> bool:

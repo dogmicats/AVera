@@ -87,6 +87,10 @@ class RulePackManager:
                     official = loaded["pack_name"] == builtin["pack_name"]
                     missing = set(_NEW_SOURCES).difference(sources)
                     changed = False
+                    still_chain = loaded["field_priority"].get("extrafanart")
+                    if isinstance(still_chain, list) and "mgstage" not in still_chain:
+                        still_chain.append("mgstage")
+                        changed = True
                     for sid in _NEW_SOURCES:
                         if sid not in sources:
                             sources[sid] = builtin["sources"][sid]
