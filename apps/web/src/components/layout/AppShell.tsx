@@ -57,6 +57,7 @@ import {
 
 const NAV_GROUPS: Array<{
   key: string;
+  label?: string;
   items: Array<{ to: string; label: string; icon: React.ComponentType<{ className?: string }>; end?: boolean }>;
 }> = [
   {
@@ -70,6 +71,7 @@ const NAV_GROUPS: Array<{
   },
   {
     key: 'explore',
+    label: '探索',
     items: [
       { to: '/actors', label: '演员', icon: Users },
       { to: '/discover?tab=gallery', label: '视觉画廊', icon: ImageIcon },
@@ -79,6 +81,7 @@ const NAV_GROUPS: Array<{
   },
   {
     key: 'personal',
+    label: '追新与个人',
     items: [
       { to: '/radar', label: '订阅雷达', icon: Radar },
       { to: '/downloads', label: '下载中心', icon: Download },
@@ -553,12 +556,24 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               inert={settingsDrawerOpen && !railCollapsed}
               aria-hidden={settingsDrawerOpen && !railCollapsed ? true : undefined}
               className={[
-                'h-full px-2.5 py-2 space-y-2.5 overflow-y-auto no-scrollbar transition-opacity duration-200',
+                'h-full px-2.5 py-2 space-y-3.5 overflow-y-auto no-scrollbar transition-opacity duration-200',
                 settingsDrawerOpen && !railCollapsed ? 'opacity-20 pointer-events-none select-none' : 'opacity-100',
               ].join(' ')}
             >
               {NAV_GROUPS.map((group, gi) => (
-                <div key={group.key} className={gi > 0 ? 'pt-2.5 border-t border-[var(--stroke)]/70 space-y-1' : 'space-y-1'}>
+                <div
+                  key={group.key}
+                  className={
+                    railCollapsed && gi > 0
+                      ? 'pt-2.5 border-t border-white/[0.06] space-y-0.5'
+                      : 'space-y-0.5'
+                  }
+                >
+                  {!railCollapsed && group.label ? (
+                    <div className="px-3 pb-1 text-[10.5px] font-medium tracking-[0.06em] text-white/32 select-none">
+                      {group.label}
+                    </div>
+                  ) : null}
                   {group.items.map(({ to, label, icon: Icon, end }) => (
                     <NavLink
                       key={to}
@@ -587,27 +602,27 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                                     ? isActive || location.pathname.startsWith('/library/picks')
                                     : isActive;
                         return [
-                          'flex items-center gap-3 px-3 py-2.5 rounded-2xl text-[13px] font-medium transition-all',
-                          railCollapsed ? 'justify-center px-0' : '',
+                          'flex items-center gap-2.5 px-3 py-[7px] rounded-xl text-[13px] font-medium transition-all',
+                          railCollapsed ? 'justify-center px-0 py-2' : '',
                           active
-                            ? 'bg-[rgba(var(--accent-rgb),0.20)] text-[var(--ink)] edge-light edge-light-accent shadow-[0_4px_18px_rgba(var(--accent-rgb),0.18)]'
-                            : 'text-[var(--tab-idle)] hover:text-white hover:bg-white/[0.06]',
+                            ? 'bg-[rgba(var(--accent-rgb),0.17)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.26)] shadow-[0_2px_12px_rgba(var(--accent-rgb),0.14)]'
+                            : 'text-[var(--tab-idle)] border border-transparent hover:text-white hover:bg-white/[0.055]',
                         ].join(' ');
                       }}
                     >
-                      <Icon className="w-[18px] h-[18px] shrink-0" />
+                      <Icon className="w-[16px] h-[16px] shrink-0 opacity-90" />
                       {!railCollapsed ? <span className="truncate">{label}</span> : null}
                     </NavLink>
                   ))}
                 </div>
               ))}
 
-              {/* 侧栏黄金位：仅在多类型时放出专有入口（短剧/创作者）+ 已固定的我的分组（最多默认 4 条，严控注意力预算） */}
+              {/* 侧栏频道与我的片单：与主导航完全统一字号、行高、圆角与精致线性图标（不再混入黄色系统 Emoji） */}
               {sidebarReady ? (
-                <div className="pt-3 mt-1 border-t border-[var(--stroke)]/70 space-y-2.5">
+                <div className="space-y-3.5">
                   {sidebarFormatHubs.length > 0 ? (
                     <div className="space-y-0.5">
-                      <div className="px-3 mb-1 text-[11px] font-semibold tracking-wider text-[var(--text-faint)]">
+                      <div className="px-3 pb-1 text-[10.5px] font-medium tracking-[0.06em] text-white/32 select-none">
                         专有频道
                       </div>
                       {sidebarFormatHubs.map(({ key, label, to, icon: Icon, count }) => {
@@ -622,18 +637,18 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                             type="button"
                             onClick={() => navigate(to)}
                             className={[
-                              'w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-[12.5px] transition-colors cursor-pointer text-left',
+                              'w-full flex items-center justify-between gap-2 px-3 py-[7px] rounded-xl text-[13px] font-medium transition-all cursor-pointer text-left',
                               active
-                                ? 'bg-[rgba(var(--accent-rgb),0.18)] text-[var(--ink)] font-medium border border-[rgba(var(--ink-rgb),0.28)]'
-                                : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06] border border-transparent',
+                                ? 'bg-[rgba(var(--accent-rgb),0.17)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.26)] shadow-[0_2px_12px_rgba(var(--accent-rgb),0.14)]'
+                                : 'text-[var(--tab-idle)] border border-transparent hover:text-white hover:bg-white/[0.055]',
                             ].join(' ')}
                           >
-                            <span className="inline-flex items-center gap-2 min-w-0">
-                              <Icon className="w-3.5 h-3.5 text-[var(--ink)]/85 shrink-0" />
+                            <span className="inline-flex items-center gap-2.5 min-w-0">
+                              <Icon className="w-[16px] h-[16px] shrink-0 opacity-90" />
                               <span className="truncate">{label}</span>
                             </span>
                             {typeof count === 'number' ? (
-                              <span className="text-[10.5px] tabular-nums text-[var(--text-faint)] shrink-0">
+                              <span className="text-[11px] tabular-nums text-white/35 shrink-0">
                                 {count}
                               </span>
                             ) : null}
@@ -643,17 +658,17 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                     </div>
                   ) : null}
 
-                  <div>
-                    <div className="px-3 mb-1.5 flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold tracking-wider text-[var(--text-faint)]">
-                        我的分组
+                  <div className="space-y-0.5">
+                    <div className="px-3 pb-1 flex items-center justify-between gap-2">
+                      <span className="text-[10.5px] font-medium tracking-[0.06em] text-white/32 select-none">
+                        我的片单
                       </span>
                       <button
                         type="button"
-                        title="去片库新建或固定分组"
-                        aria-label="新建自定义分组"
+                        title="去片库新建或固定片单"
+                        aria-label="新建自定义片单"
                         onClick={() => navigate('/library')}
-                        className="p-1 rounded-lg text-[var(--text-faint)] hover:text-[var(--ink)] hover:bg-white/[0.08] transition-colors cursor-pointer"
+                        className="p-0.5 rounded-md text-white/35 hover:text-[var(--ink)] hover:bg-white/[0.08] transition-colors cursor-pointer"
                       >
                         <Plus className="w-3.5 h-3.5" />
                       </button>
@@ -662,27 +677,28 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                       <div className="space-y-0.5">
                         {(sidebarGroupsExpanded ? sidebarGroups : sidebarGroups.slice(0, 4)).map((g) => {
                           const isCurrentGroup = activeGroupKey === g.group_key;
+                          const isPlainFolderEmoji = !g.icon || g.icon === '📁' || g.icon === '📂' || g.icon === '🗂' || g.icon === '🗂️';
                           return (
                             <button
                               key={g.group_key}
                               type="button"
                               onClick={() => navigate(`/library?group=${encodeURIComponent(g.group_key)}`)}
                               className={[
-                                'w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-[12.5px] transition-colors cursor-pointer text-left',
+                                'w-full flex items-center justify-between gap-2 px-3 py-[7px] rounded-xl text-[13px] font-medium transition-all cursor-pointer text-left',
                                 isCurrentGroup
-                                  ? 'bg-[rgba(var(--accent-rgb),0.18)] text-[var(--ink)] font-medium border border-[rgba(var(--ink-rgb),0.28)]'
-                                  : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06] border border-transparent',
+                                  ? 'bg-[rgba(var(--accent-rgb),0.17)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.26)] shadow-[0_2px_12px_rgba(var(--accent-rgb),0.14)]'
+                                  : 'text-[var(--tab-idle)] border border-transparent hover:text-white hover:bg-white/[0.055]',
                               ].join(' ')}
                             >
-                              <span className="inline-flex items-center gap-2 min-w-0">
-                                {g.icon ? (
-                                  <span className="text-[13px] leading-none shrink-0" aria-hidden="true">{g.icon}</span>
+                              <span className="inline-flex items-center gap-2.5 min-w-0">
+                                {isPlainFolderEmoji ? (
+                                  <Layers className="w-[15px] h-[15px] shrink-0 opacity-75" />
                                 ) : (
-                                  <Layers className="w-3.5 h-3.5 text-[var(--ink)]/85 shrink-0" />
+                                  <span className="text-[13px] leading-none shrink-0" aria-hidden="true">{g.icon}</span>
                                 )}
                                 <span className="truncate">{g.name}</span>
                               </span>
-                              <span className="text-[10.5px] tabular-nums text-[var(--text-faint)] shrink-0">
+                              <span className="text-[11px] tabular-nums text-white/35 shrink-0">
                                 {g.item_count}
                               </span>
                             </button>
@@ -692,15 +708,15 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                           <button
                             type="button"
                             onClick={() => setSidebarGroupsExpanded((v) => !v)}
-                            className="w-full px-3 py-1.5 text-left text-[11px] text-[var(--text-faint)] hover:text-[var(--ink)] transition-colors cursor-pointer"
+                            className="w-full px-3 py-1.5 text-left text-[11px] text-white/35 hover:text-[var(--ink)] transition-colors cursor-pointer"
                           >
-                            {sidebarGroupsExpanded ? '收起分组' : `展开全部 ${sidebarGroups.length} 个分组`}
+                            {sidebarGroupsExpanded ? '收起片单' : `展开全部 ${sidebarGroups.length} 个片单`}
                           </button>
                         ) : null}
                       </div>
                     ) : (
-                      <p className="px-3 py-1.5 text-[11px] leading-relaxed text-[var(--text-faint)]">
-                        在片库保存并固定分组后，会显示在这里一键直达。
+                      <p className="px-3 py-1 text-[11px] leading-relaxed text-white/30">
+                        在片库保存并固定片单后，会显示在这里一键直达。
                       </p>
                     )}
                   </div>
