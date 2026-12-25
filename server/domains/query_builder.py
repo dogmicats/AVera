@@ -1097,11 +1097,6 @@ class UnifiedQueryBuilder:
 
         facet_kind = str(params.get("facet_kind") or "").strip().lower()
         facet_name = str(params.get("facet_name") or "").strip()
-        facet_override_cks = (
-            self.override_keys_for(facet_kind, facet_name, user_id=user_id)
-            if facet_kind in ("series", "tag", "studio", "actor", "director", "publisher") and facet_name
-            else set()
-        )
 
         # Direct named filters (used by v1 & cast/find)
         series_name = str(params.get("series_name") or params.get("series") or "").strip()
@@ -1244,16 +1239,18 @@ class UnifiedQueryBuilder:
         tok_expansions = {t: self._expand_token_targets(t, user_id=user_id, snapshot=snap) for t in tokens}
         search = keyword.KeywordMatch(tokens, tok_expansions, any_word=qmode == "or")
         overrides = {}
-        if tokens:
-            with self.db.user_db() as uconn:
-                for ck0, fields in uconn.execute(
-                    "SELECT canonical_key, fields_json FROM meta_override WHERE user_id = ?", (user_id,)
-                ):
-                    try:
-                        obj = json.loads(fields or "{}")
-                    except (ValueError, TypeError):
-                        continue
-                    if isinstance(obj, dict):
+        user_override_fields: dict[str, dict[str, Any]] = {}
+        with self.db.user_db() as uconn:
+            for ck0, fields in uconn.execute(
+                "SELECT canonical_key, fields_json FROM meta_override WHERE user_id = ?", (user_id,)
+            ):
+                try:
+                    obj = json.loads(fields or "{}")
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(obj, dict):
+                    user_override_fields[str(ck0)] = obj
+                    if tokens:
                         overrides[ck0] = keyword.override_text(obj)
 
         # 4. Filter rows deterministically
@@ -1379,12 +1376,23 @@ class UnifiedQueryBuilder:
 
                 actors, tags, score_val = ((), (), 0.0) if lazy else (r["_actors"], r["_tags"], r["_score"])
 
+                fields = user_override_fields.get(ck, {})
+                studio = fields.get("studio") or r["studio"] or ""
+                series = fields.get("series") or r["series"] or ""
+                release = fields.get("release") or r["release_date"]
+                if isinstance(fields.get("actors"), list) and fields["actors"]:
+                    actors = fields["actors"]
+                if isinstance(fields.get("tags"), list) and fields["tags"]:
+                    tags = fields["tags"]
+
                 if facet_kind and facet_name:
-                    in_override = ck in facet_override_cks
+                    facet_field = {"tag": "tags", "actor": "actors"}.get(facet_kind, facet_kind)
+                    facet_value = fields.get(facet_field)
+                    in_override = (facet_name in facet_value if isinstance(facet_value, list) else facet_value == facet_name)
                     if not in_override:
-                        if facet_kind == "series" and str(r["series"] or "") != facet_name:
+                        if facet_kind == "series" and str(series) != facet_name:
                             continue
-                        if facet_kind == "studio" and str(r["studio"] or "") != facet_name:
+                        if facet_kind == "studio" and str(studio) != facet_name:
                             continue
                         if facet_kind == "publisher" and str(r["publisher"] or "") != facet_name:
                             continue
@@ -1398,13 +1406,13 @@ class UnifiedQueryBuilder:
                         if facet_kind == "tag" and facet_name not in tags:
                             continue
 
-                if series_name and norm_query(series_name) not in norm_query(str(r["series"] or "")):
+                if series_name and norm_query(series_name) not in norm_query(str(series)):
                     continue
-                if studio_name and norm_query(studio_name) not in norm_query(str(r["studio"] or "")):
+                if studio_name and norm_query(studio_name) not in norm_query(str(studio)):
                     continue
-                if any(term in norm_query(str(r["studio"] or "")) for term in excluded_studios):
+                if any(term in norm_query(str(studio)) for term in excluded_studios):
                     continue
-                if any(term in norm_query(str(r["series"] or "")) for term in excluded_series):
+                if any(term in norm_query(str(series)) for term in excluded_series):
                     continue
                 if director_name:
                     dir_raw = str(r["director"] or "").strip()
@@ -1413,7 +1421,7 @@ class UnifiedQueryBuilder:
                         continue
                 if publisher_name and str(r["publisher"] or "") != publisher_name:
                     continue
-                if (actor_filter and linked_filter.isdisjoint(item_actor_ids.get(iid, ()))
+                if (actor_filter and (bool(fields.get("actors")) or linked_filter.isdisjoint(item_actor_ids.get(iid, ())))
                         and not any(actor_filter.lower() in str(a).lower() for a in actors)):
                     continue
                 if tag_filter and tag_filter not in tags:
@@ -1463,7 +1471,7 @@ class UnifiedQueryBuilder:
                 if multi_raw == "0" and sinfo["count"] != 1:
                     continue
 
-                if not matches_release_year(r["release_date"], year_from, year_to):
+                if not matches_release_year(release, year_from, year_to):
                     continue
                 if min_score > 0 and score_val < min_score:
                     continue

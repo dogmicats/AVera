@@ -209,14 +209,15 @@ class DatabaseManager:
         self._quick_check_db(self.user_path, "user")
         cat_migs = catalog_migrations or CATALOG_MIGRATIONS
         cur_cat = self._current_version(self.catalog_path)
+        pre_snap = None
         if cur_cat >= 1:
             if any(ver > cur_cat for ver, _, _ in cat_migs):
-                self._snapshot_before_upgrade(self.catalog_path, "catalog", cur_cat)
+                pre_snap = self._snapshot_before_upgrade(self.catalog_path, "catalog", cur_cat)
             with self.catalog_db() as cconn:
                 self._ensure_table_columns(cconn, CATALOG_SCHEMA_V3_COLUMNS)
                 self._ensure_table_columns(cconn, CATALOG_SCHEMA_V4_COLUMNS)
         cat_ver = self._run_migrations(
-            self.catalog_path, "catalog", cat_migs
+            self.catalog_path, "catalog", cat_migs, pre_snap=pre_snap
         )
         if cat_ver >= 3:
             with self.catalog_db() as cconn:
@@ -287,11 +288,24 @@ class DatabaseManager:
         finally:
             conn.close()
 
+    def _snapshot_before_upgrade(self, db_path: Path, db_label: str, current_ver: int) -> Path | None:
+        if current_ver <= 0 or not db_path.exists():
+            return None
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        pre_snap = self.backups_dir / f"pre_upgrade_{db_label}_v{current_ver}_{stamp}.db"
+        sqlite_hot_copy(db_path, pre_snap)
+        old = sorted((p for p in self.backups_dir.glob(f"pre_upgrade_{db_label}_*.db") if p != pre_snap),
+                     key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+        for path in old[9:]:
+            path.unlink()
+        return pre_snap
+
     def _run_migrations(
         self,
         db_path: Path,
         db_label: str,
         migrations: list[tuple[int, str, str]],
+        pre_snap: Path | None = None,
     ) -> int:
         ordered = sorted(migrations, key=lambda x: x[0])
         current = self._current_version(db_path)
@@ -299,12 +313,8 @@ class DatabaseManager:
         if not pending:
             return current
 
-        # Mandatory pre-upgrade hot snapshot whenever upgrading an existing database (Rule §10.3)
-        pre_snap: Path | None = None
-        if current > 0 and db_path.exists():
-            stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            pre_snap = self.backups_dir / f"pre_upgrade_{db_label}_v{current}_{stamp}.db"
-            sqlite_hot_copy(db_path, pre_snap)
+        if pre_snap is None:
+            pre_snap = self._snapshot_before_upgrade(db_path, db_label, current)
 
         conn = sqlite3.connect(str(db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
         _configure_connection(conn, init_wal=True)

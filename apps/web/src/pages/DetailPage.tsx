@@ -472,6 +472,7 @@ export const DetailPage: React.FC = () => {
   const [commentDeleteErrors, setCommentDeleteErrors] = useState<Record<number, CommentDeleteError>>({});
   const [commentListNotice, setCommentListNotice] = useState<string | null>(null);
   const [likedStillsMap, setLikedStillsMap] = useState<Record<string, boolean>>({});
+  const [brokenChapterThumbs, setBrokenChapterThumbs] = useState<Record<number, boolean>>({});
   const [analyzing, setAnalyzing] = useState(false);
   const [plotReviewRequest, setPlotReviewRequest] = useState(0);
   const [rescrapeOpen, setRescrapeOpen] = useState<boolean | null>(null);
@@ -623,6 +624,15 @@ export const DetailPage: React.FC = () => {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [resumePickerOpen]);
+
+  useEffect(() => {
+    if (!castModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCastModal(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [castModal]);
 
   React.useLayoutEffect(() => {
     if (!moreMenuOpen) return;
@@ -819,6 +829,43 @@ export const DetailPage: React.FC = () => {
   };
   useEffect(() => setPosterBroken(false), [detail?.id, posterUrl]);
   useEffect(() => setFanartBroken(false), [detail?.id, fanartUrl]);
+  useEffect(() => {
+    if (!detail) {
+      setLikedStillsMap({});
+      return;
+    }
+    const likes = detail.still_likes;
+    if (!Array.isArray(likes) || likes.length === 0) {
+      setLikedStillsMap({});
+      return;
+    }
+    const stillIdentity = (u: string) => {
+      const qIdx = u.indexOf('?');
+      if (qIdx < 0) return u;
+      const path = u.slice(0, qIdx);
+      const sp = new URLSearchParams(u.slice(qIdx + 1));
+      sp.delete('sig');
+      sp.delete('exp');
+      sp.sort();
+      const qs = sp.toString();
+      return qs ? `${path}?${qs}` : path;
+    };
+    const exactSet = new Set(likes);
+    const idSet = new Set(likes.map(stillIdentity));
+    const next: Record<string, boolean> = {};
+    for (const u of likes) {
+      next[u] = true;
+    }
+    for (const sUrl of detail.stills || []) {
+      if (exactSet.has(sUrl) || idSet.has(stillIdentity(sUrl))) {
+        next[sUrl] = true;
+      }
+    }
+    setLikedStillsMap(next);
+  }, [detail?.id, detail?.still_likes, detail?.stills]);
+  useEffect(() => {
+    setBrokenChapterThumbs({});
+  }, [metaId, chapters?.chapters]);
   useEffect(() => {
     metaSessionGenRef.current += 1;
     setRescrapeOpen(null);
@@ -1815,7 +1862,7 @@ export const DetailPage: React.FC = () => {
       />
 
       {/* 顶部电影氛围光头图区 */}
-      <section className="relative rounded-3xl border border-[var(--stroke)] min-h-[360px] md:min-h-[420px] flex flex-col justify-between shadow-2xl">
+      <section className="relative rounded-3xl border border-[var(--stroke)] min-h-[360px] lg:min-h-[420px] flex flex-col justify-between shadow-2xl">
         <div className="absolute inset-0 rounded-3xl overflow-hidden pointer-events-none">
           {fanartUrl && !fanartBroken ? (
             <ReviewArtwork
@@ -1868,8 +1915,8 @@ export const DetailPage: React.FC = () => {
           )}
         </div>
 
-        <div className="relative z-10 w-full p-6 md:p-9 flex flex-col md:flex-row gap-6 items-end">
-          <div className="hidden md:block w-44 aspect-[116/164] rounded-2xl overflow-hidden border border-[var(--stroke-hi)] shadow-2xl shrink-0 bg-black/50">
+        <div className="relative z-10 w-full p-5 sm:p-6 lg:p-9 flex flex-col lg:flex-row gap-6 lg:items-end">
+          <div className="hidden lg:block w-44 aspect-[116/164] rounded-2xl overflow-hidden border border-[var(--stroke-hi)] shadow-2xl shrink-0 bg-black/50">
             {posterUrl && !posterBroken ? (
               <ReviewArtwork url={posterUrl} alt={detail.number} loading="eager" onUnavailable={() => setPosterBroken(true)} className="w-full h-full object-cover" />
             ) : coverHint ? (
@@ -1919,7 +1966,7 @@ export const DetailPage: React.FC = () => {
                   {heroDuration}
                 </span>
               ) : null}
-              {detail.studio ? <span className="text-xs text-[var(--text-dim)]">· {detail.studio}</span> : null}
+              {!bossMode && detail.studio ? <span className="text-xs text-[var(--text-dim)]">· {detail.studio}</span> : null}
               {detail.score ? (
                 <span className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--gold)] tabular-nums">
                   <Star className="w-3.5 h-3.5 fill-current" /> {detail.score.toFixed(1)}
@@ -1927,8 +1974,8 @@ export const DetailPage: React.FC = () => {
               ) : null}
             </div>
 
-            <h1 className="break-words text-xl md:text-3xl font-bold text-white leading-snug pill-shadow-text">
-              {detail.display_title || detail.title}
+            <h1 className="break-words text-xl sm:text-2xl lg:text-3xl font-bold text-white leading-snug pill-shadow-text">
+              {bossMode ? '已开启隐私保护模式' : (detail.display_title || detail.title)}
             </h1>
             <WorkIntent placement={tab === 'files' ? 'hidden-owned' : 'summary'} onManage={() => setTab('files')} itemId={detail.id} onOpenVersion={(sourceId) => {
               const next = new URLSearchParams(params);
@@ -2046,18 +2093,30 @@ export const DetailPage: React.FC = () => {
                             <Edit3 className="w-3.5 h-3.5 text-[var(--ink)]" /> 编辑影片资料
                           </button>
                         ) : null}
-                        {isAdmin && canonicalKey && !transport.isDemoMode() && (
-                          <div className="flex flex-wrap gap-1">
-                            {['整理文件', '导出元数据'].map((title, index) => (
-                              <button key={title} type="button"
-                                className="px-2.5 py-2 rounded-xl hover:bg-[var(--soft)] text-[var(--text-primary)] cursor-pointer"
-                                onClick={() => {
-                                  setMoreMenuOpen(false);
-                                  navigate('/admin?tab=organizer&work=' + encodeURIComponent(canonicalKey) + (index ? '&export=1' : ''));
-                                }}>{title}</button>
-                            ))}
-                          </div>
-                        )}
+                        {isAdmin && canonicalKey && !transport.isDemoMode() ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMoreMenuOpen(false);
+                                navigate('/admin?tab=organizer&work=' + encodeURIComponent(canonicalKey));
+                              }}
+                              className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 flex items-center gap-2 cursor-pointer"
+                            >
+                              <HardDrive className="w-3.5 h-3.5 text-[var(--ink)]" /> 整理文件
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMoreMenuOpen(false);
+                                navigate('/admin?tab=organizer&work=' + encodeURIComponent(canonicalKey) + '&export=1');
+                              }}
+                              className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 flex items-center gap-2 cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5 text-[var(--ink)]" /> 导出元数据
+                            </button>
+                          </>
+                        ) : null}
                         {canRescrape ? (
                           <button
                             type="button"
@@ -2118,6 +2177,20 @@ export const DetailPage: React.FC = () => {
                             className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/80 flex items-center gap-2 cursor-pointer"
                           >
                             <RotateCcw className="w-3.5 h-3.5" /> 清除自选封面
+                          </button>
+                        ) : null}
+                        {canCast && !findSource && !transport.isDemoMode() ? (
+                          <button
+                            type="button"
+                            disabled={castLoading}
+                            onClick={() => {
+                              setMoreMenuOpen(false);
+                              void handleCreateCastLink(false);
+                            }}
+                            className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                          >
+                            <Cast className="w-3.5 h-3.5 text-[var(--ink)]" />
+                            {castLoading ? '生成投屏直链中…' : '生成投屏直链'}
                           </button>
                         ) : null}
                         <div className="my-1 border-t border-[var(--stroke)]" />
@@ -2312,7 +2385,7 @@ export const DetailPage: React.FC = () => {
             <div className="lg:col-span-2 glass-card p-6 space-y-4">
               <SectionHeader
                 title="剧情梗概"
-                action={canTranslate ? (
+                action={!bossMode && canTranslate ? (
                   <GlassCapsule size="sm" disabled={translation.isPending} onClick={() => translation.mutate(detail.id)}>
                     {translation.isPending
                       ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -2321,196 +2394,210 @@ export const DetailPage: React.FC = () => {
                   </GlassCapsule>
                 ) : undefined}
               />
-              {detail.plot_review && !detail.plot ? (
-                <details className="text-sm text-[var(--text-dim)]">
-                  <summary className="cursor-pointer">{detail.plot_review.reason} 查看旧简介</summary>
-                  <div className="mt-2 rounded-lg bg-[var(--card)] p-3">
-                    <p className="text-xs text-[var(--text-dim)]">保留的旧简介原文</p>
-                    <p className="mt-1 break-words whitespace-pre-wrap text-[var(--text-primary)]/90">{detail.plot_review.original}</p>
-                  </div>
-                  {canFieldRefresh && <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1"><button type="button" disabled={rescrapeBusy} className="text-[var(--ink)] underline underline-offset-4" onClick={() => {
-                    const next = new URLSearchParams(params);
-                    next.set('repair', 'plot');
-                    setPlotReviewRequest(n => n + 1);
-                    setParams(next);
-                    setRescrapeOpen(true);
-                  }}>重新核对简介 ›</button><span className="text-xs">仅打开核对，不会立即覆盖原文</span></div>}
-                </details>
-              ) : <p className="text-sm text-[var(--text-primary)]/90 leading-7 whitespace-pre-wrap">
-                {detail.plot || detail.plot_summary || '暂无剧情简介'}
-              </p>}
+              {bossMode ? (
+                <p className="text-sm text-[var(--text-dim)] leading-7">
+                  已开启隐私保护模式，剧情简介与标签已隐藏。
+                </p>
+              ) : (
+                <>
+                  {detail.plot_review && !detail.plot ? (
+                    <details className="text-sm text-[var(--text-dim)]">
+                      <summary className="cursor-pointer">{detail.plot_review.reason} 查看旧简介</summary>
+                      <div className="mt-2 rounded-lg bg-[var(--card)] p-3">
+                        <p className="text-xs text-[var(--text-dim)]">保留的旧简介原文</p>
+                        <p className="mt-1 break-words whitespace-pre-wrap text-[var(--text-primary)]/90">{detail.plot_review.original}</p>
+                      </div>
+                      {canFieldRefresh && <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1"><button type="button" disabled={rescrapeBusy} className="text-[var(--ink)] underline underline-offset-4" onClick={() => {
+                        const next = new URLSearchParams(params);
+                        next.set('repair', 'plot');
+                        setPlotReviewRequest(n => n + 1);
+                        setParams(next);
+                        setRescrapeOpen(true);
+                      }}>重新核对简介 ›</button><span className="text-xs">仅打开核对，不会立即覆盖原文</span></div>}
+                    </details>
+                  ) : <p className="text-sm text-[var(--text-primary)]/90 leading-7 whitespace-pre-wrap">
+                    {detail.plot || detail.plot_summary || '暂无剧情简介'}
+                  </p>}
 
-              {(chapters?.tags?.length || 0) > 0 ? (
-                <div className="pt-2 space-y-2">
-                  <div className="text-xs font-semibold text-[var(--ink)]">AI 剧情桥段</div>
-                  <div className="flex flex-wrap gap-2">
-                    {(chapters?.tags || []).map((t) => (
-                      <GlassCapsule
-                        key={t.id}
-                        size="sm"
-                        active
-                        onClick={() => navigate(`/discover?tab=plot&tag=${t.id}`)}
-                      >
-                        # {t.name}
-                      </GlassCapsule>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
+                  {(chapters?.tags?.length || 0) > 0 ? (
+                    <div className="pt-2 space-y-2">
+                      <div className="text-xs font-semibold text-[var(--ink)]">AI 剧情桥段</div>
+                      <div className="flex flex-wrap gap-2">
+                        {(chapters?.tags || []).map((t) => (
+                          <GlassCapsule
+                            key={t.id}
+                            size="sm"
+                            active
+                            onClick={() => navigate(`/discover?tab=plot&tag=${t.id}`)}
+                          >
+                            # {t.name}
+                          </GlassCapsule>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
 
-              {detail.tags && detail.tags.length > 0 ? (
-                <div className="pt-2 flex flex-wrap gap-1.5">
-                  {detail.tags.map((t) => (
-                    <button
-                      key={t}
-                      type="button"
-                      onClick={() =>
-                        navigate(`/library?facetKind=tag&facetName=${encodeURIComponent(t)}`, {
-                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
-                        })
-                      }
-                      className="px-2.5 py-1 rounded-full text-xs bg-white/[0.06] hover:bg-white/[0.14] text-[var(--text-dim)] hover:text-white transition-colors cursor-pointer"
-                    >
-                      {t}
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-              <PersonalTags itemId={detail.id} returnLabel={`返回 ${detail.number}`} />
+                  {detail.tags && detail.tags.length > 0 ? (
+                    <div className="pt-2 flex flex-wrap gap-1.5">
+                      {detail.tags.map((t) => (
+                        <button
+                          key={t}
+                          type="button"
+                          onClick={() =>
+                            navigate(`/library?facetKind=tag&facetName=${encodeURIComponent(t)}`, {
+                              state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                            })
+                          }
+                          className="px-2.5 py-1 rounded-full text-xs bg-white/[0.06] hover:bg-white/[0.14] text-[var(--text-dim)] hover:text-white transition-colors cursor-pointer"
+                        >
+                          {t}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                  <PersonalTags itemId={detail.id} returnLabel={`返回 ${detail.number}`} />
+                </>
+              )}
             </div>
 
             <div className="glass-card p-6 space-y-4">
               <SectionHeader title="演职员" />
-              <div className="space-y-3 text-xs">
-                <div>
-                  <div className="text-[var(--text-faint)] mb-2">主演</div>
-                  <div className="flex flex-wrap gap-2">
-                    {((detail.actor_details && detail.actor_details.length > 0)
-                      ? detail.actor_details
-                      : (detail.actors || []).map((name) => ({ id: 0, name, avatar: '', age: null as number | null }))
-                    ).map((actor) => {
-                      const avatarUrl = actor.avatar ? transport.resolveMediaUrl(actor.avatar) : '';
-                      const targetUrl =
-                        actor.id && actor.id > 0
-                          ? `/actors/${actor.id}`
-                          : `/library?facetKind=actor&facetName=${encodeURIComponent(actor.name)}`;
-                      return (
-                        <button
-                          key={`${actor.id}-${actor.name}`}
-                          data-actor-id={actor.id}
-                          type="button"
-                          onClick={() =>
-                            navigate(targetUrl, {
-                              state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
-                            })
-                          }
-                          className="group inline-flex items-center gap-2 pl-1.5 pr-3 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.14] border border-[var(--stroke)] hover:border-[var(--ink)] transition-colors cursor-pointer"
-                        >
-                          {avatarUrl ? (
-                            <img
-                              src={avatarUrl}
-                              alt={actor.name}
-                              loading="lazy"
-                              className="w-7 h-7 rounded-full object-cover object-top bg-black/40 border border-white/15 shrink-0"
-                            />
-                          ) : (
-                            <span className="w-7 h-7 rounded-full bg-white/[0.1] border border-white/15 flex items-center justify-center text-[11px] font-semibold text-white/75 shrink-0">
-                              {actor.name.slice(0, 1)}
+              {bossMode ? (
+                <p className="text-xs text-[var(--text-dim)] leading-6">
+                  已开启隐私保护模式，演职员与归属信息已隐藏。
+                </p>
+              ) : (
+                <div className="space-y-3 text-xs">
+                  <div>
+                    <div className="text-[var(--text-faint)] mb-2">主演</div>
+                    <div className="flex flex-wrap gap-2">
+                      {((detail.actor_details && detail.actor_details.length > 0)
+                        ? detail.actor_details
+                        : (detail.actors || []).map((name) => ({ id: 0, name, avatar: '', age: null as number | null }))
+                      ).map((actor) => {
+                        const avatarUrl = actor.avatar ? transport.resolveMediaUrl(actor.avatar) : '';
+                        const targetUrl =
+                          actor.id && actor.id > 0
+                            ? `/actors/${actor.id}`
+                            : `/library?facetKind=actor&facetName=${encodeURIComponent(actor.name)}`;
+                        return (
+                          <button
+                            key={`${actor.id}-${actor.name}`}
+                            data-actor-id={actor.id}
+                            type="button"
+                            onClick={() =>
+                              navigate(targetUrl, {
+                                state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                              })
+                            }
+                            className="group inline-flex items-center gap-2 pl-1.5 pr-3 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.14] border border-[var(--stroke)] hover:border-[var(--ink)] transition-colors cursor-pointer"
+                          >
+                            {avatarUrl ? (
+                              <img
+                                src={avatarUrl}
+                                alt={actor.name}
+                                loading="lazy"
+                                className="w-7 h-7 rounded-full object-cover object-top bg-black/40 border border-white/15 shrink-0"
+                              />
+                            ) : (
+                              <span className="w-7 h-7 rounded-full bg-white/[0.1] border border-white/15 flex items-center justify-center text-[11px] font-semibold text-white/75 shrink-0">
+                                {actor.name.slice(0, 1)}
+                              </span>
+                            )}
+                            <span className="text-xs font-medium text-white group-hover:text-[var(--ink)]">
+                              {actor.name}
                             </span>
-                          )}
-                          <span className="text-xs font-medium text-white group-hover:text-[var(--ink)]">
-                            {actor.name}
-                          </span>
-                          {typeof actor.age === 'number' && actor.age > 0 ? (
-                            <span
-                              title="本片发行时的出演年龄"
-                              className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold tabular-nums bg-[rgba(var(--accent-rgb),0.18)] text-[var(--ink)]"
-                            >
-                              {actor.age}岁
-                            </span>
-                          ) : null}
-                        </button>
-                      );
-                    })}
+                            {typeof actor.age === 'number' && actor.age > 0 ? (
+                              <span
+                                title="本片发行时的出演年龄"
+                                className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold tabular-nums bg-[rgba(var(--accent-rgb),0.18)] text-[var(--ink)]"
+                              >
+                                {actor.age}岁
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
+                  {typeof itemFacets?.prefix === 'string' && itemFacets.prefix ? (
+                    <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
+                      <span className="text-[var(--text-faint)]">番号前缀</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          navigate(`/library?prefix=${encodeURIComponent(String(itemFacets.prefix))}`, {
+                            state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                          })
+                        }
+                        className="text-[var(--ink)] hover:underline cursor-pointer font-mono"
+                      >
+                        {String(itemFacets.prefix)}
+                      </button>
+                    </div>
+                  ) : null}
+                  {detail.series ? (
+                    <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
+                      <span className="text-[var(--text-faint)]">系列</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          navigate(`/library?facetKind=series&facetName=${encodeURIComponent(detail.series || '')}`, {
+                            state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                          })
+                        }
+                        className="text-[var(--ink)] hover:underline cursor-pointer"
+                      >
+                        {detail.series}
+                      </button>
+                    </div>
+                  ) : null}
+                  {detail.studio ? (
+                    <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
+                      <span className="text-[var(--text-faint)]">制作商</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          navigate(`/library?facetKind=studio&facetName=${encodeURIComponent(detail.studio || '')}`, {
+                            state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                          })
+                        }
+                        className="text-white hover:text-[var(--ink)] cursor-pointer"
+                      >
+                        {detail.studio}
+                      </button>
+                    </div>
+                  ) : null}
+                  {detail.publisher && detail.publisher !== detail.studio ? (
+                    <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
+                      <span className="text-[var(--text-faint)]">发行商</span>
+                      <span className="text-white/90">{detail.publisher}</span>
+                    </div>
+                  ) : null}
+                  {detail.director ? (
+                    <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
+                      <span className="text-[var(--text-faint)]">导演</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          navigate(`/library?facetKind=director&facetName=${encodeURIComponent(detail.director || '')}`, {
+                            state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                          })
+                        }
+                        className="text-white hover:text-[var(--ink)] cursor-pointer"
+                      >
+                        {detail.director}
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
-                {typeof itemFacets?.prefix === 'string' && itemFacets.prefix ? (
-                  <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
-                    <span className="text-[var(--text-faint)]">番号前缀</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        navigate(`/library?prefix=${encodeURIComponent(String(itemFacets.prefix))}`, {
-                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
-                        })
-                      }
-                      className="text-[var(--ink)] hover:underline cursor-pointer font-mono"
-                    >
-                      {String(itemFacets.prefix)}
-                    </button>
-                  </div>
-                ) : null}
-                {detail.series ? (
-                  <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
-                    <span className="text-[var(--text-faint)]">系列</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        navigate(`/library?facetKind=series&facetName=${encodeURIComponent(detail.series || '')}`, {
-                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
-                        })
-                      }
-                      className="text-[var(--ink)] hover:underline cursor-pointer"
-                    >
-                      {detail.series}
-                    </button>
-                  </div>
-                ) : null}
-                {detail.studio ? (
-                  <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
-                    <span className="text-[var(--text-faint)]">制作商</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        navigate(`/library?facetKind=studio&facetName=${encodeURIComponent(detail.studio || '')}`, {
-                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
-                        })
-                      }
-                      className="text-white hover:text-[var(--ink)] cursor-pointer"
-                    >
-                      {detail.studio}
-                    </button>
-                  </div>
-                ) : null}
-                {detail.publisher && detail.publisher !== detail.studio ? (
-                  <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
-                    <span className="text-[var(--text-faint)]">发行商</span>
-                    <span className="text-white/90">{detail.publisher}</span>
-                  </div>
-                ) : null}
-                {detail.director ? (
-                  <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
-                    <span className="text-[var(--text-faint)]">导演</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        navigate(`/library?facetKind=director&facetName=${encodeURIComponent(detail.director || '')}`, {
-                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
-                        })
-                      }
-                      className="text-white hover:text-[var(--ink)] cursor-pointer"
-                    >
-                      {detail.director}
-                    </button>
-                  </div>
-                ) : null}
-              </div>
+              )}
             </div>
           </div>
 
           {/* 同番号前缀 / 同系列 / 同片商 / 同导演 关联入口块（仅展示库内 >= 2 部的有效合集，消除单条重复） */}
           {(() => {
-            if (!itemFacets) return null;
+            if (!itemFacets || bossMode) return null;
             const entries: Array<{
               key: string;
               label: string;
@@ -2581,7 +2668,7 @@ export const DetailPage: React.FC = () => {
           })()}
 
           {/* 预告片入口严格随 capabilities.trailersEnabled 默认隐藏 */}
-          {capabilities?.trailersEnabled && detail.trailers && detail.trailers.length > 0 ? (
+          {!bossMode && capabilities?.trailersEnabled && detail.trailers && detail.trailers.length > 0 ? (
             <section className="glass-card p-5 space-y-3">
               <SectionHeader title="预告片" />
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -2599,7 +2686,7 @@ export const DetailPage: React.FC = () => {
             </section>
           ) : null}
 
-          {siblings.length > 0 ? (
+          {!bossMode && siblings.length > 0 ? (
             <section>
               <SectionHeader
                 title={detail.series ? `同系列作品 · ${detail.series}` : '同系列作品'}
@@ -2613,7 +2700,7 @@ export const DetailPage: React.FC = () => {
             </section>
           ) : null}
 
-          {similar.length > 0 ? (
+          {!bossMode && similar.length > 0 ? (
             <section>
               <SectionHeader title="相似影片推荐" />
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-4">
@@ -2702,14 +2789,29 @@ export const DetailPage: React.FC = () => {
                     className="glass-card p-3.5 sm:p-4 flex flex-col gap-3 cursor-pointer group touch-manipulation"
                   >
                     <div className="flex flex-col sm:flex-row gap-3 sm:gap-4 min-w-0">
-                      <div className="relative w-full sm:w-36 aspect-video rounded-xl overflow-hidden bg-black/50 shrink-0">
-                        {ch.thumb ? (
+                      <div className="relative w-full sm:w-36 aspect-video rounded-xl overflow-hidden bg-black/50 border border-[var(--stroke)] shrink-0">
+                        {!bossMode && ch.thumb && !brokenChapterThumbs[ch.idx] ? (
                           <img
                             src={transport.resolveMediaUrl(ch.thumb)}
                             alt={ch.title}
+                            onError={() =>
+                              setBrokenChapterThumbs((prev) =>
+                                prev[ch.idx] ? prev : { ...prev, [ch.idx]: true },
+                              )
+                            }
                             className="w-full h-full object-cover"
                           />
-                        ) : null}
+                        ) : (
+                          <div
+                            className="w-full h-full flex items-center justify-center bg-[var(--bg-raised)]/80 text-white/40"
+                            style={{
+                              backgroundImage:
+                                'radial-gradient(ellipse at 50% 35%, rgba(var(--ink-rgb), 0.32), transparent 72%)',
+                            }}
+                          >
+                            <Film className="w-6 h-6" strokeWidth={1.5} />
+                          </div>
+                        )}
                         <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded-md bg-black/75 text-[11px] font-bold text-white inline-flex items-center gap-1 tabular-nums">
                           <Play className="w-2.5 h-2.5 fill-current" />
                           {formatMs(ch.start_ms)}
@@ -2728,13 +2830,13 @@ export const DetailPage: React.FC = () => {
                             {ch.kind === 'plot' ? '剧情幕' : '高潮幕'}
                           </span>
                           <span className="text-sm font-semibold text-white sm:truncate group-hover:text-[var(--ink)] min-w-0">
-                            {ch.title}
+                            {bossMode ? `章节 #${ch.idx + 1}` : ch.title}
                           </span>
                         </div>
                         <p className="text-xs text-[var(--text-dim)] leading-relaxed sm:line-clamp-2 break-words">
-                          {ch.detail}
+                          {bossMode ? '隐私保护模式已开启' : ch.detail}
                         </p>
-                        {ch.quote_text ? (
+                        {!bossMode && ch.quote_text ? (
                           <p className="text-xs text-[var(--gold)] line-clamp-2 sm:line-clamp-1 break-words">{ch.quote_text}</p>
                         ) : null}
                       </div>
@@ -2960,56 +3062,71 @@ export const DetailPage: React.FC = () => {
               )}
             />
           ) : <EmptyGlassState title="暂无剧照" />)}
-          <div
-            className="gap-3.5 space-y-3.5"
-            style={{
-              columnCount: Math.max(1, Math.min(4, Number(cloudPrefs.still_columns || 3))),
-            }}
-          >
-            {(detail.stills || []).map((url, idx) => {
-              const isLiked = Boolean(likedStillsMap[url]);
-              return (
-                <div
-                  key={`${url}-${idx}`}
-                  onClick={() => openLightbox(stillLightboxList, idx)}
-                  className="relative group break-inside-avoid rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[var(--ink)] cursor-zoom-in transition-colors"
-                >
-                  <ReviewArtwork url={url} alt={`剧照 ${idx + 1}`} className="w-full block" />
-                  <div className="absolute top-2 right-2 flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                    <button
-                      type="button"
-                      title={isLiked ? '取消点赞剧照' : '点赞收藏剧照'}
-                      onClick={async (e) => {
-                        e.stopPropagation();
-                        const next = !isLiked;
-                        setLikedStillsMap((prev) => ({ ...prev, [url]: next }));
-                        try {
-                          await toggleLikeStill(url, detail.id, next);
-                          pushToast(next ? '已收藏这张剧照' : '已取消收藏剧照', 'accent');
-                        } catch {
-                          setLikedStillsMap((prev) => ({ ...prev, [url]: !next }));
-                        }
-                      }}
-                      className="p-1.5 rounded-full bg-black/65 backdrop-blur-md text-white hover:bg-black/85 cursor-pointer"
+          {(() => {
+            const desiredStillCols = Math.max(1, Math.min(4, Number(cloudPrefs.still_columns || 3)));
+            const stillColClass =
+              desiredStillCols === 1
+                ? 'columns-1'
+                : desiredStillCols === 2
+                  ? 'columns-2'
+                  : desiredStillCols === 3
+                    ? 'columns-2 sm:columns-3'
+                    : 'columns-2 sm:columns-4';
+            return (
+              <div className={`gap-3.5 ${stillColClass}`}>
+                {(detail.stills || []).map((url, idx) => {
+                  const isLiked = Boolean(likedStillsMap[url]);
+                  return (
+                    <div
+                      key={`${url}-${idx}`}
+                      onClick={() => openLightbox(stillLightboxList, idx)}
+                      className="relative group break-inside-avoid mb-3.5 rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[var(--ink)] cursor-zoom-in transition-colors"
                     >
-                      <Heart className={`w-3.5 h-3.5 ${isLiked ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
-                    </button>
-                    <button
-                      type="button"
-                      title="按这张剧照找相似画面"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        navigate(`/discover?view=gallery&similar=${encodeURIComponent(url)}&mid=${detail.id}`);
-                      }}
-                      className="px-2 py-1 rounded-full bg-black/65 backdrop-blur-md text-[10px] text-white hover:bg-black/85 cursor-pointer"
-                    >
-                      找相似
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                      <ReviewArtwork url={url} alt={`剧照 ${idx + 1}`} className="w-full block" />
+                      <div className="absolute top-2 right-2 flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          title="按这张剧照找相似画面"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            navigate(`/discover?view=gallery&similar=${encodeURIComponent(url)}&mid=${detail.id}`);
+                          }}
+                          className="px-2 py-1 rounded-full bg-black/65 backdrop-blur-md text-[10px] text-white hover:bg-black/85 cursor-pointer transition-opacity opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100"
+                        >
+                          找相似
+                        </button>
+                        <button
+                          type="button"
+                          title={isLiked ? '取消点赞剧照' : '点赞收藏剧照'}
+                          aria-label={isLiked ? '取消点赞剧照' : '点赞收藏剧照'}
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            const next = !isLiked;
+                            setLikedStillsMap((prev) => ({ ...prev, [url]: next }));
+                            try {
+                              await toggleLikeStill(url, detail.id, next);
+                              pushToast(next ? '已收藏这张剧照' : '已取消收藏剧照', 'accent');
+                              void qc.invalidateQueries({ queryKey: ['item', metaId] });
+                            } catch {
+                              setLikedStillsMap((prev) => ({ ...prev, [url]: !next }));
+                              pushToast('收藏剧照状态更新失败，请稍后重试', 'danger');
+                            }
+                          }}
+                          className={`p-1.5 rounded-full bg-black/65 backdrop-blur-md text-white hover:bg-black/85 cursor-pointer transition-opacity ${
+                            isLiked
+                              ? 'opacity-100'
+                              : 'opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100'
+                          }`}
+                        >
+                          <Heart className={`w-3.5 h-3.5 ${isLiked ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()}
         </section>
       ) : null}
 
@@ -3135,8 +3252,20 @@ export const DetailPage: React.FC = () => {
         <div className="glass-card p-5 space-y-4">
           <div id="item-files" />
           <SectionHeader
-            title={findSource ? '查找片源' : hasSegmentedParts ? '分段与片源' : '可播版本'}
-            badge={`${findSource || hasSegmentedParts ? playableStreams.length : onlineVersionCount} ${hasSegmentedParts ? '份' : '个'}`}
+            title={
+              findSource
+                ? '查找片源'
+                : hasSegmentedParts
+                  ? '分段与片源'
+                  : playableStreams.length > onlineVersionCount
+                    ? '文件与版本'
+                    : '可播版本'
+            }
+            badge={
+              !findSource && !hasSegmentedParts && playableStreams.length > onlineVersionCount
+                ? `${onlineVersionCount} 可播 · ${playableStreams.length - onlineVersionCount} 离线`
+                : `${findSource || hasSegmentedParts ? playableStreams.length : onlineVersionCount} ${hasSegmentedParts ? '份' : '个'}`
+            }
             subtitle={filesSectionSubtitle}
             action={
               canManageLocalCopies && !transport.isDemoMode() ? (
@@ -3231,11 +3360,13 @@ export const DetailPage: React.FC = () => {
                     : label;
               const libraryName = sourceMeta.fact?.library || st.library || '';
               const baseFilename = copySrc?.filename || label.split(/[\\/]/).pop() || label;
-              const cardHeadline = [
-                libraryName,
-                sourceMeta.definition,
-                sourceMeta.fact?.format,
-              ].filter(Boolean).join(' · ') || baseFilename;
+              const cardHeadline = bossMode
+                ? [sourceMeta.definition, sourceMeta.fact?.format].filter(Boolean).join(' · ') || '媒体文件'
+                : [
+                    libraryName,
+                    sourceMeta.definition,
+                    sourceMeta.fact?.format,
+                  ].filter(Boolean).join(' · ') || baseFilename;
               const isMenuOpen = openVersionMenuId === copySourceId;
               const showEvidence = Boolean(openEvidenceIds[copySourceId]);
               const showJobCard = Boolean(
@@ -3288,8 +3419,10 @@ export const DetailPage: React.FC = () => {
                             {formatFileBytes(sourceMeta.size)}
                           </span>
                         ) : null}
-                        {st.has_subtitle ? (
+                        {sourceMeta.file?.has_external_subtitle ? (
                           <span className="text-[11px] text-emerald-400">· 外挂字幕</span>
+                        ) : st.has_subtitle ? (
+                          <span className="text-[11px] text-emerald-400">· 中字</span>
                         ) : null}
                         {verHist?.finished ? (
                           <span className="text-[11px] text-[var(--ink)]">· 已看完</span>
@@ -3305,10 +3438,10 @@ export const DetailPage: React.FC = () => {
                       </div>
 
                       <div className="flex items-center gap-1.5 min-w-0 text-[11px] text-[var(--text-faint)]">
-                        <span className="truncate font-mono" title={copyPath || label}>
-                          {copyPath || label}
+                        <span className="truncate font-mono" title={bossMode ? '文件路径已隐藏' : (copyPath || label)}>
+                          {bossMode ? '文件路径已隐藏' : (copyPath || label)}
                         </span>
-                        {copyPath ? (
+                        {!bossMode && copyPath ? (
                           <button
                             type="button"
                             title="复制路径"
@@ -3663,20 +3796,31 @@ export const DetailPage: React.FC = () => {
                             {annotationSourceLabel}
                           </span>
                         ) : null}
-                        <span className="text-xs text-white truncate">{a.text}</span>
+                        <span className="text-xs text-white truncate">
+                          {bossMode ? '隐私保护模式已开启，笔记已隐藏' : a.text}
+                        </span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={async (e) => {
-                          e.stopPropagation();
-                          await deleteAnnotation(detail.id, a.id);
-                          void qc.invalidateQueries({ queryKey: ['personal-memory'] });
-                          await refetchAnns();
-                        }}
-                        className="p-1 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer shrink-0"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {!bossMode ? (
+                        <button
+                          type="button"
+                          title="删除时间点笔记"
+                          aria-label="删除时间点笔记"
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            try {
+                              await deleteAnnotation(detail.id, a.id);
+                              void qc.invalidateQueries({ queryKey: ['personal-memory'] });
+                              await refetchAnns();
+                              pushToast('已删除时间点笔记', 'info');
+                            } catch (err) {
+                              pushToast(err instanceof Error ? err.message : '删除时间点笔记失败，请稍后重试', 'danger');
+                            }
+                          }}
+                          className="p-1 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      ) : null}
                     </div>
                   );
                 })}
@@ -3748,7 +3892,7 @@ export const DetailPage: React.FC = () => {
               );
               return (
                 <div className="space-y-2.5">
-                  {orphanDrafts.map((draft) => {
+                  {!bossMode && orphanDrafts.map((draft) => {
                     const isBusy = Boolean(draft.submitting);
                     return (
                       <div
@@ -3814,7 +3958,7 @@ export const DetailPage: React.FC = () => {
                           </span>
                           <div className="flex items-center gap-1.5 min-w-0">
                             <span className="tabular-nums truncate">{c.created_at}</span>
-                            {c.mine ? (
+                            {c.mine && !bossMode ? (
                               <>
                                 <button
                                   type="button"
@@ -3843,7 +3987,7 @@ export const DetailPage: React.FC = () => {
                             ) : null}
                           </div>
                         </div>
-                        {isEditing && activeDraft ? (
+                        {!bossMode && isEditing && activeDraft ? (
                           <div className="space-y-2 pt-1">
                             {activeDraft.conflict ? (
                               <div className="space-y-1.5">
@@ -3920,7 +4064,7 @@ export const DetailPage: React.FC = () => {
                           </div>
                         ) : (
                           <p className="text-xs text-white/90 leading-relaxed whitespace-pre-wrap break-words">
-                            {renderLinkifiedText(c.body)}
+                            {bossMode ? '隐私保护模式已开启，笔记已隐藏' : renderLinkifiedText(c.body)}
                           </p>
                         )}
                         {deleteError ? (
@@ -3974,6 +4118,11 @@ export const DetailPage: React.FC = () => {
           onSaved={() => {
             setEditModalOpen(false);
             void qc.invalidateQueries({ queryKey: ['item', metaId] });
+            void qc.invalidateQueries({ queryKey: ['item-facets', canonicalKey] });
+            void qc.invalidateQueries({ queryKey: ['siblings', canonicalKey] });
+            void qc.invalidateQueries({ queryKey: ['similar', metaId] });
+            void qc.invalidateQueries({ queryKey: ['browse'] });
+            void qc.invalidateQueries({ queryKey: ['home'] });
           }}
         />
       ) : null}
@@ -4142,6 +4291,9 @@ export const DetailPage: React.FC = () => {
       {/* 临时投屏直链弹窗（对照鸿蒙 CastSheet） */}
       {castModal ? (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="临时投屏直链"
           className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
           onClick={() => setCastModal(null)}
         >
@@ -4158,7 +4310,7 @@ export const DetailPage: React.FC = () => {
                   仅读权限临时直链，粘贴到电视 / Infuse / PotPlayer / DLNA 即可播放；可在「我的 → 设置 → 投屏」随时吊销。
                 </p>
               </div>
-              <button type="button" onClick={() => setCastModal(null)} className="p-1.5 text-[var(--text-dim)] hover:text-white cursor-pointer">
+              <button type="button" aria-label="关闭" onClick={() => setCastModal(null)} className="p-1.5 text-[var(--text-dim)] hover:text-white cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -4244,18 +4396,26 @@ const MetaEditModal: React.FC<{
   const [plot, setPlot] = useState(detail.plot || '');
   const [series, setSeries] = useState(detail.series || '');
   const [studio, setStudio] = useState(detail.studio || '');
+  const [actorsText, setActorsText] = useState((detail.actors || []).join(', '));
   const [tagsText, setTagsText] = useState((detail.tags || []).join(', '));
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !saving) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [onClose, saving]);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4" onClick={onClose}>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="编辑本地元数据覆盖层"
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
+      onClick={() => { if (!saving) onClose(); }}
+    >
       <div
         className="w-full max-w-lg rounded-3xl glass-bar edge-light p-6 space-y-4"
         onClick={(e) => e.stopPropagation()}
@@ -4265,7 +4425,13 @@ const MetaEditModal: React.FC<{
             <div className="text-xs font-bold text-[var(--ink)]">{detail.number}</div>
             <h3 className="text-base font-bold text-white">编辑本地元数据覆盖层</h3>
           </div>
-          <button type="button" onClick={onClose} className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer">
+          <button
+            type="button"
+            aria-label="关闭"
+            disabled={saving}
+            onClick={onClose}
+            className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer disabled:opacity-50"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -4275,8 +4441,9 @@ const MetaEditModal: React.FC<{
             <label className="block text-[var(--text-dim)] mb-1">标题</label>
             <input
               value={title}
+              disabled={saving}
               onChange={(e) => setTitle(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white disabled:opacity-60"
             />
           </div>
           <div className="grid grid-cols-2 gap-3">
@@ -4284,25 +4451,37 @@ const MetaEditModal: React.FC<{
               <label className="block text-[var(--text-dim)] mb-1">系列</label>
               <input
                 value={series}
+                disabled={saving}
                 onChange={(e) => setSeries(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white disabled:opacity-60"
               />
             </div>
             <div>
               <label className="block text-[var(--text-dim)] mb-1">制作商</label>
               <input
                 value={studio}
+                disabled={saving}
                 onChange={(e) => setStudio(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white disabled:opacity-60"
               />
             </div>
           </div>
           <div>
-            <label className="block text-[var(--text-dim)] mb-1">标签（英文逗号分隔）</label>
+            <label className="block text-[var(--text-dim)] mb-1">演员（逗号分隔）</label>
+            <input
+              value={actorsText}
+              disabled={saving}
+              onChange={(e) => setActorsText(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white disabled:opacity-60"
+            />
+          </div>
+          <div>
+            <label className="block text-[var(--text-dim)] mb-1">标签（逗号分隔）</label>
             <input
               value={tagsText}
+              disabled={saving}
               onChange={(e) => setTagsText(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white disabled:opacity-60"
             />
           </div>
           <div>
@@ -4310,8 +4489,9 @@ const MetaEditModal: React.FC<{
             <textarea
               rows={4}
               value={plot}
+              disabled={saving}
               onChange={(e) => setPlot(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white disabled:opacity-60"
             />
           </div>
         </div>
@@ -4319,36 +4499,58 @@ const MetaEditModal: React.FC<{
         <div className="flex items-center justify-between pt-2 border-t border-[var(--stroke)]">
           <GlassCapsule
             size="sm"
+            disabled={saving}
             onClick={async () => {
-              await clearMetaOverride(detail.id);
-              pushToast('已恢复上游原始元数据', 'accent');
-              onSaved();
+              if (saving) return;
+              setSaving(true);
+              try {
+                await clearMetaOverride(detail.id);
+                pushToast('已恢复上游原始元数据', 'accent');
+                onSaved();
+              } catch (err) {
+                pushToast(err instanceof Error ? err.message : '恢复原始元数据失败，请稍后重试', 'danger');
+              } finally {
+                setSaving(false);
+              }
             }}
           >
-            恢复原始值
+            {saving ? '处理中…' : '恢复原始值'}
           </GlassCapsule>
           <div className="flex gap-2">
-            <GlassCapsule size="sm" onClick={onClose}>
+            <GlassCapsule size="sm" disabled={saving} onClick={onClose}>
               取消
             </GlassCapsule>
             <PrimaryCta
               size="sm"
+              disabled={saving}
               onClick={async () => {
-                await saveMetaOverride(detail.id, {
-                  title: title.trim(),
-                  plot: plot.trim(),
-                  series: series.trim(),
-                  studio: studio.trim(),
-                  tags: tagsText
-                    .split(',')
-                    .map((s) => s.trim())
-                    .filter(Boolean),
-                });
-                pushToast('本地元数据覆盖已保存', 'accent');
-                onSaved();
+                if (saving) return;
+                setSaving(true);
+                try {
+                  await saveMetaOverride(detail.id, {
+                    title: title.trim(),
+                    plot: plot.trim(),
+                    series: series.trim(),
+                    studio: studio.trim(),
+                    actors: actorsText
+                      .split(/[,，、]/)
+                      .map((s) => s.trim())
+                      .filter(Boolean),
+                    tags: tagsText
+                      .split(/[,，、]/)
+                      .map((s) => s.trim())
+                      .filter(Boolean),
+                  });
+                  pushToast('本地元数据覆盖已保存', 'accent');
+                  onSaved();
+                } catch (err) {
+                  pushToast(err instanceof Error ? err.message : '保存元数据覆写失败，请稍后重试', 'danger');
+                } finally {
+                  setSaving(false);
+                }
               }}
             >
-              保存覆写
+              {saving ? '保存中…' : '保存覆写'}
             </PrimaryCta>
           </div>
         </div>
@@ -4364,6 +4566,7 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
 }) => {
   const { pushToast, authUser, transportCfg } = useApp();
   const [urlInput, setUrlInput] = useState('');
+  const [subAutoBusy, setSubAutoBusy] = useState(false);
   const [captchaRevision, setCaptchaRevision] = useState(0);
   const [captchaId, setCaptchaId] = useState('');
   const [captchaImg, setCaptchaImg] = useState('');
@@ -4445,12 +4648,26 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
           <div className="flex items-center gap-2">
             <GlassCapsule
               size="sm"
+              disabled={subAutoBusy}
               onClick={async () => {
-                await triggerAutoSubtitle(itemId);
-                pushToast('已提交自动补字幕任务', 'accent');
+                if (subAutoBusy) return;
+                setSubAutoBusy(true);
+                try {
+                  await triggerAutoSubtitle(itemId);
+                  pushToast('已提交自动补字幕任务', 'accent');
+                } catch (err) {
+                  pushToast(err instanceof Error ? err.message : '提交自动补字幕任务失败，请稍后重试', 'danger');
+                } finally {
+                  setSubAutoBusy(false);
+                }
               }}
             >
-              <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 一键自动补齐
+              {subAutoBusy ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--ink)]" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />
+              )}
+              {subAutoBusy ? '提交中…' : '一键自动补齐'}
             </GlassCapsule>
             <button type="button" onClick={onClose} className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer">
               <X className="w-4 h-4" />

@@ -12,6 +12,7 @@ import {
   ArrowDown,
   ArrowUp,
   ChevronDown,
+  ChevronLeft,
   ChevronUp,
   BookmarkPlus,
   Columns3,
@@ -167,6 +168,15 @@ let lastGrid: {
 export const LibraryPage: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
+  const returnState = location.state as { returnTo?: string; returnLabel?: string } | null;
+  const safeReturnTo =
+    typeof returnState?.returnTo === 'string' &&
+    returnState.returnTo.startsWith('/') &&
+    !returnState.returnTo.startsWith('//')
+      ? returnState.returnTo
+      : '';
+  const safeReturnLabel =
+    typeof returnState?.returnLabel === 'string' ? returnState.returnLabel.trim() : '';
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const { savedViews, addSavedView, removeSavedView, openQuickLook, pushToast, cloudPrefs, updateCloudPrefs, authUser, connected, bossMode, transportCfg } = useApp();
@@ -1455,6 +1465,12 @@ export const LibraryPage: React.FC = () => {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
+            {safeReturnTo && safeReturnLabel ? (
+              <GlassCapsule size="sm" onClick={() => navigate(safeReturnTo)}>
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span className="max-w-[12rem] truncate">{bossMode ? '返回上一页' : safeReturnLabel}</span>
+              </GlassCapsule>
+            ) : null}
             <h1 className="text-2xl font-bold text-white tracking-tight">
               {activeGroup
                 ? `${activeGroup.icon || '✨'} ${activeGroup.name}`

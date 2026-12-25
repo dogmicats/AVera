@@ -438,6 +438,56 @@ def run_all_journeys() -> dict[str, str]:
                 assert page.locator('[aria-label="已选条件"] button').count() == chips_n_before, "AdvancedFilterPage lost chips on browser Back"
                 results["J8_library_and_advanced_filter_regressions"] = "PASS"
 
+                # --- J9: DetailPage Cast, BossMode Masking, Tag Return Capsule, MetaOverride Browse & Sub-Route RBAC ---
+                sec_items = httpx.get(f"{base}/api/user/browse?q=SECRET-999&stock=all", headers=admin_hdr, timeout=5.0).json().get("items", [])
+                assert len(sec_items) == 1, f"Expected SECRET-999 for admin: {sec_items}"
+                sec_id = sec_items[0]["id"]
+                for method, sub_path, payload in (
+                    ("GET", f"/api/user/item/{sec_id}/cast", None),
+                    ("GET", f"/api/user/meta_override/{sec_id}", None),
+                    ("POST", f"/api/user/highlights/{sec_id}/snap", {"t": 1}),
+                    ("POST", "/api/user/stills/like", {"metadata_id": sec_id, "url": "/fake.jpg", "like": True}),
+                ):
+                    r_sub = httpx.request(method, f"{base}{sub_path}", headers=v_hdr, json=payload, timeout=5.0)
+                    assert r_sub.status_code in (403, 404), f"RBAC leak on {sub_path}: {r_sub.status_code} {r_sub.text}"
+
+                iid1 = int(seed["item1_id"])
+                assert httpx.put(
+                    f"{base}/api/user/meta_override/{iid1}",
+                    headers=admin_hdr,
+                    json={"studio": "E2EOverrideStudio", "tags": ["剧情", "E2E专属标签"]},
+                    timeout=5.0,
+                ).status_code == 200
+                assert httpx.get(f"{base}/api/user/browse?studio=E2EOverrideStudio", headers=admin_hdr, timeout=5.0).json().get("total") == 1
+                assert httpx.get(f"{base}/api/user/browse?tag_names=E2E专属标签", headers=admin_hdr, timeout=5.0).json().get("total") == 1
+                assert httpx.delete(f"{base}/api/user/meta_override/{iid1}", headers=admin_hdr, timeout=5.0).status_code == 200
+
+                page.set_viewport_size({"width": 1280, "height": 800})
+                page.goto(f"{base}/#/item/{iid1}", wait_until="networkidle")
+                page.wait_for_timeout(500)
+                page.get_by_role("button", name="更多").first.click()
+                page.wait_for_timeout(250)
+                page.get_by_role("button", name="生成投屏直链").click()
+                cast_dlg = page.locator('[role="dialog"][aria-label="临时投屏直链"]')
+                cast_dlg.wait_for(state="visible", timeout=5000)
+                page.keyboard.press("Escape")
+                cast_dlg.wait_for(state="hidden", timeout=4000)
+
+                page.keyboard.press("F9")
+                page.wait_for_timeout(250)
+                assert page.locator("h1").first.inner_text().strip() == "已开启隐私保护模式", "DetailPage h1 leaked in Boss Mode"
+                page.keyboard.press("F9")
+                page.wait_for_timeout(250)
+
+                page.get_by_role("button", name="剧情", exact=True).click()
+                page.wait_for_url("**/library**", timeout=8000)
+                page.wait_for_timeout(400)
+                ret_pill = page.get_by_role("button", name="返回 E2E-001")
+                assert ret_pill.is_visible(), "LibraryPage missing return-to-detail capsule after clicking tag"
+                ret_pill.click()
+                page.wait_for_url(f"**/item/{iid1}**", timeout=8000)
+                results["J9_detail_page_and_db_upgrade_regressions"] = "PASS"
+
                 browser.close()
 
             assert not page_errors, f"Uncaught browser page errors: {page_errors}"

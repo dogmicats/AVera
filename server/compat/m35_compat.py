@@ -414,6 +414,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/item/{item_id}/cast")
     def compat_item_cast(item_id: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id, _user.user_id)
+        assert_item_allowed(ctx, _user, item_id=item_id, canonical_key=ck)
         return ctx.discovery.get_item_cast(ck, user_id=_user.user_id)
 
     def _chapter_frame_response(ctx, cid, ck, idx, principal, reader, rev, t_ms, slot) -> Response:
@@ -925,6 +926,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/meta_override/{item_id}")
     def compat_meta_get(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         cid, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
+        assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
         res = ctx.discovery.get_meta_override(ck, user_id=principal.user_id)
         return {"ok": True, "data": {"id": cid, "fields": res["fields"], "cover": res["cover"]}}
 
@@ -1890,6 +1892,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.post("/highlights/{item_id}/snap")
     async def compat_hl_snap(item_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, item_id=item_id, canonical_key=ck)
         body = await request.json()
         if "t" in body and body["t"] is not None:
             t_sec = float(body["t"])
@@ -2089,6 +2092,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             if iid <= 0:
                 raise HTTPException(status_code=400, detail="canonical_key 或 id/metadata_id 必填")
             _, ck = resolve_ck_by_id(ctx, iid)
+        assert_item_allowed(ctx, principal, canonical_key=ck)
         raw_liked = body["liked"] if "liked" in body else body.get("like", True)
         liked = raw_liked if isinstance(raw_liked, bool) else str(raw_liked).strip().lower() not in ("0", "false", "no", "")
         try:
