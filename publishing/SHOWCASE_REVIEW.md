@@ -1,6 +1,6 @@
 # AVera 展示升级 · 内容核对与功能导览拍摄提案
 
-**首批三支已接入功能导览。** [联合筛选](../showcase/features.html#advanced-filters)、[多版本](../showcase/features.html#wait)和[对白跳播](../showcase/features.html#dialogue)均可点播。完整计划按官网 17 节编排，每节一支主片，另有 63 支按具体问题选看的短片。
+**前两批六支已接入功能导览。** [联合筛选](../showcase/features.html#advanced-filters)、[多版本](../showcase/features.html#wait)和[对白跳播](../showcase/features.html#dialogue)均可点播。第二批补上[接入目录](../showcase/features.html#import)、[先加番号](../showcase/features.html#add-number)和[只补发行日期](../showcase/features.html#refresh-fields)。完整计划按官网 17 节编排，每节一支主片，另有 63 支按具体问题选看的短片。
 
 [完整分镜 · 80 支 / 269 镜](FEATURE_STORYBOARDS.md#contents) · [新旧功能核对](FEATURE_STORYBOARDS.md#changes) · [按素材排拍摄](FEATURE_STORYBOARDS.md#schedule) · [各节怎么放](#treatments) · [试拍](#scripts) · [画面与验收](#craft) · [本地官网](../showcase/index.html)
 
@@ -80,13 +80,13 @@
 | [快捷键与主题](../showcase/features.html#controls) | [58 手不离键盘，连翻几部](FEATURE_STORYBOARDS.md#shot-58) · 8 秒 | [59](FEATURE_STORYBOARDS.md#shot-59) · [60](FEATURE_STORYBOARDS.md#shot-60) | 保留按键速查、平台差异和配色对照。 |
 
 <a name="scripts"></a>
-## 三支试拍与后续取景
+## 首批试拍与后续取景
 
 1. [02 穿搭和剧情一起选](FEATURE_STORYBOARDS.md#shot-02)。检验观众能不能跟上两个条件、认出同一部作品，并在保存后找到片单。
 2. [01 一部电影，两个版本](FEATURE_STORYBOARDS.md#shot-01)。检验一张海报与两份文件的关系能否只靠画面讲清楚。
 3. [03 从一句台词到那一秒](FEATURE_STORYBOARDS.md#shot-03)。从命中词跳到播放器原句，核对对白时间与章首的差别。
 
-其余各支同样有逐秒分镜。比如从[无视频建档](FEATURE_STORYBOARDS.md#shot-71)到[等特定版本](FEATURE_STORYBOARDS.md#shot-10)，从[换人或换场景](FEATURE_STORYBOARDS.md#shot-23)到[跨作品找桥段](FEATURE_STORYBOARDS.md#shot-26)，从[执笔成书](FEATURE_STORYBOARDS.md#shot-47)到[同屏伴读](FEATURE_STORYBOARDS.md#shot-49)。拍摄按[九组素材](FEATURE_STORYBOARDS.md#schedule)集中取景，页面按观众要解决的问题展示。
+[已接入的六支](FEATURE_STORYBOARDS.md#pilots)可按导览入口逐支查看。后续取景包括[等特定版本](FEATURE_STORYBOARDS.md#shot-10)，从[换人或换场景](FEATURE_STORYBOARDS.md#shot-23)到[跨作品找桥段](FEATURE_STORYBOARDS.md#shot-26)，从[执笔成书](FEATURE_STORYBOARDS.md#shot-47)到[同屏伴读](FEATURE_STORYBOARDS.md#shot-49)。拍摄按[九组素材](FEATURE_STORYBOARDS.md#schedule)集中取景，页面按观众要解决的问题展示。
 
 <a name="craft"></a>
 ## 画面、交互与可替换性

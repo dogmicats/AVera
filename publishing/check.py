@@ -17,6 +17,8 @@ SITE = ROOT / "showcase"
 PAGES = ("index", "features", "experience", "guide", "help", "release", "404")
 # Approval applies to individual files. Do not bulk-update these values on a directory.
 ART = {
+    "guide-number.webp": "278445e176dff7fef7cbd8531645b0ca047cb95865aff4fb25963ca0edc681b0",
+    "guide-fields.webp": "7fe52b964df036f6426e5c5a5711d5b717c9c3f03d3a551e915c3500801c7d55",
     # Product films, README rendition, real filter capture and small banner previews.
     "premiere.webp": "0dc64ba262593ac70b17446ad0d779d64acce31abc8e22c76f90032468fd9572",
     "trailer.webp": "c9e9c7e955793b26c8a7624e81e08d0a7154fd3919231f6e529f80cb7a5ef9cf",
@@ -121,6 +123,9 @@ ART = {
 }
 # Reviewed product films, feature demos and excerpts. Publication rights are a separate launch check.
 CLIPS = {
+    "guide-folder.mp4": "9d232b6f1e1bbef888b9cc0db4524d54c8ca1c29ce4405688d11256188894858",
+    "guide-number.mp4": "eb4d7d251f486136248e4e001cf799fbba8088c5764d8ad8ef8a38a7afdf37ef",
+    "guide-fields.mp4": "605c8ac97d2b5a5d0297c20c6c4cfe3f1b179af617994d0f6d1ac55bf1a78229",
     "guide-versions.mp4": "011c46e39e062cbc3c188ba5c54608cd11f10c43ee2c2d346f77f5566f21a9b5",
     "guide-filters.mp4": "5f710fda56ce32b5af0b1bfbcf46b0abd1ec015b295f211a9ae0f4d7b4f11c02",
     "guide-dialogue.mp4": "10007ad7af591498da7a7c583a2a3c9aa4832b037b1d71ae98f6bc93c6774f0f",
