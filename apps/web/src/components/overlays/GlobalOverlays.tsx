@@ -80,14 +80,35 @@ import type { PublicLoginUser, SmartSearchResponse } from '@/types/amane';
 
 function PrivacyScreen({ restore }: { restore: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const restoredRef = useRef(false);
+  const handleRestore = () => {
+    if (restoredRef.current) return;
+    restoredRef.current = true;
+    restore();
+  };
   React.useLayoutEffect(() => {
     const el = ref.current!;
     el.showModal();
     return () => el.close();
   }, []);
   return (
-    <dialog ref={ref} onDoubleClick={restore} onCancel={e => e.preventDefault()} aria-label="隐私保护"
-      className="fixed inset-0 m-0 p-0 border-0 max-w-none max-h-none w-full h-full bg-[var(--bg-root)] flex items-center justify-center select-none">
+    <dialog
+      ref={ref}
+      onDoubleClick={handleRestore}
+      onCancel={(e) => {
+        e.preventDefault();
+        handleRestore();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          handleRestore();
+        }
+      }}
+      aria-label="隐私保护"
+      className="fixed inset-0 m-0 p-0 border-0 max-w-none max-h-none w-full h-full bg-[var(--bg-root)] flex items-center justify-center select-none"
+    >
       <div className="text-center space-y-2 opacity-0 hover:opacity-50 transition-opacity p-8">
         <div className="text-xs text-[var(--text-faint)]">媒体已静音暂停</div>
         <div className="text-[11px] text-[var(--text-faint)]">按 Esc 或双击任意处恢复</div>

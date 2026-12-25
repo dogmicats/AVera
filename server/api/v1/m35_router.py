@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse
 from server.api.v1.router import client_ip_of, get_ctx, require_admin, require_user
 from server.auth import AuthPrincipal
 from server.ai.subtitle_access import SubtitleAccess
-from server.compat.m35_compat import annotation_list, require_user_or_cast, write_annotation
+from server.compat.m35_compat import annotation_list, require_user_or_cast, write_annotation, stream_choice_key
 from server.context import AppContext
 from server.domains.query_builder import BadFilterError
 from server.api.v1.personal_memory import EditNote, EditStars, NoteBaseline, personal_picture, require_pick, preview_picture
@@ -874,12 +874,18 @@ def build_m35_router() -> APIRouter:
     @router.get("/stream-choice/{canonical_key}")
     def v1_get_stream_choice(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         assert_item_allowed(ctx, principal, canonical_key=canonical_key)
-        return ctx.media_exp.get_stream_choice(canonical_key, user_id=principal.user_id)
+        res = ctx.media_exp.get_stream_choice(canonical_key, user_id=principal.user_id)
+        key = stream_choice_key(ctx, principal, canonical_key, res["file_key"], hide_invalid=True)
+        return {**res, "file_key": key, "key": key}
 
     @router.put("/stream-choice/{canonical_key}")
     def v1_put_stream_choice(canonical_key: str, body: dict[str, Any], principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         assert_item_allowed(ctx, principal, canonical_key=canonical_key)
-        return ctx.media_exp.set_stream_choice(canonical_key, str(body.get("file_key") or ""), user_id=principal.user_id)
+        raw = str((body or {}).get("file_key") or (body or {}).get("key") or "").strip()
+        key = stream_choice_key(ctx, principal, canonical_key, raw)
+        res = ctx.media_exp.set_stream_choice(canonical_key, key, user_id=principal.user_id)
+        key = stream_choice_key(ctx, principal, canonical_key, res["file_key"], hide_invalid=True)
+        return {**res, "file_key": key, "key": key}
 
     @router.get("/playcache")
     def v1_playcache(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1588,11 +1594,11 @@ def build_m35_router() -> APIRouter:
         return SubtitleAccess(ctx, principal).owned(canonical_key, q=q, limit=limit)
 
     @router.delete("/subtitles/owned")
-    def v1_sub_owned_del(canonical_key: str = Query(...), filename: str = Query(...), _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def v1_sub_owned_del(canonical_key: str = Query(...), filename: str = "", sid: str = "", _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         assert_item_allowed(ctx, _u, canonical_key=canonical_key)
         assert_can_edit_meta(_u)
         try:
-            return ctx.subtitles.delete_owned(canonical_key, filename)
+            return ctx.subtitles.delete_owned(canonical_key, filename, sid=sid)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 

@@ -530,10 +530,12 @@ export async function deleteHighlightSnap(itemId: number, ms: number, sourceId?:
 export async function fetchStreamChoice(itemId: number): Promise<string> {
   if (demo()) return '';
   try {
-    const res = await transport.request<{ key?: string; data?: { key?: string } }>(
-      `/api/user/stream-choice?item_id=${itemId}`,
-    );
-    return String(res.key ?? res.data?.key ?? '');
+    const res = await transport.request<{
+      file_key?: string;
+      key?: string;
+      data?: { file_key?: string; key?: string };
+    }>(`/api/user/stream-choice?item_id=${itemId}`);
+    return String(res.file_key ?? res.key ?? res.data?.file_key ?? res.data?.key ?? '');
   } catch {
     return '';
   }
@@ -544,7 +546,7 @@ export async function saveStreamChoice(itemId: number, key: string): Promise<voi
   try {
     await transport.request('/api/user/stream-choice', {
       method: 'PUT',
-      body: JSON.stringify({ item_id: itemId, key }),
+      body: JSON.stringify({ item_id: itemId, file_key: key, key }),
     });
   } catch {
     // non-fatal

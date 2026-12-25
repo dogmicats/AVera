@@ -1292,4 +1292,8 @@ export interface MiniPlayerState {
   currentTime: number;
   duration: number;
   streamUrl: string;
+  muted?: boolean;
+  volume?: number;
+  playbackRate?: number;
+  paused?: boolean;
 }

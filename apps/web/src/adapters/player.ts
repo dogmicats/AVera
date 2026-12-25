@@ -196,10 +196,30 @@ export function convertSubtitleToVtt(raw: string): string {
     return cues.join('\n');
   }
 
-  const vttBody = clean
-    .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')
-    .replace(/^\d+\s*$/gm, '');
-  return formatVttCueBlocks(`WEBVTT\n\n${vttBody}`);
+  const blocks = clean.split(/\n{2,}/);
+  const cues: string[] = ['WEBVTT'];
+  const srtTimeRe =
+    /^\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})(.*)$/;
+  for (const blk of blocks) {
+    if (!blk.trim()) continue;
+    const lines = blk.replace(/^\n+|\n+$/g, '').split('\n');
+    const timeIdx = lines.findIndex((l) => srtTimeRe.test(l));
+    if (timeIdx < 0) continue;
+    const m = lines[timeIdx].match(srtTimeRe);
+    if (!m) continue;
+    const start = `${m[1].padStart(2, '0')}:${m[2]}:${m[3]}.${m[4].padEnd(3, '0').slice(0, 3)}`;
+    const end = `${m[5].padStart(2, '0')}:${m[6]}:${m[7]}.${m[8].padEnd(3, '0').slice(0, 3)}`;
+    const trailing = m[9] || '';
+    const headerLines =
+      timeIdx === 1 && /^\d+$/.test(lines[0].trim())
+        ? []
+        : lines.slice(0, timeIdx).filter((l) => l.trim().length > 0);
+    const bodyRaw = lines.slice(timeIdx + 1).join('\n').trim();
+    if (!bodyRaw) continue;
+    const styledBody = bodyRaw.includes('<c.') ? bodyRaw : styleBilingualCueText(bodyRaw);
+    cues.push([...headerLines, `${start} --> ${end}${trailing}`, styledBody].join('\n'));
+  }
+  return cues.join('\n\n');
 }
 
 function parseVttMs(ts: string): number {
