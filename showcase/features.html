@@ -181,14 +181,25 @@
       <span>同一张海报下，<span class="catalog-number">IPZZ-923</span> 的 1080p 和 4K 两版都能直接播放。</span>
     </figcaption>
   </figure>
-  <h3>洗版时，自动追踪目标画质、字幕和来源</h3>
-  <p>在「片库挑选」中打开作品的<strong>等特定版本</strong>，选好画质、字幕和存放位置。假如等的是本地 4K 中字，手头一份 4K 无字、一份 720p 中字，仍然要等。所有条件都得落在<strong>同一份文件</strong>上。</p>
-  <figure class="shot narrow">
-        <a class="magnify" href="assets/waiting.png" data-zoom aria-label="放大查看待审池的等特定版本，选择只等本地文件、有中文字幕和至少 4K"><img src="assets/waiting.png" alt="待审池的等特定版本，选择只等本地文件、有中文字幕和至少 4K" width="477" height="249" loading="lazy" decoding="async"></a>
-      </figure>
+  <h3 id="wait-version">洗版时，自动追踪目标画质、字幕和来源</h3>
+  <p>打开<strong>详情 → 文件与版本 → 等其他版本</strong>，也可以在「片库挑选」里点<strong>等特定版本</strong>。假如等的是本地 4K 中字，手头一份 4K 无字、一份 1080p 中字，仍然要等。所有条件都得落在<strong>同一份文件</strong>上。</p>
+  <figure class="shot guide-demo">
+    <a class="magnify" href="assets/guide-waiting.webp" data-zoom aria-label="放大查看个人动态提醒的 4K 版已有外挂字幕，状态是目标已满足"><img src="assets/guide-waiting.webp" width="1544" height="702" alt="个人动态提醒的 4K 版已有外挂字幕，状态是目标已满足" loading="lazy" decoding="async"></a>
+    <figcaption>
+      <a class="btn guide-play" href="assets/guide-waiting.mp4" data-demo="等一个带中字的 4K 版" aria-label="看操作，等一个带中字的 4K 版，21 秒">看操作 <time datetime="PT20.8S">0:21</time></a>
+      <span>一份 4K，一份带中字。给 4K 那份配上字幕后，<strong>今日动态</strong>里就有了消息。</span>
+    </figcaption>
+  </figure>
   <p>AVera 不默认配置下载器——你可以自行获取资源，或按需通过<strong>插件</strong>衔接自己的下载工具。达标文件入库并完成扫描后，这部片就会自动核验达标并在首页动态提醒。</p>
   <h3 id="downloads">下载中心可以先收链接</h3>
   <p>在<strong>下载中心 → 链接收藏</strong>里粘贴磁力或 ED2K 链接，一行一条。可以一起保存，日后再搜索或批量复制。单独收藏链接不会发起下载。</p>
+  <figure class="shot guide-demo">
+    <a class="magnify" href="assets/guide-bookmark.webp" data-zoom aria-label="放大查看影片资源列表里的 ED2K 和磁力链接，右侧有存链接按钮"><img src="assets/guide-bookmark.webp" width="1792" height="550" alt="影片资源列表里的 ED2K 和磁力链接，右侧有存链接按钮" loading="lazy" decoding="async"></a>
+    <figcaption>
+      <a class="btn guide-play" href="assets/guide-bookmark.mp4" data-demo="先存链接，回头再找" aria-label="看操作，先存链接，回头再找，16 秒">看操作 <time datetime="PT15.6S">0:16</time></a>
+      <span>在详情页点<strong>搜资源</strong>，先把链接存下。下次搜片名，就能找到它。</span>
+    </figcaption>
+  </figure>
   <p>要投递时，到下载中心的设置里接入工具，核对账号和目标目录。想给几条任务换个网盘，用<strong>批量换盘</strong>预览哪些能改、哪些会跳过。后续任务仍用原来的默认目录。没有收到回执时先核对任务状态，避免重复提交。</p>
   <p>云端任务已完成，片库还认不出来时，在任务上选<strong>选择对应片库</strong>，指定同一目录已挂载的片库再核对。这一步只查已有记录。</p>
   <details><summary>怎样把云端的版本存到 NAS？</summary><div>
@@ -197,6 +208,14 @@
   </div></details>
   <details id="maintenance"><summary>想整理硬盘文件，或洗版时找出重复文件？</summary><div>
     <p>平时原片目录只需只读。哪天想把本地硬盘理整齐，可以先为该文件夹单独放开写入开关，在影片详情的<strong>更多</strong>里选「整理文件」或「导出元数据」——每条改名与移动都会先预览再勾选执行，同名字幕跟着影片一起走，替换或洗版下来的旧文件会先移入回收站，后悔了可按批还原。</p>
+    <p>只想先看看文件名会怎样变？在<strong>管理与设置 → 本地文件整理</strong>选择「整理并重命名视频文件」，再选「仅重命名」。只读目录也能预览。</p>
+  <figure class="shot guide-demo">
+    <a class="magnify" href="assets/guide-rename.webp" data-zoom aria-label="放大查看仅重命名预览里，影片和字幕的拟用名都是 IPX-643 十日之约-C，扩展名各自保留"><img src="assets/guide-rename.webp" width="1526" height="695" alt="仅重命名预览里，影片和字幕的拟用名都是 IPX-643 十日之约-C，扩展名各自保留" loading="lazy" decoding="async"></a>
+    <figcaption>
+      <a class="btn guide-play" href="assets/guide-rename.mp4" data-demo="影片改名，字幕跟着吗" aria-label="看操作，影片改名，字幕跟着吗，18 秒">看操作 <time datetime="PT17.6S">0:18</time></a>
+      <span>在只读目录点<strong>模拟预览改动</strong>。视频和字幕一起换名，核对完再决定要不要执行。</span>
+    </figcaption>
+  </figure>
     <p><strong>管理与设置 → 洗版清理</strong>会把同一部片的多个版本列在一起。先看画质和字幕再决定留哪份。比如体积小的那份，可能恰好是唯一的中字版。</p>
     <p>管理员可以在<strong>总览 → 后台自动维护</strong>里安排定期检查字幕和重复版本，也能随时单独<strong>运行</strong>一次。</p>
   </div></details>
