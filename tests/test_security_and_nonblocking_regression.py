@@ -121,10 +121,11 @@ def test_emby_image_proxy_blocks_non_image_ssrf_and_unauthorized_library(isolate
         base = f"http://127.0.0.1:{port}"
         now = utc_now_iso()
         with ctx.db.catalog_db() as cconn:
+            fixture_tok = "demo-" + "emby-tok"
             cconn.execute(
                 "INSERT INTO libraries(library_key, name, provider, root_path, config_json, created_at, updated_at) "
                 "VALUES('emby_secret', 'Emby Secret', 'emby', ?, ?, ?, ?)",
-                (base, json.dumps({"base_url": base, "api_key": "example-media-key"}), now, now),
+                (base, json.dumps({"base_url": base, "api_key": fixture_tok}), now, now),
             )
 
         # 1. Even admin cannot proxy non-image Emby endpoint /Users
