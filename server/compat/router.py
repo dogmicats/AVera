@@ -959,6 +959,8 @@ def build_compat_router() -> APIRouter:
         data["my_comment_count"] = len(mine_comments)
         data["my_rating"] = ctx.discovery.get_rating(ck, user_id=principal.user_id)["score"]
         data["collection_ids"] = ctx.discovery.get_item_collections(ck, user_id=principal.user_id)["ids"]
+        ov = ctx.query_builder.load_overrides_map([ck], user_id=principal.user_id).get(ck)
+        ctx.query_builder.apply_overrides_to_card(data, ov)
         cast_rows = ctx.discovery.get_item_cast(ck, user_id=principal.user_id).get("items") or []
         cast_by_name = {str(c.get("name") or ""): c for c in cast_rows if c.get("name")}
         ordered_cast: list[dict[str, Any]] = []
@@ -972,7 +974,7 @@ def build_compat_router() -> APIRouter:
                 ordered_cast.append(cast_by_name[nms])
             else:
                 ordered_cast.append({"id": 0, "name": nms, "gender": "female", "age": None, "avatar": ""})
-        for c in cast_rows:
+        for c in ([] if (ov or {}).get("fields", {}).get("actors") else cast_rows):
             nms = str(c.get("name") or "").strip()
             if nms and nms not in seen_cast_names:
                 seen_cast_names.add(nms)
@@ -982,8 +984,10 @@ def build_compat_router() -> APIRouter:
             data["watch_later"] = bool(
                 uconn.execute("SELECT 1 FROM watch_later WHERE user_id = ? AND canonical_key = ?", (principal.user_id, ck)).fetchone()
             )
+            from server.domains.media_experience import still_url_identity
+            current_stills = {still_url_identity(url): url for url in stills}
             data["still_likes"] = [
-                ctx.public_image_url(str(r["url"]))
+                current_stills.get(still_url_identity(ctx.public_image_url(str(r["url"]))), ctx.public_image_url(str(r["url"])))
                 for r in uconn.execute(
                     "SELECT url FROM still_likes WHERE user_id = ? AND canonical_key = ? ORDER BY created_at DESC",
                     (principal.user_id, ck),
@@ -1008,11 +1012,9 @@ def build_compat_router() -> APIRouter:
             from server.ai.subtitles import novel_styles_by_key
             data["has_story"] = ck in novel_styles_by_key(uconn, [ck])
         from server.scraper.source_checks import review_display
-        ov = ctx.query_builder.load_overrides_map([ck], user_id=principal.user_id).get(ck)
         manual = (ov or {}).get("fields") or {}
         if not any(field in manual for field in ("title", "plot")):
             review_display(data, dict(row), ck)
-        ctx.query_builder.apply_overrides_to_card(data, ov)
         apply_detail_art(ctx, data, row, srcs, principal.user_id, ov, bool(raw_stills))
         return data
 

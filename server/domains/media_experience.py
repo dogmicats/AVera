@@ -21,6 +21,7 @@ import threading
 import time
 from pathlib import Path
 from uuid import uuid4
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from typing import Any, Callable
 
 from PIL import Image, ImageFilter, ImageStat
@@ -39,6 +40,15 @@ PREVIEW_VERSION = 4
 SCAN_VERSION = 2
 COVER_KINDS = ("series", "tag", "studio", "actor", "library")
 _SAFE_PHOTO_RE = re.compile(r"^[0-9a-f]{8,64}\.(?:jpg|png|webp|gif)$")
+
+
+def still_url_identity(url: str) -> str:
+    """Ignore only expiring AVera signature parameters when identifying a still."""
+    parts = urlsplit(url)
+    if not parts.netloc and parts.path.startswith(("/api/", "/img")):
+        query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in ("sig", "exp")]
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+    return url
 
 
 def score_image_frame(img_path: Path) -> dict[str, float]:
@@ -1860,17 +1870,25 @@ class MediaExperienceDomainService:
             raise ValueError("剧照地址无效")
         r_val = float(ratio) if (0.1 <= float(ratio or 0.0) <= 10.0) else 0.0
         with self.db.user_db() as uconn:
-            if liked:
-                uconn.execute(
-                    "INSERT INTO still_likes(user_id, canonical_key, url, ratio, created_at) VALUES(?,?,?,?,?) "
-                    "ON CONFLICT(user_id, canonical_key, url) DO UPDATE SET ratio=excluded.ratio",
-                    (user_id, canonical_key, u, r_val, utc_now_iso()),
-                )
+            identity = still_url_identity(self._pub_url(u))
+            existing = [str(row[0]) for row in uconn.execute(
+                "SELECT url FROM still_likes WHERE user_id = ? AND canonical_key = ?", (user_id, canonical_key)
+            ) if still_url_identity(self._pub_url(str(row[0]))) == identity]
+            if liked and existing:
+                uconn.execute("UPDATE still_likes SET ratio=? WHERE user_id=? AND canonical_key=? AND url=?",
+                              (r_val, user_id, canonical_key, existing[0]))
+                duplicates = existing[1:]
             else:
-                uconn.execute(
-                    "DELETE FROM still_likes WHERE user_id = ? AND canonical_key = ? AND url = ?",
-                    (user_id, canonical_key, u),
-                )
+                duplicates = existing
+                if liked:
+                    uconn.execute(
+                        "INSERT INTO still_likes(user_id, canonical_key, url, ratio, created_at) VALUES(?,?,?,?,?) "
+                        "ON CONFLICT(user_id, canonical_key, url) DO UPDATE SET ratio=excluded.ratio",
+                        (user_id, canonical_key, u, r_val, utc_now_iso()),
+                    )
+            if duplicates:
+                uconn.executemany("DELETE FROM still_likes WHERE user_id=? AND canonical_key=? AND url=?",
+                                  [(user_id, canonical_key, old) for old in duplicates])
             total = int(uconn.execute("SELECT COUNT(*) FROM still_likes WHERE user_id = ?", (user_id,)).fetchone()[0])
         return {"ok": True, "liked": liked, "total": total}
 

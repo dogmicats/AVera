@@ -3,6 +3,7 @@ import { useNavigate, useParams, useLocation, useNavigationType, useSearchParams
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BadgeCheck,
+  ChevronLeft,
   ChevronRight,
   Download,
   Search,
@@ -647,8 +648,18 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
   const { id } = useParams();
   const actorId = Number(id || 0);
   const navigate = useNavigate();
+  const location = useLocation();
+  const returnState = location.state as { returnTo?: string; returnLabel?: string } | null;
+  const safeReturnTo =
+    typeof returnState?.returnTo === 'string' &&
+    returnState.returnTo.startsWith('/') &&
+    !returnState.returnTo.startsWith('//')
+      ? returnState.returnTo
+      : '';
+  const safeReturnLabel =
+    typeof returnState?.returnLabel === 'string' ? returnState.returnLabel.trim() : '';
   const qc = useQueryClient();
-  const { pushToast, openLightbox, lightbox, authUser } = useApp();
+  const { pushToast, openLightbox, lightbox, authUser, bossMode } = useApp();
   const authScopeKey = `${authUser?.local_scope ?? authUser?.id ?? authUser?.user_id ?? authUser?.username ?? 'guest'}:${authUser?.role ?? ''}:${Boolean(authUser?.can_edit_meta)}`;
   const portraitScopeKey = `${authScopeKey}:${actorId}`;
   const [searchParams, setSearchParams] = useSearchParams();
@@ -1249,6 +1260,14 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
         </div>
 
         <div className="w-full flex-1 min-w-0 space-y-2.5">
+          {safeReturnTo && safeReturnLabel ? (
+            <div>
+              <GlassCapsule size="sm" onClick={() => navigate(safeReturnTo)}>
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span className="max-w-[14rem] truncate">{bossMode ? '返回上一页' : safeReturnLabel}</span>
+              </GlassCapsule>
+            </div>
+          ) : null}
           <div className="flex flex-wrap items-center gap-3">
             <h1 className="text-2xl md:text-3xl font-bold text-white">{actor?.name}</h1>
             {actor?.aliases && actor.aliases.length > 0 ? (
