@@ -501,7 +501,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         const me = await transport.fetchMe();
         if (!isCurrentSession(seq)) return false;
-        await fetchClientConfig().catch(() => null);
+        const clientCfg = await fetchClientConfig().catch(() => null);
         if (!isCurrentSession(seq)) return false;
         const nextIdentity = getAccountSessionKey(me, transport.getConfig());
         if (activeSessionKeyRef.current !== nextIdentity) {
@@ -514,7 +514,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setConnected(true);
         setConnectModalOpen(false);
         void hydrateCloudPrefs(seq);
-        void qc.resetQueries();
+        await qc.resetQueries();
+        if (clientCfg) {
+          qc.setQueryData(['client-config', nextIdentity], clientCfg);
+          qc.setQueryData(['client-config'], clientCfg);
+        }
         return true;
       } catch (err) {
         if (!isCurrentSession(seq)) return false;
