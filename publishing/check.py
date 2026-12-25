@@ -17,6 +17,12 @@ SITE = ROOT / "showcase"
 PAGES = ("index", "features", "experience", "guide", "help", "release", "404")
 # Approval applies to individual files. Do not bulk-update these values on a directory.
 ART = {
+    "guide-47.webp": "6c7050af08d78765fff248c15c6d8c135c1b56974e62c900bae949645595bf68",
+    "guide-48.webp": "ce69386aaeec72ffa3915c20293312e73a087338728326dbf869ad7a9b055382",
+    "guide-49.webp": "96a5f9b54b1e3c5e80d1ebea44cfff7ba8c964f4ec08ca41c75aeacaf04df0bd",
+    "guide-68.webp": "33bd3100cd52f9e8b48da61df1f7830a5374b1a83807ba48cd3ad8448f00f7a4",
+    "guide-79.webp": "f3eccf6f90e5c4511d3d32d3d8bc4fbbfc883c218ff2ca911e9d8dfe7dfe3926",
+    "guide-80.webp": "cf88371e93caf8a9d94c89f7766cd4792c38d5ac4166226ec6ccabb04645a325",
     "guide-50.webp": "a2e1f18d780b07c1d04926d051029c2642ffd729104f45efda2a787e3e461d61",
     "guide-51.webp": "13a0949cd1fece83d73bb171b68d04283342502a02ca8fd7e3925094f2737b22",
     "guide-52.webp": "3a32bf1fe805d0f32853cf9dd25664f42e6345b8d69045dfa8f3dc6c9cfa480f",
@@ -143,6 +149,12 @@ ART = {
 }
 # Reviewed product films, feature demos and excerpts. Publication rights are a separate launch check.
 CLIPS = {
+    "guide-47.mp4": "a4e462462c00096b26cdb8887f741c6879c1fc339e85bec472d2038bd31ac828",
+    "guide-48.mp4": "c13cb7df04f410e22f7941d46ad5fd17de19c37d8c36b6cccc112e346b3987c9",
+    "guide-49.mp4": "001d518f73409894f97add2e16b6cc75a1265908c3b2dba72c82868d074c5dc5",
+    "guide-68.mp4": "8693d5880b3c1d803ec7b80922b72e998588a29177efa6febb93518b0d076bce",
+    "guide-79.mp4": "7829cbc7bae7126891890add504ea27573a9d36f72bdb90422679039d089cbc5",
+    "guide-80.mp4": "fd3b3000e5ec8974e1c9b32f985dce6c5c165582e0f66c47a60d4893d59809c9",
     "guide-50.mp4": "bf50000b2363141ebe5f8b2c48a1bd9c0f41637cc1ca032978093031b038c35c",
     "guide-51.mp4": "39e3ac9c386e9464522f5c5910de94be029a4c2f0e0475f22819e7984fd0a1b3",
     "guide-52.mp4": "69bb775ce0aa7234fce2c30f2abbedd43ff3550a154d2841c6d2a53515b86a14",
