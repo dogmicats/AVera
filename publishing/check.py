@@ -22,6 +22,7 @@ ART = {
     "trailer.webp": "c9e9c7e955793b26c8a7624e81e08d0a7154fd3919231f6e529f80cb7a5ef9cf",
     "avera-preview.webp": "197852db7b68879182ff95a18e3dfecf50c3917ca9563514cdd563a88ab91988",
     "joint-filter.webp": "2450662e6d6d7124f0d9d872d34c8c3e535530238d54a523f2bd4d187a9af256",
+    "guide-versions.webp": "5c0730c1168d289ee1a8339d68d8e8e623c3a68240d8ab69d6b9f27d0b4f662b",
     "banner-play-14.webp": "225be42dc95d8b7f649d54072eb070c575c714e12d82969bbd264b341e2d61d6",
     "banner-novel.webp": "f47c277a71313e88b7696141eccea35843d771aa8337dda5d5985ea30044a232",
     "avera.png": "2a50273741529ff695025fac22015a53585b221491f00e5791cff88d4ea44110",
@@ -118,8 +119,11 @@ ART = {
     "sub-translate.png": "89caa076b0b10ac501e36ad7a80d36f609253b17fd7f595b16415e300ec805a9",
     "admin-overview.png": "7b9eb771005bd3207cc7bd602403564b530147bd59778a5fcf241b38ae43bc14",
 }
-# Reviewed product films and non-explicit IPX-643 excerpts. Publication rights are a separate launch check.
+# Reviewed product films, feature demos and excerpts. Publication rights are a separate launch check.
 CLIPS = {
+    "guide-versions.mp4": "011c46e39e062cbc3c188ba5c54608cd11f10c43ee2c2d346f77f5566f21a9b5",
+    "guide-filters.mp4": "5f710fda56ce32b5af0b1bfbcf46b0abd1ec015b295f211a9ae0f4d7b4f11c02",
+    "guide-dialogue.mp4": "10007ad7af591498da7a7c583a2a3c9aa4832b037b1d71ae98f6bc93c6774f0f",
     "avera-full.mp4": "99ee5f6c613bc58039e67f4a4655ed5163b2181333778c59e2378f520e88ef09",
     "avera-30s.mp4": "505ce57de4cc4a5df1d6e4960efac84303c8caf072c4ec641cd1a341b3d8871f",
     "home.mp4": "a38ad50cc01eb73cddfca7b6f2ab01fe52efaf9506c7d51c90138a7decedc2cb",
@@ -129,7 +133,7 @@ CLIPS = {
 FILES = {f"{name}.html" for name in PAGES} | {
     f"assets/{name}" for name in (*ART, *CLIPS, "site.js", "site.css", "chapters.css",
                                   "folio.js", "folio.css", "shelf.css", "tokens.css",
-                                  "premiere.js", "premiere.css")
+                                  "premiere.js", "premiere.css", "guide-demos.js", "guide-demos.css")
 }
 MARKDOWN = ("README.md", "publishing/START.md", "publishing/RELEASE.md",
             "publishing/COMMUNITY.md", "publishing/NOTICES.md", "publishing/LAUNCH.md",

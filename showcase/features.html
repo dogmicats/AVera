@@ -21,7 +21,9 @@
   <link rel="icon" href="assets/avera.png" type="image/png">
   <link rel="stylesheet" href="assets/tokens.css">
   <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/guide-demos.css">
   <script defer src="assets/site.js"></script>
+  <script defer src="assets/guide-demos.js"></script>
 </head>
 <body class="page-features" id="top">
 <a class="skip" href="#main">跳到正文</a>
@@ -142,6 +144,13 @@
   <p class="eyebrow">01 / 建库 · 收藏与版本</p>
   <h2>收藏一部作品，播放时再选版本</h2>
   <p>收藏、评分和片单跟着作品走，播放进度和批注时间则记在具体文件上。已经收了 <span class="catalog-number">IPX-643</span> 的破解版，想再等一份 4K 中字，可以单独设洗版条件。等新版本入库，打开<strong>详情 → 文件与版本</strong>就能选版播放。分段影片在「分段与文件」里查看。</p>
+  <figure class="shot guide-demo">
+    <a class="magnify" href="assets/guide-versions.webp" data-zoom aria-label="放大查看 IPZZ-923 的两份文件"><img src="assets/guide-versions.webp" width="1760" height="990" alt="IPZZ-923 的文件与版本面板，列出 3840×2160 和 1920×1080 两份文件，各自有播放此版按钮" loading="lazy" decoding="async"></a>
+    <figcaption>
+      <a class="btn guide-play" href="assets/guide-versions.mp4" data-demo="一部电影，两个版本" aria-label="看操作，一部电影，两个版本，11 秒">看操作 <time datetime="PT10.6S">0:11</time></a>
+      <span>同一张海报下，<span class="catalog-number">IPZZ-923</span> 的 1080p 和 4K 两版都能直接播放。</span>
+    </figcaption>
+  </figure>
   <h3>洗版时，自动追踪目标画质、字幕和来源</h3>
   <p>在「片库挑选」中打开作品的<strong>等特定版本</strong>，选好画质、字幕和存放位置。假如等的是本地 4K 中字，手头一份 4K 无字、一份 720p 中字，仍然要等。所有条件都得落在<strong>同一份文件</strong>上。</p>
   <figure class="shot narrow">
@@ -337,9 +346,12 @@
   <h3 id="advanced-filters">一起筛造型和剧情</h3>
   <p>从全库搜索打开<strong>高级筛选</strong>，也可以点侧栏「我的片单」旁的<strong>＋</strong>。在「视觉造型」选「OL装」，再到「剧情桥段」选「职场上下级」。点击词条表示包含，点旁边的减号可以排除。</p>
   <p>结果里的每部作品都具备这两条线索，具体出现在什么时间，到章节里看。没有词条时，先检查相应的剧照和剧情分析是否已经完成。</p>
-  <figure class="shot">
+  <figure class="shot guide-demo">
     <a class="magnify" href="assets/joint-filter.webp" data-zoom aria-label="放大查看 ABW-265 所在的联合筛选结果"><img src="assets/joint-filter.webp" width="1760" height="990" alt="高级筛选同时选中 OL装 与职场上下级，ABW-265 位于结果第三张" loading="lazy" decoding="async"></a>
-    <figcaption>宣传片里展开的 <span class="catalog-number">ABW-265</span> 也在这里。穿搭和剧情都在这部片里，出现时间可能不同。</figcaption>
+    <figcaption>
+      <a class="btn guide-play" href="assets/guide-filters.mp4" data-demo="穿搭和剧情一起选" aria-label="看操作，穿搭和剧情一起选，17 秒">看操作 <time datetime="PT17S">0:17</time></a>
+      <span>宣传片里展开的 <span class="catalog-number">ABW-265</span> 也在这里。穿搭和剧情都在这部片里，出现时间可能不同。</span>
+    </figcaption>
   </figure>
   <p>从片单进入高级筛选，会带上这张片单和当前条件。想扩大范围，点<strong>切换为全库</strong>。在「基础与片源」里选「无本地片源（仅云端）」，可以找出还没存到本地的作品。也能像下图那样挑出 2015 到 2019 年的未看旧片。画质和字幕等片源条件按同一份文件核对。</p>
   <figure class="shot">
@@ -347,8 +359,12 @@
       </figure>
   <h3 id="dialogue">按情节和代表台词搜桥段</h3>
   <p>在<strong>全库搜索</strong>里搜「养育」，系统会查拆好的章节标题、梗概和代表台词。「桥段」里列出的 <span class="catalog-number">IPX-643</span>「姐弟困境」从 00:11 开始，命中的代表台词在 00:14。点这条结果会按台词时间直接跳，命中的是章节标题或梗概时则跳到幕首。</p>
-  <figure class="shot">
-        <a class="magnify" href="assets/dialogue.png" data-zoom aria-label="放大查看按描述找「养育」的桥段结果，IPX-643 定位到 00:14"><picture><source media="(max-width: 680px)" srcset="assets/dialogue-mobile.png" width="791" height="437"><img src="assets/dialogue.png" alt="按描述找「养育」的桥段结果，IPX-643 定位到 00:14" width="1344" height="440" loading="lazy" decoding="async"></picture></a>
+  <figure class="shot guide-demo">
+    <a class="magnify" href="assets/dialogue.png" data-zoom aria-label="放大查看按描述找「养育」的桥段结果，IPX-643 定位到 00:14"><picture><source media="(max-width: 680px)" srcset="assets/dialogue-mobile.png" width="791" height="437"><img src="assets/dialogue.png" alt="按描述找「养育」的桥段结果，IPX-643 定位到 00:14" width="1344" height="440" loading="lazy" decoding="async"></picture></a>
+    <figcaption>
+      <a class="btn guide-play" href="assets/guide-dialogue.mp4" data-demo="从一句台词到那一秒" aria-label="看操作，从一句台词到那一秒，11 秒">看操作 <time datetime="PT11.4S">0:11</time></a>
+      <span>「养育」这句台词比章首晚了 3 秒。打开声音，听听从哪句开始。</span>
+    </figcaption>
       </figure>
   <div id="groups"><h3>保存为我的片单</h3>
     <p>在高级筛选点<strong>保存为我的片单</strong>，取个名字。下次有符合条件的影片入库，或已有影片刚完成剧照、剧情分析，动态片单都会更新。常看的片单可以勾选<strong>显示在首页</strong>。</p>
@@ -525,6 +541,13 @@
   <a class="btn primary" href="guide.html">看安装与上手教程 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a>
 </section>
 </main>
+<dialog id="demo-player" aria-labelledby="demo-title">
+  <div class="demo-controls">
+    <strong id="demo-title"></strong>
+    <button type="button" class="round" aria-label="关闭演示" autofocus><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M5 5l14 14M5 19L19 5"/></svg></button>
+  </div>
+  <video controls muted playsinline preload="none" aria-labelledby="demo-title"></video>
+</dialog>
 <footer class="footer">
   <div class="wrap">
     <div class="foot-top">
