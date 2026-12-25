@@ -2379,8 +2379,8 @@ class _DiscoverPageState extends State<DiscoverPage> with WidgetsBindingObserver
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
               itemCount: _searchFilms.length,
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 3,
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: AveraAppScope.of(context).preferences.gridColumns.clamp(2, 4),
                 crossAxisSpacing: 10,
                 mainAxisSpacing: 12,
                 childAspectRatio: 0.49,
@@ -2394,7 +2394,7 @@ class _DiscoverPageState extends State<DiscoverPage> with WidgetsBindingObserver
                       builder: (_) => DetailPage(
                         canonicalKey: it.canonicalKey,
                         previewItem: it,
-                        initialStartSec: it.matchedChapterMs / 1000.0,
+                        initialStartSec: it.matchedChapterMs > 0 ? it.matchedChapterMs / 1000.0 : -1,
                       ),
                     ),
                   ),

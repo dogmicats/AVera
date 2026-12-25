@@ -1219,12 +1219,19 @@ def build_compat_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        import asyncio
         if principal.role != "admin":
             raise HTTPException(status_code=403, detail="Admin privilege required")
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="请求体不是合法 JSON")
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="请求体必须为 JSON 对象")
         raw_tables = body.get("tables")
         want = set(raw_tables) if isinstance(raw_tables, list) and raw_tables else ({k.strip() for k in kinds.split(",") if k.strip()} or {"all"})
-        return ctx.backup.import_portable(
+        return await asyncio.to_thread(
+            ctx.backup.import_portable,
             body,
             mode=str(body.get("mode") or mode or "merge"),
             dry_run=dry_run.lower() in ("1", "true", "yes") or bool(body.get("dry_run")),
@@ -1234,10 +1241,12 @@ def build_compat_router() -> APIRouter:
 
     @router.get("/backup/rollback-info")
     def compat_rollback_info(
-        _user: AuthPrincipal = Depends(require_user),
+        principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.backup.latest_rollback_info(user_id=_user.user_id)
+        if principal.role != "admin":
+            raise HTTPException(status_code=403, detail="Admin privilege required")
+        return ctx.backup.latest_rollback_info(user_id=principal.user_id)
 
     @router.post("/backup/rollback")
     def compat_rollback(

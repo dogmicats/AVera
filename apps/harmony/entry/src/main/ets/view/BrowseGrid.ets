@@ -1482,8 +1482,7 @@ export struct BrowseGrid {
           // 裁切视口，且 cachedCount(n) 默认 show=false 不画 padding 内的预加载行，导致底栏下方
           // 出现 84vp 大黑边、滚过边界瞬间闪现/闪没。配合 SAFE_AREA + show=true 后上下边界全程连续渲染。
           .cachedCount(6, true)
-        .clipContent(ContentClipMode.SAFE_AREA)
-          .clipContent(ContentClipMode.BOUNDARY)
+          .clipContent(ContentClipMode.SAFE_AREA)
           .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, top: this.headerTopPad, bottom: TAB_SAFE })
           .width('100%')
           .height('100%')

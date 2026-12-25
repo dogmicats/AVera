@@ -4,6 +4,7 @@ import 'package:avera/core/api_client.dart';
 import 'package:avera/core/app_state.dart';
 import 'package:avera/core/storage.dart';
 import 'package:avera/pages/arrivals_page.dart';
+import 'package:avera/pages/my_dramas.dart';
 import 'package:avera/pages/short_drama_page.dart';
 import 'package:avera/theme/avera_theme.dart';
 import 'package:flutter/material.dart';
@@ -297,6 +298,12 @@ void main() {
 
         await build(const ArrivalsPage());
         await press('查看追更');
+        // 「离开期间 -> 查看追更」已切换为本地在看短剧页 (MyDramasPage)
+        expect(find.byType(MyDramasPage), findsOneWidget);
+        expect(mutations, isEmpty);
+        // 重置路由栈，单独验证旧版短剧目录页 (ShortDramaPage) 完整交互
+        await tester.pumpWidget(const SizedBox.shrink());
+        await build(const ShortDramaPage(following: true));
         expect(mutations, isEmpty);
         expect(find.text('银河来信'), findsNWidgets(2)); // 海报上的剧名与卡片标题
         expect(find.text('雨过天晴'), findsNothing);
@@ -393,8 +400,8 @@ void main() {
         }
         await press('我的来源');
         expect(find.textContaining('添加来源'), findsWidgets);
-        await tester.tap(find.byIcon(Icons.arrow_back_ios_new_rounded));
-        await tester.pumpAndSettle();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await build(const ArrivalsPage());
         expect(find.text('查看追更'), findsNothing);
         expect(mutations, [
           if (admin) '/episodes',

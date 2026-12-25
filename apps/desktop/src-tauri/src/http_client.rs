@@ -130,6 +130,15 @@ pub fn execute_http_binary(
     } else {
         method.trim().to_uppercase()
     };
+    if !matches!(
+        verb.as_str(),
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+    ) {
+        return Err(format!("不支持的 HTTP 方法: {}", verb));
+    }
+    if host.contains(['\r', '\n', ' ']) || path.contains(['\r', '\n', ' ']) {
+        return Err("请求地址包含非法控制字符".to_string());
+    }
     let host_header = if port == 80 {
         host.clone()
     } else {
@@ -190,10 +199,7 @@ pub fn execute_http_binary(
                 }
             }
             Err(e) => {
-                if raw.is_empty() {
-                    return Err(format!("读取服务器响应超时或中断: {}", e));
-                }
-                break;
+                return Err(format!("读取服务器响应超时或中断: {}", e));
             }
         }
     }

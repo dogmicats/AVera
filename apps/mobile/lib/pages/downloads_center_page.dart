@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../core/app_state.dart';
+import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 
 /// 移动端下载中心（同步 Web 端下载队列、失败转备用、批量核对）：

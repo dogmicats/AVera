@@ -1567,7 +1567,11 @@ class CaretakerService:
         state = "healthy" if ok_like else ("degraded" if status.lower() == "degraded" else "needs_attention")
 
         with self.db.user_db() as uconn:
-            ex = uconn.execute("SELECT consecutive_failures FROM caretaker_jobs WHERE job_id = ?", (jid,)).fetchone()
+            ex = uconn.execute(
+                "SELECT category, consecutive_failures FROM caretaker_jobs WHERE job_id = ?", (jid,)
+            ).fetchone()
+            if ex and str(ex["category"] or "") != "external":
+                raise ValueError(f"任务 {jid} 为内置或插件任务，不能被外部心跳覆盖")
             fails = 0 if ok_like else (int(ex["consecutive_failures"]) + 1 if ex else 1)
             if fails >= 3 and not ok_like:
                 state = "stalled"

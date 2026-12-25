@@ -1425,14 +1425,18 @@ export const PlayerPage: React.FC = () => {
     };
   }, [streamUrl]);
 
-  // 「只看剧情」自动跳过非剧情幕（带 1.5s 回看胶囊）
+  // 「只看剧情」自动跳过非剧情幕（带防抖与清理，避免缓冲期连环触发）
+  const lastPlotSkipAtRef = useRef(0);
   useEffect(() => {
     if (!plotOnly || chapters.length === 0) return;
     const ms = currentTime * 1000;
     const cur = chapters.find((c) => ms >= c.start_ms && ms < c.end_ms);
     if (cur && cur.kind !== 'plot') {
+      const now = Date.now();
+      if (now - lastPlotSkipAtRef.current < 1800) return;
       const nextPlot = chapters.find((c) => c.start_ms >= cur.end_ms && c.kind === 'plot');
       if (nextPlot) {
+        lastPlotSkipAtRef.current = now;
         const prevSec = currentTime;
         setSkipBackFrom(prevSec);
         const targetSec = nextPlot.start_ms / 1000;
@@ -1442,7 +1446,8 @@ export const PlayerPage: React.FC = () => {
           videoRef.current.currentTime = targetSec;
         }
         pushToast(`只看剧情 · 已跳至「${nextPlot.title}」`, 'accent');
-        window.setTimeout(() => setSkipBackFrom((curVal) => (curVal === prevSec ? null : curVal)), 4500);
+        const t = window.setTimeout(() => setSkipBackFrom((curVal) => (curVal === prevSec ? null : curVal)), 4500);
+        return () => window.clearTimeout(t);
       }
     }
   }, [plotOnly, currentTime, chapters, pushToast, useNativeMpv]);
@@ -1568,6 +1573,9 @@ export const PlayerPage: React.FC = () => {
       ) {
         return;
       }
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) {
+        return;
+      }
       if (e.key === ' ') {
         e.preventDefault();
         togglePlay();
@@ -1580,15 +1588,22 @@ export const PlayerPage: React.FC = () => {
         seekTo(currentTime - seekStep);
         flashHud(`-${seekStep}s`);
       } else if (e.key.toLowerCase() === 'm') {
-        const nextMuted = !muted;
-        setMuted(nextMuted);
-        if (useNativeMpv) void desktopBridge.mpvCommand('mute', nextMuted);
+        setMuted((prev) => {
+          const nextMuted = !prev;
+          if (useNativeMpv) void desktopBridge.mpvCommand('mute', nextMuted);
+          flashHud(nextMuted ? '已静音' : '恢复声音');
+          return nextMuted;
+        });
       } else if (e.key.toLowerCase() === 's') {
         e.preventDefault();
         void handleSnap();
       } else if (e.key === 'Escape') {
         if (clipPanelOpen) {
           setClipPanelOpen(false);
+        } else if (drawerOpen) {
+          setDrawerOpen(false);
+        } else if (document.fullscreenElement) {
+          void document.exitFullscreen?.();
         } else {
           navigate(-1);
         }
@@ -1596,7 +1611,7 @@ export const PlayerPage: React.FC = () => {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [currentTime, navigate, seekStep, primarySourceId, activeSourceToken, primaryCopySource?.kind, useNativeMpv, clipPanelOpen]);
+  }, [currentTime, navigate, seekStep, primarySourceId, activeSourceToken, primaryCopySource?.kind, useNativeMpv, clipPanelOpen, drawerOpen, muted, playing]);
 
   const activeChapter = useMemo(() => {
     const ms = currentTime * 1000;
@@ -1692,6 +1707,9 @@ export const PlayerPage: React.FC = () => {
       onMouseMove={bumpChrome}
       className="fixed inset-0 bg-[#07070A] text-white flex overflow-hidden select-none"
       onWheel={(e) => {
+        // Do not hijack wheel scrolling inside side drawers (subtitles, chapters, story reader) or dialogs
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('aside, [data-player-drawer], [role="dialog"], .overflow-y-auto')) return;
         if (Math.abs(e.deltaY) < 4) return;
         const nextVol = Math.max(0, Math.min(1, volume + (e.deltaY < 0 ? 0.05 : -0.05)));
         setVolume(nextVol);
@@ -2346,7 +2364,7 @@ export const PlayerPage: React.FC = () => {
                       </GlassCapsule>
                       {canSwitchToRemux ? (
                         <GlassCapsule size="sm" onClick={() => { setPlayError(''); setRemuxMode('remux'); }}>
-                          切换 Remux 重试
+                          切换兼容模式播放
                         </GlassCapsule>
                       ) : null}
                       <GlassCapsule
@@ -2389,7 +2407,7 @@ export const PlayerPage: React.FC = () => {
               <div className="relative z-10 glass-bar edge-light rounded-3xl p-6 max-w-md space-y-2">
                 <div className="text-base font-bold text-white">离线预览播控画布</div>
                 <p className="text-xs text-[var(--text-dim)] leading-relaxed">
-                  当前处于离线演示模式。连接 AVera 服务后将自动直通播放，并支持雪碧图悬停预览、字幕时间微调与外部播放器打开。
+                  当前处于离线演示模式。连接 AVera 服务后将自动直接播放，并支持进度条缩略图预览、字幕时间微调与外部播放器打开。
                 </p>
               </div>
             </div>

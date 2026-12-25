@@ -57,6 +57,26 @@ def assert_library_allowed(ctx: AppContext, principal: AuthPrincipal, library_ke
         raise HTTPException(status_code=403, detail="当前账号未被授权访问该媒体库。")
 
 
+def resolve_cast_principal(ctx: AppContext, ct: str) -> AuthPrincipal | None:
+    """Validate a cast token and return a library-scoped AuthPrincipal bound to its active owner."""
+    tok = (ct or "").strip()
+    if not tok:
+        return None
+    info = ctx.search_stats_tier.validate_cast_token(tok)
+    if not info:
+        return None
+    uid = int(info.get("user_id") or 0)
+    if uid <= 0:
+        return None
+    principal = ctx.auth.principal_for_user(uid, auth_mode="cast")
+    if principal is None or not principal.effective_can_cast:
+        return None
+    principal.cast_canonical_key = str(info.get("canonical_key") or "")
+    raw_iid = info.get("item_id")
+    principal.cast_item_id = int(raw_iid) if raw_iid is not None else None
+    return principal
+
+
 def assert_item_allowed(
     ctx: AppContext,
     principal: AuthPrincipal,
@@ -64,6 +84,14 @@ def assert_item_allowed(
     canonical_key: str = "",
     item_id: int | None = None,
 ) -> None:
+    ck_norm = (canonical_key or "").strip()
+    if item_id is not None and ck_norm:
+        with ctx.db.catalog_db() as cconn:
+            pair = cconn.execute(
+                "SELECT id, canonical_key FROM catalog_items WHERE id = ?", (int(item_id),)
+            ).fetchone()
+        if not pair or str(pair["canonical_key"] or "") != ck_norm:
+            raise HTTPException(status_code=403, detail="影片标识参数不一致，访问已被拒绝。")
     if principal.auth_mode == "cast":
         bound_key = principal.cast_canonical_key
         bound_id = principal.cast_item_id
@@ -75,7 +103,7 @@ def assert_item_allowed(
                     ).fetchone()
                 else:
                     item = cconn.execute(
-                        "SELECT id, canonical_key FROM catalog_items WHERE canonical_key = ?", (canonical_key,)
+                        "SELECT id, canonical_key FROM catalog_items WHERE canonical_key = ?", (ck_norm,)
                     ).fetchone()
             if (not item
                 or (bound_id is not None and int(item["id"]) != bound_id)
@@ -86,9 +114,9 @@ def assert_item_allowed(
         return
     with ctx.db.catalog_db() as cconn:
         iid = item_id
-        if iid is None and canonical_key:
+        if iid is None and ck_norm:
             row = cconn.execute(
-                "SELECT id FROM catalog_items WHERE canonical_key = ?", (canonical_key,)
+                "SELECT id FROM catalog_items WHERE canonical_key = ?", (ck_norm,)
             ).fetchone()
             if not row:
                 return  # Let endpoint raise 404 naturally

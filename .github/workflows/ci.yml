@@ -39,5 +39,25 @@ jobs:
       - name: Publishing Gate
         run: python publishing/check.py
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Native Source Parity Gate
+        run: python tools/check_native_parity.py
+
+      - name: Web Typecheck & Production Build Gate
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: HarmonyOS Logic Unit Tests
+        run: node --test apps/harmony/tests/*.test.cjs
+
+      - name: Security & Resilience Regression Tests
+        run: pytest -m "security or resilience" -v
+
       - name: Run Unit, Migration & Golden Tests
         run: pytest -v

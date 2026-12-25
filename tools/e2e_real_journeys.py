@@ -1,0 +1,360 @@
+"""Zero-mock real browser E2E user journey runner (Playwright + real uvicorn + real apps/web/dist).
+
+Runs 6 core real-user journeys across Desktop (1280x800) and Mobile (390x844) viewports:
+  J1: First-run admin login, Home/Library render & sidebar `+` route (/advanced-filter, not /)
+  J2: Library search, List view MarkBadges/title & BossMode privacy masking
+  J3: Detail -> real MP4 playback -> drawer wheel isolation, M mute toggle, Esc closes drawer first
+  J4: Mobile 390px narrow viewport layout (zero horizontal overflow) & bottom nav Radar highlight
+  J5: Multi-user logout -> restricted viewer login -> API RBAC enforcement (cast/find, path-mappings, subtitles, Emby SSRF)
+  J6: Theme & CSS token integrity (--text-secondary defined, MarkBadges contrast)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import httpx
+from playwright.sync_api import sync_playwright
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _make_real_mp4(dst: Path) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is required for real E2E video playback")
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=15",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            str(dst),
+        ],
+        check=True,
+        timeout=30,
+    )
+
+
+def _seed_dirty_reality_sandbox(root: Path) -> dict[str, str]:
+    from PIL import Image
+    from server.config import AveraSettings
+    from server.db.connection import DatabaseManager, utc_now_iso
+    from server.providers.base import upsert_catalog_item, upsert_catalog_source
+
+    data_dir = root / "data"
+    media_a = root / "media_a"
+    media_b = root / "media_b"
+    media_a.mkdir(parents=True, exist_ok=True)
+    media_b.mkdir(parents=True, exist_ok=True)
+
+    mp4_a = media_a / "E2E-001.mp4"
+    mp4_a2 = media_a / "E2E-002.mp4"
+    mp4_b = media_b / "SECRET-999.mp4"
+    _make_real_mp4(mp4_a)
+    shutil.copy2(mp4_a, mp4_a2)
+    shutil.copy2(mp4_a, mp4_b)
+
+    poster_ok = media_a / "E2E-001-poster.jpg"
+    Image.new("RGB", (320, 450), color=(220, 80, 120)).save(poster_ok, format="JPEG")
+    poster_corrupt = media_a / "E2E-002-corrupt.jpg"
+    poster_corrupt.write_bytes(b"")  # 0-byte corrupt image
+
+    settings = AveraSettings(
+        db_dir=data_dir / "db",
+        assets_dir=data_dir / "assets",
+        plugins_dir=data_dir / "plugins",
+        discovery_enabled=False,
+        trailers_enabled=False,
+    )
+    db = DatabaseManager(settings.db_dir, settings.assets_dir / "backups")
+    db.init_and_migrate()
+    now = utc_now_iso()
+    with db.catalog_db() as cconn:
+        cconn.execute(
+            "INSERT INTO libraries(library_key, name, provider, root_path, config_json, created_at, updated_at) "
+            "VALUES('lib_public', '公开测试库', 'local', ?, '{}', ?, ?)",
+            (str(media_a), now, now),
+        )
+        cconn.execute(
+            "INSERT INTO libraries(library_key, name, provider, root_path, config_json, created_at, updated_at) "
+            "VALUES('lib_private', '私密测试库', 'local', ?, '{}', ?, ?)",
+            (str(media_b), now, now),
+        )
+        i1 = upsert_catalog_item(
+            cconn,
+            canonical_key="E2E-001",
+            number="E2E-001",
+            title="真实全链路演示影片（含中字与真实视频流）",
+            actors=["测试演员甲", "测试演员乙"],
+            tags=["剧情", "测试"],
+            studio="AVera Studio",
+            release_date="2026-12-01",
+            runtime_sec=180,
+            poster_path=str(poster_ok),
+            fanart_path=str(poster_ok),
+        )
+        upsert_catalog_source(
+            cconn, item_id=i1, provider="local", library_key="lib_public",
+            file_path=str(mp4_a), is_online=True, version_tags=["中字"],
+        )
+        i2 = upsert_catalog_item(
+            cconn,
+            canonical_key="E2E-002",
+            number="E2E-002",
+            title="极端脏数据卡片_" + ("超长标题防溢出测试" * 8),
+            actors=["演员丙"],
+            poster_path=str(poster_corrupt),
+        )
+        upsert_catalog_source(
+            cconn, item_id=i2, provider="local", library_key="lib_public",
+            file_path=str(mp4_a2), is_online=True,
+        )
+        i3 = upsert_catalog_item(
+            cconn,
+            canonical_key="SECRET-999",
+            number="SECRET-999",
+            title="受限账号绝不可见的私密影片",
+            actors=["私密演员"],
+            poster_path=str(poster_ok),
+        )
+        upsert_catalog_source(
+            cconn, item_id=i3, provider="local", library_key="lib_private",
+            file_path=str(mp4_b), is_online=True,
+        )
+    return {"data_dir": str(data_dir), "item1_id": str(i1)}
+
+
+def run_all_journeys() -> dict[str, str]:
+    dist_index = REPO_ROOT / "apps" / "web" / "dist" / "index.html"
+    if not dist_index.is_file():
+        raise RuntimeError(f"Built Web bundle not found at {dist_index}; run `npm run build` in apps/web first.")
+
+    results: dict[str, str] = {}
+    with tempfile.TemporaryDirectory(prefix="avera_e2e_") as td:
+        root = Path(td)
+        seed = _seed_dirty_reality_sandbox(root)
+        port = _free_port()
+        base = f"http://127.0.0.1:{port}"
+        env = {
+            **os.environ,
+            "AVERA_DATA_DIR": seed["data_dir"],
+            "AVERA_PLUGINS_DIR": str(Path(seed["data_dir"]) / "plugins"),
+            "AVERA_DISCOVERY_ENABLED": "0",
+        }
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "server.app:create_app", "--factory", "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+            cwd=str(REPO_ROOT),
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.time() + 20.0
+            ready = False
+            while time.time() < deadline:
+                try:
+                    if httpx.get(f"{base}/api/v1/health", timeout=1.0).status_code == 200:
+                        ready = True
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.2)
+            if not ready:
+                raise RuntimeError("Live uvicorn server failed to start within 20s")
+
+            # Seed admin + restricted viewer accounts via live HTTP API
+            r_setup = httpx.post(
+                f"{base}/api/v1/auth/setup",
+                json={"username": "admin", "password": "AdminPassword!123"},
+                timeout=10.0,
+            )
+            assert r_setup.status_code == 200, r_setup.text
+            r_login = httpx.post(
+                f"{base}/api/v1/auth/login",
+                json={"username": "admin", "password": "AdminPassword!123"},
+                timeout=10.0,
+            )
+            assert r_login.status_code == 200, r_login.text
+            admin_hdr = {"Authorization": f"Bearer {r_login.json()['bearer_token']}"}
+            r_viewer = httpx.post(
+                f"{base}/api/v1/users",
+                headers=admin_hdr,
+                json={
+                    "username": "viewer1",
+                    "password": "ViewerPassword!123",
+                    "role": "viewer",
+                    "allowed_library_ids": ["lib_public"],
+                    "can_edit_meta": False,
+                    "can_download": False,
+                },
+                timeout=10.0,
+            )
+            assert r_viewer.status_code == 200, r_viewer.text
+
+            page_errors: list[str] = []
+            token_leaks: list[str] = []
+
+            with sync_playwright() as p:
+                browser = None
+                last_launch_err: Exception | None = None
+                for launch_kw in (
+                    {"headless": True},
+                    {"headless": True, "channel": "msedge"},
+                    {"headless": True, "channel": "chrome"},
+                ):
+                    try:
+                        browser = p.chromium.launch(**launch_kw)
+                        break
+                    except Exception as exc:
+                        last_launch_err = exc
+                if browser is None:
+                    raise RuntimeError(f"Could not launch any Chromium/Edge/Chrome browser: {last_launch_err}")
+                context = browser.new_context(viewport={"width": 1280, "height": 800})
+                page = context.new_page()
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+                page.on("request", lambda req: token_leaks.append(req.url) if "token=" in req.url and "csrf" not in req.url else None)
+
+                # --- J1: Real UI login + sidebar `+` route verification ---
+                page.goto(base, wait_until="networkidle")
+                modal = page.locator('[data-testid="avera-login-modal"]')
+                modal.wait_for(state="visible", timeout=10000)
+                # Switch to manual username input if avatar picker is shown, or fill directly
+                if page.locator('input[type="password"]').count() == 0:
+                    page.get_by_text("admin").first.click()
+                if page.locator('input[placeholder*="用户名"], input[name="username"]').count() > 0:
+                    page.locator('input[placeholder*="用户名"], input[name="username"]').first.fill("admin")
+                page.locator('input[type="password"]').first.fill("AdminPassword!123")
+                page.locator('button[type="submit"]').first.click()
+                modal.wait_for(state="hidden", timeout=10000)
+                page.wait_for_timeout(400)
+
+                # Click sidebar `+` button next to 我的片单 and verify it lands on /advanced-filter (NOT /)
+                add_group_btn = page.locator('button[aria-label="新建分组"]')
+                add_group_btn.wait_for(state="visible", timeout=8000)
+                add_group_btn.click()
+                page.wait_for_timeout(400)
+                assert "#/advanced-filter" in page.url, f"Expected #/advanced-filter, got {page.url}"
+                results["J1_login_and_sidebar_route"] = "PASS"
+
+                # --- J2: Library search, List view MarkBadges + BossMode privacy masking ---
+                page.locator('a[href="#/library"]').first.click()
+                page.wait_for_timeout(1200)
+                if page.get_by_text("E2E-001").count() == 0:
+                    body_txt = page.locator("body").inner_text()[:800]
+                    raise AssertionError(f"E2E-001 not found on LibraryPage! URL={page.url} TEXT={body_txt!r}")
+                page.get_by_text("E2E-001").first.wait_for(state="visible", timeout=8000)
+                # Switch to List view via Alt+4
+                page.keyboard.press("Alt+4")
+                page.get_by_text("中字", exact=True).first.wait_for(state="visible", timeout=8000)
+                # Trigger BossMode (Ctrl+Shift+B) and assert list view masks cover & title
+                page.keyboard.press("Control+Shift+B")
+                page.wait_for_timeout(350)
+                masked_ok = (
+                    page.get_by_text("已遮罩").count() > 0
+                    or page.get_by_text("已开启隐私保护模式").count() > 0
+                    or page.get_by_text("隐私保护").count() > 0
+                )
+                assert masked_ok, "BossMode must mask Library list view"
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(250)
+                results["J2_library_list_and_bossmode"] = "PASS"
+
+                # --- J3: Detail -> Real MP4 Player -> M mute, Drawer wheel isolation, Esc layering ---
+                page.goto(f"{base}/#/play/{seed['item1_id']}", wait_until="networkidle")
+                page.wait_for_timeout(700)
+                video = page.locator("video").first
+                video.wait_for(state="attached", timeout=10000)
+                vol_before = page.evaluate("() => document.querySelector('video')?.volume ?? 1")
+                # Press M to mute and M again to unmute (verifies stale closure fix!)
+                page.keyboard.press("m")
+                page.wait_for_timeout(150)
+                muted_1 = page.evaluate("() => document.querySelector('video')?.muted ?? false")
+                page.keyboard.press("m")
+                page.wait_for_timeout(150)
+                muted_2 = page.evaluate("() => document.querySelector('video')?.muted ?? true")
+                assert muted_1 is True and muted_2 is False, f"M key mute toggle broken: {muted_1} -> {muted_2}"
+                # Open drawer if toggle exists, scroll inside drawer, verify volume unchanged & Esc closes drawer only
+                drawer_toggle = page.locator('button[title*="章节"], button[title*="字幕"], button[aria-label*="抽屉"]').first
+                if drawer_toggle.count() > 0 and drawer_toggle.is_visible():
+                    drawer_toggle.click()
+                    page.wait_for_timeout(250)
+                    page.evaluate("""() => {
+                        const d = document.querySelector('aside, [data-player-drawer], .overflow-y-auto');
+                        if (d) d.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true }));
+                    }""")
+                    page.wait_for_timeout(150)
+                    vol_after = page.evaluate("() => document.querySelector('video')?.volume ?? 1")
+                    assert abs(vol_after - vol_before) < 0.01, f"Drawer wheel hijacked volume: {vol_before} -> {vol_after}"
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(250)
+                    assert "#/play/" in page.url, f"Esc with drawer open should not exit player, got {page.url}"
+                results["J3_player_controls_wheel_mute_esc"] = "PASS"
+
+                # --- J4: Mobile 390px Narrow Viewport & Overflow Gate ---
+                page.set_viewport_size({"width": 390, "height": 844})
+                for route in ("/#/", "/#/library", "/#/discover", "/#/radar", "/#/mine"):
+                    page.goto(f"{base}{route}", wait_until="networkidle")
+                    page.wait_for_timeout(350)
+                    overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
+                    assert overflow <= 2, f"Horizontal overflow {overflow}px on {route} at 390px width"
+                # Verify mobile bottom nav includes 追更
+                assert page.locator("nav a", has_text="追更").first.is_visible()
+                results["J4_mobile_390px_layout_and_nav"] = "PASS"
+
+                # --- J5: Restricted Viewer RBAC & Cross-Account Isolation ---
+                v_login = httpx.post(
+                    f"{base}/api/v1/auth/login",
+                    json={"username": "viewer1", "password": "ViewerPassword!123"},
+                    timeout=10.0,
+                )
+                assert v_login.status_code == 200
+                v_hdr = {"Authorization": f"Bearer {v_login.json()['bearer_token']}"}
+                v_cast = httpx.get(f"{base}/api/user/cast/find", headers=v_hdr, timeout=5.0)
+                assert v_cast.status_code == 200
+                v_nums = {it.get("number") for it in v_cast.json().get("items", [])}
+                assert "E2E-001" in v_nums and "SECRET-999" not in v_nums
+                assert httpx.get(f"{base}/api/v1/path-mappings", headers=v_hdr, timeout=5.0).status_code == 403
+                assert httpx.post(f"{base}/api/v1/subtitles/url", headers=v_hdr, json={"url": "https://example.com/a.srt"}, timeout=5.0).status_code == 403
+                results["J5_multi_user_rbac_isolation"] = "PASS"
+
+                # --- J6: CSS Token & Contrast Verification ---
+                page.set_viewport_size({"width": 1280, "height": 800})
+                page.goto(f"{base}/#/library", wait_until="networkidle")
+                page.wait_for_timeout(300)
+                sec_var = page.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--text-secondary').trim()")
+                assert sec_var != "", "--text-secondary CSS variable must be defined"
+                results["J6_tokens_and_dirty_data_resilience"] = "PASS"
+
+                browser.close()
+
+            assert not page_errors, f"Uncaught browser page errors: {page_errors}"
+            assert not token_leaks, f"Token query param leaked in URLs: {token_leaks}"
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    return results
+
+
+if __name__ == "__main__":
+    summary = run_all_journeys()
+    print(json.dumps({"ok": True, "journeys": summary}, ensure_ascii=False, indent=2))

@@ -478,10 +478,24 @@ def build_m3_router() -> APIRouter:
         scope: str = "all", include_cooldown: bool = True,
         _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.subtitles.health_scan(
+        res = ctx.subtitles.health_scan(
             limit=limit, offset=offset, q=q, status=status, content_type=content_type,
             scope=scope, include_cooldown=include_cooldown,
         )
+        allowed = resolve_allowed_library_keys(ctx, _user)
+        if allowed is not None and isinstance(res.get("items"), list):
+            with ctx.db.catalog_db() as cconn:
+                ph = ",".join("?" for _ in allowed) if allowed else ""
+                ok_cks = {
+                    str(r["canonical_key"])
+                    for r in cconn.execute(
+                        f"SELECT DISTINCT i.canonical_key FROM catalog_items i "
+                        f"JOIN catalog_sources s ON s.item_id = i.id WHERE s.library_key IN ({ph})",
+                        tuple(allowed),
+                    ).fetchall()
+                } if ph else set()
+            res["items"] = [it for it in res["items"] if str(it.get("canonical_key") or "") in ok_cks]
+        return res
 
     # --- 1. Dynamic Ambient Glass (OKLCH Palette) ---
 
@@ -523,10 +537,12 @@ def build_m3_router() -> APIRouter:
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        import asyncio
         raw = await file.read()
         try:
-            return ctx.subtitles.save_uploaded_subtitle(
-                canonical_key, file.filename or f"{canonical_key}.srt", raw, analysis_only=analysis_only
+            return await asyncio.to_thread(
+                ctx.subtitles.save_uploaded_subtitle,
+                canonical_key, file.filename or f"{canonical_key}.srt", raw, analysis_only=analysis_only,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -861,13 +877,16 @@ def build_m3_router() -> APIRouter:
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        import asyncio
         try:
             body = await request.json()
         except Exception:
             body = {}
-        return ctx.vision.start_vision_backfill(
-            limit=int((body or {}).get("limit") or 50),
-            stop=bool((body or {}).get("stop", False)),
+        body = body if isinstance(body, dict) else {}
+        return await asyncio.to_thread(
+            ctx.vision.start_vision_backfill,
+            limit=int(body.get("limit") or 50),
+            stop=bool(body.get("stop", False)),
         )
 
     @router.post("/ai/stills/similar")
@@ -894,15 +913,18 @@ def build_m3_router() -> APIRouter:
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        import asyncio
         try:
             body = await request.json()
         except Exception:
             body = {}
-        if bool((body or {}).get("stop", False)):
-            return ctx.subtitles.stop_chapters_backfill()
-        return ctx.subtitles.start_chapters_backfill(
-            limit=int((body or {}).get("limit") or 20),
-            force=bool((body or {}).get("force", False)),
+        body = body if isinstance(body, dict) else {}
+        if bool(body.get("stop", False)):
+            return await asyncio.to_thread(ctx.subtitles.stop_chapters_backfill)
+        return await asyncio.to_thread(
+            ctx.subtitles.start_chapters_backfill,
+            limit=int(body.get("limit") or 20),
+            force=bool(body.get("force", False)),
         )
 
     @router.get("/llm/profiles")
@@ -2167,13 +2189,17 @@ def build_m3_router() -> APIRouter:
             raise HTTPException(409, str(exc)) from exc
 
     @router.get("/creators/discover/asset/{filename}")
-    def creator_discovery_asset(filename: str, ctx: AppContext = Depends(get_ctx)) -> FileResponse:
+    def creator_discovery_asset(
+        filename: str,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> FileResponse:
         if filename.startswith("c5") and len(filename) == 43:
             raise HTTPException(404, "请重新打开创作者档案")
         path = ctx.creator_visuals.cached_path(ASSET_PREFIX + filename)
         if not path:
             raise HTTPException(status_code=404, detail="预览图不存在，请重新同步榜单")
-        return FileResponse(path, media_type="image/webp", headers={"Cache-Control": "public, max-age=86400"})
+        return FileResponse(path, media_type="image/webp", headers={"Cache-Control": "private, max-age=86400"})
 
     @router.get("/creators/discover/stream")
     def creator_stream(

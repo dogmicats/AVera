@@ -640,7 +640,7 @@ export struct PlayerView {
       speed: this.speed,
       subId: this.currentSubId,
       localSub: this.currentLocalName,
-      audioIndex: this.currentSubIndex >= 0 ? this.currentSubIndex : -1,
+      audioIndex: this.currentAudioIndex >= 0 ? this.currentAudioIndex : -1,
       compact: true
     };
     return h;
@@ -665,6 +665,10 @@ export struct PlayerView {
     if (this.lockUiTimer >= 0) {
       clearTimeout(this.lockUiTimer);
       this.lockUiTimer = -1;
+    }
+    if (this.skipToastTimer >= 0) {
+      clearTimeout(this.skipToastTimer);
+      this.skipToastTimer = -1;
     }
     // 手势调过亮度：退出播放器时还原为系统自动亮度（-1），避免退出后手机屏幕一直卡在旧亮度
     if (this.brightnessTouched && this.win !== undefined) {
@@ -4510,7 +4514,7 @@ export struct PlayerView {
                     .onClick(() => {
                       this.annoColorIdx = idx;
                     })
-                }, (col: string) => `ac-${col}`)
+                }, (col: string, idx: number) => `ac-${col}-${this.annoColorIdx === idx ? 1 : 0}`)
               }
 
               Text(this.annoBusy ? '发送中' : '发送')
@@ -4867,7 +4871,7 @@ export struct PlayerView {
                   this.PanelRow('不使用字幕', -1)
                   ForEach(this.subLabels, (label: string, index: number) => {
                     this.PanelRow(`内嵌 · ${label}`, index)
-                  }, (label: string, index: number) => `sub-${index}`)
+                  }, (label: string, index: number) => `sub-${index}-${this.currentSubIndex === index ? 1 : 0}`)
 
                   Text('外挂字幕')
                     .fontSize(10)
@@ -4999,7 +5003,7 @@ export struct PlayerView {
                   } else {
                     ForEach(this.audioLabels, (label: string, index: number) => {
                       this.PanelRow(label, index)
-                    }, (label: string, index: number) => `audio-${index}`)
+                    }, (label: string, index: number) => `audio-${index}-${this.currentAudioIndex === index ? 1 : 0}`)
                   }
                 }
                 Blank().height(8)
@@ -5791,7 +5795,7 @@ export struct PlayerView {
           .onClick(() => {
             this.submitRate(n);
           })
-        }, (n: number) => `rate-${n}`)
+        }, (n: number) => `rate-${n}-${n <= this.myRating ? 1 : 0}`)
       }
       .width('100%')
     }

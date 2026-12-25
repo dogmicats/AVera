@@ -2786,21 +2786,32 @@ class SearchAndCurateService:
             return dict(ok=False, syncing=False, error="请先添加要追更的对象。")
         with self._sync_lock:
             state = self._sync_states.setdefault(user_id, self._new_sync_state())
-            if not state["running"]:
-                state.update(running=True, current_actor="", done=0, total=0, fetched_total=0,
-                             failed_actors=0, continuing=0, last_status="running", last_message="正在核对关注的更新…", last_error="")
             # One worker per service, one progress report per user. A refresh or
             # simultaneous click must not create another copy of the same job.
             pending = {job[0] for job in self._sync_queue}
+            added = 0
             for rule in rules:
                 key = (user_id, rule["kind"], rule.get("creator_key") or rule["target_value"])
                 if key not in pending and key != self._active_job:
                     self._sync_queue.append((key, rule, mode, pool_service))
-                    state["total"] += 1
-            if not self._worker_running:
+                    added += 1
+            if added > 0 and not state["running"]:
+                state.update(running=True, current_actor="", done=0, total=added, fetched_total=0,
+                             failed_actors=0, continuing=0, last_status="running", last_message="正在核对关注的更新…", last_error="")
+            elif added > 0:
+                state["total"] += added
+            if self._sync_queue and not self._worker_running:
                 self._worker_running = True
-                threading.Thread(target=self._sync_batch_bg, name="radar-sync", daemon=True).start()
-            return dict(ok=True, syncing=True, actor_id=actor_id, mode=mode, sync_state=dict(state))
+                try:
+                    threading.Thread(target=self._sync_batch_bg, name="radar-sync", daemon=True).start()
+                except RuntimeError:
+                    self._worker_running = False
+                    if added > 0 and state["done"] == 0:
+                        state["running"] = False
+                        state["last_status"] = "error"
+                        state["last_error"] = "后台线程启动失败，请稍后重试"
+                    raise
+            return dict(ok=True, syncing=bool(state["running"]), actor_id=actor_id, mode=mode, sync_state=dict(state))
 
     def _sync_batch_bg(self):
         while True:

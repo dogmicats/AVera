@@ -1612,7 +1612,7 @@ struct SubscriptionPoolPage {
             Column({ space: 12 }) {
               Column().height(this.barH() + 6)
               Row() {
-                GlassCapsule({ label: '下载中心', mat: true, onTap: () => { this.showDownloads = true; } })
+                GlassCapsule({ label: '下载中心', onTap: () => { this.showDownloads = true; } })
               }.width('100%').justifyContent(FlexAlign.End)
 
               // 库存物理分离提示条 + 视图三段切换 + 批量挑选开关

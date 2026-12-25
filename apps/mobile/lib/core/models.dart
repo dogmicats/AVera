@@ -414,9 +414,9 @@ class MediaItem {
   }
 
   String get bestPoster {
-    if (poster.isNotEmpty) return poster;
     if (urls.thumbMd.isNotEmpty) return urls.thumbMd;
     if (urls.thumbSm.isNotEmpty) return urls.thumbSm;
+    if (poster.isNotEmpty) return poster;
     return fanart;
   }
 
@@ -464,7 +464,8 @@ class MediaItem {
         }
       }
     }
-    final mch = json['matched_chapter'] as Map<String, dynamic>?;
+    final mchRaw = json['matched_chapter'];
+    final mch = mchRaw is Map ? Map<String, dynamic>.from(mchRaw) : null;
     return MediaItem(
       id: (json['id'] as num?)?.toInt() ?? 0,
       canonicalKey: '${json['canonical_key'] ?? json['number'] ?? json['id'] ?? ''}',
@@ -1331,11 +1332,16 @@ class CapabilitiesInfo {
 
   factory CapabilitiesInfo.fromJson(Map<String, dynamic>? json) {
     if (json == null) return const CapabilitiesInfo();
-    final feats = (json['features'] as Map<String, dynamic>?) ?? const {};
-    final tr = feats['trailers'] as Map<String, dynamic>?;
-    final pl = (json['plugins'] as Map<String, dynamic>?) ?? const {};
-    final acts = ((pl['actions'] as List?) ?? const [])
-        .whereType<Map<String, dynamic>>()
+    final featsRaw = json['features'];
+    final feats = featsRaw is Map ? Map<String, dynamic>.from(featsRaw) : const <String, dynamic>{};
+    final trRaw = feats['trailers'];
+    final tr = trRaw is Map ? Map<String, dynamic>.from(trRaw) : null;
+    final plRaw = json['plugins'];
+    final pl = plRaw is Map ? Map<String, dynamic>.from(plRaw) : const <String, dynamic>{};
+    final actsRaw = pl['actions'];
+    final acts = (actsRaw is List ? actsRaw : const [])
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
         .toList();
     return CapabilitiesInfo(
       version: '${json['version'] ?? ''}',

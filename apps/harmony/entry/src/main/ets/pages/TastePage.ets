@@ -314,34 +314,40 @@ struct TastePage {
       .border({ width: 0.5, color: '#1AFFFFFF' })
       .borderRadius(Theme.R_PILL)
 
-      Row({ space: 8 }) {
-        Text('随机探索')
-          .fontSize(11.5)
-          .fontColor(Theme.TEXT_DIM)
-        Slider({
-          value: this.explorePct < 0 ? 0 : this.explorePct,
-          min: 0,
-          max: 50,
-          step: 5,
-          style: SliderStyle.OutSet
-        })
-          .layoutWeight(1)
-          .selectedColor(Theme.ACCENT)
-          .trackColor('#1AFFFFFF')
-          .blockColor(Theme.ACCENT2)
-          .onChange((v: number, mode: SliderChangeMode) => {
-            this.explorePct = v;
-            if (mode === SliderChangeMode.End) {
-              this.saveRatio(v);
-            }
-          })
-        Text(this.explorePct < 0 ? '跟预设' : `${this.explorePct}%`)
-          .fontSize(11.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.explorePct < 0 ? Theme.TEXT_FAINT : Theme.ACCENT_INK)
-          .fontFeature('"tnum" 1')
-          .width(46)
-          .textAlign(TextAlign.End)
+      Column({ space: 6 }) {
+        Row() {
+          Text('随机探索')
+            .fontSize(11.5)
+            .fontColor(Theme.TEXT_DIM)
+          Blank()
+          Text(this.explorePct < 0 ? '跟预设' : `${this.explorePct}%`)
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.explorePct < 0 ? Theme.TEXT_FAINT : Theme.ACCENT_INK)
+            .fontFeature('"tnum" 1')
+        }
+        .width('100%')
+
+        // DESIGN_UI_RULES.md §2.5：可滚动页内禁用连续 Slider，改用离散胶囊防垂直滚动手势冲突
+        Row({ space: 5 }) {
+          ForEach([-1, 0, 10, 20, 30, 50], (pct: number) => {
+            Text(pct < 0 ? '预设' : `${pct}%`)
+              .fontSize(11)
+              .fontWeight(this.explorePct === pct ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(this.explorePct === pct ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+              .layoutWeight(1)
+              .height(28)
+              .textAlign(TextAlign.Center)
+              .backgroundColor(this.explorePct === pct ? Theme.ACCENT : Theme.CARD)
+              .border({ width: 0.5, color: this.explorePct === pct ? Theme.ACCENT : Theme.STROKE })
+              .borderRadius(14)
+              .onClick(() => {
+                this.explorePct = pct;
+                this.saveRatio(pct);
+              })
+          }, (pct: number) => `exp-${pct}-${this.explorePct === pct ? 1 : 0}`)
+        }
+        .width('100%')
       }
       .width('100%')
     }

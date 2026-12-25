@@ -519,6 +519,9 @@ class TransportAdapterImpl {
     } catch (err) {
       if (err instanceof TransportError) throw err;
       if (err instanceof DOMException && err.name === 'AbortError') {
+        if (rest.signal?.aborted) {
+          throw err;
+        }
         throw new TransportError(408, '请求超时，请检查 AVera 服务连接');
       }
       throw new TransportError(0, err instanceof Error ? err.message : '无法连接到 AVera 服务');

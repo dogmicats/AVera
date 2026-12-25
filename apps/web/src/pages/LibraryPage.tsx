@@ -57,6 +57,8 @@ import {
   SkeletonBlock,
 } from '@/components/ui/GlassKit';
 import { PosterCard } from '@/components/media/PosterCard';
+import { DEFAULT_CARD_TITLE_FIELDS, formatDisplayTitle, MarkBadges, type CardTitleField } from '@/components/media/MarkBadges';
+import { askConfirm } from '@/components/ui/ConfirmDialog';
 import { CreatorWallView, StudioWallView } from '@/components/media/CreatorWallView';
 import { ContentChannels, channelLabel } from '@/components/media/ContentChannels';
 import { useMemoryAccess } from '@/components/PersonalMemory';
@@ -339,6 +341,16 @@ export const LibraryPage: React.FC = () => {
     setExpandedLibraries(false);
   };
   const [q, setQ] = useState(() => searchParams.get('q') || '');
+  const [debouncedQ, setDebouncedQ] = useState(() => searchParams.get('q') || '');
+  useEffect(() => {
+    const trimmed = q.trim();
+    if (!trimmed) {
+      setDebouncedQ('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedQ(q), 220);
+    return () => window.clearTimeout(timer);
+  }, [q]);
   const [libraryIds, setLibraryIds] = useState<number[]>(() => {
     if (searchParams.get('stock') === 'missing') return [];
     const lib = searchParams.get('lib');
@@ -622,7 +634,7 @@ export const LibraryPage: React.FC = () => {
   const hotTagsTotal = hotTagsPages?.pages?.[0]?.total ?? hotTags.length;
 
   const activeAge = AGE_BANDS.find((a) => a.key === ageBand);
-  const effectiveQuery = q.trim();
+  const effectiveQuery = debouncedQ.trim();
   const previousChannel = useRef(contentType);
   useEffect(() => {
     if (!cfg || previousChannel.current === contentType) return;
@@ -1608,11 +1620,20 @@ export const LibraryPage: React.FC = () => {
                     type="button"
                     title="删除分组"
                     onClick={async () => {
-                      if (!window.confirm(`确认删除分组「${g.name}」？（不影响影片文件）`)) return;
-                      await deleteSmartGroupV1(g.group_key);
-                      if (activeGroupKey === g.group_key) exitGroup();
-                      void qc.invalidateQueries({ queryKey: ['smart-groups'] });
-                      pushToast(`已删除分组「${g.name}」`, 'info');
+                      if (!(await askConfirm({
+                        title: '删除分组',
+                        message: `确认删除分组「${g.name}」吗？（不会影响任何影片文件）`,
+                        confirmLabel: '确认删除',
+                        danger: true,
+                      }))) return;
+                      try {
+                        await deleteSmartGroupV1(g.group_key);
+                        if (activeGroupKey === g.group_key) exitGroup();
+                        void qc.invalidateQueries({ queryKey: ['smart-groups'] });
+                        pushToast(`已删除分组「${g.name}」`, 'info');
+                      } catch (err) {
+                        pushToast(err instanceof Error ? err.message : '删除分组失败，请稍后重试', 'danger');
+                      }
                     }}
                     className="text-[var(--text-dim)] hover:text-rose-300 cursor-pointer"
                   >
@@ -1667,8 +1688,8 @@ export const LibraryPage: React.FC = () => {
               <select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="排序"
                 title="片长优先用文件实测时长，缺失时参考资料。仅看已测量的文件请用更多筛选。"
                 className="min-w-0 max-w-[14rem] py-2 cursor-pointer text-[var(--text-primary)] bg-[var(--bg-raised)]">
-                {sort === 'runtime' && <option hidden value="runtime">资料标注（旧分组）</option>}
-                {sort === 'file_duration' && <option hidden value="file_duration">仅按实测（旧分组）</option>}
+                {sort === 'runtime' && <option hidden value="runtime">按资料时长</option>}
+                {sort === 'file_duration' && <option hidden value="file_duration">按文件时长</option>}
                 {SORT_OPTIONS.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
               </select>
             </label>
@@ -2408,25 +2429,56 @@ export const LibraryPage: React.FC = () => {
                       <div
                         key={item.id}
                         onClick={() => navigate(isDramaSeriesCard(item) ? `/library/dramas/item-${item.id}` : `/item/${item.id}`)}
-                        className="glass-card px-4 py-3 flex items-center gap-4 hover:bg-white/[0.04] cursor-pointer transition-colors"
+                        className="glass-card relative overflow-hidden px-4 py-3 flex items-center gap-4 hover:bg-white/[0.04] cursor-pointer transition-colors"
                       >
-                        <img
-                          src={transport.resolveMediaUrl(item.fanart || item.poster)}
-                          alt={item.number}
-                          className="w-24 aspect-video rounded-lg object-cover shrink-0 bg-black/50"
-                        />
+                        <div className="relative w-24 aspect-video rounded-lg overflow-hidden shrink-0 bg-black/50">
+                          {bossMode ? (
+                            <div className="w-full h-full flex items-center justify-center bg-white/[0.05] text-[10px] text-[var(--text-faint)]">
+                              已遮罩
+                            </div>
+                          ) : (
+                            <img
+                              src={transport.resolveMediaUrl(item.fanart || item.poster)}
+                              alt={item.number}
+                              loading="lazy"
+                              className="w-full h-full object-cover"
+                            />
+                          )}
+                          {item.duration && item.duration > 0 && item.position && item.position > 0 ? (
+                            <div className="absolute inset-x-0 bottom-0 h-1 bg-black/60">
+                              <div
+                                className="h-full bg-[var(--accent)]"
+                                style={{ width: `${Math.min(100, Math.max(2, Math.round((item.position / item.duration) * 100)))}%` }}
+                              />
+                            </div>
+                          ) : null}
+                        </div>
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-bold text-[var(--ink)] tabular-nums">{item.number}</span>
-                            {(item.marks || []).map((mk) => (
-                              <span key={mk} className="px-1.5 py-0.5 rounded text-[10px] bg-white/10 text-white/90">
-                                {mk}
-                              </span>
-                            ))}
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-xs font-bold text-[var(--ink)] tabular-nums">
+                              {bossMode ? `媒体 #${item.id}` : item.number}
+                            </span>
+                            {!bossMode ? (
+                              <MarkBadges
+                                marks={item.marks}
+                                hasChapters={Boolean(item.has_chapters)}
+                                isOffline={item.is_online === false}
+                                size="xs"
+                              />
+                            ) : null}
                           </div>
-                          <div className="text-sm font-medium text-white truncate mt-0.5">{item.title}</div>
+                          <div className="text-sm font-medium text-white truncate mt-0.5">
+                            {bossMode
+                              ? '已开启隐私保护模式'
+                              : formatDisplayTitle(
+                                  item,
+                                  (cloudPrefs.card_title_fields as CardTitleField[] | undefined) || DEFAULT_CARD_TITLE_FIELDS,
+                                )}
+                          </div>
                           <div className="text-xs text-[var(--text-dim)] truncate">
-                            {(item.actors || []).join(' · ')} {item.studio ? `· ${item.studio}` : ''}
+                            {bossMode
+                              ? '点击或关闭隐私保护后查看详情'
+                              : `${(item.actors || []).join(' · ')}${item.studio ? ` · ${item.studio}` : ''}`}
                           </div>
                           {!bossMode ? <FileFacts item={item} sort={sort} /> : null}
                         </div>

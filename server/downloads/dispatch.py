@@ -1,6 +1,7 @@
 """One durable reservation per task. Provider calls run without SQLite write locks."""
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import math
 import secrets
@@ -8,6 +9,8 @@ import sqlite3
 import threading
 import time
 from contextlib import nullcontext
+
+from server.db.connection import utc_now_iso
 
 from server.downloads import rotation, editions, inboxes, observation as obs, order_routes, queue as q, remote_cancel
 from server.downloads.providers import BOUND, ReceiptCalls, Unavailable, account, call, task_destination
@@ -230,12 +233,30 @@ class Dispatch:
         self.center.upgrades.poll()
         if self.upgrades_only:
             if background:
-                if not getattr(self, "_rotator", None) or not self._rotator.is_alive():
-                    self._rotator = threading.Thread(target=rotation.service, args=(self.center,),
-                                                     daemon=True, name="download-rotation")
-                    self._rotator.start()
+                with self._flight_lock:
+                    if not getattr(self, "_rotator", None) or not self._rotator.is_alive():
+                        self._rotator = threading.Thread(target=rotation.service, args=(self.center,),
+                                                         daemon=True, name="download-rotation")
+                        self._rotator.start()
             else:
                 rotation.service(self.center)
+        # Reap any orphaned `sending` rows whose worker thread exited unexpectedly.
+        with self._flight_lock:
+            active_keys = set(self._sending.keys())
+        stale_cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=120)).isoformat().replace("+00:00", "Z")
+        with self.db.user_db() as c:
+            stuck = c.execute(
+                "SELECT user_id, provider, task_id FROM download_tasks "
+                "WHERE state='sending' AND updated_at < ?",
+                (stale_cutoff,),
+            ).fetchall()
+            for row in stuck:
+                if (int(row["user_id"]), str(row["provider"])) not in active_keys:
+                    c.execute(
+                        "UPDATE download_tasks SET state='needs_review', issue='send_interrupted', updated_at=? "
+                        "WHERE user_id=? AND task_id=? AND state='sending'",
+                        (utc_now_iso(), int(row["user_id"]), str(row["task_id"])),
+                    )
         # Fair across accounts: at most one unsent send per service per cycle
         # (with blocked wait-issues deprioritized behind ready tasks), and up to
         # four least-recently-checked tracked queries per service so large
@@ -553,35 +574,47 @@ class Dispatch:
             else:
                 payload.update(uri=task["uri"], destination=task["folder_id"], destination_key=task["destination_key"])
             try:
-                access._unchanged(provider, entry)
-                if (upgrade or scoped_selection or intent) and not query:
-                    stopped = self._validate_reservation(task)
-                    if stopped is not None:
-                        return stopped
+                try:
+                    access._unchanged(provider, entry)
+                    if (upgrade or scoped_selection or intent) and not query:
+                        stopped = self._validate_reservation(task)
+                        if stopped is not None:
+                            return stopped
+                    if query:
+                        response = self.calls.invoke(entry, "query", task, obs.POLL_TIMEOUT)
+                    else:
+                        response = call(entry, "submit", uid, **payload)
+                except Unavailable:
+                    response = dict(state="unavailable")
                 if query:
-                    response = self.calls.invoke(entry, "query", task, obs.POLL_TIMEOUT)
-                else:
-                    response = call(entry, "submit", uid, **payload)
-            except Unavailable:
-                response = dict(state="unavailable")
-            if query:
-                result = self._observed(task, entry, lease, response)
+                    result = self._observed(task, entry, lease, response)
+                    return self._arrival(result, entry)
+                changes = _receipt(task, response, query=False)
+                with self.db.user_db() as c:
+                    c.execute("BEGIN IMMEDIATE")
+                    current = q.get_task(c, uid, task_id)
+                    if (current["request_id"] != task["request_id"] or current["state"] != task["state"]
+                            or current["migration_hold"]):
+                        return current
+                    if not query and response.get("state") in ("not_accepted", "failed") and current["revision"] == task["revision"]:
+                        next_task = order_routes.handle_rejection(self.center, c, current, response)
+                        if next_task:
+                            return next_task
+                    delay = {"waiting_quota": 1800, "waiting_space": 900, "waiting_login": 300,
+                             "downloaded": 180, "needs_review": 600}.get(changes.get("state"), 60)
+                    result = _delay(c, current, delay, **changes)
                 return self._arrival(result, entry)
-            changes = _receipt(task, response, query=False)
-            with self.db.user_db() as c:
-                c.execute("BEGIN IMMEDIATE")
-                current = q.get_task(c, uid, task_id)
-                if (current["request_id"] != task["request_id"] or current["state"] != task["state"]
-                        or current["migration_hold"]):
-                    return current
-                if not query and response.get("state") in ("not_accepted", "failed") and current["revision"] == task["revision"]:
-                    next_task = order_routes.handle_rejection(self.center, c, current, response)
-                    if next_task:
-                        return next_task
-                delay = {"waiting_quota": 1800, "waiting_space": 900, "waiting_login": 300,
-                         "downloaded": 180, "needs_review": 600}.get(changes.get("state"), 60)
-                result = _delay(c, current, delay, **changes)
-            return self._arrival(result, entry)
+            except Exception:
+                if not query:
+                    try:
+                        with self.db.user_db() as c:
+                            c.execute("BEGIN IMMEDIATE")
+                            current = q.get_task(c, uid, task_id)
+                            if current and current["state"] == "sending" and current["request_id"] == task["request_id"]:
+                                _delay(c, current, 300, state="needs_review", issue="send_interrupted")
+                    except Exception:
+                        pass
+                raise
 
     def _arrival(self, task, entry):
         # Persist the cloud receipt before any mount I/O. A crash here leaves a

@@ -96,7 +96,10 @@ def build_mcp_router() -> APIRouter:
             review_connection.reset(marker)
 
     @router.get("/mcp/info")
-    def mcp_info(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def mcp_info(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
         from server.mcp.server import is_mcp_plugin_write_enabled
 
         return {

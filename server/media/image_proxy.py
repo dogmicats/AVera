@@ -7,6 +7,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import socket
 import threading
 import urllib.parse
@@ -23,11 +24,17 @@ if TYPE_CHECKING:
 ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"}
 MAX_REMOTE_IMAGE_BYTES = 12 * 1024 * 1024  # 12 MiB
 DEFAULT_PROXY_CACHE_MAX_MB = 512
+_CLIENT_POOL_MAX = 8
 _CACHE_WRITE_LOCK = threading.Lock()
 _CACHE_WRITE_COUNT = 0
 _REAL_HTTPX_CLIENT = httpx.Client
 _CLIENT_POOL_LOCK = threading.Lock()
 _CLIENT_POOL: dict[str, httpx.Client] = {}
+_EMBY_IMAGE_PATH_RE = re.compile(r"^(/emby)?/(Items|Users)/[^/]+/Images/", re.IGNORECASE)
+_RESTRICTED_ASSET_DIRS = frozenset({
+    "posters", "stills", "thumbs", "frames", "frame_posters",
+    "live_portraits", "portrait_cache", "cn_covers", "vhash_previews", "photos",
+})
 
 _REFERER_RULES: tuple[tuple[str, str], ...] = (
     ("dmm.co.jp", "https://www.dmm.co.jp/"),
@@ -60,8 +67,39 @@ def _pooled_client(proxy: str | None) -> httpx.Client:
         if proxy:
             kw["proxy"] = proxy
         client = _REAL_HTTPX_CLIENT(**kw)
+        if len(_CLIENT_POOL) >= _CLIENT_POOL_MAX:
+            old_key = next(iter(_CLIENT_POOL))
+            old_client = _CLIENT_POOL.pop(old_key, None)
+            if old_client is not None:
+                try:
+                    old_client.close()
+                except Exception:
+                    pass
         _CLIENT_POOL[key] = client
         return client
+
+
+def _detect_verified_image_ext(buf: bytes | bytearray, ctype: str) -> str | None:
+    """Validate actual image magic bytes and reject JSON/HTML/text responses."""
+    raw_ct = (ctype or "").split(";", 1)[0].strip().lower()
+    if raw_ct and not raw_ct.startswith("image/") and raw_ct not in ("application/octet-stream", "binary/octet-stream"):
+        return None
+    if raw_ct == "image/svg+xml":
+        return None
+    head = bytes(buf[:16])
+    if head.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return ".webp"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if head.startswith(b"BM"):
+        return ".bmp"
+    if len(head) >= 12 and head[4:8] == b"ftyp" and any(b in head[8:16] for b in (b"avif", b"avis", b"mif1", b"heic", b"heix")):
+        return ".avif"
+    return None
 
 
 def b64url_encode(raw: str) -> str:
@@ -191,13 +229,20 @@ def is_safe_public_url(
     return True, "ok"
 
 
-def configured_emby_bases(ctx: AppContext) -> list[tuple[str, str]]:
+def configured_emby_bases(
+    ctx: AppContext,
+    *,
+    allowed_library_keys: set[str] | None = None,
+) -> list[tuple[str, str]]:
     """Return list of (base_url, api_key) for configured Emby/Jellyfin libraries."""
     out: list[tuple[str, str]] = []
     with ctx.db.catalog_db() as cconn:
         for lib in cconn.execute(
-            "SELECT provider, root_path, config_json FROM libraries WHERE provider IN ('emby', 'jellyfin')"
+            "SELECT library_key, provider, root_path, config_json FROM libraries WHERE provider IN ('emby', 'jellyfin')"
         ).fetchall():
+            lkey = str(lib["library_key"] or "")
+            if allowed_library_keys is not None and lkey not in allowed_library_keys:
+                continue
             cfg = json.loads(lib["config_json"] or "{}")
             base = str(cfg.get("base_url") or lib["root_path"] or "").rstrip("/")
             if base:
@@ -205,20 +250,37 @@ def configured_emby_bases(ctx: AppContext) -> list[tuple[str, str]]:
     return out
 
 
-def is_allowed_local_image(img_path: Path, ctx: AppContext) -> bool:
-    """Strictly verify img_path has an image extension and lies inside assets_dir or a registered library/mapping root."""
+def is_allowed_local_image(
+    img_path: Path,
+    ctx: AppContext,
+    *,
+    allowed_library_keys: set[str] | None = None,
+) -> bool:
+    """Strictly verify img_path has an image extension and lies inside allowed library/asset roots."""
     if img_path.suffix.lower() not in ALLOWED_IMAGE_EXTS:
         return False
     try:
         resolved = img_path.resolve()
     except OSError:
         return False
-    allowed_roots: list[Path] = [ctx.settings.assets_dir]
+    assets_root = ctx.settings.assets_dir.resolve()
+    if resolved == assets_root or assets_root in resolved.parents:
+        if allowed_library_keys is not None:
+            rel_parts = resolved.relative_to(assets_root).parts
+            top = rel_parts[0].lower() if rel_parts else ""
+            if top in _RESTRICTED_ASSET_DIRS:
+                return False
+        return True
+
+    allowed_roots: list[Path] = []
     with ctx.db.catalog_db() as cconn:
-        for r in cconn.execute("SELECT root_path FROM libraries WHERE root_path != ''").fetchall():
+        for r in cconn.execute("SELECT library_key, root_path FROM libraries WHERE root_path != ''").fetchall():
+            if allowed_library_keys is not None and str(r["library_key"] or "") not in allowed_library_keys:
+                continue
             allowed_roots.append(Path(ctx.path_mapper.to_local(str(r["root_path"]))))
-        for r in cconn.execute("SELECT target_prefix FROM path_mappings WHERE target_prefix != ''").fetchall():
-            allowed_roots.append(Path(str(r["target_prefix"])))
+        if allowed_library_keys is None:
+            for r in cconn.execute("SELECT target_prefix FROM path_mappings WHERE target_prefix != ''").fetchall():
+                allowed_roots.append(Path(str(r["target_prefix"])))
     for root in allowed_roots:
         try:
             rr = root.resolve()
@@ -270,18 +332,27 @@ def fetch_remote_image_cached(
     max_bytes: int = MAX_REMOTE_IMAGE_BYTES,
     cache_max_mb: int = DEFAULT_PROXY_CACHE_MAX_MB,
     public_art_only: bool = False,
+    allowed_library_keys: set[str] | None = None,
 ) -> tuple[Path, str] | None:
     """Safely fetch a remote image via ProxyRouter with SSRF protection, Referer & bounded disk cache."""
-    emby_bases = [] if public_art_only else configured_emby_bases(ctx)
+    all_emby_bases = configured_emby_bases(ctx)
+    emby_bases = [] if public_art_only else configured_emby_bases(ctx, allowed_library_keys=allowed_library_keys)
     allowed_bases = tuple(b for b, _k in emby_bases)
+    all_emby_origins = tuple(b for b, _k in all_emby_bases)
     view = sites(ctx)
     # A plugin cannot acquire a configured library's authentication by choosing its origin.
-    moved = view.asset(url) if not public_art_only and not any(_url_matches_origin_base(url, b) for b in allowed_bases) else url
-    if moved != url and any(_url_matches_origin_base(moved, b) for b in allowed_bases):
+    moved = view.asset(url) if not public_art_only and not any(_url_matches_origin_base(url, b) for b in all_emby_origins) else url
+    if moved != url and any(_url_matches_origin_base(moved, b) for b in all_emby_origins):
         raise PermissionError("请核对图片站点地址。")
     adjusted = bool(view.match(moved, view.overrides)) and not any(
-        _url_matches_origin_base(url, b) for b in allowed_bases)
+        _url_matches_origin_base(url, b) for b in all_emby_origins)
     url = moved
+    if any(_url_matches_origin_base(url, b) for b in all_emby_origins):
+        if not any(_url_matches_origin_base(url, b) for b in allowed_bases):
+            raise PermissionError("当前账号无权访问该媒体库图片源。")
+        parsed_emby = urllib.parse.urlparse(url)
+        if not _EMBY_IMAGE_PATH_RE.match(parsed_emby.path or ""):
+            raise PermissionError("仅允许代理 Emby/Jellyfin 图片接口路径。")
     ok, _reason = is_safe_public_url(url, allowed_internal_bases=allowed_bases,
                                     fail_closed_on_dns=adjusted)
     if not ok:
@@ -311,12 +382,20 @@ def fetch_remote_image_cached(
     for _hop in range(4):
         headers = dict(base_headers)
         channel = "scraper_proxy"
-        for base, api_key in emby_bases:
-            if _url_matches_origin_base(current_url, base):
-                if api_key:
-                    headers["X-Emby-Token"] = api_key
-                channel = "local_direct"
-                break
+        if any(_url_matches_origin_base(current_url, b) for b in all_emby_origins):
+            parsed_hop = urllib.parse.urlparse(current_url)
+            if not _EMBY_IMAGE_PATH_RE.match(parsed_hop.path or ""):
+                raise PermissionError("仅允许代理 Emby/Jellyfin 图片接口路径。")
+            matched_emby = False
+            for base, api_key in emby_bases:
+                if _url_matches_origin_base(current_url, base):
+                    if api_key:
+                        headers["X-Emby-Token"] = api_key
+                    channel = "local_direct"
+                    matched_emby = True
+                    break
+            if not matched_emby:
+                raise PermissionError("当前账号无权访问该媒体库图片源。")
         if channel != "local_direct":
             ref = referer_for_url(current_url)
             if ref:
@@ -369,16 +448,9 @@ def fetch_remote_image_cached(
                     if len(buf) < 32:
                         return None
                     ctype = (resp.headers.get("content-type") or "").lower()
-                    if "png" in ctype or buf[:8] == b"\x89PNG\r\n\x1a\n":
-                        ext = ".png"
-                    elif "webp" in ctype or buf[:4] == b"RIFF":
-                        ext = ".webp"
-                    elif "gif" in ctype or buf[:4] == b"GIF8":
-                        ext = ".gif"
-                    elif "avif" in ctype:
-                        ext = ".avif"
-                    else:
-                        ext = ".jpg"
+                    ext = _detect_verified_image_ext(buf, ctype)
+                    if ext is None:
+                        return None
                     out_path = cache_dir / f"p_{digest}{ext}"
                     tmp = out_path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
                     try:

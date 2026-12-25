@@ -39,6 +39,12 @@ include = ["server*"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q"
+markers = [
+    "fast: fast unit and static regression tests",
+    "security: security, RBAC, SSRF, and plugin isolation regression tests",
+    "resilience: real concurrency, ffmpeg streaming, corrupt data, and crash-recovery tests",
+    "e2e: full-stack live browser E2E journeys",
+]
 
 [tool.setuptools.package-data]
 "server.plugins" = ["site_defaults.json"]

@@ -342,7 +342,8 @@ class AutoIngestPipeline:
                     "has_nfo=excluded.has_nfo, is_non_standard=excluded.is_non_standard, "
                     "stage=CASE WHEN ingest_pipeline_jobs.state IN ('done','failed') THEN 0 ELSE ingest_pipeline_jobs.stage END, "
                     "stage_results_json=json_remove(ingest_pipeline_jobs.stage_results_json,'$.warmup_only'), "
-                    "state='pending', last_error='', updated_at=excluded.updated_at",
+                    "state=CASE WHEN ingest_pipeline_jobs.state='running' THEN 'running' ELSE 'pending' END, "
+                    "last_error='', updated_at=excluded.updated_at",
                     (ck, lkey, fp, has_nfo, is_ns, now, now),
                 )
                 enqueued_cks.append(ck)
@@ -778,17 +779,20 @@ class AutoIngestPipeline:
     def process_job(self, canonical_key: str, *, force_night: bool = False, user_id: int = 1,
                     yield_to_focus: bool = False) -> dict[str, Any]:
         with self.db.user_db() as uconn:
+            uconn.execute("BEGIN IMMEDIATE")
             row = uconn.execute(
                 "SELECT * FROM ingest_pipeline_jobs WHERE canonical_key = ?", (canonical_key,)
             ).fetchone()
             if not row:
                 return {"ok": False, "reason": "job_not_found"}
             job = dict(row)
-            uconn.execute(
+            cur = uconn.execute(
                 "UPDATE ingest_pipeline_jobs SET state = 'running', attempts = attempts + 1, last_error = '', updated_at = ? "
-                "WHERE canonical_key = ?",
+                "WHERE canonical_key = ? AND state != 'running'",
                 (utc_now_iso(), canonical_key),
             )
+            if cur.rowcount == 0:
+                return {"ok": False, "reason": "already_running", "canonical_key": canonical_key}
 
         self._active_ck = canonical_key
         cfg = self.get_config()
@@ -819,7 +823,7 @@ class AutoIngestPipeline:
                 st_out = fn(job, cfg, user_id=user_id)
                 results[f"stage{st_num}"] = st_out
                 stage = st_num
-                if yield_to_focus and stage < 4 and any(self.browse_priority()):
+                if yield_to_focus and stage < 4 and any(k != canonical_key for k in self.browse_priority()):
                     self._save_job_progress(canonical_key, stage, "pending", results)
                     return {"ok": True, "stage": stage, "state": "pending", "canonical_key": canonical_key}
                 self._save_job_progress(canonical_key, stage, "running", results)

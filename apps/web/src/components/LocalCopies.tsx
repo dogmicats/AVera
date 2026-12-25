@@ -45,7 +45,7 @@ const ACTIVE_STATES = new Set<LocalCopyJob['state']>(['queued', 'copying', 'chec
 export const COPY_SOURCE_KIND_LABEL: Record<CopySource['kind'], string> = {
   local: '本地库',
   mounted: '挂载盘',
-  link: 'STRM 链接',
+  link: '云端快捷链接',
   provider: '远端提供方',
 };
 

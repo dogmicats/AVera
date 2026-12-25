@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'models.dart';
@@ -1044,14 +1045,41 @@ class AveraApiClient {
     return base.replace(queryParameters: {...base.queryParameters, ...filtered});
   }
 
+  bool get _canFailoverToWan =>
+      mode == 'auto' && !onWan && wanUrl.trim().isNotEmpty && activeBase != wanUrl.trim();
+
+  Future<http.Response> _sendWithFailover(
+    Future<http.Response> Function() send, {
+    required Duration timeout,
+  }) async {
+    final canFailover = _canFailoverToWan;
+    final firstTimeout = canFailover && timeout > const Duration(seconds: 4)
+        ? const Duration(seconds: 4)
+        : timeout;
+    try {
+      return await send().timeout(firstTimeout);
+    } on TimeoutException {
+      if (!canFailover) rethrow;
+    } on SocketException {
+      if (!canFailover) rethrow;
+    } on http.ClientException {
+      if (!canFailover) rethrow;
+    }
+    // Single-shot automatic LAN -> WAN failover when leaving home Wi-Fi
+    activeBase = wanUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    onWan = true;
+    return await send().timeout(timeout);
+  }
+
   Future<Map<String, dynamic>> getJson(
     String path, {
     Map<String, String>? query,
     Duration timeout = const Duration(seconds: 15),
   }) async {
-    final resp = await _client
-        .get(_uri(path, query), headers: _headers())
-        .timeout(timeout);
+    final resp = await _sendWithFailover(
+      () => _client.get(_uri(path, query), headers: _headers()),
+      timeout: timeout,
+    );
     return _decode(resp);
   }
 
@@ -1061,13 +1089,15 @@ class AveraApiClient {
     Map<String, String>? query,
     Duration timeout = const Duration(seconds: 20),
   }) async {
-    final resp = await _client
-        .post(
-          _uri(path, query),
-          headers: _headers(jsonBody: true),
-          body: jsonEncode(body ?? const {}),
-        )
-        .timeout(timeout);
+    final encoded = jsonEncode(body ?? const {});
+    final resp = await _sendWithFailover(
+      () => _client.post(
+        _uri(path, query),
+        headers: _headers(jsonBody: true),
+        body: encoded,
+      ),
+      timeout: timeout,
+    );
     return _decode(resp);
   }
 
@@ -1077,13 +1107,15 @@ class AveraApiClient {
     Map<String, String>? query,
     Duration timeout = const Duration(seconds: 20),
   }) async {
-    final resp = await _client
-        .put(
-          _uri(path, query),
-          headers: _headers(jsonBody: true),
-          body: jsonEncode(body ?? const {}),
-        )
-        .timeout(timeout);
+    final encoded = jsonEncode(body ?? const {});
+    final resp = await _sendWithFailover(
+      () => _client.put(
+        _uri(path, query),
+        headers: _headers(jsonBody: true),
+        body: encoded,
+      ),
+      timeout: timeout,
+    );
     return _decode(resp);
   }
 
@@ -1093,13 +1125,15 @@ class AveraApiClient {
     Map<String, String>? query,
     Duration timeout = const Duration(seconds: 20),
   }) async {
-    final resp = await _client
-        .patch(
-          _uri(path, query),
-          headers: _headers(jsonBody: true),
-          body: jsonEncode(body ?? const {}),
-        )
-        .timeout(timeout);
+    final encoded = jsonEncode(body ?? const {});
+    final resp = await _sendWithFailover(
+      () => _client.patch(
+        _uri(path, query),
+        headers: _headers(jsonBody: true),
+        body: encoded,
+      ),
+      timeout: timeout,
+    );
     return _decode(resp);
   }
 
@@ -1108,24 +1142,30 @@ class AveraApiClient {
     Map<String, String>? query,
     Duration timeout = const Duration(seconds: 15),
   }) async {
-    final resp = await _client
-        .delete(_uri(path, query), headers: _headers())
-        .timeout(timeout);
+    final resp = await _sendWithFailover(
+      () => _client.delete(_uri(path, query), headers: _headers()),
+      timeout: timeout,
+    );
     return _decode(resp);
   }
 
   Map<String, dynamic> _decode(http.Response resp) {
     final text = utf8.decode(resp.bodyBytes);
+    final trimmed = text.trim();
     Map<String, dynamic> data = const {};
-    if (text.trim().isNotEmpty) {
+    if (trimmed.isNotEmpty) {
       try {
-        final decoded = jsonDecode(text);
+        final decoded = jsonDecode(trimmed);
         if (decoded is Map<String, dynamic>) {
           data = decoded;
         } else {
           data = {'data': decoded};
         }
       } catch (_) {
+        final lower = trimmed.toLowerCase();
+        if (resp.statusCode < 400 && (lower.startsWith('<!doctype html') || lower.startsWith('<html'))) {
+          throw ApiException(502, '服务器返回了网页内容而非接口数据，请检查登录状态或反代配置');
+        }
         data = {'raw': text};
       }
     }
@@ -1233,7 +1273,8 @@ class AveraApiClient {
 
   Future<List<LibraryInfo>> listLibraries() async {
     final res = await getJson('/api/v1/libraries');
-    final list = (res['items'] ?? res['libraries'] ?? const []) as List;
+    final raw = res['items'] ?? res['libraries'];
+    final list = raw is List ? raw : const [];
     return list.whereType<Map<String, dynamic>>().map(LibraryInfo.fromJson).toList();
   }
 

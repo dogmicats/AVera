@@ -326,7 +326,10 @@ export function ResourceFinder({
   const handleCopy = async (uri: string) => {
     const ok = await copyToClipboard(uri);
     if (ok) pushToast('已复制资源链接', 'accent');
-    else window.prompt('浏览器未允许自动复制，请手动复制', uri);
+    else {
+      const { showManualCopyDialog } = await import('@/components/ui/ConfirmDialog');
+      await showManualCopyDialog(uri);
+    }
   };
 
   const savePayloadFor = (link: SniffLinkItem) => {

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../core/app_state.dart';
+import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 
 /// 「识别错了？」安全纠错与一键撤销面板（同步 Web SourceCorrectionSheet）

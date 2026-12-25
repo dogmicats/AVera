@@ -27,7 +27,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self' avera-media: blob: data:; img-src 'self' avera-media: http: https: blob: data:; media-src 'self' avera-media: http: https: blob: data:; connect-src 'self' http: https: ws: wss: avera-media: ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'"
     }
   },
   "bundle": {

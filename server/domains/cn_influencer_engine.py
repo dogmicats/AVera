@@ -705,8 +705,15 @@ class CnInfluencerEngine:
                     count=4,
                 )
                 frame_paths = [Path(g) for g in frames]
-                if not frame_paths or not _pick_best_frame_as_cover(frame_paths, out_cover):
-                    continue
+                try:
+                    if not frame_paths or not _pick_best_frame_as_cover(frame_paths, out_cover):
+                        continue
+                finally:
+                    for fp_tmp in frame_paths:
+                        try:
+                            fp_tmp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
             if out_cover.is_file():
                 with self.db.catalog_db() as cconn:
                     cconn.execute(

@@ -62,7 +62,7 @@ def validate_plugin_manifest(data: Any) -> dict[str, Any]:
         raise PluginManifestError(f"不支持的插槽类型 {slot!r}，必须为 {VALID_SLOTS}")
     version = str(data.get("version") or "0.1.0").strip()
     entry = str(data.get("entry") or "plugin.py").strip()
-    if ".." in entry or entry.startswith(("/", "\\")):
+    if ".." in Path(entry).parts or entry.startswith(("/", "\\")) or ":" in entry or Path(entry).is_absolute():
         raise PluginManifestError(f"非法入口路径：{entry!r}")
     try:
         review = candidates.declaration(data)
@@ -952,11 +952,14 @@ class PluginManager:
             if not enabled:
                 disabled_n += 1
             else:
-                entry_file = (pdir / manifest["entry"]).resolve()
+                raw_entry = pdir / manifest["entry"]
+                entry_file = raw_entry.resolve()
+                mod_name = f"avera_plugin_{pid.replace('-', '_')}"
                 try:
+                    if raw_entry.is_symlink() or pdir.resolve() not in entry_file.parents:
+                        raise PermissionError(f"入口路径越界或为符号链接：{manifest['entry']}")
                     if not entry_file.is_file():
                         raise FileNotFoundError(f"入口文件不存在：{manifest['entry']}")
-                    mod_name = f"avera_plugin_{pid.replace('-', '_')}"
                     spec = importlib.util.spec_from_file_location(mod_name, str(entry_file))
                     if spec is None or spec.loader is None:
                         raise RuntimeError("无法创建插件模块加载器")
@@ -981,6 +984,7 @@ class PluginManager:
                     loaded_n += 1
                 except Exception as exc:
                     self._detach(pid)
+                    sys.modules.pop(mod_name, None)
                     status = "error"
                     last_error = f"{type(exc).__name__}: {exc}"
                     failed_n += 1
@@ -1238,7 +1242,7 @@ class PluginManager:
         sb_api = SimpleNamespace(
             plugin_id=pid,
             config=sb_cfg,
-            db=self.db,
+            db=None,
             now_iso=utc_now_iso,
             get_config=lambda key=None, default=None: (dict(sb_cfg) if key is None else sb_cfg.get(key, default)),
             fetch_rss_items=host_proto.fetch_rss_items,
@@ -1247,9 +1251,9 @@ class PluginManager:
             register_save_action=_sb_register_action,
             register_download_provider=lambda provider_id, handler, *, authorization="qr", protocols=None: None,
             register_upgrade_target=lambda mark, verify, *, owner, refresh=None, batch_routes=False: None,
-            upgrade_route=host_proto.upgrade_route,
-            confirm_upgrade_route=host_proto.confirm_upgrade_route,
-            enqueue_upgrade=host_proto.enqueue_upgrade,
+            upgrade_route=lambda *args, **kw: {"ok": True, "sandbox": True},
+            confirm_upgrade_route=lambda *args, **kw: {"ok": True, "sandbox": True},
+            enqueue_upgrade=lambda *args, **kw: {"ok": True, "sandbox": True},
             **plugin_methods(pid),
             register_creator_trend_provider=lambda fn: None,
             register_media_export=lambda *args, **kw: None,
@@ -1279,23 +1283,22 @@ class PluginManager:
                 raise RuntimeError("无法创建沙盒模块加载器")
             mod = importlib.util.module_from_spec(spec)
             sys.modules[mod_name] = mod
-            with contextlib.redirect_stdout(buf):
-                spec.loader.exec_module(mod)
-                setup_fn = getattr(mod, "setup", None) or getattr(mod, "install", None)
-                if callable(setup_fn):
-                    setup_fn(sb_api)
-                if action_id:
-                    fn = sandbox_actions.get(action_id)
-                    if not callable(fn):
-                        raise KeyError(f"插件未注册动作 {action_id!r}（已注册：{sorted(sandbox_actions.keys())}）")
-                    callback_output = fn(dict(action_payload or {}))
-                elif schedule_job_id:
-                    s_entry = sandbox_schedules.get(schedule_job_id.strip().lower())
-                    if not s_entry or not callable(s_entry.get("fn")):
-                        raise KeyError(
-                            f"插件未注册定时任务 {schedule_job_id!r}（已注册：{sorted(sandbox_schedules.keys())}）"
-                        )
-                    callback_output = s_entry["fn"]()
+            spec.loader.exec_module(mod)
+            setup_fn = getattr(mod, "setup", None) or getattr(mod, "install", None)
+            if callable(setup_fn):
+                setup_fn(sb_api)
+            if action_id:
+                fn = sandbox_actions.get(action_id)
+                if not callable(fn):
+                    raise KeyError(f"插件未注册动作 {action_id!r}（已注册：{sorted(sandbox_actions.keys())}）")
+                callback_output = fn(dict(action_payload or {}))
+            elif schedule_job_id:
+                s_entry = sandbox_schedules.get(schedule_job_id.strip().lower())
+                if not s_entry or not callable(s_entry.get("fn")):
+                    raise KeyError(
+                        f"插件未注册定时任务 {schedule_job_id!r}（已注册：{sorted(sandbox_schedules.keys())}）"
+                    )
+                callback_output = s_entry["fn"]()
             return {
                 "ok": True,
                 "plugin_id": pid,
@@ -1548,7 +1551,7 @@ class PluginManager:
         return {"ok": True, "plugin_id": plugin_id, "reload": rel}
 
     def invoke_action(self, plugin_id: str, action_id: str, payload: dict[str, Any], *,
-                      is_admin: bool | None = None, expected_version: str | None = None) -> dict[str, Any]:
+                      is_admin: bool = False, expected_version: str | None = None) -> dict[str, Any]:
         key = f"{plugin_id}:{action_id}"
         entry = self._action_handlers.get(key)
         if not entry:
@@ -1556,7 +1559,7 @@ class PluginManager:
         if entry.get("review_only"):
             raise PermissionError("请从本人订阅池打开该清单。")
         # Verify the concrete callback, even if a hot reload replaced its manifest.
-        if entry.get("requires_admin") and is_admin is False:
+        if entry.get("requires_admin") and is_admin is not True:
             raise PermissionError("仅管理员可执行此操作。")
         if expected_version is not None and entry.get("version") != expected_version:
             raise ValueError("插件版本已经变化，请回到原页面重新打开。")

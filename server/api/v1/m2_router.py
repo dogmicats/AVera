@@ -944,13 +944,17 @@ def build_m2_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
         res_path = f"/api/v1/media/trailer/{canonical_key}?i={i}"
-        authorized = False
+        principal = None
         if exp > 0 and sig and ctx.signer.verify(res_path, exp, sig):
-            authorized = True
-        elif ct and ctx.search_stats_tier.validate_cast_token(ct):
-            authorized = True
-        if not authorized:
+            principal = None
+        elif ct:
+            from server.rbac import resolve_cast_principal
+            principal = resolve_cast_principal(ctx, ct)
+            if principal is None:
+                raise HTTPException(status_code=403, detail="Cast token invalid or revoked")
+        else:
             principal = ctx.auth.authenticate_request(request, enforce_csrf=False)
+        if principal is not None:
             assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         return ctx.trailers.stream_trailer(canonical_key, i, request)
 

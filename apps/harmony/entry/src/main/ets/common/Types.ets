@@ -358,6 +358,12 @@ export interface HistoryItem {
   finished: boolean;
   /** 观看记录同样是影片列表，标记必须带上。 */
   marks?: string[];
+  original_title?: string;
+  display_title?: string;
+  actors?: string[];
+  release?: string;
+  studio?: string;
+  series?: string;
   /** 公开扩展 ratings / collections：历史记录页按这两项本地筛选排序（不分页，一次 120 条）。 */
   my_rating?: number;
   collection_ids?: number[];

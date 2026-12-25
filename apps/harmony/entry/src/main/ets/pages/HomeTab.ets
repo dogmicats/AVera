@@ -2171,7 +2171,7 @@ export struct HomeTab {
                           .onClick(() => {
                             this.switchDailyCurate(pill.id, 0);
                           })
-                      }, (pill: DailyModePill) => `dmp-${pill.id}`)
+                      }, (pill: DailyModePill) => `dmp-${pill.id}-${this.dailyCurateMode === pill.id ? 1 : 0}`)
                       Text(this.dailyCurateBusy ? '切换中…' : '换一批')
                         .fontSize(11)
                         .fontWeight(FontWeight.Medium)

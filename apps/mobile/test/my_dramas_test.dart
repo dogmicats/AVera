@@ -15,6 +15,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   for (final mode in ['resume', 'new', 'empty', 'failed']) {
     testWidgets('Local series playback and new arrivals · $mode', (t) async {
+      const hubEndpoint = '/api/v1/short-dramas/hub';
       const endpoint = '/api/v1/short-dramas/library';
       final calls = <String>[];
       var own = true, following = mode == 'new', unread = mode == 'new';
@@ -34,7 +35,9 @@ void main() {
       final client = MockClient((request) async {
         calls.add(request.url.path);
         if (failed) {
-          failed = false;
+          if (request.url.path == endpoint) {
+            failed = false;
+          }
           return http.Response('{}', 403);
         }
         if (request.url.path == '$endpoint/follow') {
@@ -47,6 +50,12 @@ void main() {
             'revision': 'batch',
           });
           unread = false;
+        } else if (request.url.path == hubEndpoint) {
+          return http.Response.bytes(
+            utf8.encode(jsonEncode({'ok': true})),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
         } else {
           expect(request.url.path, endpoint);
         }
@@ -135,7 +144,7 @@ void main() {
       await t.pumpAndSettle();
       if (mode == 'empty') {
         expect(find.text('暂无本地短剧'), findsOneWidget);
-        expect(calls, [endpoint]);
+        expect(calls, [hubEndpoint, endpoint]);
       } else {
         if (mode == 'failed') {
           expect(find.text('春日阳光'), findsNothing);

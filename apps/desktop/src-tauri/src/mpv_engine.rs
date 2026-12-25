@@ -389,7 +389,7 @@ impl MpvController {
         }
 
         if !payload.subtitle_url.trim().is_empty() {
-            let _ = Self::run_cmd(&rt.lib, handle, &["sub-add", payload.subtitle_url.trim(), "select"]);
+            let _ = Self::select_subtitle(rt, handle, Some(payload.subtitle_url.trim()));
         }
 
         rt.active_vo = vo.to_string();
@@ -471,8 +471,23 @@ impl MpvController {
                 .filter(|url| !url.trim().is_empty())
                 .is_some_and(|url| Self::select_subtitle(rt, h, Some(url))),
             "screenshot" => {
-                if let Some(path) = value.and_then(|v| v.as_str().map(|s| s.to_string())) {
-                    Self::run_cmd(&rt.lib, h, &["screenshot-to-file", &path, "subtitles"])
+                if let Some(raw_name) = value.and_then(|v| v.as_str().map(|s| s.trim().to_string())) {
+                    let safe_name = std::path::Path::new(&raw_name)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let lower = safe_name.to_ascii_lowercase();
+                    if safe_name.is_empty()
+                        || safe_name.contains("..")
+                        || !(lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".webp"))
+                    {
+                        return false;
+                    }
+                    let dir = std::env::temp_dir().join("avera-screenshots");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let dst = dir.join(safe_name);
+                    Self::run_cmd(&rt.lib, h, &["screenshot-to-file", &dst.to_string_lossy(), "subtitles"])
                 } else {
                     Self::run_cmd(&rt.lib, h, &["screenshot", "subtitles"])
                 }

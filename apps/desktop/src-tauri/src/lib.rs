@@ -43,12 +43,27 @@ if (window.location.hostname === 'tauri.localhost') {
  * 1. OS Keyring (`avera_keyring_{get,set,delete}`)
  * ========================================================================= */
 
+const KEYRING_SERVICE_PREFIX: &str = "io.github.dogmicats.avera";
+
+fn pinned_keyring_service(requested: &str) -> String {
+    let trimmed = requested.trim();
+    if trimmed == KEYRING_SERVICE_PREFIX
+        || trimmed.starts_with("io.github.dogmicats.avera.")
+        || trimmed.starts_with("io.github.dogmicats.avera:")
+    {
+        trimmed.to_string()
+    } else {
+        KEYRING_SERVICE_PREFIX.to_string()
+    }
+}
+
 #[tauri::command]
 fn avera_keyring_get(service: String, account: String) -> Option<String> {
     if parallel_preview() {
         return None;
     }
-    let entry = keyring::Entry::new(&service, &account).ok()?;
+    let svc = pinned_keyring_service(&service);
+    let entry = keyring::Entry::new(&svc, &account).ok()?;
     entry.get_password().ok()
 }
 
@@ -57,7 +72,8 @@ fn avera_keyring_set(service: String, account: String, token: String) -> bool {
     if parallel_preview() {
         return false;
     }
-    match keyring::Entry::new(&service, &account) {
+    let svc = pinned_keyring_service(&service);
+    match keyring::Entry::new(&svc, &account) {
         Ok(entry) => entry.set_password(&token).is_ok(),
         Err(_) => false,
     }
@@ -68,7 +84,8 @@ fn avera_keyring_delete(service: String, account: String) -> bool {
     if parallel_preview() {
         return false;
     }
-    match keyring::Entry::new(&service, &account) {
+    let svc = pinned_keyring_service(&service);
+    match keyring::Entry::new(&svc, &account) {
         Ok(entry) => entry.delete_credential().is_ok(),
         Err(_) => false,
     }
@@ -157,10 +174,32 @@ fn avera_check_local_path(path: String) -> bool {
     Path::new(trimmed).exists()
 }
 
+fn is_safe_external_target(target: &str) -> bool {
+    let t = target.trim();
+    if t.is_empty() || t.len() > 2048 || t.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        // Reject Windows cmd/shell injection metacharacters in URLs
+        return !t.chars().any(|c| matches!(c, '"' | '|' | '<' | '>' | '^' | '`'));
+    }
+    // Otherwise only allow existing local media/subtitle files (never executables or arbitrary commands)
+    let p = Path::new(t);
+    if !p.is_file() {
+        return false;
+    }
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "ts" | "m2ts" | "webm" | "flv" | "m4v" | "strm" | "srt" | "ass" | "vtt"
+    )
+}
+
 #[tauri::command]
 fn avera_open_external(player: String, target: String) -> bool {
     let t = target.trim();
-    if t.is_empty() {
+    if !is_safe_external_target(t) {
         return false;
     }
     #[cfg(target_os = "windows")]
@@ -179,7 +218,16 @@ fn avera_open_external(player: String, target: String) -> bool {
                 return true;
             }
         }
-        Command::new("cmd").args(["/C", "start", "", t]).spawn().is_ok()
+        // Never invoke `cmd /C start` (shell metacharacter injection risk).
+        let lower = t.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            Command::new("rundll32.exe")
+                .args(["url.dll,FileProtocolHandler", t])
+                .spawn()
+                .is_ok()
+        } else {
+            Command::new("explorer.exe").arg(t).spawn().is_ok()
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -328,7 +376,7 @@ pub fn run() {
                             .status(res.status)
                             .header("Content-Type", res.content_type)
                             .header("Cache-Control", "private, max-age=3600")
-                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Access-Control-Allow-Origin", "http://tauri.localhost")
                             .body(res.body)
                             .unwrap();
                         responder.respond(resp);
@@ -379,4 +427,31 @@ pub fn run() {
         ])
         .run(ctx)
         .expect("error while running AVera Desktop application");
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::{is_safe_external_target, pinned_keyring_service};
+
+    #[test]
+    fn keyring_service_is_pinned_to_avera_namespace() {
+        assert_eq!(pinned_keyring_service("io.github.dogmicats.avera"), "io.github.dogmicats.avera");
+        assert_eq!(
+            pinned_keyring_service("io.github.dogmicats.avera.preview"),
+            "io.github.dogmicats.avera.preview"
+        );
+        assert_eq!(pinned_keyring_service("WindowsLive"), "io.github.dogmicats.avera");
+        assert_eq!(pinned_keyring_service("Chrome Safe Storage"), "io.github.dogmicats.avera");
+    }
+
+    #[test]
+    fn external_target_blocks_shell_injection_and_executables() {
+        assert!(is_safe_external_target("https://example.com/watch?id=1"));
+        assert!(is_safe_external_target("http://192.168.1.2:8780/api/v1/media/play/1"));
+        assert!(!is_safe_external_target("https://example.com/a|calc.exe"));
+        assert!(!is_safe_external_target("https://example.com/a\" & calc.exe"));
+        assert!(!is_safe_external_target("calc.exe"));
+        assert!(!is_safe_external_target("javascript:alert(1)"));
+        assert!(!is_safe_external_target("http://example.com/\r\nX-Inject: 1"));
+    }
 }

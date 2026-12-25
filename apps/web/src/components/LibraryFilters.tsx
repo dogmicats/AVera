@@ -22,7 +22,7 @@ const yesNo = (name: string) => ({ '1': '有' + name, '0': '无' + name });
 const knownOptions: Options = { yes: '已知', no: '未知' };
 const stock: Options = {
   owned: '有片源', missing: '仅资料', all: '全部条目', online: '在线片源',
-  offline: '暂时离线', local: '有本地文件', remote: '有云端片源', strm: '有 STRM', mixed: '云端和本地都有',
+  offline: '暂时离线', local: '有本地文件', remote: '有云端片源', strm: '有云端快捷链接', mixed: '云端和本地都有',
 };
 const fields: [string, string, Options][] = [
   ['has_metadata', '元数据', yesNo('元数据')],

@@ -917,7 +917,7 @@ export const CategorySourceConfigPanel: React.FC<{
                         className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white"
                       >
                         {categories.map((opt) => (
-                          <option key={opt.id} value={opt.primaryType || 'mixed'} className="bg-[#161215]">
+                          <option key={opt.id} value={opt.primaryType || 'mixed'} className="bg-[var(--bg-raised)]">
                             {opt.title}
                           </option>
                         ))}
@@ -939,8 +939,8 @@ export const CategorySourceConfigPanel: React.FC<{
                           }}
                           className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white"
                         >
-                          <option value="cloud" className="bg-black text-white">网盘 / 真实挂载（不高频扫）</option>
-                          <option value="local" className="bg-black text-white">本地硬盘（仅读占位和资料）</option>
+                          <option value="cloud" className="bg-[var(--bg-raised)] text-white">网盘或云端目录</option>
+                          <option value="local" className="bg-[var(--bg-raised)] text-white">本地硬盘目录</option>
                         </select>
                       ) : (
                         <select
@@ -968,7 +968,7 @@ export const CategorySourceConfigPanel: React.FC<{
                         className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white"
                       >
                         {SCAN_INTERVAL_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value} className="bg-[#161215]">
+                          <option key={opt.value} value={opt.value} className="bg-[var(--bg-raised)]">
                             {opt.label}
                           </option>
                         ))}

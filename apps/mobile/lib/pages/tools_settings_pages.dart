@@ -6,6 +6,7 @@ import '../core/models.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/ambient_backdrop.dart';
+import '../widgets/fx.dart';
 import '../widgets/local_copies.dart';
 import '../widgets/media_warmup.dart';
 import '../widgets/recent_preview.dart';

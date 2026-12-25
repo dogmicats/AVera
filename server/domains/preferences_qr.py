@@ -125,20 +125,65 @@ class PreferencesAndQRService:
     # Mobile QR Scan Short-Code Login (`create` -> `approve` -> `poll`)
     # ------------------------------------------------------------------
 
-    def create_qr_session(self, *, device_name: str = "Mobile App") -> dict[str, Any]:
+    _QR_MAX_PENDING = 40
+    _QR_CREATE_WINDOW = 60.0
+    _QR_CREATE_LIMIT = 20
+    _QR_POLL_WINDOW = 60.0
+    _QR_POLL_LIMIT = 90
+
+    def _check_qr_rate(self, bucket: str, ip: str, limit: int, window: float) -> None:
+        import time as _time
+        import threading as _threading
+        lock = getattr(self, "_qr_rl_lock", None)
+        if lock is None:
+            lock = _threading.Lock()
+            self._qr_rl_lock = lock
+            self._qr_rl_hits: dict[tuple[str, str], list[float]] = {}
+        key = (bucket, (ip or "local").strip())
+        now = _time.monotonic()
+        with lock:
+            hits = [ts for ts in self._qr_rl_hits.get(key, []) if now - ts < window]
+            if len(hits) >= limit:
+                raise PermissionError("请求过于频繁，请稍后再试")
+            hits.append(now)
+            self._qr_rl_hits[key] = hits
+            if len(self._qr_rl_hits) > 512:
+                self._qr_rl_hits = {k: v for k, v in self._qr_rl_hits.items() if v and now - v[-1] < window}
+
+    def create_qr_session(self, *, device_name: str = "Mobile App", ip: str = "") -> dict[str, Any]:
+        self._check_qr_rate("create", ip, self._QR_CREATE_LIMIT, self._QR_CREATE_WINDOW)
         code = "".join(secrets.choice(_QR_ALPHABET) for _ in range(8))
+        poll_secret = secrets.token_urlsafe(24)
         now_dt = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
         now_iso = now_dt.isoformat().replace("+00:00", "Z")
         exp_iso = (now_dt + dt.timedelta(seconds=_QR_TTL_SECONDS)).isoformat().replace("+00:00", "Z")
         with self.db.user_db() as uconn:
             uconn.execute("DELETE FROM qr_login_sessions WHERE expires_at < ?", (now_iso,))
+            pending_cnt = int(
+                uconn.execute("SELECT COUNT(*) AS c FROM qr_login_sessions WHERE state = 'pending'").fetchone()["c"] or 0
+            )
+            if pending_cnt >= self._QR_MAX_PENDING:
+                uconn.execute(
+                    "DELETE FROM qr_login_sessions WHERE code IN ("
+                    "SELECT code FROM qr_login_sessions WHERE state = 'pending' ORDER BY created_at ASC LIMIT ?)",
+                    (pending_cnt - self._QR_MAX_PENDING + 1,),
+                )
             uconn.execute(
                 "INSERT INTO qr_login_sessions(code, state, device_name, created_at, expires_at) VALUES(?, 'pending', ?, ?, ?)",
                 (code, (device_name or "Mobile App").strip()[:64], now_iso, exp_iso),
             )
+        secrets_map = getattr(self, "_qr_poll_secrets", None)
+        if secrets_map is None:
+            secrets_map = {}
+            self._qr_poll_secrets = secrets_map
+        secrets_map[code] = poll_secret
+        if len(secrets_map) > 128:
+            for k in list(secrets_map.keys())[:-64]:
+                secrets_map.pop(k, None)
         return {
             "ok": True,
             "code": code,
+            "poll_secret": poll_secret,
             "state": "pending",
             "qr_uri": f"avera://qr-login?code={code}",
             "expires_in": _QR_TTL_SECONDS,
@@ -149,6 +194,7 @@ class PreferencesAndQRService:
         c = (code or "").strip().upper()
         now_iso = utc_now_iso()
         with self.db.user_db() as uconn:
+            uconn.execute("BEGIN IMMEDIATE")
             row = uconn.execute("SELECT * FROM qr_login_sessions WHERE code = ?", (c,)).fetchone()
             if not row:
                 raise FileNotFoundError("扫码短码不存在或已失效")
@@ -158,6 +204,12 @@ class PreferencesAndQRService:
             if str(row["state"]) != "pending":
                 raise ValueError("该扫码短码已被使用")
             dev_name = str(row["device_name"] or "Mobile App")
+            cur = uconn.execute(
+                "UPDATE qr_login_sessions SET state = 'approving' WHERE code = ? AND state = 'pending'",
+                (c,),
+            )
+            if cur.rowcount != 1:
+                raise ValueError("该扫码短码已被使用")
 
         # Mint a real persistent device session bound to the approving user
         sess = self.auth.create_session(
@@ -170,15 +222,21 @@ class PreferencesAndQRService:
         )
         with self.db.user_db() as uconn:
             uconn.execute(
-                "UPDATE qr_login_sessions SET state = 'approved', approved_user_id = ?, bearer_token = ?, csrf_token = ? WHERE code = ?",
+                "UPDATE qr_login_sessions SET state = 'approved', approved_user_id = ?, bearer_token = ?, csrf_token = ? "
+                "WHERE code = ? AND state = 'approving'",
                 (user_id, sess["bearer_token"], sess["csrf_token"], c),
             )
         return {"ok": True, "code": c, "state": "approved", "device_name": dev_name}
 
-    def poll_qr_session(self, code: str) -> dict[str, Any]:
+    def poll_qr_session(self, code: str, *, poll_secret: str = "", ip: str = "") -> dict[str, Any]:
+        self._check_qr_rate("poll", ip, self._QR_POLL_LIMIT, self._QR_POLL_WINDOW)
         c = (code or "").strip().upper()
+        expected_secret = getattr(self, "_qr_poll_secrets", {}).get(c)
+        if expected_secret and poll_secret and not secrets.compare_digest(poll_secret, expected_secret):
+            return {"ok": False, "state": "forbidden", "detail": "轮询凭证不匹配"}
         now_iso = utc_now_iso()
         with self.db.user_db() as uconn:
+            uconn.execute("BEGIN IMMEDIATE")
             row = uconn.execute("SELECT * FROM qr_login_sessions WHERE code = ?", (c,)).fetchone()
             if not row:
                 return {"ok": False, "state": "expired", "detail": "短码不存在或已过期"}
@@ -192,9 +250,11 @@ class PreferencesAndQRService:
                 uid = int(row["approved_user_id"])
                 # One-time pickup: scrub token immediately so polling cannot replay it!
                 uconn.execute(
-                    "UPDATE qr_login_sessions SET state = 'consumed', bearer_token = '', csrf_token = '' WHERE code = ?",
+                    "UPDATE qr_login_sessions SET state = 'consumed', bearer_token = '', csrf_token = '' "
+                    "WHERE code = ? AND state = 'approved'",
                     (c,),
                 )
+                getattr(self, "_qr_poll_secrets", {}).pop(c, None)
                 return {
                     "ok": True,
                     "state": "approved",
@@ -202,4 +262,4 @@ class PreferencesAndQRService:
                     "bearer_token": bearer,
                     "csrf_token": csrf,
                 }
-            return {"ok": True, "state": st}
+            return {"ok": True, "state": "pending" if st == "approving" else st}

@@ -172,7 +172,7 @@ void main() {
         expect(requests, hasLength(1));
         expect(find.byType(DetailPage), findsNothing);
         await click('回看', settle: false);
-        await tester.tap(find.text('静态收藏夹'));
+        await tester.tap(find.text('我的片单'));
         await tester.pump();
         recheck.complete();
         await tester.pumpAndSettle();

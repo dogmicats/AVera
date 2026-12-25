@@ -1442,9 +1442,20 @@ export const DiscoverPage: React.FC = () => {
                                   title="删除自定义频道"
                                   onClick={async (e) => {
                                     e.stopPropagation();
-                                    await deleteVisualChannel(ch.id);
-                                    pushToast(`已删除视觉频道「${ch.name}」`, 'accent');
-                                    void qc.invalidateQueries({ queryKey: ['visual-channels'] });
+                                    const { askConfirm } = await import('@/components/ui/ConfirmDialog');
+                                    if (!(await askConfirm({
+                                      title: '删除自定义频道',
+                                      message: `确定要删除视觉频道「${ch.name}」吗？删除后不会影响片库中的影片。`,
+                                      confirmLabel: '确认删除',
+                                      danger: true,
+                                    }))) return;
+                                    try {
+                                      await deleteVisualChannel(ch.id);
+                                      pushToast(`已删除视觉频道「${ch.name}」`, 'accent');
+                                      void qc.invalidateQueries({ queryKey: ['visual-channels'] });
+                                    } catch (err) {
+                                      pushToast(err instanceof Error ? err.message : '删除频道失败，请稍后重试', 'danger');
+                                    }
                                   }}
                                   className="p-1 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
                                 >

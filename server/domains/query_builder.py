@@ -240,7 +240,7 @@ class UnifiedQueryBuilder:
         self.db = db
         self.smart_groups = smart_groups
         self.image_url_fn: Callable[[str], str] | None = None
-        self._snapshots = TTLCache(300, 1)
+        self._snapshots = TTLCache(300, 16)
         self._results = TTLCache(20, 128)
         self._visual_index_cache = None
         self._visual_index_lock = threading.Lock()

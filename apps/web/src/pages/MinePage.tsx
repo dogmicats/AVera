@@ -1015,7 +1015,13 @@ function Collections() {
   };
 
   const remove = async (id: number, name: string) => {
-    if (!window.confirm(`确定删除片单「${name}」吗？`)) return;
+    const { askConfirm } = await import('@/components/ui/ConfirmDialog');
+    if (!(await askConfirm({
+      title: '删除片单',
+      message: `确定删除片单「${name}」吗？（不会删除任何影片文件）`,
+      confirmLabel: '确认删除',
+      danger: true,
+    }))) return;
     try {
       await deleteCollection(id);
       await folders.refetch();
@@ -1161,9 +1167,19 @@ function Collections() {
                     type="button"
                     title="删除片单"
                     onClick={async () => {
-                      if (!window.confirm(`确定删除片单「${String(sc.name)}」吗？`)) return;
-                      await deleteSmartCollection(sid);
-                      if (openSmartId === sid) setOpenSmartId(null);
+                      const { askConfirm } = await import('@/components/ui/ConfirmDialog');
+                      if (!(await askConfirm({
+                        title: '删除片单',
+                        message: `确定删除片单「${String(sc.name)}」吗？`,
+                        confirmLabel: '确认删除',
+                        danger: true,
+                      }))) return;
+                      try {
+                        await deleteSmartCollection(sid);
+                        if (openSmartId === sid) setOpenSmartId(null);
+                      } catch (err) {
+                        pushToast(err instanceof Error ? err.message : '删除片单失败，请稍后重试', 'danger');
+                      }
                       pushToast('已删除片单', 'info');
                       await smart.refetch();
                     }}
@@ -1326,7 +1342,13 @@ function Collections() {
                     aria-busy={isDeletingPlaylist}
                     onClick={async () => {
                       if (deletingPlaylistRef.current.has(pid)) return;
-                      if (!window.confirm(`确定删除片段精选「${playlistName}」吗？`)) return;
+                      const { askConfirm } = await import('@/components/ui/ConfirmDialog');
+                      if (!(await askConfirm({
+                        title: '删除片段精选',
+                        message: `确定删除片段精选「${playlistName}」吗？`,
+                        confirmLabel: '确认删除',
+                        danger: true,
+                      }))) return;
                       deletingPlaylistRef.current.add(pid);
                       setDeletingPlaylistIds((prev) => ({ ...prev, [pid]: true }));
                       try {
