@@ -2614,7 +2614,7 @@ def build_v1_router() -> APIRouter:
                 if not _is_allowed_local_image(cand_p, ctx):
                     last_403 = True
                     continue
-                if cand_p.is_file():
+                if cand_p.is_file() and cand_p.stat().st_size > 0:
                     img_path = cand_p
                     used_fanart_fallback = is_fb
                     break
@@ -2638,7 +2638,10 @@ def build_v1_router() -> APIRouter:
                     img_path = cropped_p
             except Exception:
                 pass
-        rendered = ctx.thumbs.get_or_create(img_path, tier=tier)
+        try:
+            rendered = ctx.thumbs.get_or_create(img_path, tier=tier)
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail="Poster image file is corrupted or unreadable") from exc
         if v == THUMB_ASSET_VERSION and request.headers.get("if-none-match") == rendered.etag:
             return Response(status_code=304, headers={"ETag": rendered.etag, "Cache-Control": "private, max-age=86400"})
         return FileResponse(
