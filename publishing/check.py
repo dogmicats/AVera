@@ -17,6 +17,13 @@ SITE = ROOT / "showcase"
 PAGES = ("index", "features", "experience", "guide", "help", "release", "404")
 # Approval applies to individual files. Do not bulk-update these values on a directory.
 ART = {
+    "guide-18.webp": "7c917c72385daf42283ee1e13cb9ceb7948b2dacd2f078896b6d495d73088cf4",
+    "guide-19.webp": "702376e2633794de94d5c2f6a1850ad9b4781a84c546c508edbed7aeabfec1a4",
+    "guide-20.webp": "590e21b7aced8f0aa36f32da1979ecbba6b8188eef7be8121d32697340939736",
+    "guide-22.webp": "4ee03cf1e981075c04c8d838560f5d63a252058dcab9f00e6cb74700074d4490",
+    "guide-23.webp": "ce5dfcf77ef68f8523fc670ff677d9672d5cbabafa062db025c8afa4071b232c",
+    "guide-24.webp": "818ca630808a75fe7e0410187817b10b4c52553c30d79519e34b9f13b2f02954",
+    "guide-64.webp": "f3735a3145f073a0094d2d6dfbf84f8b637230ac3d87b495c0a9e829ccbf2a36",
     "guide-waiting.webp": "d72e45be8be40c5711129dbeba5c073ff3fb8b5c07cf7fdc7d32834b2eadf43a",
     "guide-bookmark.webp": "d1f33866e334dcb70923b429050b10158243822d8f3c4f70ba9cf0efef50b80c",
     "guide-rename.webp": "f2bcbc413ac614d9ed5de3fb5a0c5e8791df66e1d934b9c20925a2a7572d84dc",
@@ -129,6 +136,13 @@ ART = {
 }
 # Reviewed product films, feature demos and excerpts. Publication rights are a separate launch check.
 CLIPS = {
+    "guide-18.mp4": "165f6ea74b5fd1c80dcd08776c61fa3c8bddc08ae114a8f86bea9984d73b5285",
+    "guide-19.mp4": "cc22f9daece7998f2563b9ad918d9a14adc44e343dbe2b1a680300e5b252b351",
+    "guide-20.mp4": "73d0fc003be2dd3e9d3b783c6e67bb4e484a6d56ca465e358166fd05ddcc6a2c",
+    "guide-22.mp4": "6e5bc62a2c5d4f157bd9ab063971a5c7f2bea1be52bb28796e2a817bb788df16",
+    "guide-23.mp4": "3ee001441ab06989629fe036461513e0fe839575f920be366d90697931cb8313",
+    "guide-24.mp4": "5633c9116e4e35606c65ea0005a09cf70f9fcc10e874baef906263a52502ddef",
+    "guide-64.mp4": "d2bd7667d0a6c1184e49068ba93150ef9cf6ebe5fe8c5ad292acc249ea33752f",
     "guide-waiting.mp4": "22dcc3c3a61f9132bef1ccef50d56f018136f1b17fe23285304c708f2da9c60f",
     "guide-bookmark.mp4": "ac311f2cef1806cf9a62394bc917eed065dd7c344b2b83353c3170c7ae7ca105",
     "guide-rename.mp4": "416d8ebe0ab100a82169d0c6e86a53a23cf92e27e813ec48952dcf7c6d0a4a54",

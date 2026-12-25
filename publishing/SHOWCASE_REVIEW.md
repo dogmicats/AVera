@@ -1,6 +1,6 @@
 # AVera 展示升级 · 内容核对与功能导览拍摄提案
 
-**前四批十二支已接入功能导览。** [联合筛选](../showcase/features.html#advanced-filters)、[多版本](../showcase/features.html#wait)和[对白跳播](../showcase/features.html#dialogue)均可点播。第二批补上[接入目录](../showcase/features.html#import)、[先加番号](../showcase/features.html#add-number)和[只补发行日期](../showcase/features.html#refresh-fields)。第三批展示[旧作补全](../showcase/features.html#follow)、[系列订阅](../showcase/features.html#series-follow)和[整段导入](../showcase/features.html#paste-numbers)。第四批展示[等待目标版](../showcase/features.html#wait-version)、[链接收藏](../showcase/features.html#downloads)和[整理预览](../showcase/features.html#maintenance)。完整计划按官网 17 节编排，每节一支主片，另有 63 支按具体问题选看的短片。
+**功能导览已接入 [19 支实拍](FEATURE_STORYBOARDS.md#pilots)。** [联合筛选](../showcase/features.html#advanced-filters)、[多版本](../showcase/features.html#wait)和[对白跳播](../showcase/features.html#dialogue)均可点播。第二批补上[接入目录](../showcase/features.html#import)、[先加番号](../showcase/features.html#add-number)和[只补发行日期](../showcase/features.html#refresh-fields)。第三批展示[旧作补全](../showcase/features.html#follow)、[系列订阅](../showcase/features.html#series-follow)和[整段导入](../showcase/features.html#paste-numbers)。第四批展示[等待目标版](../showcase/features.html#wait-version)、[链接收藏](../showcase/features.html#downloads)和[整理预览](../showcase/features.html#maintenance)。完整计划按官网 17 节编排，每节一支主片，另有 63 支按具体问题选看的短片。
 
 [完整分镜 · 80 支 / 269 镜](FEATURE_STORYBOARDS.md#contents) · [新旧功能核对](FEATURE_STORYBOARDS.md#changes) · [按素材排拍摄](FEATURE_STORYBOARDS.md#schedule) · [各节怎么放](#treatments) · [试拍](#scripts) · [画面与验收](#craft) · [本地官网](../showcase/index.html)
 
@@ -86,7 +86,7 @@
 2. [01 一部电影，两个版本](FEATURE_STORYBOARDS.md#shot-01)。检验一张海报与两份文件的关系能否只靠画面讲清楚。
 3. [03 从一句台词到那一秒](FEATURE_STORYBOARDS.md#shot-03)。从命中词跳到播放器原句，核对对白时间与章首的差别。
 
-[已接入的十二支](FEATURE_STORYBOARDS.md#pilots)可按导览入口逐支查看。后续取景从[换人或换场景](FEATURE_STORYBOARDS.md#shot-23)到[跨作品找桥段](FEATURE_STORYBOARDS.md#shot-26)，从[执笔成书](FEATURE_STORYBOARDS.md#shot-47)到[同屏伴读](FEATURE_STORYBOARDS.md#shot-49)。拍摄按[九组素材](FEATURE_STORYBOARDS.md#schedule)集中取景，页面按观众要解决的问题展示。
+[成片索引](FEATURE_STORYBOARDS.md#pilots)附每支的实际时长和操作终点。拍摄按[九组素材](FEATURE_STORYBOARDS.md#schedule)集中取景，页面按观众要解决的问题展示。
 
 <a name="craft"></a>
 ## 画面、交互与可替换性
