@@ -319,7 +319,12 @@ const MiniPlayerCard: React.FC<MiniPlayerCardProps> = ({ miniPlayer, setMiniPlay
 export const MiniPlayerBar: React.FC = () => {
   const { miniPlayer, setMiniPlayer } = useApp();
   const location = useLocation();
-  if (!miniPlayer || location.pathname.startsWith('/play/')) return null;
+  useEffect(() => {
+    if (location.pathname.startsWith('/shorts') && miniPlayer && !miniPlayer.paused) {
+      setMiniPlayer((prev) => (prev && !prev.paused ? { ...prev, paused: true } : prev));
+    }
+  }, [location.pathname, miniPlayer, setMiniPlayer]);
+  if (!miniPlayer || location.pathname.startsWith('/play/') || location.pathname.startsWith('/shorts')) return null;
   return (
     <MiniPlayerCard
       key={`${miniPlayer.metaId}:${miniPlayer.fileKey || ''}`}

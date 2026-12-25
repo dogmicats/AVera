@@ -671,6 +671,8 @@ def build_m3_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        if resolve_allowed_library_keys(ctx, principal) is not None:
+            assert_item_allowed(ctx, principal, canonical_key=payload.canonical_key)
         try:
             return ctx.shorts.record_feedback(
                 payload.canonical_key,
@@ -758,7 +760,10 @@ def build_m3_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.vision.actor_universe(actor_name)
+        try:
+            return ctx.vision.actor_universe(actor_name, user_id=_user.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, _user))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="演员不存在") from exc
 
     @router.get("/ai/contrast-blindbox")
     def contrast_blindbox(

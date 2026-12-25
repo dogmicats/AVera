@@ -393,6 +393,7 @@ class DiscoveryDomainService:
         query_builder: UnifiedQueryBuilder,
         search_curate: SearchAndCurateService,
         vision: VisionIntelligenceService,
+        discovery_enabled: bool = True,
     ) -> None:
         self.db = db
         self.assets_dir = Path(assets_dir)
@@ -404,6 +405,7 @@ class DiscoveryDomainService:
         self.qb = query_builder
         self.search_curate = search_curate
         self.vision = vision
+        self.discovery_enabled = discovery_enabled
         self._gf = {"at": 0, "by_name": {}, "by_compact": {}, "retry": 0}
         self._gf_lock = threading.Lock()
         self._gf_probe_cache = {}
@@ -725,7 +727,7 @@ class DiscoveryDomainService:
             if rating:
                 if rating == "none" and my_rating > 0:
                     continue
-                elif rating.isdigit() and my_rating != int(rating):
+                elif rating.strip().rstrip("+").isdigit() and my_rating < int(rating.strip().rstrip("+")):
                     continue
             if q_low and q_low not in norm_query(nm).lower() and q_low not in nm.lower():
                 continue
@@ -1363,8 +1365,9 @@ class DiscoveryDomainService:
         filters = (offset, limit, sort_by, order, search, gender, has_image, has_person, birthday_min,
                    birthday_max, height_min, height_max, bust_min, bust_max, waist_min, waist_max,
                    hip_min, hip_max, cup_min, cup_max, birthplace, favorite, rating, content_type, user_id, portraits,
-                   None if group_item_ids is None else frozenset(group_item_ids))
-        version = self.db.version("actors", "item_actors", "catalog_items", "actor_gallery",
+                   None if group_item_ids is None else frozenset(group_item_ids),
+                   None if allowed_library_keys is None else frozenset(allowed_library_keys))
+        version = self.db.version("actors", "item_actors", "catalog_items", "catalog_sources", "actor_gallery",
                                   "actor_favorites", "facet_rating", "personal_works", "personal_cast", "users")
         page = self._actors_pages.get_or_create(
             filters, lambda: self._filter_actors(*filters), version=(version, self._gf.get("at")),
@@ -1411,10 +1414,13 @@ class DiscoveryDomainService:
         user_id: int = 1,
         portraits: frozenset[int] = frozenset(),
         group_item_ids: frozenset[int] | None = None,
+        allowed_library_keys: frozenset[str] | None = None,
     ) -> dict[str, Any]:
         lim = max(1, min(int(limit or 30), 200))
         off = max(0, int(offset or 0))
         ct_allowed = content_type_filter(content_type)
+        if allowed_library_keys is not None and not allowed_library_keys:
+            return {"items": [], "total": 0, "offset": off, "limit": lim}
         actors, counts, by_type = self._actors_base.get_or_create(
             (user_id,), lambda: self._actor_catalog_base(user_id),
             version=self.db.version("actors", "item_actors", "catalog_items", "personal_works", "personal_cast", "users"),
@@ -1430,12 +1436,26 @@ class DiscoveryDomainService:
                 for aid, ct in conn.execute("SELECT ia.actor_id, ci.content_type FROM item_actors ia JOIN catalog_items ci ON ci.id=ia.item_id WHERE ci.id IN (SELECT value FROM json_each(?))", (json.dumps(list(group_item_ids)),)):
                     if not ct_allowed or catalog_content_type(ct) in ct_allowed:
                         counts[aid] += 1
+        if allowed_library_keys is not None:
+            counts = Counter()
+            with self.db.catalog_for_user(user_id) as conn:
+                for aid, iid, ct in conn.execute(
+                    "SELECT DISTINCT ia.actor_id, ci.id, ci.content_type FROM item_actors ia "
+                    "JOIN catalog_items ci ON ci.id=ia.item_id WHERE EXISTS "
+                    "(SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id "
+                    "AND cs.library_key IN (SELECT value FROM json_each(?)))",
+                    (json.dumps(list(allowed_library_keys)),),
+                ):
+                    if (group_item_ids is None or iid in group_item_ids) and (not ct_allowed or catalog_content_type(ct) in ct_allowed):
+                        counts[aid] += 1
         sample_items: dict[int, list[tuple[int, str]]] = {}
         if favorite:
             with self.db.catalog_for_user(user_id) as cconn:
                 for r in cconn.execute(
                     "SELECT ia.actor_id, ci.id, ci.poster_path, ci.content_type FROM item_actors ia "
-                    "JOIN catalog_items ci ON ci.id = ia.item_id WHERE (ci.poster_path != '' OR ci.fanart_path != '') ORDER BY ci.release_date DESC"
+                    "JOIN catalog_items ci ON ci.id = ia.item_id WHERE (ci.poster_path != '' OR ci.fanart_path != '') "
+                    "AND (? OR EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id AND cs.library_key IN (SELECT value FROM json_each(?)))) ORDER BY ci.release_date DESC",
+                    (allowed_library_keys is None, json.dumps(list(allowed_library_keys or []))),
                 ):
                     if group_item_ids is not None and int(r["id"]) not in group_item_ids:
                         continue
@@ -1468,7 +1488,7 @@ class DiscoveryDomainService:
 
         relevance: dict[int, int] = {}
         for aid, a in actors.items():
-            if (ct_allowed or group_item_ids is not None) and counts.get(aid, 0) <= 0:
+            if (ct_allowed or group_item_ids is not None or allowed_library_keys is not None) and counts.get(aid, 0) <= 0:
                 continue
             nm = str(a["canonical_name"])
             bio, aliases = a["bio"], a["aliases"]
@@ -1482,7 +1502,7 @@ class DiscoveryDomainService:
             if rating:
                 if rating == "none" and my_r > 0:
                     continue
-                elif rating.isdigit() and my_r != int(rating):
+                elif rating.strip().rstrip("+").isdigit() and my_r < int(rating.strip().rstrip("+")):
                     continue
             if q_low:
                 names = [norm_query(str(x)).lower() for x in (nm, *aliases)]
@@ -1557,16 +1577,28 @@ class DiscoveryDomainService:
             card["_samples"] = sample_items.get(aid, [])
         return {"items": page, "total": len(out), "offset": off, "limit": lim}
 
-    def lookup_actor(self, name: str, *, user_id: int | None = None) -> dict[str, Any]:
+    def is_actor_visible(self, actor_id: int, allowed_library_keys: set[str] | None, *, user_id: int | None = None) -> bool:
+        with self.db.catalog_for_user(user_id) as conn:
+            if allowed_library_keys is None:
+                return conn.execute("SELECT 1 FROM actors WHERE id=?", (actor_id,)).fetchone() is not None
+            return conn.execute(
+                "SELECT 1 FROM item_actors ia JOIN catalog_sources cs ON cs.item_id=ia.item_id "
+                "WHERE ia.actor_id=? AND cs.library_key IN (SELECT value FROM json_each(?)) LIMIT 1",
+                (actor_id, json.dumps(list(allowed_library_keys))),
+            ).fetchone() is not None
+
+    def lookup_actor(self, name: str, *, user_id: int | None = None, allowed_library_keys: set[str] | None = None) -> dict[str, Any]:
         target = name.strip()
         if not target:
             return {"id": 0, "name": ""}
         t_low = norm_query(target).lower()
         with self.db.catalog_for_user(user_id) as cconn:
-            row = cconn.execute("SELECT id, canonical_name FROM actors WHERE canonical_name = ?", (target,)).fetchone()
-            if row:
-                return {"id": int(row["id"]), "name": str(row["canonical_name"])}
-            for r in cconn.execute("SELECT id, canonical_name, aliases_json FROM actors"):
+            visible_sql = (" WHERE EXISTS (SELECT 1 FROM item_actors ia JOIN catalog_sources cs "
+                           "ON cs.item_id=ia.item_id WHERE ia.actor_id=actors.id "
+                           "AND cs.library_key IN (SELECT value FROM json_each(?)))")
+            clause = visible_sql if allowed_library_keys is not None else ""
+            params = (json.dumps(list(allowed_library_keys)),) if allowed_library_keys is not None else ()
+            for r in cconn.execute("SELECT id, canonical_name, aliases_json FROM actors" + clause + " ORDER BY canonical_name = ? DESC", (*params, target)):
                 if norm_query(str(r["canonical_name"])).lower() == t_low:
                     return {"id": int(r["id"]), "name": str(r["canonical_name"])}
                 aliases = json.loads(r["aliases_json"] or "[]")
@@ -1580,7 +1612,14 @@ class DiscoveryDomainService:
             row = cconn.execute("SELECT * FROM actors WHERE id = ?", (actor_id,)).fetchone()
             if not row:
                 raise FileNotFoundError(f"演员 #{actor_id} 不存在")
-            cnt = int(cconn.execute("SELECT COUNT(*) FROM item_actors WHERE actor_id = ?", (actor_id,)).fetchone()[0])
+            cnt = int(cconn.execute(
+                "SELECT COUNT(DISTINCT ia.item_id) FROM item_actors ia WHERE ia.actor_id=? AND "
+                "(? OR EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ia.item_id "
+                "AND cs.library_key IN (SELECT value FROM json_each(?))))",
+                (actor_id, allowed_library_keys is None, json.dumps(list(allowed_library_keys or []))),
+            ).fetchone()[0])
+            if allowed_library_keys is not None and not cnt:
+                raise FileNotFoundError(f"演员 #{actor_id} 不存在")
         nm = str(row["canonical_name"])
         bio = json.loads(row["bio_json"] or "{}")
         aliases = json.loads(row["aliases_json"] or "[]")
@@ -1744,7 +1783,7 @@ class DiscoveryDomainService:
 
     def _enrich_actor_sns_from_avbase(self, aid: int, name: str) -> int:
         """从 AVBase 公开演员页自动识别并缓存官方 X / Instagram 认证账号（不阻塞常规查询）。"""
-        if not name or self.vision._transport is not None:
+        if not name or self.vision._transport is not None or not self.discovery_enabled:
             return 0
         try:
             url = f"https://www.avbase.net/talents/{urllib.parse.quote(name, safe='')}"
@@ -2239,6 +2278,8 @@ class DiscoveryDomainService:
 
     def _kick_gallery_autofill(self, actor_id: int, user_id: int) -> bool:
         """首次访问写真数量不足的演员页时，后台静默并发多源补齐并深度去重（6 小时防重入冷却，最多 2 路并发）。"""
+        if not self.discovery_enabled and self.vision._transport is None and "gallery_fetch" not in self.__dict__:
+            return False
         now_ts = time.time()
         with self._gallery_autofill_lock:
             if actor_id in self._gallery_autofill_inflight:
@@ -3151,14 +3192,17 @@ class DiscoveryDomainService:
         user_id: int | None = None,
         limit: int = 24,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         lim = max(1, min(int(limit or 24), 60))
         with self.db.catalog_for_user(user_id) as cconn:
             rows = cconn.execute(
                 "SELECT ci.series AS name, COUNT(*) AS n, MAX(ci.release_date) AS last_rel, MIN(ci.id) AS sample_id "
                 "FROM item_actors ia JOIN catalog_items ci ON ci.id = ia.item_id "
-                "WHERE ia.actor_id = ? AND ci.series != '' GROUP BY ci.series ORDER BY n DESC, last_rel DESC LIMIT ?",
-                (actor_id, lim),
+                "WHERE ia.actor_id = ? AND ci.series != '' AND (? OR EXISTS "
+                "(SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id AND cs.library_key IN (SELECT value FROM json_each(?)))) "
+                "GROUP BY ci.series ORDER BY n DESC, last_rel DESC LIMIT ?",
+                (actor_id, allowed_library_keys is None, json.dumps(list(allowed_library_keys or [])), lim),
             ).fetchall()
         items = [
             {
@@ -3180,6 +3224,7 @@ class DiscoveryDomainService:
         offset: int = 0,
         search: str = "",
         gender: str = "",
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         lim = max(1, min(int(limit or 24), 60))
         off = max(0, int(offset or 0))
@@ -3190,8 +3235,9 @@ class DiscoveryDomainService:
                 "SELECT a.id, a.canonical_name AS name, a.gender, a.avatar_path, COUNT(*) AS shared "
                 "FROM item_actors ma JOIN actors a ON a.id = ma.actor_id "
                 "WHERE ma.item_id IN (SELECT item_id FROM item_actors WHERE actor_id = ?) "
-                "AND ma.actor_id != ? GROUP BY a.id ORDER BY shared DESC, a.id ASC",
-                (actor_id, actor_id),
+                "AND ma.actor_id != ? AND (? OR EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ma.item_id "
+                "AND cs.library_key IN (SELECT value FROM json_each(?)))) GROUP BY a.id ORDER BY shared DESC, a.id ASC",
+                (actor_id, actor_id, allowed_library_keys is None, json.dumps(list(allowed_library_keys or []))),
             ).fetchall()
         filtered = []
         for r in rows:
