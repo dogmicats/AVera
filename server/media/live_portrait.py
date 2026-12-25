@@ -1397,6 +1397,7 @@ def generate_item_live_cover(
     source_id: int = 0,
     regenerate: bool = False,
     seed_offset: int = 0,
+    allowed_keys: set[str] | None = None,
 ) -> dict[str, Any]:
     """Generate a head-safe portrait (3:4) and/or widescreen (16:9) animated WebP living cover for a local item."""
     if not regenerate and start_sec is None and not both:
@@ -1418,7 +1419,7 @@ def generate_item_live_cover(
         _inflight_keys.add(lock_key)
 
     try:
-        resolved = resolve_local_item_video(db, item_id, source_id=source_id)
+        resolved = resolve_local_item_video(db, item_id, source_id=source_id, exact=bool(source_id > 0), allowed_keys=allowed_keys)
         if not resolved:
             return {"ok": False, "reason": "cloud_skip", "error": "仅支持在线本地影片生成动态封面（网盘片源已自动跳过防风控）。"}
         sid, video_path, duration = resolved
@@ -1500,9 +1501,10 @@ def generate_actor_live_portrait_at(
     start_sec: float,
     duration_sec: float = 2.6,
     source_id: int = 0,
+    allowed_keys: set[str] | None = None,
 ) -> dict[str, Any]:
     """Create an actor's 3:4 Living Portrait directly from a user-selected playback moment."""
-    resolved = resolve_local_item_video(db, item_id, source_id=source_id)
+    resolved = resolve_local_item_video(db, item_id, source_id=source_id, exact=bool(source_id > 0), allowed_keys=allowed_keys)
     if not resolved:
         return {"ok": False, "error": "仅支持在线本地影片设为演员动态肖像（网盘片源已自动跳过）。"}
     _sid, video_path, duration = resolved

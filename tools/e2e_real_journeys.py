@@ -35,15 +35,15 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _make_real_mp4(dst: Path) -> None:
+def _make_real_mp4(dst: Path, duration: int = 3) -> None:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg is required for real E2E video playback")
     subprocess.run(
         [
             ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=15",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+            "-f", "lavfi", "-i", f"testsrc=duration={duration}:size=320x240:rate=15",
+            "-f", "lavfi", "-i", f"sine=frequency=440:duration={duration}",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
             str(dst),
         ],
@@ -65,11 +65,28 @@ def _seed_dirty_reality_sandbox(root: Path) -> dict[str, str]:
     media_b.mkdir(parents=True, exist_ok=True)
 
     mp4_a = media_a / "E2E-001.mp4"
+    mp4_a_cut2 = media_a / "E2E-001-Cut2.mp4"
     mp4_a2 = media_a / "E2E-002.mp4"
     mp4_b = media_b / "SECRET-999.mp4"
-    _make_real_mp4(mp4_a)
-    shutil.copy2(mp4_a, mp4_a2)
-    shutil.copy2(mp4_a, mp4_b)
+    mp4_b_cut = media_b / "E2E-001-PrivateUncut.mp4"
+    _make_real_mp4(mp4_a, duration=36)
+    shutil.copy2(mp4_a, mp4_a_cut2)
+    _make_real_mp4(mp4_a2, duration=3)
+    shutil.copy2(mp4_a2, mp4_b)
+    _make_real_mp4(mp4_b_cut, duration=50)
+
+    srt_a = media_a / "E2E-001.zh.srt"
+    srt_a.write_text(
+        "1\n"
+        "00:00:00,200 --> 00:00:12,000\n"
+        "2025\n\n"
+        "2\n"
+        "00:00:12,200 --> 00:00:26,000\n"
+        "3\n"
+        "雨夜咖啡馆重逢\n"
+        "雨の夜のカフェで再会\n",
+        encoding="utf-8",
+    )
 
     poster_ok = media_a / "E2E-001-poster.jpg"
     Image.new("RGB", (320, 450), color=(220, 80, 120)).save(poster_ok, format="JPEG")
@@ -110,9 +127,20 @@ def _seed_dirty_reality_sandbox(root: Path) -> dict[str, str]:
             poster_path=str(poster_ok),
             fanart_path=str(poster_ok),
         )
-        upsert_catalog_source(
+        s1_a = upsert_catalog_source(
             cconn, item_id=i1, provider="local", library_key="lib_public",
-            file_path=str(mp4_a), is_online=True, version_tags=["中字"],
+            file_path=str(mp4_a), file_size=mp4_a.stat().st_size, duration_sec=36,
+            has_external_sub=True, is_online=True, version_tags=["4K", "中字"],
+        )
+        s1_b = upsert_catalog_source(
+            cconn, item_id=i1, provider="local", library_key="lib_public",
+            file_path=str(mp4_a_cut2), file_size=mp4_a_cut2.stat().st_size, duration_sec=36,
+            has_external_sub=False, is_online=True, version_tags=["1080P"],
+        )
+        s1_priv = upsert_catalog_source(
+            cconn, item_id=i1, provider="local", library_key="lib_private",
+            file_path=str(mp4_b_cut), file_size=mp4_b_cut.stat().st_size, duration_sec=50,
+            has_external_sub=False, is_online=True, version_tags=["私密未删减"],
         )
         i2 = upsert_catalog_item(
             cconn,
@@ -138,7 +166,13 @@ def _seed_dirty_reality_sandbox(root: Path) -> dict[str, str]:
             cconn, item_id=i3, provider="local", library_key="lib_private",
             file_path=str(mp4_b), is_online=True,
         )
-    return {"data_dir": str(data_dir), "item1_id": str(i1)}
+    return {
+        "data_dir": str(data_dir),
+        "item1_id": str(i1),
+        "s1_a": str(s1_a),
+        "s1_b": str(s1_b),
+        "s1_priv": str(s1_priv),
+    }
 
 
 def run_all_journeys() -> dict[str, str]:
@@ -487,6 +521,106 @@ def run_all_journeys() -> dict[str, str]:
                 ret_pill.click()
                 page.wait_for_url(f"**/item/{iid1}**", timeout=8000)
                 results["J9_detail_page_and_db_upgrade_regressions"] = "PASS"
+
+                # --- J10: Player Subtitles, Stream Choice, Rapid Seek, MiniPlayer Mute/History & Clip RBAC ---
+                s1_a_id = int(seed["s1_a"])
+                s1_b_id = int(seed["s1_b"])
+                s1_priv_id = int(seed["s1_priv"])
+
+                # Restricted viewer must be denied private source in stream-choice & preview
+                assert httpx.put(
+                    f"{base}/api/user/stream-choice",
+                    headers=v_hdr,
+                    json={"item_id": iid1, "key": f"f{s1_priv_id}"},
+                    timeout=5.0,
+                ).status_code in (403, 404, 422)
+                assert httpx.get(
+                    f"{base}/api/user/preview/{iid1}?source_id={s1_priv_id}",
+                    headers=v_hdr,
+                    timeout=5.0,
+                ).status_code == 403
+                # Admin GIF export must never leak raw host filesystem path
+                r_gif = httpx.post(
+                    f"{base}/api/user/clips/{iid1}/export-gif",
+                    headers=admin_hdr,
+                    json={"start_sec": 1, "duration_sec": 2, "height": 360, "source_id": s1_a_id},
+                    timeout=30.0,
+                )
+                assert r_gif.status_code == 200 and "path" not in r_gif.json(), f"GIF path leaked or failed: {r_gif.text}"
+
+                # Open player on 1440x900 and verify full-bleed canvas + SRT numeric cue survival
+                page.set_viewport_size({"width": 1440, "height": 900})
+                page.goto(f"{base}/#/play/{iid1}", wait_until="networkidle")
+                page.wait_for_function(
+                    "() => { const v = document.querySelector('video'); return v && v.readyState >= 2 && v.videoWidth > 0; }",
+                    timeout=10000,
+                )
+                page.wait_for_timeout(600)
+                cues_ok = page.evaluate("""() => {
+                    const v = document.querySelector('video');
+                    const rect = v ? v.getBoundingClientRect() : null;
+                    const tr = v && v.textTracks && v.textTracks[0];
+                    const texts = tr && tr.cues ? Array.from(tr.cues).map(c => c.text) : [];
+                    return {
+                        fullBleed: Boolean(rect && rect.top === 0 && rect.height === 900),
+                        texts,
+                    };
+                }""")
+                assert cues_ok["fullBleed"], f"Player video must be full-bleed 900px, got {cues_ok}"
+                assert any("2025" in t for t in cues_ok["texts"]) and any("雨夜咖啡馆重逢" in t for t in cues_ok["texts"]), f"SRT numeric cue wiped: {cues_ok}"
+
+                # Rapid 3x ArrowRight seek (+30s) + ArrowUp volume (+5%)
+                page.evaluate("() => { const v = document.querySelector('video'); v.pause(); v.currentTime = 2; }")
+                page.wait_for_timeout(200)
+                t_after_3x = page.evaluate("""() => {
+                    for (let i = 0; i < 3; i++) {
+                        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+                    }
+                    return Math.round(document.querySelector('video').currentTime);
+                }""")
+                assert t_after_3x == 32, f"Rapid 3x ArrowRight dropped seeks: expected 32s, got {t_after_3x}s"
+                vol0 = page.evaluate("() => document.querySelector('video').volume")
+                page.keyboard.press("ArrowUp")
+                vol1 = page.evaluate("() => document.querySelector('video').volume")
+                assert vol1 > vol0, f"ArrowUp did not raise volume: {vol0} -> {vol1}"
+
+                # Stream-choice persistence across reopening /play/{iid1}
+                page.locator("select[aria-label*='切换']").select_option(f"f{s1_b_id}")
+                page.wait_for_timeout(500)
+                page.goto(f"{base}/#/item/{iid1}", wait_until="networkidle")
+                page.goto(f"{base}/#/play/{iid1}", wait_until="networkidle")
+                page.wait_for_function("() => { const v = document.querySelector('video'); return v && v.readyState >= 1; }", timeout=10000)
+                page.wait_for_timeout(400)
+                assert page.locator("select[aria-label*='切换']").input_value() == f"f{s1_b_id}", "Preferred stream-choice lost on reopen"
+
+                # BossMode F9 -> Escape restores without leaving player and keeps mute icon synced
+                page.keyboard.press("F9")
+                page.wait_for_timeout(250)
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(250)
+                assert f"#/play/{iid1}" in page.url, f"Escape from BossMode leaked navigation out of player: {page.url}"
+
+                # MiniPlayerBar preserves muted=true + 1.25x speed and persists watch history on close
+                page.locator("select[aria-label*='切换']").select_option(f"f{s1_a_id}")
+                page.wait_for_function("() => { const v = document.querySelector('video'); return v && v.readyState >= 2; }", timeout=10000)
+                page.evaluate("() => { const v = document.querySelector('video'); v.muted = true; v.currentTime = 8; v.play(); }")
+                page.wait_for_timeout(800)
+                page.get_by_role("button", name="1x", exact=True).click()
+                page.get_by_role("button", name="迷你小窗").click()
+                page.wait_for_timeout(500)
+                mini_state = page.evaluate("""() => {
+                    const v = document.querySelector('video');
+                    return v ? { muted: v.muted, rate: v.playbackRate } : null;
+                }""")
+                assert mini_state and mini_state["muted"] is True and mini_state["rate"] == 1.25, f"MiniPlayer lost mute/rate: {mini_state}"
+                page.evaluate("() => { const v = document.querySelector('video'); v.currentTime = 24; v.dispatchEvent(new Event('timeupdate')); }")
+                page.wait_for_timeout(200)
+                page.locator("button[title='关闭小窗']").click()
+                page.wait_for_timeout(450)
+                hist_items = httpx.get(f"{base}/api/user/history", headers=admin_hdr, timeout=5.0).json().get("items", [])
+                e2e1_hist = next((x for x in hist_items if x.get("canonical_key") == "E2E-001"), {})
+                assert round(float(e2e1_hist.get("position") or 0)) == 24, f"MiniPlayer close lost watch history: {e2e1_hist}"
+                results["J10_player_and_miniplayer_regressions"] = "PASS"
 
                 browser.close()
 

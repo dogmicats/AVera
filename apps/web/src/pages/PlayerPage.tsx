@@ -4,7 +4,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { FrameAsCover } from '@/components/media/FrameAsCover';
 import { uploadCustomCover } from '@/api/averaV1';
 import { EpisodeStep } from '@/components/media/MyDramas';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
@@ -26,6 +26,7 @@ import {
   RotateCcw,
   Sparkles,
   Subtitles,
+  Trash2,
   UserCheck,
   Volume2,
   VolumeX,
@@ -49,6 +50,7 @@ import {
   applyClipAction,
   assignAnnotationVersion,
   createAnnotation,
+  deleteAnnotation,
   exportClipGif,
   fetchAnnotationsBundle,
   fetchChapters,
@@ -189,11 +191,15 @@ export const PlayerPage: React.FC = () => {
   const { id } = useParams();
   const metaId = Number(id || 0);
   const [searchParams, setSearchParams] = useSearchParams();
+  const location = useLocation();
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { pushToast, prefs, updatePrefs, setMiniPlayer, mpvInfo, authUser, captureSession } = useApp();
+  const { pushToast, prefs, updatePrefs, setMiniPlayer, mpvInfo, authUser, captureSession, bossMode } = useApp();
   const copyScope = [authUser?.local_scope ?? authUser?.id, authUser?.role];
   const { data: expCap } = useExperienceCapabilities(metaId);
+  const miniHandoff = (
+    location.state as { miniHandoff?: { muted?: boolean; volume?: number; rate?: number } } | null
+  )?.miniHandoff;
 
   const startSec = Number(searchParams.get('t') || 0);
   const validStartSec = Number.isFinite(startSec) && startSec > 0 ? startSec : 0;
@@ -206,10 +212,19 @@ export const PlayerPage: React.FC = () => {
   const [playing, setPlaying] = useState(false);
   useExperienceFocus(metaId > 0 ? metaId : null, playing);
   const [currentTime, setCurrentTime] = useState(() => (fileKey ? 0 : validStartSec));
+  const liveCurrentTimeRef = useRef(fileKey ? 0 : validStartSec);
   const [duration, setDuration] = useState(0);
-  const [volume, setVolume] = useState(0.9);
-  const [muted, setMuted] = useState(false);
-  const [rate, setRate] = useState(1);
+  const [volume, setVolume] = useState(() =>
+    typeof miniHandoff?.volume === 'number' && Number.isFinite(miniHandoff.volume)
+      ? Math.max(0, Math.min(1, miniHandoff.volume))
+      : 0.9,
+  );
+  const [muted, setMuted] = useState(() => Boolean(miniHandoff?.muted));
+  const [rate, setRate] = useState(() =>
+    typeof miniHandoff?.rate === 'number' && Number.isFinite(miniHandoff.rate) && miniHandoff.rate > 0
+      ? miniHandoff.rate
+      : 1,
+  );
   const [plotOnly, setPlotOnly] = useState(initialPlotOnly);
   const [skipBackFrom, setSkipBackFrom] = useState<number | null>(null);
   const [remuxMode, setRemuxMode] = useState<'auto' | 'direct' | 'remux'>('auto');
@@ -222,8 +237,9 @@ export const PlayerPage: React.FC = () => {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'controls' | 'story'>('controls');
   const [isNarrowViewport, setIsNarrowViewport] = useState(() =>
-    typeof window !== 'undefined' && window.innerWidth < 640,
+    typeof window !== 'undefined' && window.innerWidth < 1024,
   );
+  const [deletingAnnId, setDeletingAnnId] = useState<number | null>(null);
   const [drawerManualInRecovery, setDrawerManualInRecovery] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(true);
   const [hudText, setHudText] = useState('');
@@ -655,8 +671,8 @@ export const PlayerPage: React.FC = () => {
   const drawerYielded = drawerOpen && hasRecoveryOverlay && isNarrowViewport && !drawerManualInRecovery;
   const effectiveDrawerOpen = drawerOpen && !drawerYielded;
   useEffect(() => {
-    const mq = window.matchMedia?.('(min-width: 640px)');
-    const sync = () => setIsNarrowViewport(mq ? !mq.matches : window.innerWidth < 640);
+    const mq = window.matchMedia?.('(min-width: 1024px)');
+    const sync = () => setIsNarrowViewport(mq ? !mq.matches : window.innerWidth < 1024);
     sync();
     if (mq?.addEventListener) {
       mq.addEventListener('change', sync);
@@ -845,6 +861,7 @@ export const PlayerPage: React.FC = () => {
     clearFirstFrame();
     clearConfirmedPosition();
     videoRef.current?.pause();
+    liveCurrentTimeRef.current = 0;
     setCurrentTime(0);
     setDuration(0);
     setPlaying(false);
@@ -858,7 +875,10 @@ export const PlayerPage: React.FC = () => {
     nextParams.set('key', nextKey);
     nextParams.delete('t');
     setSearchParams(nextParams, { replace: true });
-    void saveStreamChoice(metaId, nextKey);
+    qc.setQueryData(['stream-choice', metaId], nextKey);
+    void saveStreamChoice(metaId, nextKey).then(() => {
+      void qc.invalidateQueries({ queryKey: ['stream-choice', metaId] });
+    });
     const targetOption = sourceOptionByKey.get(nextKey);
     flashHud(
       options?.hudText ||
@@ -1117,7 +1137,9 @@ export const PlayerPage: React.FC = () => {
     setActiveKeyOverride('');
     initialSeekConsumedRef.current = false;
     missingKeyNotifiedRef.current = '';
-    setCurrentTime(fileKey ? 0 : validStartSec);
+    const initTime = fileKey ? 0 : validStartSec;
+    liveCurrentTimeRef.current = initTime;
+    setCurrentTime(initTime);
     setDuration(0);
   }, [routeKey, metaId, fileKey, validStartSec]);
 
@@ -1244,6 +1266,7 @@ export const PlayerPage: React.FC = () => {
       setNativeState(st);
       setPlaying(st.playing && !st.paused);
       if (st.duration > 0) setDuration(st.duration);
+      liveCurrentTimeRef.current = st.position;
       setCurrentTime(st.position);
       setMuted(st.muted);
     }, 250);
@@ -1335,7 +1358,11 @@ export const PlayerPage: React.FC = () => {
       let resolvedId = selectedSubId;
       try {
         if (selectedSubId.startsWith('local:')) {
-          const sid = await loadLocalSubtitle(metaId, activeSubName || selectedSubId.slice(6), activeSubSourceId);
+          const sid = await loadLocalSubtitle(
+            metaId,
+            activeSubName || selectedSubId.replace(/^local:(?:\d+:)?/, ''),
+            activeSubSourceId,
+          );
           if (!active || !sid) { if (active) await failLoad(); return; }
           resolvedId = sid;
         }
@@ -1454,6 +1481,7 @@ export const PlayerPage: React.FC = () => {
 
   const seekTo = (sec: number) => {
     const clamped = Math.max(0, totalSec > 0 ? Math.min(totalSec, sec) : sec);
+    liveCurrentTimeRef.current = clamped;
     setCurrentTime(clamped);
     if (useNativeMpv) {
       void desktopBridge.mpvCommand('seek', clamped);
@@ -1548,23 +1576,93 @@ export const PlayerPage: React.FC = () => {
   };
 
   const handleMinimizeToFloat = () => {
+    flushPlaybackSession(playbackSessionRef.current, true);
+    const v = !useNativeMpv ? videoRef.current : null;
+    const liveTime = v && Number.isFinite(v.currentTime) ? v.currentTime : liveCurrentTimeRef.current;
+    const liveMuted = v ? v.muted : muted;
+    const liveVolume = v && Number.isFinite(v.volume) ? v.volume : volume;
+    const liveRate = v && Number.isFinite(v.playbackRate) && v.playbackRate > 0 ? v.playbackRate : rate;
+    const livePaused = v ? v.paused : !playing;
     setMiniPlayer({
       metaId,
       number: detail?.number || `#${metaId}`,
       title: detail?.title || '',
       poster: detail?.fanart || detail?.poster,
       fileKey: activeVersionKey || fileKey,
-      currentTime,
+      currentTime: liveTime,
       duration: totalSec,
       streamUrl,
+      muted: liveMuted,
+      volume: liveVolume,
+      playbackRate: liveRate,
+      paused: livePaused,
     });
     navigate(-1);
   };
 
+  const handleDeleteAnnotation = async (annId: number) => {
+    if (deletingAnnId !== null) return;
+    setDeletingAnnId(annId);
+    try {
+      await deleteAnnotation(metaId, annId);
+      pushToast('已删除时间点笔记', 'info');
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['annotations', metaId, activeVersionKey] }),
+        qc.invalidateQueries({ queryKey: ['annotations', metaId] }),
+        qc.invalidateQueries({ queryKey: ['mine-annotations'] }),
+      ]);
+      await refetchAnns();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '删除笔记失败', 'danger');
+    } finally {
+      setDeletingAnnId(null);
+    }
+  };
+
+  const toggleFullscreen = async () => {
+    const el = containerRef.current;
+    if (!el) return;
+    if (!document.fullscreenElement) await el.requestFullscreen?.();
+    else await document.exitFullscreen?.();
+  };
+
   const seekStep = prefs.seekStep || 10;
+
+  const keyActionsRef = useRef({
+    bossMode,
+    seekStep,
+    useNativeMpv,
+    clipPanelOpen,
+    drawerOpen,
+    volume,
+    muted,
+    togglePlay,
+    seekTo,
+    flashHud,
+    handleSnap,
+    toggleFullscreen,
+    navigate,
+  });
+  keyActionsRef.current = {
+    bossMode,
+    seekStep,
+    useNativeMpv,
+    clipPanelOpen,
+    drawerOpen,
+    volume,
+    muted,
+    togglePlay,
+    seekTo,
+    flashHud,
+    handleSnap,
+    toggleFullscreen,
+    navigate,
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const ctx = keyActionsRef.current;
+      if (ctx.bossMode) return;
       if (
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
@@ -1576,42 +1674,74 @@ export const PlayerPage: React.FC = () => {
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) {
         return;
       }
+      const lowerKey = e.key.toLowerCase();
       if (e.key === ' ') {
         e.preventDefault();
-        togglePlay();
+        ctx.togglePlay();
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        seekTo(currentTime + seekStep);
-        flashHud(`+${seekStep}s`);
+        ctx.seekTo(liveCurrentTimeRef.current + ctx.seekStep);
+        ctx.flashHud(`+${ctx.seekStep}s`);
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        seekTo(currentTime - seekStep);
-        flashHud(`-${seekStep}s`);
-      } else if (e.key.toLowerCase() === 'm') {
+        ctx.seekTo(liveCurrentTimeRef.current - ctx.seekStep);
+        ctx.flashHud(`-${ctx.seekStep}s`);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        const baseVol = !ctx.useNativeMpv && videoRef.current ? videoRef.current.volume : ctx.volume;
+        const nextVol = Math.max(0, Math.min(1, Math.round((baseVol + 0.05) * 100) / 100));
+        setVolume(nextVol);
+        if (ctx.muted || (!ctx.useNativeMpv && videoRef.current?.muted)) {
+          setMuted(false);
+          if (ctx.useNativeMpv) void desktopBridge.mpvCommand('mute', false);
+          else if (videoRef.current) videoRef.current.muted = false;
+        }
+        if (ctx.useNativeMpv) {
+          void desktopBridge.mpvCommand('volume', Math.round(nextVol * 100));
+        } else if (videoRef.current) {
+          videoRef.current.volume = nextVol;
+        }
+        ctx.flashHud(`音量 ${Math.round(nextVol * 100)}%`);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        const baseVol = !ctx.useNativeMpv && videoRef.current ? videoRef.current.volume : ctx.volume;
+        const nextVol = Math.max(0, Math.min(1, Math.round((baseVol - 0.05) * 100) / 100));
+        setVolume(nextVol);
+        if (ctx.useNativeMpv) {
+          void desktopBridge.mpvCommand('volume', Math.round(nextVol * 100));
+        } else if (videoRef.current) {
+          videoRef.current.volume = nextVol;
+        }
+        ctx.flashHud(`音量 ${Math.round(nextVol * 100)}%`);
+      } else if (lowerKey === 'f') {
+        e.preventDefault();
+        void ctx.toggleFullscreen();
+      } else if (lowerKey === 'm') {
         setMuted((prev) => {
           const nextMuted = !prev;
-          if (useNativeMpv) void desktopBridge.mpvCommand('mute', nextMuted);
-          flashHud(nextMuted ? '已静音' : '恢复声音');
+          if (ctx.useNativeMpv) void desktopBridge.mpvCommand('mute', nextMuted);
+          else if (videoRef.current) videoRef.current.muted = nextMuted;
+          ctx.flashHud(nextMuted ? '已静音' : '恢复声音');
           return nextMuted;
         });
-      } else if (e.key.toLowerCase() === 's') {
+      } else if (lowerKey === 's') {
         e.preventDefault();
-        void handleSnap();
+        void ctx.handleSnap();
       } else if (e.key === 'Escape') {
-        if (clipPanelOpen) {
+        if (ctx.clipPanelOpen) {
           setClipPanelOpen(false);
-        } else if (drawerOpen) {
+        } else if (ctx.drawerOpen) {
           setDrawerOpen(false);
         } else if (document.fullscreenElement) {
           void document.exitFullscreen?.();
         } else {
-          navigate(-1);
+          ctx.navigate(-1);
         }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [currentTime, navigate, seekStep, primarySourceId, activeSourceToken, primaryCopySource?.kind, useNativeMpv, clipPanelOpen, drawerOpen, muted, playing]);
+  }, []);
 
   const activeChapter = useMemo(() => {
     const ms = currentTime * 1000;
@@ -1630,13 +1760,6 @@ export const PlayerPage: React.FC = () => {
     } catch {
       pushToast('当前浏览器未开启系统画中画，已可使用应用内迷你小窗', 'info');
     }
-  };
-
-  const toggleFullscreen = async () => {
-    const el = containerRef.current;
-    if (!el) return;
-    if (!document.fullscreenElement) await el.requestFullscreen?.();
-    else await document.exitFullscreen?.();
   };
 
   // 计算进度条悬停雪碧图切片样式
@@ -1741,18 +1864,27 @@ export const PlayerPage: React.FC = () => {
           color: rgba(255, 255, 255, 0.78);
           font-weight: 400;
         }
+        video::-webkit-media-text-track-container {
+          transform: translateY(${chromeVisible ? '-96px' : `-${Math.max(8, prefs.subStyle.bottomOffset || 10)}px`});
+          transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        @media (max-width: 639px) {
+          video::-webkit-media-text-track-container {
+            transform: translateY(${chromeVisible ? '-116px' : `-${Math.max(8, prefs.subStyle.bottomOffset || 10)}px`});
+          }
+        }
       `}</style>
 
       {/* 主画面区 */}
-      <div className="flex-1 relative flex flex-col justify-between min-w-0 bg-black">
+      <div className="flex-1 relative min-w-0 bg-black overflow-hidden">
         {/* 顶部悬浮信息栏 */}
         <div
           className={[
-            'relative z-20 px-2.5 py-2.5 md:px-5 md:py-4 flex flex-wrap md:flex-nowrap items-center justify-between gap-2 md:gap-3 bg-gradient-to-b from-black/85 via-black/45 to-transparent transition-opacity duration-300',
+            'absolute inset-x-0 top-0 z-20 px-2.5 py-2.5 md:px-5 md:py-4 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 lg:gap-3 bg-gradient-to-b from-black/85 via-black/45 to-transparent transition-opacity duration-300',
             chromeVisible ? 'opacity-100' : 'opacity-0 pointer-events-none',
           ].join(' ')}
         >
-          <div className="flex items-center gap-2 md:gap-3 min-w-[min(100%,11rem)] flex-1 md:flex-initial md:min-w-0">
+          <div className="flex items-center gap-2 md:gap-3 min-w-[min(100%,11rem)] flex-1 lg:flex-initial lg:min-w-0">
             <div className="shrink-0">
               <GlassIconButton round onClick={() => navigate(-1)} title="返回 (Esc)">
                 <ArrowLeft className="w-4 h-4" />
@@ -1789,7 +1921,7 @@ export const PlayerPage: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex flex-wrap md:flex-nowrap items-center gap-1.5 md:gap-2 max-w-full md:shrink-0">
+          <div className="flex flex-wrap lg:flex-nowrap items-center gap-1.5 md:gap-2 max-w-full lg:shrink-0">
             {searchParams.has('drama') && <EpisodeStep series={searchParams.get('drama')!} item={metaId} source={primarySourceId ?? 0} />}
             {chapters.length > 0 || expCap.plot_split ? (
               <GlassCapsule
@@ -1797,8 +1929,9 @@ export const PlayerPage: React.FC = () => {
                 active={plotOnly}
                 onClick={() => setPlotOnly((v) => !v)}
                 title="自动跳过非剧情段落"
+                className="whitespace-nowrap shrink-0"
               >
-                <Sparkles className="w-3.5 h-3.5" /> 只看剧情 {plotOnly ? '开' : '关'}
+                <Sparkles className="w-3.5 h-3.5 shrink-0" /> 只看剧情 {plotOnly ? '开' : '关'}
               </GlassCapsule>
             ) : null}
             {metaId > 0 && (expCap.cached_story_styles.length > 0 || expCap.story || chapters.length > 0) ? (
@@ -1815,16 +1948,22 @@ export const PlayerPage: React.FC = () => {
                   }
                 }}
                 title="边播边读：在侧栏同步阅读视觉小说，点章节时间可跳播"
+                className="whitespace-nowrap shrink-0"
               >
-                <BookOpen className="w-3.5 h-3.5 text-[var(--ink)]" />
+                <BookOpen className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
                 伴读小说
                 {expCap.cached_story_styles.length > 0 ? (
-                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--ink)]" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--ink)] shrink-0" />
                 ) : null}
               </GlassCapsule>
             ) : null}
-            <GlassCapsule size="sm" onClick={handleMinimizeToFloat} title="缩小为应用内悬浮小窗继续逛片库">
-              <Minimize2 className="w-3.5 h-3.5" /> 迷你小窗
+            <GlassCapsule
+              size="sm"
+              onClick={handleMinimizeToFloat}
+              title="缩小为应用内悬浮小窗继续逛片库"
+              className="whitespace-nowrap shrink-0"
+            >
+              <Minimize2 className="w-3.5 h-3.5 shrink-0" /> 迷你小窗
             </GlassCapsule>
             {!useNativeMpv && effectiveRemux ? (
               <GlassCapsule
@@ -1832,22 +1971,27 @@ export const PlayerPage: React.FC = () => {
                 active
                 onClick={() => setRemuxMode('direct')}
                 title="当前为兼容转封装模式，点击切回直通播放"
+                className="whitespace-nowrap shrink-0"
               >
                 兼容模式
               </GlassCapsule>
             ) : null}
-            <GlassCapsule
-              size="sm"
-              onClick={() => void launchExternalPlayer(prefs.defaultExternalPlayer, primarySource?.desktop_smb_path || absPlayUrl)}
-              title={`用本机 ${prefs.defaultExternalPlayer} 播放器打开`}
-            >
-              用 {prefs.defaultExternalPlayer} 打开 <ExternalLink className="w-3 h-3" />
-            </GlassCapsule>
+            <span className="hidden sm:inline-flex shrink-0">
+              <GlassCapsule
+                size="sm"
+                onClick={() => void launchExternalPlayer(prefs.defaultExternalPlayer, primarySource?.desktop_smb_path || absPlayUrl)}
+                title={`用本机 ${prefs.defaultExternalPlayer} 播放器打开`}
+                className="whitespace-nowrap shrink-0"
+              >
+                用 {prefs.defaultExternalPlayer} 打开 <ExternalLink className="w-3 h-3 shrink-0" />
+              </GlassCapsule>
+            </span>
             <GlassIconButton
               round
               active={effectiveDrawerOpen && drawerTab === 'controls'}
               aria-expanded={effectiveDrawerOpen}
               title={drawerYielded ? '展开章节与字幕侧栏' : '切换章节与字幕侧栏'}
+              className="shrink-0"
               onClick={() => {
                 if (effectiveDrawerOpen && drawerTab === 'controls') {
                   setDrawerOpen(false);
@@ -1864,7 +2008,7 @@ export const PlayerPage: React.FC = () => {
         </div>
 
         {/* 视频渲染层（Tauri 2 原生 libmpv 硬件直出 / Web HTML5 + Remux） */}
-        <div className="flex-1 relative flex items-center justify-center overflow-hidden" onClick={togglePlay}>
+        <div className="absolute inset-0 flex items-center justify-center overflow-hidden" onClick={togglePlay}>
           {skipBackFrom !== null ? (
             <button
               type="button"
@@ -1874,7 +2018,7 @@ export const PlayerPage: React.FC = () => {
                 seekTo(Math.max(0, skipBackFrom - 1.5));
                 setSkipBackFrom(null);
               }}
-              className="absolute top-5 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-full glass-bar edge-light edge-light-accent text-xs font-semibold text-[var(--ink)] flex items-center gap-2 cursor-pointer"
+              className="absolute top-16 md:top-20 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-full glass-bar edge-light edge-light-accent text-xs font-semibold text-[var(--ink)] flex items-center gap-2 whitespace-nowrap cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" /> 已自动跳过非剧情段 · 点击回退 1.5s 查看
             </button>
@@ -2033,6 +2177,7 @@ export const PlayerPage: React.FC = () => {
                   if (!isCurrentVideoEvent(v)) return;
                   resetNoVideoTrackState();
                   setDuration(Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0);
+                  v.muted = bossMode || muted;
                   v.volume = volume;
                   v.playbackRate = rate;
                   if (activeSourceToken) {
@@ -2074,8 +2219,15 @@ export const PlayerPage: React.FC = () => {
                   if (seek !== undefined) {
                     const targetTime = clampSeekTarget(seek, v.duration);
                     if (targetTime > 0 || v.currentTime > 0) v.currentTime = targetTime;
+                    liveCurrentTimeRef.current = targetTime;
                     setCurrentTime(targetTime);
                   }
+                }}
+                onVolumeChange={(e) => {
+                  const v = e.currentTarget;
+                  if (!isCurrentVideoEvent(v)) return;
+                  setMuted(v.muted);
+                  setVolume(v.volume);
                 }}
                 onSeeked={(e) => {
                   const v = e.currentTarget;
@@ -2132,6 +2284,7 @@ export const PlayerPage: React.FC = () => {
                     Boolean(pendingReq && pendingReq.token === activeSourceToken) &&
                     (!session.metadataReady || v.seeking || v.readyState < 2);
                   if (!holdingPendingTarget) {
+                    liveCurrentTimeRef.current = v.currentTime;
                     setCurrentTime(v.currentTime);
                   }
                   if (session.sourceToken !== activeSourceToken || !session.metadataReady || v.error) return;
@@ -2349,7 +2502,7 @@ export const PlayerPage: React.FC = () => {
               ) : null}
               {playError ? (
                 <div
-                  className="absolute inset-0 z-20 flex justify-center overflow-y-auto overscroll-contain p-3 sm:p-6 bg-black/60 backdrop-blur-sm"
+                  className="absolute inset-0 z-20 flex justify-center overflow-y-auto overscroll-contain px-3 pt-20 pb-28 sm:p-6 bg-black/60 backdrop-blur-sm"
                   onClick={(e) => e.stopPropagation()}
                 >
                   <div className="my-auto w-full glass-bar edge-light rounded-3xl p-4 sm:p-5 max-w-md text-center space-y-3">
@@ -2424,7 +2577,7 @@ export const PlayerPage: React.FC = () => {
         {/* 底部液态玻璃播控条 */}
         <div
           className={[
-            'relative z-20 px-2.5 pb-3 pt-5 md:px-5 md:pb-5 md:pt-8 bg-gradient-to-t from-black/95 via-black/70 to-transparent space-y-2 md:space-y-3 transition-opacity duration-300',
+            'absolute inset-x-0 bottom-0 z-20 px-2.5 pb-3 pt-5 md:px-5 md:pb-5 md:pt-8 bg-gradient-to-t from-black/95 via-black/70 to-transparent space-y-2 md:space-y-3 transition-opacity duration-300',
             chromeVisible ? 'opacity-100' : 'opacity-0 pointer-events-none',
           ].join(' ')}
         >
@@ -2520,6 +2673,7 @@ export const PlayerPage: React.FC = () => {
                   const nextMuted = !muted;
                   setMuted(nextMuted);
                   if (useNativeMpv) void desktopBridge.mpvCommand('mute', nextMuted);
+                  else if (videoRef.current) videoRef.current.muted = nextMuted;
                 }}
                 title="静音 (M)"
               >
@@ -2531,13 +2685,13 @@ export const PlayerPage: React.FC = () => {
               </span>
             </div>
 
-            <div className="flex flex-wrap md:flex-nowrap items-center gap-1.5 md:gap-2 max-w-full min-w-0">
+            <div className="flex flex-wrap lg:flex-nowrap items-center gap-1.5 md:gap-2 max-w-full min-w-0">
               {v1Sources.length > 1 ? (
                 <select
                   aria-label={hasSegmentedParts ? '切换播放分段或片源' : '切换片源版本'}
                   value={primarySource?.id ? `f${primarySource.id}` : ''}
                   onChange={(e) => handleSwitchSource(e.target.value)}
-                  className="max-w-[min(100%,14rem)] md:max-w-none min-w-0 truncate px-2.5 py-1 rounded-full bg-white/10 border border-white/15 text-xs text-white cursor-pointer"
+                  className="max-w-[min(100%,14rem)] lg:max-w-none min-w-0 truncate px-2.5 py-1 rounded-full bg-white/10 border border-white/15 text-xs text-white cursor-pointer"
                 >
                   {sourceOptions.map((opt) => (
                     <option key={opt.reactKey} value={opt.key} disabled={!opt.isAvailable} className={opt.isAvailable ? 'bg-[var(--bg-raised)] text-white' : 'bg-[var(--bg-raised)] text-[var(--text-faint)]'}>
@@ -2556,6 +2710,7 @@ export const PlayerPage: React.FC = () => {
                   flashHud(next === 'contain' ? '画面：适应' : next === 'cover' ? '画面：铺满' : '画面：16:9');
                 }}
                 title="切换画面比例"
+                className="whitespace-nowrap shrink-0"
               >
                 {aspectMode === 'contain' ? '适应' : aspectMode === 'cover' ? '铺满' : '16:9'}
               </GlassCapsule>
@@ -2569,13 +2724,21 @@ export const PlayerPage: React.FC = () => {
                   if (videoRef.current) videoRef.current.playbackRate = next;
                   flashHud(`${next}x 倍速`);
                 }}
+                className="whitespace-nowrap shrink-0"
               >
                 {rate}x
               </GlassCapsule>
 
-              <GlassCapsule size="sm" onClick={() => void handleSnap()} title="截当前高清帧加入亮点 (S)">
-                <Camera className="w-3.5 h-3.5 text-[var(--ink)]" /> 截帧 (S)
-              </GlassCapsule>
+              <span className="hidden sm:inline-flex shrink-0">
+                <GlassCapsule
+                  size="sm"
+                  onClick={() => void handleSnap()}
+                  title="截当前高清帧加入亮点 (S)"
+                  className="whitespace-nowrap shrink-0"
+                >
+                  <Camera className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" /> 截帧 (S)
+                </GlassCapsule>
+              </span>
 
               {canonicalKey ? (
                 <SatisfactionButton
@@ -2587,24 +2750,25 @@ export const PlayerPage: React.FC = () => {
                 />
               ) : null}
 
-              <div className="md:relative">
+              <div className="hidden sm:block lg:relative shrink-0">
                 <GlassCapsule
                   size="sm"
                   active={clipPanelOpen}
                   onClick={toggleClipPanel}
                   title="收藏私人回看片段，或截取 GIF、动态封面、演员动态肖像与高光片段"
+                  className="whitespace-nowrap shrink-0"
                 >
-                  <Film className="w-3.5 h-3.5 text-[var(--ink)]" /> 存片段 / 动图
+                  <Film className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" /> 存片段 / 动图
                 </GlassCapsule>
               </div>
 
               {caps.supportsPip ? (
-                <GlassIconButton round onClick={() => void togglePip()} title="系统画中画">
+                <GlassIconButton round onClick={() => void togglePip()} title="系统画中画" className="shrink-0">
                   <PictureInPicture2 className="w-4 h-4" />
                 </GlassIconButton>
               ) : null}
 
-              <GlassIconButton round onClick={() => void toggleFullscreen()} title="全屏">
+              <GlassIconButton round onClick={() => void toggleFullscreen()} title="全屏 (F)" className="shrink-0">
                 <Maximize className="w-4 h-4" />
               </GlassIconButton>
             </div>
@@ -2614,15 +2778,21 @@ export const PlayerPage: React.FC = () => {
 
       {/* 右侧抽屉：外挂字幕 & AI 章节 & 笔记 | 伴读小说（阻止滚轮冒泡以免误调音量） */}
       {effectiveDrawerOpen ? (
-        <aside
-          onWheel={(e) => e.stopPropagation()}
-          className={[
-            'absolute inset-y-0 right-0 flex shrink-0 flex-col bg-[#111016]/95 border-l border-[var(--stroke)] p-3 gap-3 overflow-hidden shadow-2xl z-30 sm:static sm:inset-auto sm:shadow-none md:p-4 md:gap-3.5',
-            drawerTab === 'story'
-              ? 'w-[min(22rem,calc(100vw-2.5rem))] sm:w-[21rem] md:w-[24rem] lg:w-[27rem]'
-              : 'w-[min(17.5rem,calc(100vw-4.5rem))] sm:w-[17rem] md:w-80 md:overflow-y-auto',
-          ].join(' ')}
-        >
+        <>
+          <div
+            className="absolute inset-0 z-[25] bg-black/45 lg:hidden"
+            onClick={() => setDrawerOpen(false)}
+            aria-hidden="true"
+          />
+          <aside
+            onWheel={(e) => e.stopPropagation()}
+            className={[
+              'absolute inset-y-0 right-0 flex shrink-0 flex-col bg-[#111016]/95 border-l border-[var(--stroke)] p-3 gap-3 overflow-hidden shadow-2xl z-30 lg:static lg:inset-auto lg:shadow-none md:p-4 md:gap-3.5',
+              drawerTab === 'story'
+                ? 'w-[min(22rem,calc(100vw-2.5rem))] sm:w-[21rem] md:w-[24rem] lg:w-[27rem]'
+                : 'w-[min(17.5rem,calc(100vw-4.5rem))] sm:w-[17rem] md:w-80 lg:overflow-y-auto',
+            ].join(' ')}
+          >
           {/* 顶部模式切换：字幕与章节 / 伴读小说 */}
           <div className="flex items-center gap-1.5 pb-2 border-b border-[var(--stroke)] shrink-0">
             <div className="flex flex-1 p-0.5 rounded-xl bg-white/[0.05] border border-white/[0.08]">
@@ -2668,7 +2838,7 @@ export const PlayerPage: React.FC = () => {
             />
           ) : (
             <>
-          <div className="flex flex-col gap-2 pb-2 border-b border-[var(--stroke)] shrink-0 min-w-0 md:hidden">
+          <div className="flex flex-col gap-2 pb-2 border-b border-[var(--stroke)] shrink-0 min-w-0 lg:hidden">
             <div className="flex items-center justify-between gap-2 min-w-0">
               <span className="min-w-0 flex-1 text-xs font-semibold text-white/90 truncate">快捷操作</span>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -2702,7 +2872,7 @@ export const PlayerPage: React.FC = () => {
               <span className="text-[11px] text-[var(--text-dim)] tabular-nums shrink-0">{formatTime(currentTime)}</span>
             </button>
           </div>
-          <div className="flex flex-col gap-4 flex-1 min-h-0 overflow-y-auto md:contents">
+          <div className="flex flex-col gap-4 flex-1 min-h-0 overflow-y-auto lg:contents">
           {/* 1. 字幕轨 + 偏移 + 样式 */}
           <div className="space-y-2.5">
             <div className="text-xs font-bold text-[var(--ink)] flex items-center gap-1.5">
@@ -2991,15 +3161,29 @@ export const PlayerPage: React.FC = () => {
             </form>
             <div className="space-y-1">
               {annotations.map((a) => (
-                <button
+                <div
                   key={a.id}
-                  type="button"
-                  onClick={() => jumpFromDrawer(a.time_sec)}
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] text-left text-xs flex items-center gap-2 cursor-pointer touch-manipulation"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] text-xs flex items-center justify-between gap-2"
                 >
-                  <span className="text-[var(--gold)] tabular-nums shrink-0">{formatTime(a.time_sec)}</span>
-                  <span className="text-white/90 truncate">{a.text}</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => jumpFromDrawer(a.time_sec)}
+                    className="min-w-0 flex-1 flex items-center gap-2 text-left cursor-pointer touch-manipulation"
+                  >
+                    <span className="text-[var(--gold)] tabular-nums shrink-0">{formatTime(a.time_sec)}</span>
+                    <span className="text-white/90 truncate">{a.text}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deletingAnnId === a.id}
+                    aria-label="删除笔记"
+                    title="删除这条笔记"
+                    onClick={() => void handleDeleteAnnotation(a.id)}
+                    className="p-1 rounded text-white/45 hover:text-[var(--danger)] hover:bg-white/10 shrink-0 cursor-pointer disabled:opacity-40 touch-manipulation"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               ))}
             </div>
             {unassignedAnnotations.length > 0 ? (
@@ -3027,37 +3211,49 @@ export const PlayerPage: React.FC = () => {
                           <span className="text-amber-300 tabular-nums shrink-0">{formatTime(ua.time_sec)}</span>
                           <span className="text-white/85 truncate">{ua.text}</span>
                         </button>
-                        {activeVersionKey ? (
+                        <div className="flex items-center gap-1 shrink-0">
+                          {activeVersionKey ? (
+                            <button
+                              type="button"
+                              title={
+                                primarySourceMeta?.isPart
+                                  ? `显式归入当前正在播放的 ${primarySourceMeta.baseTitle}`
+                                  : '显式归入当前正在播放的版本'
+                              }
+                              onClick={async () => {
+                                try {
+                                  await assignAnnotationVersion(metaId, ua.id, activeVersionKey);
+                                  pushToast(
+                                    primarySourceMeta?.isPart
+                                      ? `已归入 ${primarySourceMeta.baseTitle}`
+                                      : '已归入当前版本',
+                                    'accent',
+                                  );
+                                  await Promise.all([
+                                    qc.invalidateQueries({ queryKey: ['annotations', metaId] }),
+                                    qc.invalidateQueries({ queryKey: ['mine-annotations'] }),
+                                  ]);
+                                  await refetchAnns();
+                                } catch (err) {
+                                  pushToast(err instanceof Error ? err.message : '归属失败', 'danger');
+                                }
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] text-amber-100 shrink-0 cursor-pointer"
+                            >
+                              {primarySourceMeta?.isPart ? '归入当前段' : '归入当前版'}
+                            </button>
+                          ) : null}
                           <button
                             type="button"
-                            title={
-                              primarySourceMeta?.isPart
-                                ? `显式归入当前正在播放的 ${primarySourceMeta.baseTitle}`
-                                : '显式归入当前正在播放的版本'
-                            }
-                            onClick={async () => {
-                              try {
-                                await assignAnnotationVersion(metaId, ua.id, activeVersionKey);
-                                pushToast(
-                                  primarySourceMeta?.isPart
-                                    ? `已归入 ${primarySourceMeta.baseTitle}`
-                                    : '已归入当前版本',
-                                  'accent',
-                                );
-                                await Promise.all([
-                                  qc.invalidateQueries({ queryKey: ['annotations', metaId] }),
-                                  qc.invalidateQueries({ queryKey: ['mine-annotations'] }),
-                                ]);
-                                await refetchAnns();
-                              } catch (err) {
-                                pushToast(err instanceof Error ? err.message : '归属失败', 'danger');
-                              }
-                            }}
-                            className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] text-amber-100 shrink-0 cursor-pointer"
+                            disabled={deletingAnnId === ua.id}
+                            aria-label="删除笔记"
+                            title="删除这条笔记"
+                            onClick={() => void handleDeleteAnnotation(ua.id)}
+                            className="p-1 rounded text-amber-200/60 hover:text-[var(--danger)] hover:bg-white/10 shrink-0 cursor-pointer disabled:opacity-40 touch-manipulation"
                           >
-                            {primarySourceMeta?.isPart ? '归入当前段' : '归入当前版'}
+                            <Trash2 className="w-3.5 h-3.5" />
                           </button>
-                        ) : null}
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -3069,6 +3265,7 @@ export const PlayerPage: React.FC = () => {
             </>
           )}
         </aside>
+        </>
       ) : null}
 
       {clipPanelOpen ? (
@@ -3084,7 +3281,11 @@ export const PlayerPage: React.FC = () => {
             className={[
               'pointer-events-auto w-full max-w-[22rem] max-h-[calc(100dvh-2.5rem)] flex flex-col rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] shadow-2xl text-xs overflow-hidden',
               'md:fixed md:bottom-20 md:w-80 md:max-w-none md:max-h-[calc(100vh-6.5rem)]',
-              effectiveDrawerOpen ? 'md:right-[21.25rem]' : 'md:right-5',
+              effectiveDrawerOpen
+                ? drawerTab === 'story'
+                  ? 'md:right-5 lg:right-[28.25rem]'
+                  : 'md:right-5 lg:right-[21.25rem]'
+                : 'md:right-5',
             ].join(' ')}
           >
             <div className="shrink-0 px-3.5 py-2.5 md:px-4 md:py-3 border-b border-[var(--stroke)] flex items-center justify-between gap-2">

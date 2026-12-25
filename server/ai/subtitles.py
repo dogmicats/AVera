@@ -4200,9 +4200,15 @@ class SubtitlePlotService:
             "hint": "所有在线保存的字幕均托管于独立目录，绝不改动原盘。",
         }
 
-    def delete_owned(self, canonical_key: str, filename: str) -> dict[str, Any]:
+    def delete_owned(self, canonical_key: str, filename: str, *, sid: str = "") -> dict[str, Any]:
         fn = Path(filename or "").name
         with self.db.user_db() as uconn:
+            if not fn and sid:
+                rows = uconn.execute("SELECT filename FROM subtitle_owned WHERE canonical_key = ?", (canonical_key,)).fetchall()
+                matches = [str(row[0]) for row in rows if str(row[0]) == sid or Path(str(row[0])).stem == sid]
+                if len(matches) != 1:
+                    raise PermissionError("字幕不存在或标识不唯一，已拒绝删除")
+                fn = matches[0]
             row = uconn.execute(
                 "SELECT 1 FROM subtitle_owned WHERE canonical_key = ? AND filename = ?",
                 (canonical_key, fn),

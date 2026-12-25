@@ -51,6 +51,19 @@ def _sign_play_fn(ctx: AppContext):
     return lambda sid: ctx.sign_media_urls(0, source_id=sid)
 
 
+def stream_choice_key(ctx: AppContext, principal: AuthPrincipal, ck: str, raw: str, *, hide_invalid: bool = False) -> str:
+    from server.domains import playback_history
+
+    if not raw:
+        return ""
+    try:
+        return playback_history.check_source(ctx.db, ck, raw, resolve_allowed_library_keys(ctx, principal))[0]
+    except ValueError as exc:
+        if hide_invalid:
+            return ""
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 def resolve_ck_by_id(ctx: AppContext, item_id: int, user_id: int | None = None) -> tuple[int, str]:
     """Resolve item_id -> (canonical catalog_items.id, canonical_key) safely without dual-ID collision.
 
@@ -1500,7 +1513,6 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         body = payload or {}
         if body.get("variant") == "stage":
             from server.media.hero_preview import VERSION, prepare_preview
-            from server.rbac import resolve_allowed_library_keys
 
             result = prepare_preview(ctx.db, ctx.discovery.assets_dir, cid, resolve_allowed_library_keys(ctx, principal))
             if result["ok"]:
@@ -1518,6 +1530,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             wide=is_wide,
             regenerate=regen,
             seed_offset=seed_offset,
+            allowed_keys=resolve_allowed_library_keys(ctx, principal),
         )
         for internal in ("path", "wide_path"):
             res.pop(internal, None)
@@ -1578,7 +1591,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         source_id = int(body.get("source_id") or 0)
         if source_id > 0:
             assert_source_allowed(ctx, principal, source_id)
-        resolved = resolve_local_item_video(ctx.db, cid, source_id=source_id)
+        resolved = resolve_local_item_video(ctx.db, cid, source_id=source_id, exact=bool(source_id > 0),
+                                            allowed_keys=resolve_allowed_library_keys(ctx, principal))
         if not resolved:
             raise HTTPException(
                 status_code=400,
@@ -1586,6 +1600,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             )
         _sid, local_path, _dur = resolved
         start_sec = max(0.0, float(body.get("start_sec") or 0.0))
+        if _dur and _dur > 0 and start_sec >= float(_dur):
+            raise HTTPException(status_code=400, detail="起始时间超出当前可播片源时长，请重新选择片段起点。")
         duration_sec = max(2, min(8, int(body.get("duration_sec") or 3)))
         height = max(360, min(720, int(body.get("height") or 720)))
         gifs_dir = ctx.discovery.assets_dir / "gifs"
@@ -1600,11 +1616,18 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 max_cached_gifs=50,
                 tag=ck,
             )
+        except RuntimeError as exc:
+            from server.media.ffmpeg_guard import FFmpegBusyError
+
+            if isinstance(exc, FFmpegBusyError) or isinstance(exc.__cause__, FFmpegBusyError):
+                raise HTTPException(status_code=503, detail="当前后台视频任务正忙，请稍候 3 秒再截取 GIF。") from exc
+            raise HTTPException(status_code=500, detail="导出动图失败，请稍后重试") from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail="导出动图失败，请稍后重试") from exc
         fname = str(res["filename"])
         preview_url = ctx.signer.signed_image_url(f"/api/user/clips/gif/{fname}")
         download_url = ctx.signer.signed_image_url(f"/api/user/clips/gif/{fname}?download=1")
+        res.pop("path", None)
         return {
             **res,
             "url": preview_url,
@@ -1618,6 +1641,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         _user: AuthPrincipal = Depends(require_user_or_cast),
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
+        if _user.auth_mode != "signed" and _user.role != "admin":
+            raise HTTPException(status_code=403, detail="请通过播放器导出的签名链接访问动图")
         safe = Path(filename).name
         if not safe.startswith("gif_") or not safe.endswith(".gif") or "/" in filename or "\\" in filename:
             raise HTTPException(status_code=400, detail="非法 GIF 文件名")
@@ -1666,6 +1691,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 duration_sec=duration_sec,
                 both=True,
                 source_id=source_id,
+                allowed_keys=resolve_allowed_library_keys(ctx, principal),
             )
             if not res.get("ok"):
                 raise HTTPException(status_code=400, detail=str(res.get("error") or "生成动态封面失败"))
@@ -1711,6 +1737,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 start_sec=start_sec,
                 duration_sec=min(3.5, duration_sec),
                 source_id=source_id,
+                allowed_keys=resolve_allowed_library_keys(ctx, principal),
             )
             if not res.get("ok"):
                 raise HTTPException(status_code=400, detail=str(res.get("error") or "设为演员动态肖像失败"))
@@ -1967,6 +1994,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     def compat_prev_meta(item_id: int, source_id: int = Query(0, ge=0), _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
         assert_item_allowed(ctx, _user, canonical_key=ck)
+        if source_id > 0:
+            assert_source_allowed(ctx, _user, source_id)
         return ctx.media_exp.get_preview_meta(ck, source_id=source_id, user_id=_user.user_id)
 
     # --- Comments & Annotations ---
@@ -2232,7 +2261,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         cid, ck = resolve_ck_by_id(ctx, item_id)
         assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
         res = ctx.media_exp.get_stream_choice(ck, user_id=principal.user_id)
-        return {"item_id": cid, "file_key": res["file_key"], "updated_at": res["updated_at"]}
+        key = stream_choice_key(ctx, principal, ck, res["file_key"], hide_invalid=True)
+        return {"item_id": cid, "file_key": key, "key": key, "updated_at": res["updated_at"]}
 
     @router.put("/stream-choice")
     def compat_sc_put(body: dict[str, Any], principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -2241,8 +2271,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             raise HTTPException(status_code=422, detail="item_id 必填")
         cid, ck = resolve_ck_by_id(ctx, iid)
         assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
-        res = ctx.media_exp.set_stream_choice(ck, str(body.get("file_key") or ""), user_id=principal.user_id)
-        return {"ok": True, "item_id": cid, "file_key": res["file_key"]}
+        raw = str((body or {}).get("file_key") or (body or {}).get("key") or "").strip()
+        key = stream_choice_key(ctx, principal, ck, raw)
+        res = ctx.media_exp.set_stream_choice(ck, key, user_id=principal.user_id)
+        key = stream_choice_key(ctx, principal, ck, res["file_key"], hide_invalid=True)
+        return {"ok": True, "item_id": cid, "file_key": key, "key": key}
 
     @router.get("/playcache")
     def compat_pc_get(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -2370,12 +2403,12 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         return {**res, "item_id": cid}
 
     @router.delete("/subtitles/owned")
-    def compat_sub_owned_del(item_id: int = Query(default=0), name: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_sub_owned_del(item_id: int = Query(default=0), name: str = "", sid: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
         assert_item_allowed(ctx, _user, canonical_key=ck)
         assert_can_edit_meta(_user)
         try:
-            return ctx.subtitles.delete_owned(ck, name)
+            return ctx.subtitles.delete_owned(ck, name, sid=sid)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
