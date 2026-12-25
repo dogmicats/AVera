@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import re
 import secrets
 import time
 from pathlib import Path
@@ -141,9 +142,9 @@ def require_admin_or_curate(principal: AuthPrincipal = Depends(require_user)) ->
     if principal.role == "admin":
         return principal
     scope = (principal.scope or "").strip().lower()
-    if principal.auth_mode == "scoped_token" and scope in ("api", "curate", "mcp:curate", "admin", "mcp:admin"):
+    if principal.auth_mode == "scoped_token" and scope in ("curate", "mcp:curate"):
         return principal
-    raise HTTPException(status_code=403, detail="Admin or api/curate scoped token required")
+    raise HTTPException(status_code=403, detail="Admin or curate scoped token required")
 
 
 def _ip_in_trusted_proxies(peer_ip: str, trusted: list[str]) -> bool:
@@ -745,7 +746,10 @@ def build_v1_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         body = payload or DisableUserPayload(disabled=True)
-        return ctx.auth.set_disabled(user_id, disabled=body.disabled)
+        res = ctx.auth.set_disabled(user_id, disabled=body.disabled)
+        from server.media import portrait_evidence
+        portrait_evidence.purge(ctx.settings.assets_dir, ctx.db, owner=user_id)
+        return res
 
     @router.get("/admin/sessions")
     def admin_list_sessions(
@@ -869,13 +873,14 @@ def build_v1_router() -> APIRouter:
             }
         except Exception as exc:
             latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+            safe_err = re.sub(r"://[^/@\s]+@", "://***@", str(exc))
             return {
                 "ok": False,
                 "requested_channel": payload.channel,
                 "effective_channel": effective_channel,
                 "used_proxy": bool(proxy_url),
                 "latency_ms": latency_ms,
-                "error": str(exc),
+                "error": safe_err,
                 "action_hint": "Check proxy host/port or local firewall rules for this channel.",
             }
 
@@ -930,7 +935,7 @@ def build_v1_router() -> APIRouter:
 
     @router.get("/path-mappings")
     def list_path_mappings(
-        _user: AuthPrincipal = Depends(require_user),
+        _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         with ctx.db.catalog_db() as conn:
@@ -1071,9 +1076,10 @@ def build_v1_router() -> APIRouter:
             if allowed_libs is not None and str(d.get("library_key") or "") not in allowed_libs:
                 continue
             cfg = json.loads(d.pop("config_json", "{}") or "{}")
-            # Never echo api_key plaintext
-            if "api_key" in cfg and cfg["api_key"]:
-                cfg["api_key"] = "****"
+            # Never echo secrets/tokens plaintext
+            for ck in list(cfg.keys()):
+                if any(tok in ck.lower() for tok in ("key", "secret", "token", "password", "cookie")) and cfg[ck]:
+                    cfg[ck] = "****"
             provider = str(d.get("provider") or "local")
             is_virtual = provider == "virtual"
             is_resource = not is_virtual
@@ -1082,7 +1088,15 @@ def build_v1_router() -> APIRouter:
                 continue
             if role_l == "resource" and not is_resource:
                 continue
-            d["config"] = cfg
+            if principal.role == "admin":
+                d["config"] = cfg
+            else:
+                d["root_path"] = ""
+                d["config"] = {
+                    k: cfg[k]
+                    for k in ("show_as_media_library", "content_type", "media_kind", "read_only", "is_cloud_mount")
+                    if k in cfg
+                }
             d["is_virtual"] = is_virtual
             d["is_resource"] = is_resource
             d["show_as_media_library"] = show_as_media
@@ -2301,12 +2315,17 @@ def build_v1_router() -> APIRouter:
         *,
         ct: str = "",
     ) -> AuthPrincipal | None:
+        from server.rbac import resolve_cast_principal
+
         if exp > 0 and sig:
             if ctx.signer.verify(resource_path, exp, sig):
                 return None
             raise HTTPException(status_code=403, detail="Media URL signature expired or invalid")
-        if ct and ctx.search_stats_tier.validate_cast_token(ct):
-            return None
+        if ct:
+            cast_principal = resolve_cast_principal(ctx, ct)
+            if cast_principal is not None:
+                return cast_principal
+            raise HTTPException(status_code=403, detail="Cast token invalid or revoked")
         return ctx.auth.authenticate_request(request, enforce_csrf=False)
 
     def _remote_media_response(ctx, src, file_path, request, attachment) -> Response | None:
@@ -2457,7 +2476,8 @@ def build_v1_router() -> APIRouter:
         from server.media.image_proxy import b64url_decode, is_allowed_local_image, media_type_for_path
 
         resource_path = f"/api/v1/media/asset?p={p}&v={v}"
-        _authorize_media(request, resource_path, exp, sig, ctx, ct=ct)
+        principal = _authorize_media(request, resource_path, exp, sig, ctx, ct=ct)
+        allowed_libs = resolve_allowed_library_keys(ctx, principal) if principal is not None else None
         try:
             raw_path = b64url_decode(p)
         except Exception:
@@ -2467,7 +2487,7 @@ def build_v1_router() -> APIRouter:
             wp = img_path.with_suffix(".webp")
             if wp.is_file():
                 img_path = wp
-        if not is_allowed_local_image(img_path, ctx):
+        if not is_allowed_local_image(img_path, ctx, allowed_library_keys=allowed_libs):
             raise HTTPException(status_code=403, detail="Asset path outside allowed media/assets roots or unsupported type")
         if not img_path.is_file():
             raise HTTPException(status_code=404, detail="Asset file not found")
@@ -2505,9 +2525,10 @@ def build_v1_router() -> APIRouter:
             resource_path = f"/api/v1/media/proxy?url={target}"
         if not target:
             raise HTTPException(status_code=400, detail="Missing image URL")
-        _authorize_media(request, resource_path, exp, sig, ctx, ct=ct)
+        principal = _authorize_media(request, resource_path, exp, sig, ctx, ct=ct)
+        allowed_libs = resolve_allowed_library_keys(ctx, principal) if principal is not None else None
         try:
-            res = fetch_remote_image_cached(target, ctx)
+            res = fetch_remote_image_cached(target, ctx, allowed_library_keys=allowed_libs)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
         if not res:

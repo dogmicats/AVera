@@ -1207,12 +1207,7 @@ class AveraMCPServer:
         if not target_dir.is_dir():
             raise FileNotFoundError(f"插件目录不存在：{slug}")
         if not is_mcp_plugin_write_enabled(self.ctx):
-            # With development off, do not import an inactive Python module,
-            # run an arbitrary timer, or expose real configuration via a dry run.
-            installed = next((p for p in self.ctx.plugins.list_plugins()
-                              if p["plugin_id"] == slug and p["enabled"] and p["status"] == "loaded"), None)
-            if not installed or args.get("schedule_job_id") or args.get("config_override"):
-                raise PermissionError("请先在主站允许可信插件开发。")
+            raise PermissionError("请先在主站允许可信插件开发。")
         if slug == "download_bridge" or self._provider_plugin(slug):
             raise PermissionError("接收服务只能在隔离环境使用合成资料试跑。")
         self._validate_action(args.get("action_payload", {}))

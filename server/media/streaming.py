@@ -68,6 +68,10 @@ class CloudBlockCache:
         with self._locks_guard:
             lk = self._block_locks.get(k)
             if lk is None:
+                if len(self._block_locks) >= 1024:
+                    unlocked = [key for key, lock in self._block_locks.items() if not lock.locked()]
+                    for key in unlocked[:512]:
+                        self._block_locks.pop(key, None)
                 lk = threading.Lock()
                 self._block_locks[k] = lk
             return lk

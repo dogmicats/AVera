@@ -1282,6 +1282,8 @@ class AutoCreatorBootstrapService:
                                 updates["actors_json"] = json.dumps(actor_names, ensure_ascii=False)
                     set_sql = ", ".join(f"{k}=?" for k in updates)
                     cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*updates.values(), item_id))
+                    from server.domains.local_metadata import refresh_local_fts
+                    refresh_local_fts(cconn, item_id)
                 return {"ok": True, "item_id": item_id, "provider": "tpdb" if scene else "cn_studio_seed"}
             return miss()
 
@@ -1313,6 +1315,8 @@ class AutoCreatorBootstrapService:
                         updates["tags_json"] = json.dumps(list(dict.fromkeys([*cur_t, *h["tags"]]))[:20], ensure_ascii=False)
                     set_sql = ", ".join(f"{k}=?" for k in updates)
                     cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*updates.values(), item_id))
+                    from server.domains.local_metadata import refresh_local_fts
+                    refresh_local_fts(cconn, item_id)
                 return {"ok": True, "item_id": item_id, "provider": "bangumi", "matched": True}
 
         # 3. 3D / Comic / Custom ASMR -> DLsite (if RJ/VJ/BJ code present!)
@@ -1350,6 +1354,8 @@ class AutoCreatorBootstrapService:
                             updates["actors_json"] = json.dumps(work["actors"], ensure_ascii=False)
                     set_sql = ", ".join(f"{k}=?" for k in updates)
                     cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*updates.values(), item_id))
+                    from server.domains.local_metadata import refresh_local_fts
+                    refresh_local_fts(cconn, item_id)
                 return {"ok": True, "item_id": item_id, "provider": "dlsite", "matched": True}
 
         # 4. Western & FansDB/OF/Selfie -> StashDB / FansDB / ThePornDB (OSHash fingerprint FIRST, then text!)
@@ -1428,6 +1434,8 @@ class AutoCreatorBootstrapService:
                         updates["actors_json"] = json.dumps(actor_names, ensure_ascii=False)
                     set_sql = ", ".join(f"{k}=?" for k in updates)
                     cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*updates.values(), target_id))
+                    from server.domains.local_metadata import refresh_local_fts
+                    refresh_local_fts(cconn, target_id)
                 if merged_into:
                     self.db.replay_key_migrations()
                 return {

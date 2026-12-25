@@ -3939,7 +3939,12 @@ class SubtitlePlotService:
         }
 
     def import_subtitle_base64(self, *, content_b64: str, filename: str = "subtitle.srt", canonical_key: str = "") -> dict[str, Any]:
-        raw = base64.b64decode(content_b64.strip(), validate=True)
+        s = (content_b64 or "").strip()
+        if len(s) > 7 * 1024 * 1024:
+            raise ValueError("字幕文件过大（上限 5 MiB）")
+        raw = base64.b64decode(s, validate=True)
+        if len(raw) > 5 * 1024 * 1024:
+            raise ValueError("字幕文件过大（上限 5 MiB）")
         return self._store_cached_subtitle(
             raw, canonical_key=canonical_key, filename=filename, source="import", analysis_only=False
         )

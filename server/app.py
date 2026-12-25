@@ -299,17 +299,23 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
         if not target:
             raise HTTPException(status_code=400, detail="Missing url or b parameter")
 
-        authorized = False
+        from server.rbac import resolve_allowed_library_keys, resolve_cast_principal
+
+        principal = None
         if exp > 0 and sig and ctx.signer.verify(res_path, exp, sig):
-            authorized = True
-        elif ct and ctx.search_stats_tier.validate_cast_token(ct):
-            authorized = True
-        if not authorized:
-            ctx.auth.authenticate_request(request, enforce_csrf=False)
+            principal = None
+        elif ct:
+            principal = resolve_cast_principal(ctx, ct)
+            if principal is None:
+                raise HTTPException(status_code=403, detail="Cast token invalid or revoked")
+        else:
+            principal = ctx.auth.authenticate_request(request, enforce_csrf=False)
+
+        allowed_libs = resolve_allowed_library_keys(ctx, principal) if principal is not None else None
 
         if target.startswith(("http://", "https://")):
             try:
-                res = fetch_remote_image_cached(target, ctx)
+                res = fetch_remote_image_cached(target, ctx, allowed_library_keys=allowed_libs)
             except PermissionError as exc:
                 raise HTTPException(status_code=403, detail=str(exc))
             if not res:
@@ -317,7 +323,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
             p, mtype = res
         else:
             p = ctx.resolve_local_media_path(target)
-            if not is_allowed_local_image(p, ctx):
+            if not is_allowed_local_image(p, ctx, allowed_library_keys=allowed_libs):
                 raise HTTPException(status_code=403, detail="Image path outside allowed roots or unsupported type")
             if not p.is_file():
                 raise HTTPException(status_code=404, detail="Image not found")

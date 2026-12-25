@@ -207,12 +207,16 @@ class DatabaseManager:
     ) -> dict[str, int]:
         self._quick_check_db(self.catalog_path, "catalog")
         self._quick_check_db(self.user_path, "user")
-        if self._current_version(self.catalog_path) >= 1:
+        cat_migs = catalog_migrations or CATALOG_MIGRATIONS
+        cur_cat = self._current_version(self.catalog_path)
+        if cur_cat >= 1:
+            if any(ver > cur_cat for ver, _, _ in cat_migs):
+                self._snapshot_before_upgrade(self.catalog_path, "catalog", cur_cat)
             with self.catalog_db() as cconn:
                 self._ensure_table_columns(cconn, CATALOG_SCHEMA_V3_COLUMNS)
                 self._ensure_table_columns(cconn, CATALOG_SCHEMA_V4_COLUMNS)
         cat_ver = self._run_migrations(
-            self.catalog_path, "catalog", catalog_migrations or CATALOG_MIGRATIONS
+            self.catalog_path, "catalog", cat_migs
         )
         if cat_ver >= 3:
             with self.catalog_db() as cconn:

@@ -671,12 +671,23 @@ class ScraperEngine:
             tmp_raw = out_dir / f".{safe_key}_{idx:02d}_{asset_id}.raw.jpg"
             try:
                 site = view.match(u, view.overrides)
+                raw_buf = bytearray()
+                ct = ""
+                status_ok = False
                 with httpx.Client(**view.client_options(site, u, kwargs)) as client:
-                    resp = client.get(u)
-                if resp.status_code == 200 and not is_placeholder_image_bytes(resp.content, min_width=240, min_height=160):
-                    ct = (resp.headers.get("content-type") or "").lower()
-                    if "image" in ct or resp.content[:3] in (b"\xff\xd8\xff", b"\x89PN", b"RIF"):
-                        tmp_raw.write_bytes(resp.content)
+                    with client.stream("GET", u) as resp:
+                        if resp.status_code == 200:
+                            ct = (resp.headers.get("content-type") or "").lower()
+                            status_ok = True
+                            for chunk in resp.iter_bytes():
+                                raw_buf.extend(chunk)
+                                if len(raw_buf) > 16 * 1024 * 1024:
+                                    status_ok = False
+                                    break
+                raw_bytes = bytes(raw_buf)
+                if status_ok and raw_bytes and not is_placeholder_image_bytes(raw_bytes, min_width=240, min_height=160):
+                    if "image" in ct or raw_bytes[:3] in (b"\xff\xd8\xff", b"\x89PN", b"RIF"):
+                        tmp_raw.write_bytes(raw_bytes)
                         ok_w, final_p, _, _ = transcode_image_to_webp(tmp_raw, dst_webp, max_edge=1280, quality=80)
                         tmp_raw.unlink(missing_ok=True)
                         if ok_w and final_p.is_file():
@@ -936,13 +947,18 @@ class ScraperEngine:
             # Localize ALL single-best-source stills to crisp local WebP asynchronously (keeps Tier 0 < 3s!)
             still_groups = self._collect_still_candidate_groups(merged, records)
             if self.assets_dir and self._transport is None and still_groups and item_id > 0:
-                import threading
+                from concurrent.futures import ThreadPoolExecutor
+
+                pool = getattr(self, "_still_localize_pool", None)
+                if pool is None:
+                    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="avera-still-webp")
+                    self._still_localize_pool = pool
 
                 def _bg_localize_stills(c_key: str, iid: int, groups) -> None:
                     try:
                         loc = []
                         for _source, urls in groups:
-                            loc = self._localize_stills_webp(c_key, urls)
+                            loc = self._localize_stills_webp(c_key, list(urls)[:20])
                             if loc:
                                 break
                         if loc:
@@ -960,12 +976,7 @@ class ScraperEngine:
                     except (ValueError, OSError):
                         return
 
-                threading.Thread(
-                    target=_bg_localize_stills,
-                    args=(ck, item_id, still_groups),
-                    name=f"avera-still-webp-{ck}",
-                    daemon=True,
-                ).start()
+                pool.submit(_bg_localize_stills, ck, item_id, still_groups)
 
         elapsed_ms = int(round((time.perf_counter() - t_start) * 1000))
         return {
@@ -1019,12 +1030,13 @@ class ScraperEngine:
                 # Preserve existing local cropped poster / downloaded fanart (e.g. v3_poster_*.webp / raw_*.jpg)
                 # so zero-network cache recompute NEVER clobbers local assets with remote URLs!
                 existing = conn.execute(
-                    "SELECT poster_path, fanart_path FROM catalog_items WHERE canonical_key = ?",
+                    "SELECT poster_path, fanart_path, extrafanart_json FROM catalog_items WHERE canonical_key = ?",
                     (canonical_key,),
                 ).fetchone()
                 # A cached URL is not a verified replacement for current artwork.
                 poster_to_save = "" if existing else merged.poster_url
                 fanart_to_save = "" if existing else merged.fanart_url
+                stills_to_save = merged.extrafanart
                 if existing:
                     ex_poster = str(existing["poster_path"] or "")
                     ex_fanart = str(existing["fanart_path"] or "")
@@ -1032,6 +1044,15 @@ class ScraperEngine:
                         poster_to_save = ex_poster
                     if ex_fanart and not ex_fanart.startswith(("http://", "https://")) and Path(ex_fanart).is_file():
                         fanart_to_save = ex_fanart
+                    try:
+                        ex_stills = json.loads(existing["extrafanart_json"] or "[]")
+                    except Exception:
+                        ex_stills = []
+                    if isinstance(ex_stills, list) and any(
+                        isinstance(p, str) and p and not p.startswith(("http://", "https://")) and Path(p).is_file()
+                        for p in ex_stills
+                    ):
+                        stills_to_save = ex_stills
 
                 item_id = upsert_catalog_item(
                     conn,
@@ -1041,6 +1062,7 @@ class ScraperEngine:
                     original_title=merged.original_title,
                     plot=merged.plot,
                     actors=merged.actors,
+                    male_actors=merged.male_actors,
                     tags=merged.tags,
                     studio=merged.studio,
                     series=merged.series,
@@ -1050,7 +1072,7 @@ class ScraperEngine:
                     runtime_sec=merged.runtime_sec,
                     poster_path=poster_to_save,
                     fanart_path=fanart_to_save,
-                    extrafanart=merged.extrafanart,
+                    extrafanart=stills_to_save,
                     scores=merged.scores,
                     trailer_urls=merged.trailer_urls,
                 )

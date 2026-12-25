@@ -40,7 +40,7 @@ from server.media import scene_art, story_art
 from server.media.cloud_guard import get_cloud_mount_scope, is_library_cloud_mount
 from server.media.streaming import direct_play_response
 from server.api.v1.personal_memory import EditNote, EditStars, NoteBaseline, personal_picture, require_pick, preview_picture
-from server.rbac import assert_can_cast, assert_can_edit_meta, assert_can_use_ai, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
+from server.rbac import assert_can_cast, assert_can_download, assert_can_edit_meta, assert_can_use_ai, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
 
 
 def _sign_fn(ctx: AppContext):
@@ -883,18 +883,21 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             body = await request.json()
         except Exception:
             body = {}
-        raw_ck = str((body or {}).get("canonical_key") or "").strip()
-        raw_id = int((body or {}).get("metadata_id") or (body or {}).get("id") or 0)
-        force = bool((body or {}).get("force", False))
-        if raw_ck:
+        body = body if isinstance(body, dict) else {}
+        raw_ck = str(body.get("canonical_key") or "").strip()
+        raw_id = int(body.get("metadata_id") or body.get("id") or 0)
+        force = bool(body.get("force", False))
+        if raw_ck and raw_id > 0:
+            cid, ck = raw_id, raw_ck
+        elif raw_ck:
             ck = raw_ck
-            cid = raw_id
+            cid = 0
         elif raw_id > 0:
             cid, ck = resolve_ck_by_id(ctx, raw_id)
         else:
             raise HTTPException(status_code=400, detail="请提供影片编号或 metadata_id")
         assert_item_allowed(ctx, principal, item_id=cid or None, canonical_key=ck)
-        res = ctx.subtitles.analyze_chapters(ck, force=force, user_id=principal.user_id)
+        res = await asyncio.to_thread(ctx.subtitles.analyze_chapters, ck, force=force, user_id=principal.user_id)
         if not res.get("ok", True):
             raise HTTPException(status_code=422, detail=str(res.get("detail") or res.get("note") or "AI 章节拆解失败"))
         raw_tags = [str(t) for t in (res.get("ai_tags") or []) if str(t).strip()]
@@ -1324,6 +1327,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        assert_can_edit_meta(_user)
         body = payload or {}
         check_local_portrait(aid, _user, ctx)
         if body.get("background") is True:
@@ -1426,6 +1430,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        assert_can_edit_meta(_user)
         check_local_portrait(aid, _user, ctx)
         return ctx.discovery.delete_live_portrait(aid)
 
@@ -1458,6 +1463,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         from server.media.live_portrait import get_live_cover_path
 
         cid, _ck = resolve_ck_by_id(ctx, item_id)
+        if _user.auth_mode != "signed":
+            assert_item_allowed(ctx, _user, item_id=cid)
         is_wide = variant.strip().lower() == "wide"
         p = get_live_cover_path(ctx.discovery.assets_dir, cid, wide=is_wide)
         if not p and is_wide:
@@ -1563,9 +1570,12 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         from server.rbac import assert_item_allowed
 
         cid, ck = resolve_ck_by_id(ctx, item_id)
+        assert_can_download(principal)
         assert_item_allowed(ctx, principal, item_id=cid)
         body = payload or {}
         source_id = int(body.get("source_id") or 0)
+        if source_id > 0:
+            assert_source_allowed(ctx, principal, source_id)
         resolved = resolve_local_item_video(ctx.db, cid, source_id=source_id)
         if not resolved:
             raise HTTPException(
@@ -1589,7 +1599,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 tag=ck,
             )
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+            raise HTTPException(status_code=500, detail="导出动图失败，请稍后重试") from exc
         fname = str(res["filename"])
         preview_url = ctx.signer.signed_image_url(f"/api/user/clips/gif/{fname}")
         download_url = ctx.signer.signed_image_url(f"/api/user/clips/gif/{fname}?download=1")
@@ -1641,8 +1651,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         start_sec = max(0.0, float(body.get("start_sec") or 0.0))
         duration_sec = max(2.0, min(6.0, float(body.get("duration_sec") or 3.0)))
         source_id = int(body.get("source_id") or 0)
+        if source_id > 0:
+            assert_source_allowed(ctx, principal, source_id)
 
         if target == "item_cover":
+            assert_can_edit_meta(principal)
             res = generate_item_live_cover(
                 ctx.db,
                 ctx.discovery.assets_dir,
@@ -1669,6 +1682,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             }
 
         if target == "actor_portrait":
+            assert_can_edit_meta(principal)
             actor_id = int(body.get("actor_id") or 0)
             if actor_id <= 0:
                 with ctx.db.catalog_db() as cconn:
@@ -1728,7 +1742,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         qp.setdefault("sort_by", "release")
         qp.setdefault("limit", "30")
         try:
-            return ctx.query_builder.query_items(qp, user_id=principal.user_id, sign_fn=_sign_fn(ctx), card_style="compat")
+            return ctx.query_builder.query_items(
+                qp,
+                user_id=principal.user_id,
+                sign_fn=_sign_fn(ctx),
+                card_style="compat",
+                allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+            )
         except BadFilterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1943,6 +1963,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/preview/{item_id}")
     def compat_prev_meta(item_id: int, source_id: int = Query(0, ge=0), _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, _user, canonical_key=ck)
         return ctx.media_exp.get_preview_meta(ck, source_id=source_id, user_id=_user.user_id)
 
     # --- Comments & Annotations ---
@@ -2268,12 +2289,15 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.post("/subtitles/captcha")
     async def compat_sub_captcha_post(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
+        body = body if isinstance(body, dict) else {}
         try:
             answer = str(body.get("answer") or body.get("code") or "").strip()
             cid = str(body.get("captchaId") or body.get("captcha_id") or "").strip()
-            return ctx.subtitles.submit_javzimu_captcha(cid, answer)
+            return await asyncio.to_thread(ctx.subtitles.submit_javzimu_captcha, cid, answer)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            raise HTTPException(status_code=502, detail="验证码提交失败，请重试") from exc
 
     @router.get("/subtitles/javzimu/status")
     def compat_sub_javzimu_status(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -2281,7 +2305,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.post("/subtitles/save")
     async def compat_sub_save(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(_user)
         body = await request.json()
+        body = body if isinstance(body, dict) else {}
         iid = int(body.get("item_id") or 0)
         if iid <= 0:
             raise HTTPException(status_code=422, detail="item_id 必填")
@@ -2301,12 +2327,16 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.post("/subtitles/auto")
     async def compat_sub_auto(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(_user)
         body = await request.json()
+        body = body if isinstance(body, dict) else {}
         ids = list(body.get("item_ids") or [])
         if body.get("item_id"):
             ids.append(int(body["item_id"]))
         cks = [resolve_ck_by_id(ctx, int(i))[1] for i in ids]
-        return ctx.subtitles.auto_create_task(cks, min_score=int(body.get("min_score") or 60), lang=str(body.get("lang") or "chs"))
+        for ck in cks:
+            assert_item_allowed(ctx, _user, canonical_key=ck)
+        return await asyncio.to_thread(ctx.subtitles.auto_create_task, cks, min_score=int(body.get("min_score") or 60), lang=str(body.get("lang") or "chs"))
 
     @router.get("/subtitles/auto/tasks")
     def compat_sub_auto_tasks(limit: int = 50, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -2321,8 +2351,10 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.post("/subtitles/auto/task/cancel")
     async def compat_sub_auto_cancel(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(_user)
         body = await request.json()
-        return ctx.subtitles.auto_cancel_task(int(body.get("task_id") or 0))
+        body = body if isinstance(body, dict) else {}
+        return await asyncio.to_thread(ctx.subtitles.auto_cancel_task, int(body.get("task_id") or 0))
 
     @router.get("/subtitles/owned")
     def compat_sub_owned(item_id: int = Query(default=0), _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -2349,10 +2381,24 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         scope: str = "all", include_cooldown: bool = True,
         _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.subtitles.health_scan(
+        res = ctx.subtitles.health_scan(
             limit=limit, offset=offset, q=q, status=status, content_type=content_type,
             scope=scope, include_cooldown=include_cooldown,
         )
+        allowed = resolve_allowed_library_keys(ctx, _user)
+        if allowed is not None and isinstance(res.get("items"), list):
+            with ctx.db.catalog_db() as cconn:
+                ph = ",".join("?" for _ in allowed) if allowed else ""
+                ok_cks = {
+                    str(r["canonical_key"])
+                    for r in cconn.execute(
+                        f"SELECT DISTINCT i.canonical_key FROM catalog_items i "
+                        f"JOIN catalog_sources s ON s.item_id = i.id WHERE s.library_key IN ({ph})",
+                        tuple(allowed),
+                    ).fetchall()
+                } if ph else set()
+            res["items"] = [it for it in res["items"] if str(it.get("canonical_key") or "") in ok_cks]
+        return res
 
     @router.get("/subtitles/queue")
     def compat_sub_q(state: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -2360,38 +2406,53 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.post("/subtitles/queue/add")
     async def compat_sub_q_add(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(_user)
         body = await request.json()
+        body = body if isinstance(body, dict) else {}
         cks = [resolve_ck_by_id(ctx, int(i))[1] for i in (body.get("ids") or [])]
-        return ctx.subtitles.queue_add(cks, lang=str(body.get("lang") or "chs"))
+        for ck in cks:
+            assert_item_allowed(ctx, _user, canonical_key=ck)
+        return await asyncio.to_thread(ctx.subtitles.queue_add, cks, lang=str(body.get("lang") or "chs"))
 
     @router.post("/subtitles/queue/set")
     async def compat_sub_q_set(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(_user)
         body = await request.json()
+        body = body if isinstance(body, dict) else {}
         _, ck = resolve_ck_by_id(ctx, int(body.get("metadata_id") or 0))
+        assert_item_allowed(ctx, _user, canonical_key=ck)
         try:
-            return ctx.subtitles.queue_set(ck, str(body.get("action") or ""))
+            return await asyncio.to_thread(ctx.subtitles.queue_set, ck, str(body.get("action") or ""))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/subtitles/queue/clear-dead")
     async def compat_sub_q_clear(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(_user)
         try:
             body = await request.json()
         except Exception:
             body = {}
-        return ctx.subtitles.queue_clear_dead(body.get("states"))
+        body = body if isinstance(body, dict) else {}
+        return await asyncio.to_thread(ctx.subtitles.queue_clear_dead, body.get("states"))
 
     @router.post("/subtitles/queue/match")
     async def compat_sub_q_match(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(_user)
         body = await request.json()
+        body = body if isinstance(body, dict) else {}
         _, ck = resolve_ck_by_id(ctx, int(body.get("metadata_id") or 0))
-        return ctx.subtitles.queue_match(ck, list(body.get("items") or []))
+        assert_item_allowed(ctx, _user, canonical_key=ck)
+        return await asyncio.to_thread(ctx.subtitles.queue_match, ck, list(body.get("items") or []))
 
     @router.post("/subtitles/queue/confirm")
     async def compat_sub_q_confirm(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(_user)
         body = await request.json()
+        body = body if isinstance(body, dict) else {}
         _, ck = resolve_ck_by_id(ctx, int(body.get("metadata_id") or 0))
-        return ctx.subtitles.queue_confirm(ck, chosen=body.get("chosen"), version=str(body.get("version") or ""))
+        assert_item_allowed(ctx, _user, canonical_key=ck)
+        return await asyncio.to_thread(ctx.subtitles.queue_confirm, ck, chosen=body.get("chosen"), version=str(body.get("version") or ""))
 
     @router.get("/subtitles/versions")
     def compat_sub_vers(item_id: int = 0, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -2406,25 +2467,42 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.post("/subtitles/import")
     async def compat_sub_import(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(_user)
         body = await request.json()
+        body = body if isinstance(body, dict) else {}
         iid = int(body.get("item_id") or 0)
         ck = resolve_ck_by_id(ctx, iid)[1] if iid > 0 else ""
+        if ck:
+            assert_item_allowed(ctx, _user, canonical_key=ck)
         try:
-            return ctx.subtitles.import_subtitle_base64(content_b64=str(body.get("content") or ""), filename=str(body.get("filename") or "subtitle.srt"), canonical_key=ck)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @router.post("/subtitles/url")
-    async def compat_sub_url(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        body = await request.json()
-        iid = int(body.get("item_id") or 0)
-        ck = resolve_ck_by_id(ctx, iid)[1] if iid > 0 else ""
-        try:
-            return ctx.subtitles.import_subtitle_url(url=str(body.get("url") or ""), canonical_key=ck)
+            return await asyncio.to_thread(
+                ctx.subtitles.import_subtitle_base64,
+                content_b64=str(body.get("content") or ""),
+                filename=str(body.get("filename") or "subtitle.srt"),
+                canonical_key=ck,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="字幕导入失败，请检查文件格式") from exc
+
+    @router.post("/subtitles/url")
+    async def compat_sub_url(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(_user)
+        body = await request.json()
+        body = body if isinstance(body, dict) else {}
+        iid = int(body.get("item_id") or 0)
+        ck = resolve_ck_by_id(ctx, iid)[1] if iid > 0 else ""
+        if ck:
+            assert_item_allowed(ctx, _user, canonical_key=ck)
+        try:
+            return await asyncio.to_thread(ctx.subtitles.import_subtitle_url, url=str(body.get("url") or ""), canonical_key=ck)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="字幕链接拉取失败，请检查地址后重试") from exc
 
     @router.get("/subtitles/choice")
     def compat_sub_choice_get(item_id: int = 0, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

@@ -9,6 +9,7 @@ import ipaddress
 import json
 import secrets
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -24,6 +25,9 @@ CSRF_HEADER_NAME = "x-avera-csrf"
 SESSION_TTL_DAYS = 30
 PBKDF2_ITERS = 200_000
 AUTH_POLICY_SETTINGS_KEY = "auth_login_policy"
+_TOUCH_THROTTLE_SECONDS = 60.0
+_TOUCH_CACHE_LOCK = threading.Lock()
+_TOUCH_CACHE: dict[str, float] = {}
 
 _UNSET = object()
 
@@ -217,6 +221,16 @@ class AuthService:
         if active_sessions is not None:
             out["active_sessions"] = int(active_sessions)
         return out
+
+    def principal_for_user(self, user_id: int, *, auth_mode: str = "cast") -> AuthPrincipal | None:
+        with self.db.user_db() as conn:
+            row = conn.execute(
+                f"SELECT {_USER_SELECT_COLS} FROM users WHERE id = ?",
+                (int(user_id),),
+            ).fetchone()
+        if not row or bool(row["is_disabled"]):
+            return None
+        return self._row_to_principal(row, auth_mode=auth_mode)
 
     @staticmethod
     def _row_to_principal(
@@ -476,6 +490,17 @@ class AuthService:
 
             if "role" in patch:
                 conn.execute("UPDATE device_sessions SET role = ? WHERE user_id = ? AND revoked_at = ''", (new_role, uid))
+                if cur_role == "admin" and new_role != "admin":
+                    conn.execute(
+                        "UPDATE scoped_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at = ''",
+                        (now_iso, uid),
+                    )
+            if (
+                ("can_cast" in patch and not bool(patch["can_cast"]))
+                or "allowed_library_ids" in patch
+                or ("role" in patch and cur_role == "admin" and new_role != "admin")
+            ):
+                conn.execute("DELETE FROM cast_tokens WHERE user_id = ?", (uid,))
 
             if new_disabled:
                 revoked_sessions = self._revoke_user_credentials_in_conn(conn, uid)
@@ -960,6 +985,20 @@ class AuthService:
     def verify_csrf_and_origin(self, request: Request, expected_csrf: str) -> None:
         self._verify_csrf_and_origin(request, expected_csrf)
 
+    def _should_touch(self, cache_key: str) -> bool:
+        now = time.monotonic()
+        with _TOUCH_CACHE_LOCK:
+            last = _TOUCH_CACHE.get(cache_key)
+            if last is not None and (now - last) < _TOUCH_THROTTLE_SECONDS:
+                return False
+            if len(_TOUCH_CACHE) > 2048:
+                cutoff = now - _TOUCH_THROTTLE_SECONDS
+                stale = [k for k, ts in _TOUCH_CACHE.items() if ts < cutoff]
+                for k in stale:
+                    _TOUCH_CACHE.pop(k, None)
+            _TOUCH_CACHE[cache_key] = now
+            return True
+
     def _resolve_session(self, session_id: str, auth_mode: str, *, touch: bool = True) -> AuthPrincipal | None:
         now_iso = utc_now_iso()
         with self.db.user_db() as conn:
@@ -976,7 +1015,7 @@ class AuthService:
                 return None
             if row["revoked_at"] or row["expires_at"] < now_iso or bool(row["is_disabled"]):
                 return None
-            if touch:
+            if touch and self._should_touch(f"s:{session_id}"):
                 conn.execute(
                     "UPDATE device_sessions SET last_seen_at = ? WHERE session_id = ?",
                     (now_iso, session_id),
@@ -1008,10 +1047,11 @@ class AuthService:
             ).fetchone()
             if not row or row["revoked_at"] or bool(row["is_disabled"]):
                 return None
-            conn.execute(
-                "UPDATE scoped_tokens SET last_used_at = ? WHERE token_id = ?",
-                (now_iso, row["token_id"]),
-            )
+            if self._should_touch(f"t:{row['token_id']}"):
+                conn.execute(
+                    "UPDATE scoped_tokens SET last_used_at = ? WHERE token_id = ?",
+                    (now_iso, row["token_id"]),
+                )
         eff_role = "admin" if row["scope"] in ("mcp:admin", "api") and row["role"] == "admin" else "viewer"
         return self._row_to_principal(
             row,

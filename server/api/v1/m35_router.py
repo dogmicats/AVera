@@ -112,7 +112,10 @@ def build_m35_router() -> APIRouter:
         except Exception:
             body = {}
         dev = str(body.get("device_name") or "Mobile App") if isinstance(body, dict) else "Mobile App"
-        return ctx.prefs_qr.create_qr_session(device_name=dev)
+        try:
+            return await asyncio.to_thread(ctx.prefs_qr.create_qr_session, device_name=dev, ip=client_ip_of(request))
+        except PermissionError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
 
     @router.post("/auth/qr/approve")
     async def v1_qr_approve(
@@ -120,10 +123,14 @@ def build_m35_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        body = await request.json()
-        code = str((body or {}).get("code") or "")
         try:
-            return ctx.prefs_qr.approve_qr_session(
+            body = await request.json()
+        except Exception:
+            body = {}
+        code = str((body or {}).get("code") or "") if isinstance(body, dict) else ""
+        try:
+            return await asyncio.to_thread(
+                ctx.prefs_qr.approve_qr_session,
                 code,
                 user_id=principal.user_id,
                 role=principal.role,
@@ -135,8 +142,16 @@ def build_m35_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/auth/qr/poll")
-    def v1_qr_poll(code: str = Query(default=""), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.prefs_qr.poll_qr_session(code)
+    def v1_qr_poll(
+        request: Request,
+        code: str = Query(default=""),
+        poll_secret: str = Query(default=""),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.prefs_qr.poll_qr_session(code, poll_secret=poll_secret, ip=client_ip_of(request))
+        except PermissionError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
 
     # --- M3.5a: Unified Query, Top-20 Facet Suggestions, Facets, Virtual Facets, Actors, Relations, Curation ---
 
@@ -451,6 +466,7 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/catalog/items/{canonical_key}/cast")
     def v1_item_cast(canonical_key: str, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, _user, canonical_key=canonical_key)
         return ctx.discovery.get_item_cast(canonical_key, user_id=_user.user_id)
 
     @router.get("/collections")
@@ -667,6 +683,7 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/preview/{canonical_key}")
     def v1_preview(canonical_key: str, source_id: int = Query(0, ge=0), _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, _user, canonical_key=canonical_key)
         return ctx.media_exp.get_preview_meta(canonical_key, source_id=source_id, user_id=_user.user_id)
 
     @router.get("/comments/mine")
@@ -810,8 +827,17 @@ def build_m35_router() -> APIRouter:
             body = await request.json()
         except Exception:
             body = {}
+        body = body if isinstance(body, dict) else {}
         try:
-            return {"ok": True, "data": ctx.media_exp.build_item_cover_gif(canonical_key, count=int(body.get("count") or 6), duration=int(body.get("duration") or 700), width=int(body.get("width") or 320), user_id=principal.user_id)}
+            data = await asyncio.to_thread(
+                ctx.media_exp.build_item_cover_gif,
+                canonical_key,
+                count=int(body.get("count") or 6),
+                duration=int(body.get("duration") or 700),
+                width=int(body.get("width") or 320),
+                user_id=principal.user_id,
+            )
+            return {"ok": True, "data": data}
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1424,8 +1450,18 @@ def build_m35_router() -> APIRouter:
             body = await request.json()
         except Exception:
             body = {}
+        body = body if isinstance(body, dict) else {}
         try:
-            return {"ok": True, "data": ctx.media_exp.build_facet_cover_gif(kind, key, count=int((body or {}).get("count") or 6), duration=int((body or {}).get("duration") or 700), width=int((body or {}).get("width") or 320), user_id=_admin.user_id)}
+            data = await asyncio.to_thread(
+                ctx.media_exp.build_facet_cover_gif,
+                kind,
+                key,
+                count=int(body.get("count") or 6),
+                duration=int(body.get("duration") or 700),
+                width=int(body.get("width") or 320),
+                user_id=_admin.user_id,
+            )
+            return {"ok": True, "data": data}
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1476,17 +1512,29 @@ def build_m35_router() -> APIRouter:
 
     @router.post("/subtitles/captcha")
     async def v1_sub_captcha_post(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        body = await request.json()
-        cid = str((body or {}).get("captchaId") or "").strip()
-        ans = str((body or {}).get("answer") or (body or {}).get("code") or "").strip()
         try:
-            return ctx.subtitles.submit_javzimu_captcha(cid, ans)
+            body = await request.json()
+        except Exception:
+            body = {}
+        body = body if isinstance(body, dict) else {}
+        cid = str(body.get("captchaId") or "").strip()
+        ans = str(body.get("answer") or body.get("code") or "").strip()
+        try:
+            return await asyncio.to_thread(ctx.subtitles.submit_javzimu_captcha, cid, ans)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            raise HTTPException(status_code=502, detail="验证码提交失败，请重试") from exc
 
     @router.post("/subtitles/auto")
     async def v1_sub_auto(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        body = await request.json()
+        assert_can_edit_meta(_u)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="请求体必须为 JSON 对象")
         cks = [str(x).strip() for x in (body.get("canonical_keys") or []) if str(x).strip()]
         if not cks and body.get("canonical_key"):
             cks = [str(body["canonical_key"]).strip()]
@@ -1498,7 +1546,11 @@ def build_m35_router() -> APIRouter:
                         cks.append(str(r["canonical_key"]))
         if not cks:
             raise HTTPException(status_code=400, detail="canonical_keys 或 canonical_key 必填")
-        return ctx.subtitles.auto_create_task(cks, min_score=int(body.get("min_score") or 60), lang=str(body.get("lang") or "chs"))
+        for ck in cks:
+            assert_item_allowed(ctx, _u, canonical_key=ck)
+        return await asyncio.to_thread(
+            ctx.subtitles.auto_create_task, cks, min_score=int(body.get("min_score") or 60), lang=str(body.get("lang") or "chs")
+        )
 
     @router.get("/subtitles/auto/tasks")
     def v1_sub_auto_tasks(limit: int = 50, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1517,8 +1569,13 @@ def build_m35_router() -> APIRouter:
 
     @router.post("/subtitles/auto/task/cancel")
     async def v1_sub_auto_cancel(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        body = await request.json()
-        return ctx.subtitles.auto_cancel_task(int((body or {}).get("id") or 0))
+        assert_can_edit_meta(_u)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        body = body if isinstance(body, dict) else {}
+        return await asyncio.to_thread(ctx.subtitles.auto_cancel_task, int(body.get("id") or 0))
 
     @router.get("/subtitles/owned")
     def v1_sub_owned(
@@ -1541,28 +1598,53 @@ def build_m35_router() -> APIRouter:
 
     @router.post("/subtitles/queue/set")
     async def v1_sub_q_set(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        body = await request.json()
-        return ctx.subtitles.queue_set(str(body.get("canonical_key") or ""), str(body.get("action") or body.get("state") or "pending"))
+        assert_can_edit_meta(_u)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="请求体必须为 JSON 对象")
+        ck = str(body.get("canonical_key") or "")
+        if ck:
+            assert_item_allowed(ctx, _u, canonical_key=ck)
+        return await asyncio.to_thread(ctx.subtitles.queue_set, ck, str(body.get("action") or body.get("state") or "pending"))
 
     @router.post("/subtitles/queue/clear-dead")
     def v1_sub_q_clear_dead(_u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(_u)
         return ctx.subtitles.queue_clear_dead()
 
     @router.post("/subtitles/queue/match")
     async def v1_sub_q_match(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        body = await request.json()
+        assert_can_edit_meta(_u)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="请求体必须为 JSON 对象")
         ck = str(body.get("canonical_key") or "")
         assert_item_allowed(ctx, _u, canonical_key=ck)
         items = body.get("items")
         if not isinstance(items, list):
             search = await asyncio.to_thread(ctx.subtitles.search_online, canonical_key=ck, query=str(body.get("q") or ""))
             items = search.get("items", [])
-        return ctx.subtitles.queue_match(ck, items)
+        return await asyncio.to_thread(ctx.subtitles.queue_match, ck, items)
 
     @router.post("/subtitles/queue/confirm")
     async def v1_sub_q_confirm(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        body = await request.json()
-        return ctx.subtitles.queue_confirm(str(body.get("canonical_key") or ""), chosen=body.get("chosen"), version=str(body.get("version") or ""))
+        assert_can_edit_meta(_u)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="请求体必须为 JSON 对象")
+        ck = str(body.get("canonical_key") or "")
+        if ck:
+            assert_item_allowed(ctx, _u, canonical_key=ck)
+        return await asyncio.to_thread(ctx.subtitles.queue_confirm, ck, chosen=body.get("chosen"), version=str(body.get("version") or ""))
 
     @router.get("/subtitles/versions")
     def v1_sub_versions(canonical_key: str = "", _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1574,29 +1656,59 @@ def build_m35_router() -> APIRouter:
         source = str(body.get("source_id", 0))
         if not source.isdecimal() or len(source) > 18:
             raise HTTPException(422, "请重新选择播放版本。")
-        return SubtitleAccess(ctx, _u).load(
+        return await asyncio.to_thread(
+            SubtitleAccess(ctx, _u).load,
             str(body.get("canonical_key") or ""), str(body.get("filename") or ""), int(source),
         )
 
     @router.post("/subtitles/import")
     async def v1_sub_import(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        body = await request.json()
+        assert_can_edit_meta(_u)
         try:
-            return ctx.subtitles.import_subtitle_base64(
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="请求体必须为 JSON 对象")
+        ck = str(body.get("canonical_key") or "")
+        if ck:
+            assert_item_allowed(ctx, _u, canonical_key=ck)
+        try:
+            return await asyncio.to_thread(
+                ctx.subtitles.import_subtitle_base64,
                 content_b64=str(body.get("content") or body.get("data") or ""),
                 filename=str(body.get("filename") or body.get("name") or "subtitle.srt"),
-                canonical_key=str(body.get("canonical_key") or ""),
+                canonical_key=ck,
             )
-        except Exception as exc:
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="字幕导入失败，请检查文件格式") from exc
 
     @router.post("/subtitles/url")
     async def v1_sub_url(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        body = await request.json()
+        assert_can_edit_meta(_u)
         try:
-            return ctx.subtitles.import_subtitle_url(url=str(body.get("url") or ""), canonical_key=str(body.get("canonical_key") or ""))
-        except Exception as exc:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="请求体必须为 JSON 对象")
+        ck = str(body.get("canonical_key") or "")
+        if ck:
+            assert_item_allowed(ctx, _u, canonical_key=ck)
+        try:
+            return await asyncio.to_thread(
+                ctx.subtitles.import_subtitle_url,
+                url=str(body.get("url") or ""),
+                canonical_key=ck,
+            )
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="字幕链接拉取失败，请检查地址后重试") from exc
 
     @router.get("/subtitles/choice")
     def v1_sub_choice_get(canonical_key: str = Query(...), principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

@@ -468,7 +468,7 @@ class ResourceSnifferService:
                     continue
                 tried.append(f"plugin:{pid}")
                 try:
-                    result = plugin_manager.invoke_action(pid, hook, payload).get("result") if action else fn(payload)
+                    result = plugin_manager.invoke_action(pid, hook, payload, is_admin=False).get("result") if action else fn(payload)
                     collect(f"plugin:{pid}", result)
                 except Exception:
                     failed.add(f"plugin:{pid}")
