@@ -1,6 +1,6 @@
 # AVera 展示升级 · 内容核对与功能导览拍摄提案
 
-**三支是试拍顺序。** 全部拍摄建议已经分配到官网 17 节，每节一支主片，另有 63 支按具体问题选看的短片。先试 [穿搭和剧情一起选](FEATURE_STORYBOARDS.md#shot-02)，再试多版本和对白跳播。所有镜头都处于方案阶段。
+**首批三支已接入功能导览。** [联合筛选](../showcase/features.html#advanced-filters)、[多版本](../showcase/features.html#wait)和[对白跳播](../showcase/features.html#dialogue)均可点播。完整计划按官网 17 节编排，每节一支主片，另有 63 支按具体问题选看的短片。
 
 [完整分镜 · 80 支 / 269 镜](FEATURE_STORYBOARDS.md#contents) · [新旧功能核对](FEATURE_STORYBOARDS.md#changes) · [按素材排拍摄](FEATURE_STORYBOARDS.md#schedule) · [各节怎么放](#treatments) · [试拍](#scripts) · [画面与验收](#craft) · [本地官网](../showcase/index.html)
 
@@ -55,7 +55,7 @@
 
 官网保留 17 个主题锚点和 47 处可放大实拍。新加的[手动建档](../showcase/features.html#add-number)、[复查想看](../showcase/features.html#wanted-review)和[刷片范围](../showcase/features.html#shorts)都能直接定位。更多界面变动按[18 组新旧入口](FEATURE_STORYBOARDS.md#changes)查找，每组都能跳到具体分镜。
 
-**建议原位取景。** 保留当前目录、步骤说明与全部深链接。将来试拍时，优先在原图位置试放主片。选看短片跟着各自的小标题走，同一动作多处用到时只拍一次。参数、权限与风险提示始终能停下来读。
+**原位点播。** 保留当前目录、步骤说明与全部深链接。点图放大，点「看操作」播放，关闭后回到原处。选看短片跟着各自的小标题走，同一动作多处用到时只拍一次。参数、权限与风险提示始终能停下来读。
 
 **本地检查**　Chrome 以 1440、390、320 像素宽分别检查。正文没有横向溢出，改动的站内链接可达，实拍可放大并按 Esc 关闭。390 像素宽时整页约 35,331 像素高，主片和选看短片适合按需加载。窄屏为浏览器模拟。
 
@@ -84,7 +84,7 @@
 
 1. [02 穿搭和剧情一起选](FEATURE_STORYBOARDS.md#shot-02)。检验观众能不能跟上两个条件、认出同一部作品，并在保存后找到片单。
 2. [01 一部电影，两个版本](FEATURE_STORYBOARDS.md#shot-01)。检验一张海报与两份文件的关系能否只靠画面讲清楚。
-3. [03 从一句台词到那一秒](FEATURE_STORYBOARDS.md#shot-03)。从命中词、选版时间到播放器原句，验证跳播落点。
+3. [03 从一句台词到那一秒](FEATURE_STORYBOARDS.md#shot-03)。从命中词跳到播放器原句，核对对白时间与章首的差别。
 
 其余各支同样有逐秒分镜。比如从[无视频建档](FEATURE_STORYBOARDS.md#shot-71)到[等特定版本](FEATURE_STORYBOARDS.md#shot-10)，从[换人或换场景](FEATURE_STORYBOARDS.md#shot-23)到[跨作品找桥段](FEATURE_STORYBOARDS.md#shot-26)，从[执笔成书](FEATURE_STORYBOARDS.md#shot-47)到[同屏伴读](FEATURE_STORYBOARDS.md#shot-49)。拍摄按[九组素材](FEATURE_STORYBOARDS.md#schedule)集中取景，页面按观众要解决的问题展示。
 

@@ -23,6 +23,7 @@ import {
   Lock,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   SlidersHorizontal,
@@ -57,6 +58,7 @@ import {
   SkeletonBlock,
 } from '@/components/ui/GlassKit';
 import { PosterCard } from '@/components/media/PosterCard';
+import { CardArtwork, getArtworkAccountScope } from '@/components/media/CardArtwork';
 import { DEFAULT_CARD_TITLE_FIELDS, formatDisplayTitle, MarkBadges, type CardTitleField } from '@/components/media/MarkBadges';
 import { askConfirm } from '@/components/ui/ConfirmDialog';
 import { CreatorWallView, StudioWallView } from '@/components/media/CreatorWallView';
@@ -113,6 +115,19 @@ const YEAR_PRESETS: Array<{ key: string; label: string; from: string; to: string
   { key: '2015-2019', label: '2015–2019', from: '2015', to: '2019' },
   { key: 'pre2015', label: '2014 及以前', from: '', to: '2014' },
 ];
+
+function useDebouncedText(value: string, delay = 250): string {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    if (!value.trim()) {
+      setDebounced('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebounced(value), delay);
+    return () => window.clearTimeout(timer);
+  }, [value, delay]);
+  return debounced;
+}
 
 function useGridCols(layout: LayoutMode, densityPref: number): number {
   const [w, setW] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1280));
@@ -176,10 +191,13 @@ export const LibraryPage: React.FC = () => {
   const savedView = savedViews.find((view) => view.id === searchParams.get('sv'));
   const contentType = searchParams.get('ct') ?? savedView?.contentType ?? '';
   const activeGroupKey = searchParams.get('group')?.trim() ?? savedView?.groupKey ?? '';
+  const accountOwner = authUser ? getAccountSessionKey(authUser, transportCfg) : '';
+  const artworkAccountScope = getArtworkAccountScope(authUser);
   const groups = useQuery({
-    queryKey: ['smart-groups'],
+    queryKey: ['smart-groups', accountOwner],
     queryFn: fetchSmartGroupsV1,
     enabled: !transport.isDemoMode(),
+    staleTime: 60_000,
   });
   const smartGroups = groups.data ?? [];
   const activeGroup = smartGroups.find((g) => g.group_key === activeGroupKey);
@@ -378,7 +396,17 @@ export const LibraryPage: React.FC = () => {
     }
     return 'desc';
   });
+  const [randomSeed, setRandomSeed] = useState(() => String(Date.now()));
+  const rollRandomSeed = () => {
+    setRandomSeed((prev) => {
+      const next = String(Date.now());
+      return next === prev ? String(Date.now() + 1) : next;
+    });
+  };
   const setSort = (next: string) => {
+    if (next === 'random' && sort !== 'random') {
+      rollRandomSeed();
+    }
     setSortState(next);
     try {
       localStorage.setItem('avera_lib_sort', next);
@@ -433,6 +461,10 @@ export const LibraryPage: React.FC = () => {
   const [studio, setStudio] = useState(() => searchParams.get('studio') || '');
   const [series, setSeries] = useState('');
   const [director, setDirector] = useState('');
+  const debouncedPrefix = useDebouncedText(prefix, 250);
+  const debouncedStudio = useDebouncedText(studio, 250);
+  const debouncedSeries = useDebouncedText(series, 250);
+  const debouncedDirector = useDebouncedText(director, 250);
   const [tagNames, setTagNames] = useState<string[]>(() => {
     const raw = searchParams.get('tag') || searchParams.get('tags') || '';
     return raw ? raw.split(',').map((s) => s.trim()).filter(Boolean) : [];
@@ -503,7 +535,7 @@ export const LibraryPage: React.FC = () => {
   const historyKey = useMemo(() => ['library-return', memoryAccess.scope, location.key, location.search],
     [memoryAccess.scope, location.key, location.search]);
   const resumed = useMemo(() => nav === 'POP' && memoryAccess.scope
-    ? qc.getQueryData<{ filters: Omit<SavedView, 'id' | 'name'>; advanced: boolean; open: boolean }>(historyKey)
+    ? qc.getQueryData<{ filters: Omit<SavedView, 'id' | 'name'>; advanced: boolean; open: boolean; randomSeed?: string }>(historyKey)
     : undefined, [nav, memoryAccess.scope, historyKey, qc]);
 
   React.useLayoutEffect(() => {
@@ -515,6 +547,7 @@ export const LibraryPage: React.FC = () => {
     if (sv) {
       setLibraryIds(sv.libraryIds || []);
       setSort(sv.sort || 'recent');
+      if (resumed?.randomSeed) setRandomSeed(resumed.randomSeed);
       setOrder(sv.order || 'desc');
       setMarks(sv.marks || []);
       setMinRating(sv.minRating || 0);
@@ -610,8 +643,9 @@ export const LibraryPage: React.FC = () => {
   }, []);
 
   const { data: cfg } = useQuery({
-    queryKey: ['client-config'],
+    queryKey: ['client-config', accountOwner],
     queryFn: fetchClientConfig,
+    staleTime: 300_000,
   });
 
   const {
@@ -653,10 +687,12 @@ export const LibraryPage: React.FC = () => {
   const hiddenLibraryCount = Math.max(0, libraries.length - visibleLibraries.length);
   // Include overrides are members even outside the saved years. Only new filters
   // may hide them. Keep the saved bounds for derived groups and older servers.
-  const savedFrom = [activeGroup?.filter.year_from, yearFrom.trim()].filter(Boolean).sort().at(-1);
-  const savedTo = [activeGroup?.filter.year_to, yearTo.trim()].filter(Boolean).sort()[0];
-  const from = activeGroup?.include_keys?.length ? yearFrom.trim() || undefined : savedFrom;
-  const to = activeGroup?.include_keys?.length ? yearTo.trim() || undefined : savedTo;
+  const validYearFrom = /^\d{4}$/.test(yearFrom.trim()) ? yearFrom.trim() : '';
+  const validYearTo = /^\d{4}$/.test(yearTo.trim()) ? yearTo.trim() : '';
+  const savedFrom = [activeGroup?.filter.year_from, validYearFrom].filter(Boolean).sort().at(-1);
+  const savedTo = [activeGroup?.filter.year_to, validYearTo].filter(Boolean).sort()[0];
+  const from = activeGroup?.include_keys?.length ? validYearFrom || undefined : savedFrom;
+  const to = activeGroup?.include_keys?.length ? validYearTo || undefined : savedTo;
 
   const isPersonalTagFacet = facetKind === 'user_tag_id';
   const personalTagLabel = isPersonalTagFacet && memoryAccess.enabled
@@ -690,6 +726,7 @@ export const LibraryPage: React.FC = () => {
       qmode,
       sort,
       order,
+      randomSeed: sort === 'random' ? randomSeed : undefined,
       libraryIds,
       marks,
       minRating,
@@ -700,10 +737,10 @@ export const LibraryPage: React.FC = () => {
       onlineOnly: onlineOnly || undefined,
       yearFrom: from,
       yearTo: to,
-      prefix: prefix.trim() || undefined,
-      studio: studio.trim() || undefined,
-      series: series.trim() || undefined,
-      director: director.trim() || undefined,
+      prefix: debouncedPrefix.trim() || undefined,
+      studio: debouncedStudio.trim() || undefined,
+      series: debouncedSeries.trim() || undefined,
+      director: debouncedDirector.trim() || undefined,
       tagNames: tagNames.length > 0 ? tagNames : undefined,
       collectionId: collectionId > 0 ? collectionId : undefined,
       facetKind: facetKind || undefined,
@@ -1208,7 +1245,7 @@ export const LibraryPage: React.FC = () => {
   const buildGroupFilterSpec = () => {
     const libraryKeys = libraries.filter((lib) => libraryIds.includes(lib.id) && lib.key).map((lib) => lib.key);
     const param = browseParams(browseQuery);
-    for (const key of ['limit', 'offset', 'order', 'sort', 'series_collapse', 'group_key', 'library_id', 'libs']) param.delete(key);
+    for (const key of ['limit', 'offset', 'order', 'sort', 'random_seed', 'series_collapse', 'group_key', 'library_id', 'libs']) param.delete(key);
     if (libraryKeys.length) param.set('libs', libraryKeys.join(','));
     return {
       library_query: Object.fromEntries(param),
@@ -1219,10 +1256,10 @@ export const LibraryPage: React.FC = () => {
       q: effectiveQuery || undefined,
       year_from: savedFrom || undefined,
       year_to: savedTo || undefined,
-      studio: studio.trim() || undefined,
+      studio: debouncedStudio.trim() || undefined,
       tags: tagNames.length > 0 ? tagNames : undefined,
-      series: series.trim() || undefined,
-      prefix: prefix.trim() || undefined,
+      series: debouncedSeries.trim() || undefined,
+      prefix: debouncedPrefix.trim() || undefined,
       state: watchState || undefined,
       min_score: minScore > 0 ? minScore : undefined,
       online_only: onlineOnly || undefined,
@@ -1288,9 +1325,9 @@ export const LibraryPage: React.FC = () => {
   // visit starts fresh, browser Back returns to the exact selection.
   useEffect(() => {
     if (memoryAccess.scope) qc.setQueryData(historyKey, {
-      filters: currentFilters, advanced: showAdvanced, open: showFilters,
+      filters: currentFilters, advanced: showAdvanced, open: showFilters, randomSeed,
     });
-  }, [qc, historyKey, memoryAccess.scope, browseSignature, showFilters, showAdvanced, q]);
+  }, [qc, historyKey, memoryAccess.scope, browseSignature, showFilters, showAdvanced, q, randomSeed]);
 
   const confirmSaveView = async () => {
     if (saving || (canGroup && previewFetching)) return;
@@ -1367,6 +1404,47 @@ export const LibraryPage: React.FC = () => {
     setFacetKind('');
     setFacetName('');
     setSearchParams({});
+  };
+
+  const goToAdvancedFilter = (tab?: 'cast') => {
+    const sp = new URLSearchParams();
+    if (tab) sp.set('tab', tab);
+    if (activeGroupKey) sp.set('group', activeGroupKey);
+    if (contentType) sp.set('ct', contentType);
+    if (libraryIds.length) sp.set('libs', libraryIds.join(','));
+    if (q.trim()) sp.set('q', q.trim());
+    if (stock && stock !== 'all' && stock !== 'owned') sp.set('stock', stock);
+    if (criteria.sub === '1' || criteria.sub === 'zh') sp.set('sub', 'zh');
+    if (marks.length) sp.set('marks', marks.join(','));
+    if (watchState === 'rated') {
+      sp.set('myrating', String(Math.max(4, minRating)));
+    } else {
+      if (watchState) sp.set('state', watchState);
+      if (minRating > 0) sp.set('myrating', String(minRating));
+    }
+    if (watchLaterOnly) sp.set('watchlater', '1');
+    if (minScore > 0) sp.set('min_score', String(minScore));
+    if (multiOnly) sp.set('multi', '1');
+    if (validYearFrom) sp.set('year_from', validYearFrom);
+    if (validYearTo) sp.set('year_to', validYearTo);
+    if (prefix.trim()) sp.set('prefix', prefix.trim().toUpperCase());
+    if (studio.trim()) sp.set('studio', studio.trim());
+    if (series.trim()) sp.set('series', series.trim());
+    if (director.trim()) sp.set('director', director.trim());
+    if (tagNames.length) sp.set('tag_names', tagNames.join(','));
+    if (femaleN.length) sp.set('female_n', femaleN.join(','));
+    if (femaleMin > 0) sp.set('female_min', String(femaleMin));
+    if (maleN.length) sp.set('male_n', maleN.join(','));
+    if (maleMin > 0) sp.set('male_min', String(maleMin));
+    const ageMap: Record<string, string> = {
+      '18-22': '18-22',
+      '23-28': '23-27',
+      '29-35': '28-35',
+      '36+': '35+',
+    };
+    if (ageBand && ageMap[ageBand]) sp.set('age', ageMap[ageBand]);
+    const qs = sp.toString();
+    navigate(qs ? `/advanced-filter?${qs}` : '/advanced-filter');
   };
 
   return (
@@ -1698,6 +1776,17 @@ export const LibraryPage: React.FC = () => {
               onClick={() => setOrder(order === 'desc' ? 'asc' : 'desc')}>
               {order === 'desc' ? <ArrowDown className="w-4 h-4" /> : <ArrowUp className="w-4 h-4" />}
             </GlassIconButton>
+            {sort === 'random' ? (
+              <GlassIconButton
+                className="!w-8 !h-8"
+                edgeLight={false}
+                title="换一批随机排序"
+                aria-label="换一批随机排序"
+                onClick={rollRandomSeed}
+              >
+                <RefreshCw className="w-4 h-4" />
+              </GlassIconButton>
+            ) : null}
           </div>
           {(() => {
             const panelFilterCount = libraryIds.length + marks.length + (minRating > 0 ? 1 : 0) + advancedActiveCount;
@@ -1729,27 +1818,7 @@ export const LibraryPage: React.FC = () => {
           })()}
           <GlassCapsule
             size="sm"
-            onClick={() => {
-              const sp = new URLSearchParams();
-              if (activeGroupKey) sp.set('group', activeGroupKey);
-              if (contentType) sp.set('ct', contentType);
-              if (libraryIds.length) sp.set('libs', libraryIds.join(','));
-              if (q.trim()) sp.set('q', q.trim());
-              if (stock && stock !== 'all' && stock !== 'owned') sp.set('stock', stock);
-              if (marks.length) sp.set('marks', marks.join(','));
-              if (watchState) sp.set('state', watchState);
-              if (minRating > 0) sp.set('myrating', String(minRating));
-              if (minScore > 0) sp.set('min_score', String(minScore));
-              if (multiOnly) sp.set('multi', '1');
-              if (yearFrom.trim()) sp.set('year_from', yearFrom.trim());
-              if (yearTo.trim()) sp.set('year_to', yearTo.trim());
-              if (studio.trim()) sp.set('studio', studio.trim());
-              if (series.trim()) sp.set('series', series.trim());
-              if (director.trim()) sp.set('director', director.trim());
-              if (tagNames.length) sp.set('tag_names', tagNames.join(','));
-              const qs = sp.toString();
-              navigate(qs ? `/advanced-filter?${qs}` : '/advanced-filter');
-            }}
+            onClick={() => goToAdvancedFilter()}
             title={
               activeGroup
                 ? `带入片单「${activeGroup.name}」与当前条件进入高级筛选`
@@ -2216,7 +2285,7 @@ export const LibraryPage: React.FC = () => {
               <input
                 value={studio}
                 onChange={(e) => setStudio(e.target.value)}
-                placeholder="片商（精确名，如 S1）"
+                placeholder="片商（如 S1）"
                 className="w-40 px-2.5 py-1 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)]"
               />
               <input
@@ -2287,7 +2356,7 @@ export const LibraryPage: React.FC = () => {
               </div>
               <button
                 type="button"
-                onClick={() => navigate('/advanced-filter')}
+                onClick={() => goToAdvancedFilter('cast')}
                 className="text-[var(--ink)] hover:underline cursor-pointer"
               >
                 需要指定多位演员找共演？前往「高级筛选」→
@@ -2437,11 +2506,12 @@ export const LibraryPage: React.FC = () => {
                               已遮罩
                             </div>
                           ) : (
-                            <img
-                              src={transport.resolveMediaUrl(item.fanart || item.poster)}
-                              alt={item.number}
+                            <CardArtwork
+                              scopeKey={`${artworkAccountScope}:list:${item.id}`}
+                              sources={[item.fanart, item.poster]}
                               loading="lazy"
-                              className="w-full h-full object-cover"
+                              fallbackMode="resume"
+                              className="w-full h-full"
                             />
                           )}
                           {item.duration && item.duration > 0 && item.position && item.position > 0 ? (
@@ -2468,12 +2538,17 @@ export const LibraryPage: React.FC = () => {
                             ) : null}
                           </div>
                           <div className="text-sm font-medium text-white truncate mt-0.5">
-                            {bossMode
-                              ? '已开启隐私保护模式'
-                              : formatDisplayTitle(
-                                  item,
-                                  (cloudPrefs.card_title_fields as CardTitleField[] | undefined) || DEFAULT_CARD_TITLE_FIELDS,
-                                )}
+                            {(() => {
+                              if (bossMode) return '已开启隐私保护模式';
+                              const effectiveFields =
+                                (cloudPrefs.card_title_fields as CardTitleField[] | undefined) || DEFAULT_CARD_TITLE_FIELDS;
+                              const isDefaultTemplate =
+                                effectiveFields.length === DEFAULT_CARD_TITLE_FIELDS.length &&
+                                effectiveFields.every((field, idx) => field === DEFAULT_CARD_TITLE_FIELDS[idx]);
+                              return isDefaultTemplate
+                                ? formatDisplayTitle(item, ['title'], true)
+                                : formatDisplayTitle(item, effectiveFields);
+                            })()}
                           </div>
                           <div className="text-xs text-[var(--text-dim)] truncate">
                             {bossMode
@@ -2489,7 +2564,8 @@ export const LibraryPage: React.FC = () => {
                         <div className="flex items-center gap-1.5 shrink-0">
                           <GlassIconButton
                             className="!w-8 !h-8"
-                            title="QuickLook"
+                            title="快速预览"
+                            aria-label="快速预览"
                             onClick={(e) => {
                               e.stopPropagation();
                               openQuickLook(item, items);

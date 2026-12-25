@@ -1140,6 +1140,8 @@ class UnifiedQueryBuilder:
         req_marks_filter = _parse_str_csv(str(params.get("marks") or ""), max_items=8)
         orientation_filter = str(params.get("orientation") or "").strip().lower()
         duration_bucket = str(params.get("duration_bucket") or "").strip().lower()
+        if duration_bucket not in ("", "short", "medium", "feature", "long", "under_30m", "30_90m", "90_150m", "over_150m", "epic"):
+            raise BadFilterError("无效的时长分段参数")
         has_metadata_raw = params.get("has_metadata")
         stock = str(params.get("stock") or "all").strip()
         if stock not in STOCK:
@@ -1350,7 +1352,13 @@ class UnifiedQueryBuilder:
                         continue
                     elif duration_bucket == "feature" and not (2700 <= rt_s <= 9000):
                         continue
-                    elif duration_bucket == "long" and not (rt_s > 9000):
+                    elif duration_bucket == "under_30m" and not (0 < rt_s < 1800):
+                        continue
+                    elif duration_bucket == "30_90m" and not (1800 <= rt_s < 5400):
+                        continue
+                    elif duration_bucket == "90_150m" and not (5400 <= rt_s <= 9000):
+                        continue
+                    elif duration_bucket in ("long", "over_150m", "epic") and not (rt_s > 9000):
                         continue
                 if has_metadata_raw is not None and str(has_metadata_raw).strip() != "":
                     want_hm = str(has_metadata_raw).strip().lower() in ("1", "true", "yes")
@@ -1390,9 +1398,9 @@ class UnifiedQueryBuilder:
                         if facet_kind == "tag" and facet_name not in tags:
                             continue
 
-                if series_name and str(r["series"] or "") != series_name:
+                if series_name and norm_query(series_name) not in norm_query(str(r["series"] or "")):
                     continue
-                if studio_name and str(r["studio"] or "") != studio_name:
+                if studio_name and norm_query(studio_name) not in norm_query(str(r["studio"] or "")):
                     continue
                 if any(term in norm_query(str(r["studio"] or "")) for term in excluded_studios):
                     continue
@@ -1435,13 +1443,17 @@ class UnifiedQueryBuilder:
                 if ctype_vals and str(r["content_type"] or "").upper() not in ctype_vals:
                     continue
                 if "LTX" in req_marks_filter or mosaic_vals == ["LTX"]:
-                    subtitles = (True if sub_raw in ("1", "true", "yes") else
-                                 False if sub_raw in ("0", "false", "no") else None)
+                    subtitles = (True if sub_raw in ("1", "true", "yes", "zh", "any") else
+                                 False if sub_raw in ("0", "false", "no", "none") else None)
                     if not matches_ltx_edition(
                         sinfo, req_marks_filter, subtitles, online=online_only, stock=stock,
                         folders=folder_scopes_parsed, libraries=tuple(req_lib_keys),
                     ):
                         continue
+                elif sub_raw in ("zh", "any") and not (sinfo["has_sub"] or "中字" in compute_marks(sinfo["vtags"], has_external_sub=sinfo["has_sub"])):
+                    continue
+                elif sub_raw == "none" and not facts_limits and (sinfo["has_sub"] or "中字" in compute_marks(sinfo["vtags"], has_external_sub=sinfo["has_sub"])):
+                    continue
                 elif sub_raw in ("1", "true", "yes") and not sinfo["has_sub"]:
                     continue
                 elif sub_raw in ("0", "false", "no") and sinfo["has_sub"] and not facts_limits:
