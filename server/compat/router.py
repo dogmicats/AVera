@@ -205,11 +205,12 @@ def _home_posters(
     cover_candidates.sort(key=priority)
     posters: list[str] = []
     picked: set[int] = set()
+    from server.media.thumbs import revised_urls
     for row in cover_candidates:
         cid = int(row["id"])
         if cid in picked:
             continue
-        urls = ctx.sign_media_urls(cid)
+        urls = revised_urls(ctx.sign_media_urls(cid), row)
         url = urls["thumb_md"] if row["poster_path"] else urls["thumb_orig"]
         if url and url not in posters:
             posters.append(url)
@@ -619,7 +620,10 @@ def build_compat_router() -> APIRouter:
             allowed_library_keys=allowed_libs,
         )
 
-        if not hero_pool:
+        hero_filter_active = any(
+            str(qp.get(k) or "").strip() for k in ("pstate", "pyear_from", "ptag", "pmin_score")
+        )
+        if not hero_pool and not hero_filter_active:
             # A small library can fit entirely in the banner row.
             hero_pool = [dict(card) for card in cards if card["canonical_key"] not in hidden_home][:5]
             ctx.discovery.attach_history_progress(hero_pool, user_id=principal.user_id)

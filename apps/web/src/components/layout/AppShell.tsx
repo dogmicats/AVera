@@ -969,11 +969,11 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                   toggleSearch();
                 }}
                 title="搜索影片、演员、番号" aria-label="全局搜索"
-                className="flex-1 min-w-9 overflow-hidden max-w-xl h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-full glass-bar edge-light-subtle edge-light flex items-center justify-between gap-3 text-left text-[13px] text-[var(--text-dim)] hover:text-white transition-colors cursor-pointer"
+                className="flex-1 min-w-[84px] overflow-hidden max-w-xl h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-full glass-bar edge-light-subtle edge-light flex items-center justify-between gap-2 sm:gap-3 text-left text-[13px] text-[var(--text-dim)] hover:text-white transition-colors cursor-pointer"
               >
-                <span className="inline-flex items-center gap-2.5 min-w-0">
+                <span className="inline-flex items-center gap-1.5 sm:gap-2.5 min-w-0">
                   <Search className="w-4 h-4 text-[var(--ink)] shrink-0" />
-                  <span className="md:hidden whitespace-nowrap">全库搜</span>
+                  <span className="md:hidden truncate">搜索片名、演员…</span>
                   <span className="hidden md:block truncate">搜演员、片名、番号，或按描述找…</span>
                 </span>
                 <kbd className="hidden lg:inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium bg-white/10 text-white/80 border border-white/15 shrink-0">

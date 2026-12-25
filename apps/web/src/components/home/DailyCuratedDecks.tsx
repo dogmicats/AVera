@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   BookmarkPlus,
@@ -57,6 +57,18 @@ export const DailyCuratedDecks: React.FC<DailyCuratedDecksProps> = ({ decks, onS
   const [activeDeck, setActiveDeck] = useState<DailyDeck | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [savedIds, setSavedIds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (!activeDeck) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setActiveDeck(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeDeck]);
 
   if (!decks.length) return null;
 
@@ -215,6 +227,9 @@ export const DailyCuratedDecks: React.FC<DailyCuratedDecksProps> = ({ decks, onS
       {/* Curated deck detail modal */}
       {activeDeck ? (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={activeDeck.title}
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-md p-0 sm:p-4"
           onClick={() => setActiveDeck(null)}
         >

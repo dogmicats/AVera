@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useNavigate, useNavigationType } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BookOpen,
@@ -27,7 +27,6 @@ import {
   buildFacetCoverGif,
   deleteCoverAny,
   fetchHome,
-  fetchPlotTags,
   uploadCoverAny,
   type HeroPoolFilter,
 } from '@/api/client';
@@ -51,28 +50,30 @@ import {
 import { CardArtwork, getArtworkAccountScope } from '@/components/media/CardArtwork';
 import { CategoryCoverCard } from '@/components/media/CategoryCoverCard';
 import { PosterCard } from '@/components/media/PosterCard';
-import { SceneArt, collectPlotTagArt } from '@/components/media/SceneArt';
-import { buildPlotTagUrl, capturePlotCardOrigin } from '@/components/discover/PlotTagHeroMorph';
 import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
 import { ArrivalsEntry } from '@/components/Arrivals';
 import { HeroPreview, useOnStage, type StageStatus } from '@/components/home/HeroPreview';
 import { DailyCuratedDecks } from '@/components/home/DailyCuratedDecks';
 import { useTonight } from '@/components/Tonight';
-import { useApp } from '@/state/appStore';
+import { getAccountSessionKey, useApp } from '@/state/appStore';
+
+const HOME_SCROLL_PREFIX = 'avera:home:scroll:';
 
 export const HomePage: React.FC = () => {
   const navigate = useNavigate();
+  const navigationType = useNavigationType();
   const qc = useQueryClient();
-  const { cloudPrefs, authUser, pushToast } = useApp();
+  const { cloudPrefs, authUser, transportCfg, pushToast } = useApp();
   const tonight = useTonight();
   const isAdmin = !authUser || authUser.role === 'admin';
   const artworkAccountScope = getArtworkAccountScope(authUser);
+  const smartGroupsOwner = authUser ? getAccountSessionKey(authUser, transportCfg) : '';
   const { data: expCap, hasLoaded: expCapLoaded } = useExperienceCapabilities();
   const canConfigureAi = expCapLoaded ? expCap.can_configure : isAdmin;
   const [heroIdx, setHeroIdx] = useState(0);
-  const [deckTab, setDeckTab] = useState<'recommend' | 'plot'>('recommend');
-  const [reasonsOpen, setReasonsOpen] = useState(false);
   const [poolOpen, setPoolOpen] = useState(false);
+  const poolPopoverRef = useRef<HTMLDivElement | null>(null);
+  const libCoverMenuRef = useRef<HTMLDivElement | null>(null);
   const [heroPool, setHeroPoolState] = useState<HeroPoolFilter>(() => {
     try {
       const raw = localStorage.getItem('avera_hero_pool_filter');
@@ -81,16 +82,61 @@ export const HomePage: React.FC = () => {
       return {};
     }
   });
+  const [poolDraft, setPoolDraft] = useState<HeroPoolFilter>(heroPool);
   const setHeroPool = (next: HeroPoolFilter) => {
     setHeroPoolState(next);
+    setPoolDraft(next);
     try {
       localStorage.setItem('avera_hero_pool_filter', JSON.stringify(next));
     } catch {
       // ignore
     }
   };
+  const applyPoolDraft = () => {
+    const cleaned: HeroPoolFilter = {
+      ...(poolDraft.pstate ? { pstate: poolDraft.pstate } : {}),
+      ...(poolDraft.pyear_from && poolDraft.pyear_from >= 1900 ? { pyear_from: poolDraft.pyear_from } : {}),
+      ...(poolDraft.ptag?.trim() ? { ptag: poolDraft.ptag.trim() } : {}),
+      ...(poolDraft.pmin_score ? { pmin_score: poolDraft.pmin_score } : {}),
+    };
+    setHeroPool(cleaned);
+    setPoolOpen(false);
+  };
   const [libCoverMenuId, setLibCoverMenuId] = useState<number | null>(null);
   const [libCoverBusy, setLibCoverBusy] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (poolOpen) setPoolDraft(heroPool);
+  }, [poolOpen, heroPool]);
+
+  useEffect(() => {
+    if (!poolOpen && libCoverMenuId === null) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (poolOpen && poolPopoverRef.current && target && !poolPopoverRef.current.contains(target)) {
+        setPoolOpen(false);
+      }
+      if (libCoverMenuId !== null && libCoverMenuRef.current && target && !libCoverMenuRef.current.contains(target)) {
+        setLibCoverMenuId(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (poolOpen) {
+        e.preventDefault();
+        setPoolOpen(false);
+      } else if (libCoverMenuId !== null) {
+        e.preventDefault();
+        setLibCoverMenuId(null);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [poolOpen, libCoverMenuId]);
   const { stage, visible } = useOnStage();
   const [stageState, setStageState] = useState<{ id: number; status: StageStatus }>();
   const [replay, setReplay] = useState(0);
@@ -172,27 +218,59 @@ export const HomePage: React.FC = () => {
   const [dismissedDailyIds, setDismissedDailyIds] = useState<Record<number, boolean>>({});
 
   const { data: home, isLoading, isError, refetch, isFetching } = useQuery({
-    queryKey: ['home', heroPool],
+    queryKey: ['home', heroPool, dailyBatch],
     queryFn: () => fetchHome(false, heroPool, dailyBatch, 'all'),
     staleTime: 60_000,
     placeholderData: (prev) => prev,
   });
 
   const { data: smartGroups = [] } = useQuery({
-    queryKey: ['smart-groups'],
+    queryKey: ['smart-groups', smartGroupsOwner],
     queryFn: fetchSmartGroupsV1,
-    enabled: !transport.isDemoMode(),
+    enabled: !transport.isDemoMode() && Boolean(authUser),
+    staleTime: 60_000,
   });
 
-  const [plotSeed, setPlotSeed] = useState<number>(0);
-  const { data: plotTags = [], isFetching: fetchingPlotTags } = useQuery({
-    queryKey: ['home-plot-tags', plotSeed],
-    queryFn: () => fetchPlotTags('', { sort: 'discover', seed: plotSeed }),
-    placeholderData: (prev) => prev,
-    enabled: !transport.isDemoMode(),
-  });
-  const showPlotDeckTab = expCap.plot_split || plotTags.length > 0;
-  const activeDeckTab: 'recommend' | 'plot' = showPlotDeckTab ? deckTab : 'recommend';
+  const homeScrollKey = `${HOME_SCROLL_PREFIX}${artworkAccountScope}`;
+  const scrollRestoredRef = useRef(false);
+  useEffect(() => {
+    const saveScroll = () => {
+      try {
+        window.sessionStorage.setItem(homeScrollKey, String(Math.round(window.scrollY)));
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('scroll', saveScroll, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', saveScroll);
+      saveScroll();
+    };
+  }, [homeScrollKey]);
+
+  useLayoutEffect(() => {
+    if (!home || scrollRestoredRef.current) return;
+    scrollRestoredRef.current = true;
+    if (navigationType !== 'POP') return;
+    let savedY = 0;
+    try {
+      savedY = Number(window.sessionStorage.getItem(homeScrollKey) || 0);
+    } catch {
+      savedY = 0;
+    }
+    if (!Number.isFinite(savedY) || savedY <= 0) return;
+    window.scrollTo(0, savedY);
+    const raf1 = window.requestAnimationFrame(() => {
+      window.scrollTo(0, savedY);
+    });
+    const t1 = window.setTimeout(() => {
+      if (Math.abs(window.scrollY - savedY) > 24) window.scrollTo(0, savedY);
+    }, 120);
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.clearTimeout(t1);
+    };
+  }, [home, homeScrollKey, navigationType]);
 
 
   const rawHeroes = home?.hero?.length ? home.hero : home?.banners ?? [];
@@ -342,7 +420,7 @@ export const HomePage: React.FC = () => {
   const handleRefreshHero = async () => {
     try {
       const fresh = await fetchHome(true, heroPool, dailyBatch, 'all');
-      qc.setQueryData(['home', heroPool], fresh);
+      qc.setQueryData(['home', heroPool, dailyBatch], fresh);
       setReplay((n) => n + 1);
       setHeroIdx(0);
     } catch {
@@ -356,16 +434,15 @@ export const HomePage: React.FC = () => {
     setShufflingDaily(true);
     try {
       const pack = await fetchDailyDecksV1('all', nextBatch, 12);
-      qc.setQueryData<typeof home>(['home', heroPool], (prev) => {
-        const base = prev ?? home;
-        if (!base) return prev;
-        return {
+      const base = qc.getQueryData<typeof home>(['home', heroPool, dailyBatch]) ?? home;
+      if (base) {
+        qc.setQueryData<typeof home>(['home', heroPool, nextBatch], {
           ...base,
           recommend: pack.recommend ?? base.recommend,
           daily_decks: pack.decks ?? base.daily_decks,
           daily_mode: 'all',
-        };
-      });
+        });
+      }
       setDailyBatch(nextBatch);
       try {
         window.sessionStorage.setItem(`avera:home:daily_batch:${todayLocalKey}`, String(nextBatch));
@@ -475,10 +552,12 @@ export const HomePage: React.FC = () => {
               {stageStatus === 'finished' ? '重播' : '重试预览'}
             </button>
           )}
-          <div className="sm:relative">
+          <div ref={poolPopoverRef} className="sm:relative">
             <GlassCapsule
               size="sm"
               active={poolOpen || heroPoolActive || tonight.hasHeroSkips}
+              aria-expanded={poolOpen}
+              aria-haspopup="dialog"
               onClick={() => setPoolOpen((v) => !v)}
               title="自定义顶部随手翻到挑片范围"
               className="!bg-black/35 backdrop-blur-md max-sm:!px-2 max-sm:!gap-1"
@@ -486,10 +565,14 @@ export const HomePage: React.FC = () => {
               <SlidersHorizontal className="w-3.5 h-3.5" /> 挑片范围
             </GlassCapsule>
             {poolOpen ? (
-              <div className="absolute top-full right-3 sm:top-auto sm:right-0 sm:mt-2 w-72 max-w-[calc(100%-1.5rem)] sm:max-w-[calc(100vw-2rem)] rounded-2xl glass-bar edge-light bg-black/85 backdrop-blur-2xl border border-[var(--stroke-hi)] p-3.5 shadow-2xl space-y-3 text-xs z-30">
+              <div
+                role="dialog"
+                aria-label="横幅自由挑片范围"
+                className="absolute top-full right-3 sm:top-auto sm:right-0 sm:mt-2 w-72 max-w-[calc(100%-1.5rem)] sm:max-w-[calc(100vw-2rem)] rounded-2xl glass-bar edge-light bg-black/85 backdrop-blur-2xl border border-[var(--stroke-hi)] p-3.5 shadow-2xl space-y-3 text-xs z-30"
+              >
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-[var(--text-primary)]">横幅自由挑片范围</span>
-                  {heroPoolActive ? (
+                  {heroPoolActive || poolDraft.pstate || poolDraft.pyear_from || poolDraft.ptag ? (
                     <button
                       type="button"
                       onClick={() => setHeroPool({})}
@@ -509,8 +592,8 @@ export const HomePage: React.FC = () => {
                     <GlassCapsule
                       key={st.k || 'all'}
                       size="sm"
-                      active={(heroPool.pstate || '') === st.k}
-                      onClick={() => setHeroPool({ ...heroPool, pstate: st.k })}
+                      active={(poolDraft.pstate || '') === st.k}
+                      onClick={() => setPoolDraft({ ...poolDraft, pstate: st.k })}
                     >
                       {st.l}
                     </GlassCapsule>
@@ -522,19 +605,21 @@ export const HomePage: React.FC = () => {
                     min={1990}
                     max={2030}
                     placeholder="起始年份"
-                    value={heroPool.pyear_from || ''}
-                    onChange={(e) => setHeroPool({ ...heroPool, pyear_from: Number(e.target.value) || undefined })}
+                    value={poolDraft.pyear_from || ''}
+                    onChange={(e) => setPoolDraft({ ...poolDraft, pyear_from: Number(e.target.value) || undefined })}
+                    onKeyDown={(e) => { if (e.key === 'Enter') applyPoolDraft(); }}
                     className="w-28 px-2.5 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-[var(--text-primary)] placeholder:text-[var(--text-faint)]"
                   />
                   <input
                     placeholder="指定标签…"
-                    value={heroPool.ptag || ''}
-                    onChange={(e) => setHeroPool({ ...heroPool, ptag: e.target.value })}
+                    value={poolDraft.ptag || ''}
+                    onChange={(e) => setPoolDraft({ ...poolDraft, ptag: e.target.value })}
+                    onKeyDown={(e) => { if (e.key === 'Enter') applyPoolDraft(); }}
                     className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-[var(--text-primary)] placeholder:text-[var(--text-faint)]"
                   />
                 </div>
                 <div className="flex justify-end">
-                  <PrimaryCta size="sm" onClick={() => setPoolOpen(false)}>应用范围</PrimaryCta>
+                  <PrimaryCta size="sm" onClick={applyPoolDraft}>应用范围</PrimaryCta>
                 </div>
 
                 {/* 当前主视觉轻入口：今晚先跳过（仅内存影响当下横幅，不改原筛选） */}
@@ -880,7 +965,7 @@ export const HomePage: React.FC = () => {
                 </div>
 
                 {heroes.length > 1 || tonight.hasHeroSkips ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--stroke)]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5">
                     {heroes.length > 1 ? (
                       <div className="flex items-center gap-1.5">
                         {heroes.slice(0, 6).map((h, i) => (
@@ -1181,19 +1266,25 @@ export const HomePage: React.FC = () => {
                         topRightOverlay={
                           isAdmin && !transport.isDemoMode() ? (
                             <div
+                              ref={menuOpen ? libCoverMenuRef : undefined}
                               className="absolute top-2 right-2 z-20"
                               onClick={(e) => e.stopPropagation()}
                             >
                               <button
                                 type="button"
                                 title="自定义封面 / 生成动图"
+                                aria-expanded={menuOpen}
+                                aria-haspopup="menu"
                                 onClick={() => setLibCoverMenuId(menuOpen ? null : lib.id)}
                                 className="p-1.5 rounded-full bg-black/55 hover:bg-black/80 text-white/85 opacity-0 max-md:opacity-100 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
                               >
                                 <ImageIcon className="w-3.5 h-3.5" />
                               </button>
                               {menuOpen ? (
-                                <div className="absolute right-0 mt-1.5 w-40 rounded-xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] p-1.5 shadow-2xl space-y-1 text-[11px] z-30">
+                                <div
+                                  role="menu"
+                                  className="absolute right-0 mt-1.5 w-36 rounded-xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] p-1.5 shadow-2xl space-y-1 text-[11px] z-30"
+                                >
                                   <button
                                     type="button"
                                     disabled={isBusy}
@@ -1229,10 +1320,17 @@ export const HomePage: React.FC = () => {
                                     type="button"
                                     disabled={isBusy}
                                     onClick={async () => {
-                                      await deleteCoverAny('library', libCoverKey);
-                                      pushToast('已恢复默认封面', 'info');
-                                      setLibCoverMenuId(null);
-                                      await refetch();
+                                      setLibCoverBusy(lib.id);
+                                      try {
+                                        await deleteCoverAny('library', libCoverKey);
+                                        pushToast('已恢复默认封面', 'info');
+                                        setLibCoverMenuId(null);
+                                        await refetch();
+                                      } catch {
+                                        pushToast('恢复默认封面失败，请稍后重试', 'danger');
+                                      } finally {
+                                        setLibCoverBusy(null);
+                                      }
                                     }}
                                     className="w-full px-2.5 py-1.5 rounded-lg hover:bg-white/10 text-left text-[var(--text-dim)] flex items-center gap-1.5 cursor-pointer"
                                   >
@@ -1276,9 +1374,8 @@ export const HomePage: React.FC = () => {
           }
         />
 
-        {activeDeckTab === 'recommend' ? (
-          <div className="space-y-4">
-            <DailyCuratedDecks
+        <div className="space-y-4">
+          <DailyCuratedDecks
               decks={home?.daily_decks ?? []}
               onSaved={() => {
                 void qc.invalidateQueries({ queryKey: ['v1-smart-cols'] });
@@ -1325,72 +1422,6 @@ export const HomePage: React.FC = () => {
               );
             })()}
           </div>
-        ) : plotTags.length === 0 ? (
-          <EmptyGlassState
-            icon={<Sparkles className="w-6 h-6" />}
-            title={expCapLoaded && !expCap.plot_split ? '尚未配置 AI 剧情拆解' : '还没有生成剧情桥段'}
-            desc={
-              expCapLoaded && !expCap.plot_split
-                ? canConfigureAi
-                  ? '在管理后台配置 AI 模型后，可拆解影片剧情桥段与台词金句'
-                  : '请联系管理员配置 AI 模型后开启剧情桥段功能'
-                : '在影片详情页点击「立即 AI 拆解章节」，系统会自动沉淀剧情桥段与台词金句'
-            }
-            action={
-              expCapLoaded && !expCap.plot_split ? (
-                canConfigureAi ? (
-                  <PrimaryCta size="sm" onClick={() => navigate('/admin?tab=ai')}>
-                    配置 AI 模型
-                  </PrimaryCta>
-                ) : undefined
-              ) : (
-                <GlassCapsule size="sm" onClick={() => navigate('/discover?tab=analyzed')}>
-                  查看已拆解影片
-                </GlassCapsule>
-              )
-            }
-          />
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {plotTags.slice(0, 8).map((tag) => (
-              <div
-                key={tag.id}
-                onClick={(e) =>
-                  navigate(buildPlotTagUrl(tag), {
-                    state: {
-                      plotHero: capturePlotCardOrigin(e.currentTarget, tag, {
-                        fromPath: '/',
-                        fromLabel: '返回首页',
-                      }),
-                    },
-                  })
-                }
-                className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.5)] cursor-pointer bg-[var(--card)]"
-              >
-                <SceneArt
-                  sources={collectPlotTagArt(tag)}
-                  alt={tag.name}
-                  label={tag.name}
-                  hint={tag.category}
-                  variant="plot"
-                  imgClassName="object-[50%_20%] group-hover:scale-105 transition-transform duration-500 motion-reduce:transform-none"
-                />
-                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/88 via-black/35 to-transparent" />
-                <div className="absolute bottom-3 inset-x-3.5 space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-bold text-white truncate"># {tag.name}</span>
-                    {tag.count ? (
-                      <span className="text-[11px] text-[var(--ink)] tabular-nums shrink-0">{tag.count} 片段</span>
-                    ) : null}
-                  </div>
-                  {tag.hook_quote ? (
-                    <p className="text-[11px] text-[var(--gold)] line-clamp-1">{tag.hook_quote}</p>
-                  ) : null}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
       </section>
     ),
 
@@ -1504,63 +1535,6 @@ export const HomePage: React.FC = () => {
           <React.Fragment key={key}>{sections[key] || null}</React.Fragment>
         ))
       )}
-
-      {/* 今日推荐理由完整列表弹窗（对照鸿蒙 ReasonsPage） */}
-      {reasonsOpen ? (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
-          onClick={() => setReasonsOpen(false)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-2xl max-h-[82vh] rounded-3xl glass-bar edge-light p-6 flex flex-col gap-4 shadow-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-base font-bold text-white flex items-center gap-2">
-                  <Sparkles className="w-4 h-4 text-[var(--gold)]" /> 今日推荐理由
-                </h3>
-                <p className="text-xs text-[var(--text-dim)] mt-0.5">
-                  {home?.home_date || '今日固定快照'} · 点击任意影片直达详情
-                </p>
-              </div>
-              <button type="button" onClick={() => setReasonsOpen(false)} className="p-1.5 text-[var(--text-dim)] hover:text-white cursor-pointer">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="overflow-y-auto space-y-2.5 pr-1">
-              {(home?.recommend ?? []).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setReasonsOpen(false);
-                    navigate(`/item/${item.id}`);
-                  }}
-                  className="w-full p-3 rounded-2xl bg-white/[0.04] hover:bg-white/[0.08] border border-[var(--stroke)] flex items-center gap-3.5 text-left cursor-pointer transition-colors"
-                >
-                  <CardArtwork
-                    scopeKey={`${artworkAccountScope}:reason:${item.id}`}
-                    sources={[item.poster, item.fanart]}
-                    loading="lazy"
-                    fallbackMode="thumb"
-                    className="relative w-12 h-16 rounded-lg shrink-0 border border-[var(--stroke)]"
-                  />
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex items-center gap-2 text-xs">
-                      <span className="font-mono font-bold text-[var(--ink)]">{item.number}</span>
-                      <span className="text-white font-medium truncate">{item.title}</span>
-                    </div>
-                    <div className="pl-2.5 border-l-2 border-[var(--gold)] text-xs text-[var(--gold)] leading-relaxed">
-                      {item.reason_text || item.reason || '贴合你的近期评分与口味偏好'}
-                    </div>
-                  </div>
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-      ) : null}
     </div>
   );
 };

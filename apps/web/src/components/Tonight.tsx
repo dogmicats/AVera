@@ -473,10 +473,10 @@ export const TonightEntry: React.FC = () => {
   return (
     <button type="button" data-tonight-target="" title="今晚候选" aria-haspopup="dialog" aria-expanded={drawerOpen}
       aria-label={`打开今晚候选，当前 ${count} 部`} onClick={openDrawer}
-      className="h-9 inline-flex items-center justify-center gap-1.5 px-2.5 max-[360px]:px-2 max-[360px]:relative sm:px-3 rounded-full glass-capsule cursor-pointer text-xs font-semibold shrink-0">
+      className="h-9 inline-flex items-center justify-center gap-1.5 px-2.5 max-[420px]:px-2 max-[420px]:relative sm:px-3 rounded-full glass-capsule cursor-pointer text-xs font-semibold shrink-0">
       <Layers className="size-4 text-[var(--ink)]" />
-      <span className="hidden sm:inline">今晚候选</span><span className="sm:hidden max-[360px]:sr-only">今晚</span>
-      {count > 0 && <span role="status" className="px-1.5 max-[360px]:absolute max-[360px]:-top-1 max-[360px]:-right-0.5 max-[360px]:px-1 max-[360px]:text-[10px] rounded-full tabular-nums bg-[var(--accent)] text-[var(--on-accent)]">{count}</span>}
+      <span className="hidden sm:inline">今晚候选</span><span className="sm:hidden max-[420px]:sr-only">今晚</span>
+      {count > 0 && <span role="status" className="px-1.5 max-[420px]:absolute max-[420px]:-top-1 max-[420px]:-right-0.5 max-[420px]:px-1 max-[420px]:text-[10px] rounded-full tabular-nums bg-[var(--accent)] text-[var(--on-accent)]">{count}</span>}
     </button>
   );
 };

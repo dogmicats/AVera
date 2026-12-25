@@ -342,6 +342,49 @@ def run_all_journeys() -> dict[str, str]:
                 assert sec_var != "", "--text-secondary CSS variable must be defined"
                 results["J6_tokens_and_dirty_data_resilience"] = "PASS"
 
+                # --- J7: HomePage Polish & Regression Lock (Filter, Popover Esc/Outside, Cache Dedup, Mobile Header) ---
+                home_filtered = httpx.get(f"{base}/api/user/home?ptag=NO_SUCH_TAG_999", headers=admin_hdr, timeout=10.0)
+                assert home_filtered.status_code == 200
+                assert len(home_filtered.json().get("hero") or []) == 0, "Filtered hero must not fall back to unfiltered cards"
+                home_full = httpx.get(f"{base}/api/user/home", headers=admin_hdr, timeout=10.0).json()
+                for cat in home_full.get("content_categories") or []:
+                    for pu in cat.get("posters") or []:
+                        if "/api/v1/media/thumb/" in pu:
+                            assert "&rev=" in pu, f"Category poster missing rev suffix (causes duplicate browser fetch): {pu}"
+
+                home_reqs: list[str] = []
+                page.on("request", lambda req: home_reqs.append(req.url) if "/api/user/home" in req.url or "/api/user/plot-tags" in req.url else None)
+                page.goto(f"{base}/#/", wait_until="networkidle")
+                page.wait_for_selector('[data-testid="home-stage"]', timeout=10000)
+                page.wait_for_timeout(400)
+                assert not any("/api/user/plot-tags" in u for u in home_reqs), "Home boot must not fire dead /api/user/plot-tags query"
+
+                # Typing in 挑片范围 must NOT fire /api/user/home before clicking 应用范围; Escape & outside click must close it
+                before_type = len(home_reqs)
+                page.get_by_role("button", name="挑片范围").click()
+                year_in = page.locator('input[placeholder="起始年份"]')
+                year_in.wait_for(state="visible", timeout=5000)
+                year_in.type("2025", delay=40)
+                page.wait_for_timeout(350)
+                assert not any("/api/user/home" in u for u in home_reqs[before_type:]), "Typing in pool filter must not spam /api/user/home"
+                page.keyboard.press("Escape")
+                year_in.wait_for(state="hidden", timeout=4000)
+                page.get_by_role("button", name="挑片范围").click()
+                year_in.wait_for(state="visible", timeout=4000)
+                page.locator("h2", has_text="每日推荐").first.click()
+                year_in.wait_for(state="hidden", timeout=4000)
+
+                # Mobile 390px: 片库 heading must stay single-line (no vertical crush)
+                page.set_viewport_size({"width": 390, "height": 844})
+                page.wait_for_timeout(300)
+                lib_h2_height = page.evaluate("""() => {
+                    const h = Array.from(document.querySelectorAll('h2')).find(el => el.textContent && el.textContent.trim() === '片库');
+                    return h ? Math.round(h.getBoundingClientRect().height) : 0;
+                }""")
+                if lib_h2_height:
+                    assert lib_h2_height <= 36, f"Mobile 片库 heading wrapped vertically (height={lib_h2_height}px)"
+                results["J7_home_polish_and_regressions"] = "PASS"
+
                 browser.close()
 
             assert not page_errors, f"Uncaught browser page errors: {page_errors}"
