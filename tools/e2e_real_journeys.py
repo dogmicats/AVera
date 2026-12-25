@@ -147,7 +147,7 @@ def run_all_journeys() -> dict[str, str]:
         raise RuntimeError(f"Built Web bundle not found at {dist_index}; run `npm run build` in apps/web first.")
 
     results: dict[str, str] = {}
-    with tempfile.TemporaryDirectory(prefix="avera_e2e_") as td:
+    with tempfile.TemporaryDirectory(prefix="avera_e2e_", ignore_cleanup_errors=True) as td:
         root = Path(td)
         seed = _seed_dirty_reality_sandbox(root)
         port = _free_port()
@@ -384,6 +384,59 @@ def run_all_journeys() -> dict[str, str]:
                 if lib_h2_height:
                     assert lib_h2_height <= 36, f"Mobile 片库 heading wrapped vertically (height={lib_h2_height}px)"
                 results["J7_home_polish_and_regressions"] = "PASS"
+
+                # --- J8: Library & Advanced Filter Polish & Regression Lock ---
+                assert httpx.get(f"{base}/api/user/browse?duration_bucket=bogus", headers=admin_hdr, timeout=5.0).status_code == 400
+                u30 = httpx.get(f"{base}/api/user/browse?duration_bucket=under_30m", headers=admin_hdr, timeout=5.0).json()
+                assert [it["number"] for it in u30.get("items", [])] == ["E2E-001"], f"under_30m mismatch: {u30}"
+                o150 = httpx.get(f"{base}/api/user/browse?duration_bucket=over_150m", headers=admin_hdr, timeout=5.0).json()
+                assert o150.get("total") == 0, f"over_150m leaked short item: {o150}"
+                sub_zh = httpx.get(f"{base}/api/user/browse?sub=zh", headers=admin_hdr, timeout=5.0).json()
+                assert [it["number"] for it in sub_zh.get("items", [])] == ["E2E-001"], f"sub=zh mismatch: {sub_zh}"
+                st_partial = httpx.get(f"{base}/api/user/browse?studio=avera", headers=admin_hdr, timeout=5.0).json()
+                assert [it["number"] for it in st_partial.get("items", [])] == ["E2E-001"], f"studio partial match failed: {st_partial}"
+
+                page.set_viewport_size({"width": 1280, "height": 800})
+                browse_reqs: list[str] = []
+                page.on("request", lambda req: browse_reqs.append(req.url) if "/api/user/browse" in req.url else None)
+                page.goto(f"{base}/#/library", wait_until="networkidle")
+                page.wait_for_timeout(400)
+                page.keyboard.press("Alt+4")
+                page.wait_for_timeout(500)
+                broken_list_imgs = page.evaluate("""() => Array.from(document.querySelectorAll('img')).filter(i => i.complete && i.naturalWidth === 0).length""")
+                assert broken_list_imgs == 0, f"List view rendered {broken_list_imgs} broken <img> elements on corrupt poster"
+                assert page.locator('button[title="快速预览"]').count() >= 1, "List view missing Chinese 快速预览 tooltip"
+                assert page.locator('button[title="QuickLook"]').count() == 0, "List view still has English QuickLook tooltip"
+                page.keyboard.press("Alt+3")
+                page.wait_for_timeout(250)
+
+                filter_toggle = page.locator('button[title^="展开或收起片库筛选"]')
+                if filter_toggle.get_attribute("aria-expanded") != "true":
+                    filter_toggle.click()
+                    page.wait_for_timeout(200)
+                if page.get_by_text("展开高级条件").count() > 0:
+                    page.get_by_text("展开高级条件").click()
+                    page.wait_for_timeout(250)
+                before_yr = len(browse_reqs)
+                page.locator('input[aria-label="起始年份"]').type("2026", delay=40)
+                page.wait_for_timeout(350)
+                yr_calls = browse_reqs[before_yr:]
+                assert not any("year_from=2&" in u or u.endswith("year_from=2") or "year_from=20&" in u or "year_from=202&" in u for u in yr_calls), f"Partial year spammed browse: {yr_calls}"
+
+                page.get_by_role("button", name="需要指定多位演员找共演？前往「高级筛选」→").click()
+                page.wait_for_url("**/advanced-filter**", timeout=8000)
+                page.wait_for_timeout(450)
+                adv_chips = page.locator('[aria-label="已选条件"] button').all_inner_texts()
+                assert any("2026" in c for c in adv_chips), f"Handoff lost year_from=2026 chip: {adv_chips}"
+                assert not any("男演员" in c for c in adv_chips), f"Phantom male_n=0 chip appeared: {adv_chips}"
+                chips_n_before = len(adv_chips)
+                page.locator('[data-item-id]').first.click()
+                page.wait_for_url("**/item/**", timeout=8000)
+                page.wait_for_timeout(300)
+                page.go_back(wait_until="networkidle")
+                page.wait_for_timeout(450)
+                assert page.locator('[aria-label="已选条件"] button').count() == chips_n_before, "AdvancedFilterPage lost chips on browser Back"
+                results["J8_library_and_advanced_filter_regressions"] = "PASS"
 
                 browser.close()
 

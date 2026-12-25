@@ -65,7 +65,13 @@ def _duration_matches(runtime_sec: int, bucket: str) -> bool:
         return 600 <= runtime_sec < 2700
     if b == "feature":
         return 2700 <= runtime_sec <= 9000
-    if b == "long":
+    if b == "under_30m":
+        return 0 < runtime_sec < 1800
+    if b == "30_90m":
+        return 1800 <= runtime_sec < 5400
+    if b == "90_150m":
+        return 5400 <= runtime_sec <= 9000
+    if b in ("long", "over_150m", "epic"):
         return runtime_sec > 9000
     return True
 

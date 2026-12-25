@@ -169,6 +169,7 @@ export interface BrowseQueryParams {
   qmode?: 'and' | 'or';
   sort?: string;
   order?: 'asc' | 'desc';
+  randomSeed?: string;
   libraryIds?: number[];
   marks?: string[];
   minRating?: number;
@@ -199,7 +200,7 @@ export interface BrowseQueryParams {
   excludeTagNames?: string[];
   stock?: '' | 'all' | 'owned' | 'missing' | 'online' | 'offline' | 'local' | 'no_local' | 'remote' | 'strm' | 'mixed';
   sub?: '' | 'zh' | 'any' | 'none';
-  durationBucket?: '' | 'short' | 'medium' | 'long' | 'epic';
+  durationBucket?: '' | 'short' | 'medium' | 'feature' | 'long' | 'epic' | 'under_30m' | '30_90m' | '90_150m' | 'over_150m';
   visualTerms?: string[];
   visualMode?: 'and' | 'or';
   excludeVisualTerms?: string[];
@@ -281,6 +282,7 @@ export function browseParams(params: BrowseQueryParams): URLSearchParams {
   if (params.groupKey?.trim()) sp.set('group_key', params.groupKey.trim());
   if (params.sort) sp.set('sort', params.sort);
   if (params.order) sp.set('order', params.order);
+  if (params.randomSeed?.trim()) sp.set('random_seed', params.randomSeed.trim());
 
   // core/filters.py: 单库 library_id，多库 AND 为 libs=1,2
   if (params.libraryIds && params.libraryIds.length === 1) {

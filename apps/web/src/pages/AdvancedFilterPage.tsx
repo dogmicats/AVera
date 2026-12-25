@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigationType, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BookmarkPlus, BookOpen, ChevronDown, ChevronUp, Eye, Layers, Minus, Plus,
@@ -20,7 +20,7 @@ import {
   fetchSmartGroupsV1,
   fetchTopFacetSuggestionsPage,
 } from '@/api/averaV1';
-import { useApp } from '@/state/appStore';
+import { getAccountSessionKey, useApp } from '@/state/appStore';
 import {
   AmbientBackdrop, EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader, SkeletonBlock,
 } from '@/components/ui/GlassKit';
@@ -44,12 +44,23 @@ const STOCK_OPTIONS: { key: '' | 'no_local' | 'local' | 'mixed' | 'offline'; lab
   { key: 'mixed', label: '云端 + 本地双份' },
   { key: 'offline', label: '仅离线' },
 ];
-const DURATION_OPTIONS: { key: '' | 'short' | 'medium' | 'long' | 'epic'; label: string }[] = [
-  { key: 'short', label: '短片 <30分' },
-  { key: 'medium', label: '常规 30–90分' },
-  { key: 'long', label: '长片 90–150分' },
-  { key: 'epic', label: '超长 >150分' },
+type DurationBucketKey = '' | 'under_30m' | '30_90m' | '90_150m' | 'over_150m';
+const DURATION_OPTIONS: { key: Exclude<DurationBucketKey, ''>; label: string }[] = [
+  { key: 'under_30m', label: '短片 <30分' },
+  { key: '30_90m', label: '常规 30–90分' },
+  { key: '90_150m', label: '长片 90–150分' },
+  { key: 'over_150m', label: '超长 >150分' },
 ];
+const LEGACY_DURATION_MAP: Record<string, DurationBucketKey> = {
+  short: 'under_30m',
+  medium: '30_90m',
+  long: '90_150m',
+  epic: 'over_150m',
+  under_30m: 'under_30m',
+  '30_90m': '30_90m',
+  '90_150m': '90_150m',
+  over_150m: 'over_150m',
+};
 const AGES = [
   { label: '18-22', min: 18, max: 22 },
   { label: '23-27', min: 23, max: 27 },
@@ -82,12 +93,13 @@ const GRID = 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-
 
 const initialFilters = {
   q: '',
+  prefix: '',
   groupKey: '',
   sort: 'recent' as keyof typeof SORTS,
   contentType: '',
   stock: '' as '' | 'no_local' | 'local' | 'mixed' | 'offline',
   sub: '' as '' | 'zh',
-  durationBucket: '' as '' | 'short' | 'medium' | 'long' | 'epic',
+  durationBucket: '' as DurationBucketKey,
   state: '' as '' | keyof typeof STATES,
   watchLater: false,
   marks: [] as string[],
@@ -128,6 +140,16 @@ const initialFilters = {
 };
 type Filters = typeof initialFilters;
 
+interface AdvFilterReturnSnapshot {
+  filters: Filters;
+  panelOpen: boolean;
+  activeTab: BuilderTabKey;
+  visualGroup: VisualGroupKey;
+  history: { nextOffset: number; ids: number[] }[];
+  randomSeed: string;
+  scrollTop: number;
+}
+
 const RECENT_TWO_YEARS = String(new Date().getFullYear() - 1);
 const RECIPES: { name: string; filters: Partial<Filters> }[] = [
   { name: '仅云端高分 · 待存本地', filters: { stock: 'no_local', minRating: 4 } },
@@ -152,10 +174,11 @@ function useDebounced(value: string) {
   return ready;
 }
 
-function toBrowseQuery(f: Filters): BrowseQueryParams {
+function toBrowseQuery(f: Filters, randomSeed?: string): BrowseQueryParams {
   const age = AGES.find((a) => a.label === f.age);
   return {
     q: f.q.trim(),
+    prefix: f.prefix.trim().toUpperCase() || undefined,
     groupKey: f.groupKey.trim() || undefined,
     contentType: f.contentType,
     stock: f.stock || undefined,
@@ -190,8 +213,8 @@ function toBrowseQuery(f: Filters): BrowseQueryParams {
     castAgeMax: age?.max,
     tagNames: f.tagNames,
     excludeTagNames: f.excludeTagNames,
-    yearFrom: f.yearFrom || undefined,
-    yearTo: f.yearTo || undefined,
+    yearFrom: /^\d{4}$/.test(f.yearFrom.trim()) ? f.yearFrom.trim() : undefined,
+    yearTo: /^\d{4}$/.test(f.yearTo.trim()) ? f.yearTo.trim() : undefined,
     studio: f.studio.trim(),
     excludeStudio: f.studioExclude.trim(),
     series: f.series.trim(),
@@ -201,6 +224,7 @@ function toBrowseQuery(f: Filters): BrowseQueryParams {
     libraryIds: f.libraryIds,
     sort: f.sort === 'duration' ? 'runtime' : f.sort,
     order: 'desc',
+    randomSeed: f.sort === 'random' ? randomSeed : undefined,
   };
 }
 
@@ -208,7 +232,7 @@ function toLibraryQueryRecord(params: BrowseQueryParams): Record<string, string>
   const sp = buildBrowseSearchParams(params);
   const out: Record<string, string> = {};
   for (const [key, val] of sp.entries()) {
-    if (!val || key === 'limit' || key === 'offset' || key === 'sort' || key === 'order') continue;
+    if (!val || key === 'limit' || key === 'offset' || key === 'sort' || key === 'order' || key === 'random_seed') continue;
     // library_traits.LIBRARY_PARAMS uses `libs` for both single and multi folder filters.
     if (key === 'library_id') {
       out.libs = val;
@@ -237,43 +261,14 @@ async function browsePage(
   params: BrowseQueryParams,
   offset: number,
   signal: AbortSignal,
-  previousIds: number[],
 ) {
-  const items: MediaItem[] = [];
-  let cursor = offset;
-  let total = Infinity;
-  const seen = new Set(previousIds);
-  const random = params.sort === 'random';
-  if (random) {
-    const draw = await fetchBrowse({ ...params, limit: pageSize, offset: previousIds.length });
-    total = draw.total;
-    for (const item of draw.items) {
-      if (!seen.has(item.id)) {
-        items.push(item);
-        seen.add(item.id);
-      }
-    }
-  }
-  while (cursor < total && items.length < pageSize && seen.size < total) {
-    signal.throwIfAborted();
-    const result = await fetchBrowse({
-      ...params,
-      sort: random ? 'recent' : params.sort,
-      limit: pageSize,
-      offset: cursor,
-    });
-    total = result.total;
-    for (const item of result.items) {
-      cursor++;
-      if (!seen.has(item.id)) {
-        items.push(item);
-        seen.add(item.id);
-      }
-      if (items.length === pageSize) break;
-    }
-    if (!result.items.length) break;
-  }
-  return { items, total: Math.max(0, total), nextOffset: cursor };
+  signal.throwIfAborted();
+  const result = await fetchBrowse({ ...params, limit: pageSize, offset });
+  return {
+    items: result.items,
+    total: Math.max(0, result.total),
+    nextOffset: offset + result.items.length,
+  };
 }
 
 function errorText(error: unknown, fallback: string) {
@@ -394,12 +389,26 @@ function ModeSwitch({
 }
 
 export const AdvancedFilterPage: React.FC = () => {
-  const { authUser, pushToast } = useApp();
+  const { authUser, pushToast, transportCfg } = useApp();
   const isAdmin = authUser?.role === 'admin';
+  const accountOwner = authUser ? getAccountSessionKey(authUser, transportCfg) : '';
+  const location = useLocation();
+  const navigationType = useNavigationType();
   const [searchParams] = useSearchParams();
   const queryClient = useQueryClient();
+  const returnCacheKey = useMemo(
+    () => ['adv-filter-return', accountOwner, location.key] as const,
+    [accountOwner, location.key],
+  );
+  const [initialSnapshot] = useState<AdvFilterReturnSnapshot | undefined>(() =>
+    navigationType === 'POP'
+      ? queryClient.getQueryData<AdvFilterReturnSnapshot>(['adv-filter-return', accountOwner, location.key])
+      : undefined,
+  );
+  const restoredFromPopRef = useRef(Boolean(initialSnapshot));
 
   const [f, setFilters] = useState<Filters>(() => {
+    if (initialSnapshot) return initialSnapshot.filters;
     const groupKey = (searchParams.get('group') || searchParams.get('group_key') || '').trim();
     const contentType = (searchParams.get('ct') || searchParams.get('content_type') || '').trim();
     const rawStock = (searchParams.get('stock') || '').trim();
@@ -407,11 +416,16 @@ export const AdvancedFilterPage: React.FC = () => {
       rawStock === 'no_local' || rawStock === 'local' || rawStock === 'mixed' || rawStock === 'offline'
         ? rawStock
         : '';
+    const rawSub = (searchParams.get('sub') || '').trim();
+    const sub: Filters['sub'] = rawSub === 'zh' || rawSub === '1' ? 'zh' : '';
+    const rawDuration = (searchParams.get('duration_bucket') || '').trim();
+    const durationBucket: DurationBucketKey = LEGACY_DURATION_MAP[rawDuration] ?? '';
     const rawState = (searchParams.get('state') || '').trim();
     const state: Filters['state'] =
       rawState === 'unwatched' || rawState === 'unfinished' || rawState === 'watched' || rawState === 'fav'
         ? rawState
         : '';
+    const watchLater = searchParams.get('watchlater') === '1';
     const rawMarks = (searchParams.get('marks') || '')
       .split(',')
       .map((s) => s.trim())
@@ -425,18 +439,41 @@ export const AdvancedFilterPage: React.FC = () => {
     const multiVersion = searchParams.get('multi') === '1';
     const libraryIds = (searchParams.get('libs') || searchParams.get('library_id') || '')
       .split(',')
-      .map((s) => Number(s.trim()))
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map(Number)
       .filter((n) => Number.isInteger(n) && n > 0);
     const tagNames = (searchParams.get('tag_names') || '')
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+    const femaleN = (searchParams.get('female_n') || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map(Number)
+      .filter((n) => n === 1 || n === 2 || n === 3);
+    const parsedFemaleMin = Number(searchParams.get('female_min') || 0);
+    const femaleMin = Number.isInteger(parsedFemaleMin) && parsedFemaleMin > 0 ? parsedFemaleMin : 0;
+    const maleN = (searchParams.get('male_n') || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map(Number)
+      .filter((n) => n === 0 || n === 1 || n === 2);
+    const parsedMaleMin = Number(searchParams.get('male_min') || 0);
+    const maleMin = Number.isInteger(parsedMaleMin) && parsedMaleMin > 0 ? parsedMaleMin : 0;
+    const rawAge = (searchParams.get('age') || '').trim();
+    const age = AGES.some((a) => a.label === rawAge) ? rawAge : '';
     return {
       ...initialFilters,
       groupKey,
       contentType,
       stock,
+      sub,
+      durationBucket,
       state,
+      watchLater,
       marks: rawMarks,
       multiVersion,
       minRating,
@@ -444,7 +481,13 @@ export const AdvancedFilterPage: React.FC = () => {
       minScore,
       libraryIds,
       tagNames,
+      femaleN,
+      femaleMin,
+      maleN,
+      maleMin,
+      age,
       q: (searchParams.get('q') || '').trim(),
+      prefix: (searchParams.get('prefix') || '').trim().toUpperCase(),
       yearFrom: (searchParams.get('year_from') || '').replace(/\D/g, ''),
       yearTo: (searchParams.get('year_to') || '').replace(/\D/g, ''),
       studio: (searchParams.get('studio') || '').trim(),
@@ -455,14 +498,31 @@ export const AdvancedFilterPage: React.FC = () => {
       directorExclude: (searchParams.get('exclude_director') || '').trim(),
     };
   });
-  const [panelOpen, setPanelOpen] = useState(true);
-  const [activeTab, setActiveTab] = useState<BuilderTabKey>('base');
-  const [visualGroup, setVisualGroup] = useState<VisualGroupKey>('outfit');
+  const [panelOpen, setPanelOpen] = useState(() => initialSnapshot?.panelOpen ?? true);
+  const [activeTab, setActiveTab] = useState<BuilderTabKey>(() => {
+    if (initialSnapshot) return initialSnapshot.activeTab;
+    const rawTab = (searchParams.get('tab') || '').trim();
+    if (rawTab === 'base' || rawTab === 'visual' || rawTab === 'plot' || rawTab === 'cast' || rawTab === 'meta') {
+      return rawTab;
+    }
+    return 'base';
+  });
+  const [visualGroup, setVisualGroup] = useState<VisualGroupKey>(() => initialSnapshot?.visualGroup ?? 'outfit');
   const [visualSearch, setVisualSearch] = useState('');
   const [plotSearch, setPlotSearch] = useState('');
   const [actorQuery, setActorQuery] = useState('');
   const [tagQuery, setTagQuery] = useState('');
-  const [history, setHistory] = useState<{ nextOffset: number; ids: number[] }[]>([]);
+  const [history, setHistory] = useState<{ nextOffset: number; ids: number[] }[]>(
+    () => initialSnapshot?.history ?? [],
+  );
+  const [randomSeed, setRandomSeed] = useState(() => initialSnapshot?.randomSeed ?? String(Date.now()));
+  const rollRandomSeed = () => {
+    setRandomSeed((prev) => {
+      const next = String(Date.now());
+      return next === prev ? String(Date.now() + 1) : next;
+    });
+    setHistory([]);
+  };
 
   const resultsRef = useRef<HTMLElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
@@ -475,9 +535,12 @@ export const AdvancedFilterPage: React.FC = () => {
   // Support deep links like /advanced-filter?actor_id=123 or actor_id=123,456
   const initActorIdsRaw = (searchParams.get('actor_id') || '').trim();
   useEffect(() => {
+    if (restoredFromPopRef.current) return;
     const ids = initActorIdsRaw
       .split(',')
-      .map((s) => Number(s.trim()))
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map(Number)
       .filter((n) => Number.isInteger(n) && n > 0);
     if (!ids.length) return;
     let alive = true;
@@ -517,6 +580,7 @@ export const AdvancedFilterPage: React.FC = () => {
   const actorTerm = useDebounced(actorQuery.trim());
   const tagTerm = useDebounced(tagQuery.trim());
   const debouncedQ = useDebounced(f.q);
+  const debouncedPrefix = useDebounced(f.prefix);
   const debouncedExcludeDir = useDebounced(f.directorExclude);
   const debouncedStudio = useDebounced(f.studio);
   const debouncedExcludeStudio = useDebounced(f.studioExclude);
@@ -524,10 +588,14 @@ export const AdvancedFilterPage: React.FC = () => {
   const debouncedExcludeSeries = useDebounced(f.seriesExclude);
   const debouncedDirector = useDebounced(f.director);
 
-  const config = useQuery({ queryKey: ['client-config'], queryFn: fetchClientConfig });
+  const config = useQuery({
+    queryKey: ['client-config', accountOwner],
+    queryFn: fetchClientConfig,
+    staleTime: 300_000,
+  });
   const cfg = config.data;
   const smartGroupsQuery = useQuery({
-    queryKey: ['smart-groups'],
+    queryKey: ['smart-groups', accountOwner],
     queryFn: fetchSmartGroupsV1,
     enabled: !transport.isDemoMode(),
     staleTime: 60_000,
@@ -593,27 +661,97 @@ export const AdvancedFilterPage: React.FC = () => {
   }, [facets.data, plotSearch]);
 
   const params = useMemo(
-    () => toBrowseQuery({
-      ...f,
-      q: debouncedQ,
-      studio: debouncedStudio,
-      studioExclude: debouncedExcludeStudio,
-      series: debouncedSeries,
-      seriesExclude: debouncedExcludeSeries,
-      director: debouncedDirector,
-      directorExclude: debouncedExcludeDir,
-    }),
-    [f, debouncedQ, debouncedStudio, debouncedExcludeStudio, debouncedSeries, debouncedExcludeSeries, debouncedDirector, debouncedExcludeDir],
+    () => toBrowseQuery(
+      {
+        ...f,
+        q: debouncedQ,
+        prefix: debouncedPrefix,
+        studio: debouncedStudio,
+        studioExclude: debouncedExcludeStudio,
+        series: debouncedSeries,
+        seriesExclude: debouncedExcludeSeries,
+        director: debouncedDirector,
+        directorExclude: debouncedExcludeDir,
+      },
+      f.sort === 'random' ? randomSeed : undefined,
+    ),
+    [f, debouncedQ, debouncedPrefix, debouncedStudio, debouncedExcludeStudio, debouncedSeries, debouncedExcludeSeries, debouncedDirector, debouncedExcludeDir, randomSeed],
   );
 
   const page = history.length + 1;
   const offset = history.at(-1)?.nextOffset ?? 0;
-  const previousIds = f.sort === 'random' ? history.flatMap((entry) => entry.ids) : [];
   const results = useQuery({
-    queryKey: ['advanced-filter-v2', params, offset, previousIds],
-    queryFn: ({ signal }) => browsePage(params, offset, signal, previousIds),
+    queryKey: ['advanced-filter-v2', params, offset],
+    queryFn: ({ signal }) => browsePage(params, offset, signal),
     staleTime: f.sort === 'random' ? Infinity : 0,
   });
+
+  // Preserve filter state, active tab, pagination & scroll position across POP navigation from Detail Page
+  const pendingScrollTopRef = useRef<number | null>(
+    initialSnapshot && initialSnapshot.scrollTop > 0 ? initialSnapshot.scrollTop : null,
+  );
+  const lastScrollTopRef = useRef<number>(initialSnapshot?.scrollTop ?? 0);
+  const returnCacheKeyRef = useRef(returnCacheKey);
+  returnCacheKeyRef.current = returnCacheKey;
+  const snapshotRef = useRef<AdvFilterReturnSnapshot>({
+    filters: f,
+    panelOpen,
+    activeTab,
+    visualGroup,
+    history,
+    randomSeed,
+    scrollTop: lastScrollTopRef.current,
+  });
+  snapshotRef.current = {
+    filters: f,
+    panelOpen,
+    activeTab,
+    visualGroup,
+    history,
+    randomSeed,
+    scrollTop: pendingScrollTopRef.current ?? lastScrollTopRef.current,
+  };
+
+  useEffect(() => {
+    queryClient.setQueryData<AdvFilterReturnSnapshot>(returnCacheKey, snapshotRef.current);
+  }, [queryClient, returnCacheKey, f, panelOpen, activeTab, visualGroup, history, randomSeed]);
+
+  useEffect(() => {
+    const onScroll = () => {
+      if (pendingScrollTopRef.current !== null) return;
+      lastScrollTopRef.current = window.scrollY;
+      snapshotRef.current = { ...snapshotRef.current, scrollTop: window.scrollY };
+      queryClient.setQueryData<AdvFilterReturnSnapshot>(returnCacheKeyRef.current, snapshotRef.current);
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', onScroll);
+      const finalScroll = pendingScrollTopRef.current ?? lastScrollTopRef.current;
+      queryClient.setQueryData<AdvFilterReturnSnapshot>(returnCacheKeyRef.current, {
+        ...snapshotRef.current,
+        scrollTop: finalScroll,
+      });
+    };
+  }, [queryClient]);
+
+  useLayoutEffect(() => {
+    const targetY = pendingScrollTopRef.current;
+    if (targetY === null || !results.data) return;
+    pendingScrollTopRef.current = null;
+    window.scrollTo(0, targetY);
+    const rafId = window.requestAnimationFrame(() => {
+      window.scrollTo(0, targetY);
+    });
+    const timerId = window.setTimeout(() => {
+      if (Math.abs(window.scrollY - targetY) > 24) {
+        window.scrollTo(0, targetY);
+      }
+    }, 120);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(timerId);
+    };
+  }, [results.data]);
   const error = results.error;
   const items = results.data?.items ?? [];
   const total = results.data?.total;
@@ -659,6 +797,7 @@ export const AdvancedFilterPage: React.FC = () => {
       (f.seriesExclude.trim() ? 1 : 0) +
       (f.director.trim() ? 1 : 0) +
       (f.directorExclude.trim() ? 1 : 0) +
+      (f.prefix.trim() ? 1 : 0) +
       (f.q.trim() ? 1 : 0) +
       f.libraryIds.length;
     return { base, visual, plot, cast, meta };
@@ -735,6 +874,7 @@ export const AdvancedFilterPage: React.FC = () => {
       chip(`${SOURCES[key]}: ${f[key].trim()}`, { [key]: '' }, isExclude);
     }
   }
+  if (f.prefix.trim()) chip(`前缀: ${f.prefix.trim().toUpperCase()}`, { prefix: '' });
   if (f.q.trim()) chip(`片名/番号: ${f.q.trim()}`, { q: '' });
   for (const id of f.libraryIds) {
     const lib = cfg?.libraries?.find((l) => l.id === id);
@@ -1111,7 +1251,7 @@ export const AdvancedFilterPage: React.FC = () => {
                   <Pill active={f.watchLater} onClick={() => update({ watchLater: !f.watchLater })}>
                     稍后再看
                   </Pill>
-                  <span className="mx-0.5 h-3.5 border-l border-[var(--stroke)]" />
+                  <span className="hidden sm:inline-block mx-0.5 h-3.5 border-l border-[var(--stroke)]" />
                   <span className="text-[var(--text-dim)]">我的评分</span>
                   {[4, 5].map((n) => (
                     <Pill
@@ -1128,7 +1268,7 @@ export const AdvancedFilterPage: React.FC = () => {
                   >
                     未评分
                   </Pill>
-                  <span className="mx-0.5 h-3.5 border-l border-[var(--stroke)]" />
+                  <span className="hidden sm:inline-block mx-0.5 h-3.5 border-l border-[var(--stroke)]" />
                   <span className="text-[var(--text-dim)]">作品分</span>
                   {[4, 4.5].map((s) => (
                     <Pill
@@ -1139,7 +1279,7 @@ export const AdvancedFilterPage: React.FC = () => {
                       ≥{s}
                     </Pill>
                   ))}
-                  <span className="mx-0.5 h-3.5 border-l border-[var(--stroke)]" />
+                  <span className="hidden sm:inline-block mx-0.5 h-3.5 border-l border-[var(--stroke)]" />
                   <Pill
                     active={f.satisfied && f.minSatisfaction === 0}
                     onClick={() => update({ satisfied: !(f.satisfied && f.minSatisfaction === 0), minSatisfaction: 0 })}
@@ -1458,14 +1598,24 @@ export const AdvancedFilterPage: React.FC = () => {
                       />
                     ))}
                   </div>
-                  <input
-                    type="search"
-                    className={INPUT}
-                    aria-label="片名或番号包含"
-                    placeholder="片名或番号包含（可选，找片推荐用顶部全局搜索）…"
-                    value={f.q}
-                    onChange={(e) => update({ q: e.target.value })}
-                  />
+                  <div className="grid grid-cols-3 gap-2">
+                    <input
+                      type="search"
+                      className={`${INPUT} col-span-2`}
+                      aria-label="片名或番号包含"
+                      placeholder="片名或番号包含（可选，找片推荐用顶部全局搜索）…"
+                      value={f.q}
+                      onChange={(e) => update({ q: e.target.value })}
+                    />
+                    <input
+                      className={`${INPUT} uppercase`}
+                      aria-label="番号前缀"
+                      placeholder="番号前缀（如 SSIS）"
+                      maxLength={12}
+                      value={f.prefix}
+                      onChange={(e) => update({ prefix: e.target.value.toUpperCase() })}
+                    />
+                  </div>
                   <div className={ROW}>
                     <span className="shrink-0 text-[var(--text-dim)]">文件夹</span>
                     {cfg?.libraries?.map((lib) => (
@@ -1590,12 +1740,26 @@ export const AdvancedFilterPage: React.FC = () => {
               aria-label="排序"
               className="rounded-xl border border-[var(--stroke)] bg-[var(--bg-raised)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--ink)] focus:outline-none"
               value={f.sort}
-              onChange={(e) => update({ sort: e.target.value as keyof typeof SORTS })}
+              onChange={(e) => {
+                const nextSort = e.target.value as keyof typeof SORTS;
+                if (nextSort === 'random') {
+                  setRandomSeed((prev) => {
+                    const next = String(Date.now());
+                    return next === prev ? String(Date.now() + 1) : next;
+                  });
+                }
+                update({ sort: nextSort });
+              }}
             >
               {Object.entries(SORTS).map(([key, label]) => (
                 <option key={key} value={key}>{label}</option>
               ))}
             </select>
+            {f.sort === 'random' && (
+              <GlassCapsule size="sm" onClick={rollRandomSeed} title="换一批随机排序">
+                <RotateCcw className="size-3.5" /> 换一批
+              </GlassCapsule>
+            )}
           </div>
         </div>
 
@@ -1607,7 +1771,7 @@ export const AdvancedFilterPage: React.FC = () => {
           />
         ) : !results.data ? (
           <div className={GRID}>
-            {Array.from({ length: 6 }, (_, i) => <SkeletonBlock key={i} className="aspect-[2/3]" />)}
+            {Array.from({ length: 6 }, (_, i) => <SkeletonBlock key={i} className="aspect-[116/164]" />)}
           </div>
         ) : items.length ? (
           <div className={GRID}>
@@ -1645,7 +1809,7 @@ export const AdvancedFilterPage: React.FC = () => {
                     ...history,
                     {
                       nextOffset: results.data.nextOffset,
-                      ids: f.sort === 'random' ? items.map((item) => item.id) : [],
+                      ids: [],
                     },
                   ]);
                 }

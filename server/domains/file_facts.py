@@ -8,7 +8,7 @@ from collections import defaultdict
 from server.db.connection import utc_now_iso
 from server.domains.source_parts import part_fields
 from server.providers import source_facts
-from server.providers.base import compute_marks, source_filename
+from server.providers.base import _chinese_subtitle, _subtitle_tags, compute_marks, source_filename
 
 RANGES = ("file_min_bytes", "file_max_bytes", "file_min_seconds", "file_max_seconds")
 PRESENCE = ("file_size_known", "file_duration_known")
@@ -98,6 +98,9 @@ class Evidence:
     def measure(self, row, kind, library, relative="", allowed=None, *, preview=False):
         sid = row["id"]
         tags = json.loads(row["version_tags_json"] or "[]")
+        tags = _subtitle_tags(tags, row)
+        if _chinese_subtitle(row):
+            tags.append("中字")
         subtitles = bool(row["has_external_sub"]) or bool({"CHS", "CHT", "SUB", "中字"}.intersection(tags))
         marks = compute_marks(tags, subtitles)
         info = json.loads(row["media_info_json"] or "{}")
@@ -252,7 +255,7 @@ def choose(info, limits, sort, *, marks=(), sub="", stock="", online=False, libs
             continue
         if marks and not all(m in src["tags"] for m in marks):
             continue
-        if sub in ("yes", "1", "true", "no", "0", "false") and (sub in ("yes", "1", "true")) != ("中字" in src["tags"]):
+        if sub in ("yes", "1", "true", "zh", "any", "no", "0", "false", "none") and (sub in ("yes", "1", "true", "zh", "any")) != ("中字" in src["tags"]):
             continue
         if folders and not any((not lib or lib == src["library_key"]) and
                                (not rel or src["rel"] == rel or src["rel"].startswith(rel + "/"))
