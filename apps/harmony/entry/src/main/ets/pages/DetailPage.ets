@@ -4720,14 +4720,31 @@ export struct DetailPage {
                       SymbolGlyph(this.needsSourceCheck() || this.hasOnlyMetadata() || this.offlineOnly() ? $r('sys.symbol.magnifyingglass') : $r('sys.symbol.play_fill'))
                         .fontSize(14)
                         .fontColor([this.palOnDomColor()])
-                      Text(this.needsSourceCheck() ? '重新核对片源' : this.hasOnlyMetadata() ? '找片源' : (this.offlineOnly() ? '查看离线文件' :
-                        (this.resumable() ? this.primaryResumeLabel() : this.playLabel())))
-                        .fontSize(14)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(this.palOnDomColor())
-                        .fontFeature('"tnum" 1')
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      if (!this.needsSourceCheck() && !this.hasOnlyMetadata() && !this.offlineOnly() && this.resumable()) {
+                        // DESIGN_UI_RULES.md §2.1：续播主按钮采用两行结构防 390px 窄屏截断
+                        Column({ space: 1 }) {
+                          Text('继续播放')
+                            .fontSize(13.5)
+                            .fontWeight(FontWeight.Medium)
+                            .fontColor(this.palOnDomColor())
+                            .maxLines(1)
+                          Text(this.primaryResumeLabel().replace(/^继续播放\s*·?\s*/, ''))
+                            .fontSize(10.5)
+                            .fontColor(Theme.alphaOf(this.palOnDomColor(), 0.82))
+                            .fontFeature('"tnum" 1')
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        }
+                        .alignItems(HorizontalAlign.Start)
+                      } else {
+                        Text(this.needsSourceCheck() ? '重新核对片源' : this.hasOnlyMetadata() ? '找片源' : (this.offlineOnly() ? '查看离线文件' : this.playLabel()))
+                          .fontSize(14)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(this.palOnDomColor())
+                          .fontFeature('"tnum" 1')
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      }
                     }
                     .alignItems(VerticalAlign.Center)
                   }

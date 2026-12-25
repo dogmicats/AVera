@@ -1020,7 +1020,12 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
-  void _showVersionSheet({String? notice, double? chapterStart, int focusSourceId = 0}) {
+  void _showVersionSheet({
+    String? notice,
+    double? chapterStart,
+    int focusSourceId = 0,
+    bool downloadMode = false,
+  }) {
     _jumpRequest++;
     final d = _detail;
     if (d == null) return;
@@ -1052,11 +1057,13 @@ class _DetailPageState extends State<DetailPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    d.hasPartSources
-                        ? (d.allSourcesAreParts
-                            ? '选择播放分段（共 ${d.sources.length} 个文件）'
-                            : '选择分段或版本（共 ${d.sources.length} 个文件）')
-                        : '选择播放版本（共 ${d.sources.length} 个文件）',
+                    downloadMode
+                        ? '选择要离线下载的版本（共 ${d.sources.length} 个文件）'
+                        : d.hasPartSources
+                            ? (d.allSourcesAreParts
+                                ? '选择播放分段（共 ${d.sources.length} 个文件）'
+                                : '选择分段或版本（共 ${d.sources.length} 个文件）')
+                            : '选择播放版本（共 ${d.sources.length} 个文件）',
                     style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary),
                   ),
                   if (app.isAdmin && app.isLoggedIn && d.item.id > 0) ...[
@@ -1195,13 +1202,13 @@ class _DetailPageState extends State<DetailPage> {
                                     ),
                                   const SizedBox(width: 2),
                                   Icon(
-                                    Icons.play_circle_fill_rounded,
+                                    downloadMode ? Icons.download_for_offline_rounded : Icons.play_circle_fill_rounded,
                                     color: playable ? pal.accent : AveraTokens.textFaint,
                                     size: 28,
                                   ),
                                 ],
                               ),
-                              onTap: () {
+                              onTap: () async {
                                 if (!playable) {
                                   final st = src.displaySourceTitle;
                                   ScaffoldMessenger.of(ctx).showSnackBar(
@@ -1209,14 +1216,29 @@ class _DetailPageState extends State<DetailPage> {
                                       content: Text(
                                         st.isNotEmpty
                                             ? (verPos > 5
-                                                ? '「$st」当前处于离线状态（观看进度已保留），无法起播'
-                                                : '「$st」当前处于离线状态，无法起播')
+                                                ? '「$st」当前处于离线状态（观看进度已保留），无法操作'
+                                                : '「$st」当前处于离线状态，无法操作')
                                             : (verPos > 5
-                                                ? '该版本当前处于离线状态（观看进度已保留），无法起播'
-                                                : '该版本当前处于离线状态，无法起播'),
+                                                ? '该版本当前处于离线状态（观看进度已保留），无法操作'
+                                                : '该版本当前处于离线状态，无法操作'),
                                       ),
                                     ),
                                   );
+                                  return;
+                                }
+                                if (downloadMode) {
+                                  Navigator.of(ctx).pop();
+                                  final msg = await app.enqueueOfflineDownload(
+                                    canonicalKey: d.item.canonicalKey,
+                                    fileKey: src.fileKey,
+                                    number: d.item.number,
+                                    title: d.item.title,
+                                    streamUrl: src.playDirect,
+                                    poster: d.item.bestPoster,
+                                  );
+                                  if (mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+                                  }
                                   return;
                                 }
                                 Navigator.of(ctx).pop();
@@ -1226,6 +1248,7 @@ class _DetailPageState extends State<DetailPage> {
                                   return;
                                 }
                                 if (chapterStart == null && focusSourceId == 0) {
+                                  _startAt = -1;
                                   setState(() {
                                     _defaultFileKey = src.fileKey;
                                     _userPickedVersion = true;
@@ -2702,7 +2725,7 @@ class _DetailPageState extends State<DetailPage> {
                                           onTap: () {
                                             if (d.sources.isEmpty) return;
                                             if (d.sources.length > 1) {
-                                              _showVersionSheet();
+                                              _showVersionSheet(downloadMode: true);
                                             } else {
                                               final s = d.sources.first;
                                               app

@@ -660,6 +660,17 @@ export function safeDetail(raw: ItemDetail): ItemDetail {
   d.poster_is_custom = raw.poster_is_custom === true;
   d.overridden = raw.overridden === true;
   d.has_chapters = raw.has_chapters === true;
+  d.chapter_count = Math.trunc(num(raw.chapter_count === undefined ? 0 : raw.chapter_count));
+  d.has_story = raw.has_story === true;
+  d.story_styles = strList(raw.story_styles === undefined ? [] : raw.story_styles);
+  d.plot_summary = str(raw.plot_summary);
+  d.plot_tags = strList(raw.plot_tags === undefined ? [] : raw.plot_tags);
+  if (raw.original_title !== undefined && raw.original_title !== null) {
+    d.original_title = str(raw.original_title);
+  }
+  if (raw.display_title !== undefined && raw.display_title !== null) {
+    d.display_title = str(raw.display_title);
+  }
   // 3.0 动态氛围色盘
   const rawPal: MediaPalette | undefined = raw.palette;
   if (rawPal !== undefined && rawPal !== null && typeof rawPal.dominant === 'string' && rawPal.dominant.length === 7) {
@@ -698,7 +709,13 @@ export function safeHistory(list: HistoryItem[]): HistoryItem[] {
       // 历史页要能按「我的评分 / 收藏夹」本地筛选、按我的评分排序
       my_rating: Math.trunc(num(raw.my_rating === undefined || raw.my_rating === null
         ? 0 : raw.my_rating)),
-      collection_ids: Array.isArray(raw.collection_ids) ? raw.collection_ids : []
+      collection_ids: Array.isArray(raw.collection_ids) ? raw.collection_ids : [],
+      original_title: str(raw.original_title),
+      display_title: raw.display_title !== undefined && raw.display_title !== null ? str(raw.display_title) : undefined,
+      actors: Array.isArray(raw.actors) ? strList(raw.actors) : undefined,
+      release: raw.release !== undefined && raw.release !== null ? str(raw.release) : undefined,
+      studio: raw.studio !== undefined && raw.studio !== null ? str(raw.studio) : undefined,
+      series: raw.series !== undefined && raw.series !== null ? str(raw.series) : undefined
     };
     out.push(item);
   }
@@ -847,6 +864,8 @@ export function safeHome(raw: HomeData): HomeData {  const home: HomeData = { he
       const row: HomeRow = {
         kind: str(src.kind), id: str(src.id), title: str(src.title),
         library_id: Math.trunc(num(src.library_id)), count: Math.trunc(num(src.count)),
+        group_key: src.group_key !== undefined && src.group_key !== null ? str(src.group_key) : undefined,
+        name: src.name !== undefined && src.name !== null ? str(src.name) : undefined,
         items: safeItems(src.items)
       };
       if (row.items.length > 0) {
@@ -855,6 +874,27 @@ export function safeHome(raw: HomeData): HomeData {  const home: HomeData = { he
     }
   }
   home.rows = rows;
+
+  const categoryRows: HomeRow[] = [];
+  if (raw.category_rows !== undefined && raw.category_rows !== null && Array.isArray(raw.category_rows)) {
+    for (let i = 0; i < raw.category_rows.length; i++) {
+      const src: HomeRow = raw.category_rows[i];
+      if (src === undefined || src === null) {
+        continue;
+      }
+      const crow: HomeRow = {
+        kind: str(src.kind), id: str(src.id), title: str(src.title),
+        library_id: Math.trunc(num(src.library_id)), count: Math.trunc(num(src.count)),
+        group_key: src.group_key !== undefined && src.group_key !== null ? str(src.group_key) : undefined,
+        name: src.name !== undefined && src.name !== null ? str(src.name) : undefined,
+        items: safeItems(src.items)
+      };
+      if (crow.items.length > 0) {
+        categoryRows.push(crow);
+      }
+    }
+  }
+  home.category_rows = categoryRows;
 
   const libs: LibraryInfo[] = [];
   if (raw.libraries !== undefined && raw.libraries !== null && Array.isArray(raw.libraries)) {
@@ -865,6 +905,7 @@ export function safeHome(raw: HomeData): HomeData {  const home: HomeData = { he
       }
       const lib: LibraryInfo = {
         id: Math.trunc(num(src.id)),
+        key: src.key !== undefined && src.key !== null ? str(src.key) : undefined,
         name: str(src.name),
         count: Math.trunc(num(src.count)),
         cover: src.cover === undefined || src.cover === null ? '' : str(src.cover)

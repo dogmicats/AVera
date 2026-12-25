@@ -447,7 +447,7 @@ class SettingsHubPage extends StatelessWidget {
         child: Column(
           children: [
             for (int i = 0; i < rows.length; i++) ...[
-              if (i > 0) const SettingsRowDivider(indent: 62),
+              if (i > 0) SettingsRowDivider(indent: 62),
               rows[i],
             ],
           ],

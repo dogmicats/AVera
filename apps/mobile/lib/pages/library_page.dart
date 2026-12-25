@@ -597,7 +597,8 @@ class _LibraryPageState extends State<LibraryPage> {
         'limit': '30',
       });
       if (!current()) return;
-      final rows = (data['items'] as List)
+      final rawItems = data['items'];
+      final rows = (rawItems is List ? rawItems : const [])
           .whereType<Map<String, dynamic>>()
           .where((row) => (row['url'] as String?)?.trim().isNotEmpty ?? false)
           .toList();
@@ -1277,8 +1278,8 @@ class _LibraryPageState extends State<LibraryPage> {
             onTap: _canSwipeLib(app, 1) ? () => _cycleLibrary(app, 1) : null,
             behavior: HitTestBehavior.opaque,
             child: SizedBox(
-              width: 14,
-              height: 30,
+              width: 28,
+              height: 36,
               child: Transform.translate(
                 offset: const Offset(0, -2.5),
                 child: Center(
@@ -1499,10 +1500,10 @@ class _LibraryPageState extends State<LibraryPage> {
           ),
 
           if (!_searchOpen)
-            const Positioned(
+            Positioned(
               right: 72,
               bottom: AveraTokens.bottomSafe + 12,
-              child: TonightLauncher(),
+              child: const TonightLauncher(),
             ),
 
           // 4. Bottom-right floating 46x46 glass SwipeOrb (1:1 LibraryTab.ets:415-435 & 944-977)

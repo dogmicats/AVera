@@ -191,18 +191,27 @@ class _ShortsPageState extends State<ShortsPage> {
     final app = AveraAppScope.of(context);
     for (final p in _players) {
       await FrozenMpvConfig.applyTo(p);
+      if (!mounted) return;
       await p.setVolume(0);
     }
+    if (!mounted) return;
 
     if (_mode == 'highlights' && app.prefetchedShorts.isNotEmpty && !_allowCloudHighlights) {
       _clips = List<ShortClip>.from(app.prefetchedShorts);
+      if (!mounted) return;
       setState(() => _loading = false);
       if (widget.active) await _activateIndex(0);
     } else {
       await _loadForMode();
     }
+    if (!mounted) return;
 
+    _tickTimer?.cancel();
     _tickTimer = Timer.periodic(const Duration(milliseconds: 200), (_) {
+      if (!mounted) {
+        _tickTimer?.cancel();
+        return;
+      }
       _onTick();
     });
   }
@@ -239,6 +248,7 @@ class _ShortsPageState extends State<ShortsPage> {
     for (final p in _players) {
       await p.pause();
     }
+    if (!mounted) return;
     _slotClipIndex[0] = -1;
     _slotClipIndex[1] = -1;
     setState(() {
@@ -315,6 +325,7 @@ class _ShortsPageState extends State<ShortsPage> {
     for (final p in _players) {
       await p.pause();
     }
+    if (!mounted) return;
     _slotClipIndex[0] = -1;
     _slotClipIndex[1] = -1;
     setState(() {
@@ -506,6 +517,7 @@ class _ShortsPageState extends State<ShortsPage> {
     final standby = _activeSlot ^ 1;
     if (_slotClipIndex[standby] == index) {
       await _players[_activeSlot].pause();
+      if (!mounted) return;
       setState(() {
         _activeSlot = standby;
         _currentIndex = index;
@@ -514,6 +526,7 @@ class _ShortsPageState extends State<ShortsPage> {
       await _players[_activeSlot].play();
     } else {
       await _players[standby].pause();
+      if (!mounted) return;
       setState(() => _currentIndex = index);
       await _openIntoSlot(_activeSlot, index, autoPlay: widget.active);
     }

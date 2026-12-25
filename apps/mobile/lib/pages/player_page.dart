@@ -1548,10 +1548,11 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   }
 
   Widget _buildTopBar(AveraAppState app, AveraPalette pal) {
+    final pad = MediaQuery.paddingOf(context);
     return Positioned(
-      top: 10,
-      left: 16,
-      right: 16,
+      top: pad.top + 10,
+      left: pad.left + 16,
+      right: pad.right + 16,
       child: Container(
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(19),
@@ -1899,8 +1900,9 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   }
 
   Widget _buildLeftLockButton() {
+    final pad = MediaQuery.paddingOf(context);
     return Positioned(
-      left: 16,
+      left: pad.left + 16,
       top: 0,
       bottom: 0,
       child: Center(
@@ -1915,11 +1917,12 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   }
 
   Widget _buildBottomBar(AveraPalette pal, double curSec, double totalSec) {
+    final pad = MediaQuery.paddingOf(context);
     final ratio = totalSec > 0 ? (curSec / totalSec).clamp(0.0, 1.0) : 0.0;
     return Positioned(
-      left: 16,
-      right: 16,
-      bottom: 14,
+      left: pad.left + 16,
+      right: pad.right + 16,
+      bottom: (pad.bottom > 12.0 ? pad.bottom : 12.0) + 14,
       child: ClipRRect(
         borderRadius: BorderRadius.circular(18),
         child: BackdropFilter(

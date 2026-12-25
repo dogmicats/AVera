@@ -4,6 +4,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import '../core/app_state.dart';
 import '../core/models.dart';
+import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/glass_kit.dart';
 import 'detail_page.dart';
@@ -494,7 +495,7 @@ class _StoryBookshelfPageState extends State<StoryBookshelfPage> {
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
           decoration: BoxDecoration(
-            color: active ? gold.withValues(alpha: 0.22) : AveraTokens.card,
+            color: active ? gold.withValues(alpha: 0.22) : AveraThemeScope.paletteOf(context).card,
             borderRadius: BorderRadius.circular(10),
             border: Border.all(
               color: active ? gold.withValues(alpha: 0.55) : AveraTokens.stroke,
@@ -1044,6 +1045,8 @@ class _SilentClipPreviewState extends State<_SilentClipPreview> {
     }
   }
 
+  StreamSubscription<String>? _errSub;
+
   void _syncPlayer() {
     if (widget.clipUrl.isEmpty || !_playing || _failed) return;
     try {
@@ -1051,7 +1054,8 @@ class _SilentClipPreviewState extends State<_SilentClipPreview> {
       final c = VideoController(p);
       p.setVolume(0);
       p.setPlaylistMode(PlaylistMode.single);
-      p.stream.error.listen((_) {
+      _errSub?.cancel();
+      _errSub = p.stream.error.listen((_) {
         if (mounted) {
           _disposePlayer();
           setState(() => _failed = true);
@@ -1066,6 +1070,11 @@ class _SilentClipPreviewState extends State<_SilentClipPreview> {
   }
 
   void _disposePlayer() {
+    final sub = _errSub;
+    _errSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel());
+    }
     final p = _player;
     _player = null;
     _controller = null;
