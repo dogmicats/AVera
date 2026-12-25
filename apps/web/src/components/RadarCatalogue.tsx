@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { transport } from '@/adapters/transport';
 import { GalleryDialog } from '@/components/overlays/GalleryDialog';
+import { useApp } from '@/state/appStore';
 
 const names: Record<string, string> = { avbase: 'AVBase', javdb: 'JavDB', javbus: 'JavBus', r18dev_local: 'R18 离线库', fanza: 'FANZA', javdatabase: 'JavDatabase', plugin: '其他来源', library: '本地片库', alert: '历史记录' };
 const views: Record<string, string> = {
@@ -24,6 +25,7 @@ const step = 24;
 export function RadarCatalogue({name, owner, stamp, busy, onCheck}: {
   name: string; owner: string; stamp?: string | null; busy: boolean; onCheck: () => void;
 }) {
+  const { bossMode } = useApp();
   const [open, expand] = useState(false);
   const [view, select] = useState('all');
   const [site, filter] = useState('');
@@ -31,10 +33,16 @@ export function RadarCatalogue({name, owner, stamp, busy, onCheck}: {
   const [q, search] = useState('');
   const [offset, move] = useState(0);
   const [copied, mark] = useState('');
+
+  useEffect(() => {
+    if (bossMode) expand(false);
+  }, [bossMode]);
+
   const params = new URLSearchParams({name, view, site, q, offset: String(offset), limit: String(step)});
   const {data, isError, refetch} = useQuery({
     queryKey: ['radar-catalogue', owner, name, stamp, busy, view, site, q, offset],
     queryFn: () => transport.request<Catalogue>('/api/v1/radar/catalogue?' + params),
+    enabled: !bossMode,
     retry: false, staleTime: 15000, gcTime: 60000,
   });
   const chip = 'cursor-pointer rounded-full border border-[var(--stroke)] px-2.5 py-1 text-xs transition-colors hover:border-[var(--stroke-hi)] disabled:cursor-not-allowed disabled:opacity-50 aria-pressed:bg-[var(--soft)] aria-pressed:border-[var(--accent)] aria-pressed:text-[var(--ink)]';
@@ -64,7 +72,7 @@ export function RadarCatalogue({name, owner, stamp, busy, onCheck}: {
           <>全部作品 <span className="text-[var(--text-dim)]">{data.total}</span> <span aria-hidden="true">›</span></>}
       </button>
 
-      {open && (
+      {open && !bossMode && (
         <GalleryDialog
           title={`${name} · 作品目录`}
           onClose={() => expand(false)}

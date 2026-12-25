@@ -115,18 +115,30 @@ export const HorizontalScrollRail: React.FC<HorizontalScrollRailProps> = ({
     );
   }
 
+  const fadeMask = canLeft && canRight
+    ? 'linear-gradient(to right, transparent 0px, #000 28px, #000 calc(100% - 28px), transparent 100%)'
+    : canLeft
+      ? 'linear-gradient(to right, transparent 0px, #000 28px, #000 100%)'
+      : canRight
+        ? 'linear-gradient(to right, #000 0px, #000 calc(100% - 28px), transparent 100%)'
+        : undefined;
+  const trackStyle: React.CSSProperties | undefined = fadeMask
+    ? { maskImage: fadeMask, WebkitMaskImage: fadeMask }
+    : undefined;
+
   return (
     <div className={`relative flex items-center min-w-0 ${className}`} aria-label={ariaLabel}>
       <div
         ref={elRef}
         onWheel={handleWheel}
+        style={trackStyle}
         className={`flex-1 min-w-0 overflow-x-auto no-scrollbar scroll-smooth ${trackClassName}`}
       >
         {children}
       </div>
 
       {canLeft ? (
-        <div className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-0.5 pr-5 bg-gradient-to-r from-[var(--bg-root)] via-[var(--bg-root)]/85 to-transparent z-10">
+        <div className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-0.5 z-10">
           <button
             type="button"
             aria-label="向左滚动"
@@ -139,7 +151,7 @@ export const HorizontalScrollRail: React.FC<HorizontalScrollRailProps> = ({
       ) : null}
 
       {canRight ? (
-        <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center pl-6 pr-0.5 bg-gradient-to-l from-[var(--bg-root)] via-[var(--bg-root)]/90 to-transparent z-10 gap-1">
+        <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-0.5 z-10 gap-1">
           <button
             type="button"
             aria-label="向右滚动"

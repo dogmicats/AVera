@@ -3475,6 +3475,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         collection: bool = False,
         actor_name: str = "",
     ) -> dict[str, Any]:
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
         res = ctx.search_curate.get_radar_feed(user_id=principal.user_id, group=False)
         followed_names = res["follows"]
         with ctx.db.user_db() as conn:
@@ -3496,10 +3497,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 for ar in cconn.execute(
                     f"SELECT id, canonical_name, avatar_path FROM actors WHERE lower(canonical_name) IN ({ph})", tuple(names),
                 ):
-                    actors[ar["canonical_name"].lower()] = ar
+                    if allowed_libs is None or ctx.discovery.is_actor_visible(int(ar["id"]), allowed_libs, user_id=principal.user_id):
+                        actors[ar["canonical_name"].lower()] = ar
             if actors:
                 ph = ",".join("?" * len(actors))
-                owned_sql, scope = owned_condition(resolve_allowed_library_keys(ctx, principal))
+                owned_sql, scope = owned_condition(allowed_libs)
                 for nm, iid in cconn.execute(
                     "SELECT a.canonical_name, ia.item_id FROM actors a JOIN item_actors ia ON ia.actor_id=a.id "
                     f"JOIN catalog_items ci ON ci.id=ia.item_id WHERE a.id IN ({ph}) AND {owned_sql}",
@@ -3634,6 +3636,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/radar/actor/{aid}")
     def radar_actor(aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
+        if allowed_libs is not None and not ctx.discovery.is_actor_visible(aid, allowed_libs, user_id=principal.user_id):
+            raise HTTPException(status_code=404, detail="演员不存在")
         feed = compat_ai_radar("all", actor_id=aid, principal=principal, ctx=ctx, collection=True)
         row = next((f for f in feed["follows"] if f["actor_id"] == aid), None)
         if row:
@@ -3658,10 +3663,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         body = await request.json()
         aid = int((body or {}).get("actor_id") or 0)
         actor_key = str((body or {}).get("actor_key") or (body or {}).get("name") or "").strip()
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
         if aid > 0:
+            if allowed_libs is not None and not ctx.discovery.is_actor_visible(aid, allowed_libs, user_id=principal.user_id):
+                raise HTTPException(status_code=404, detail="演员不存在")
             actor_key = ctx.discovery._resolve_actor_name_by_id(aid)
         elif actor_key:
-            aid = ctx.discovery.lookup_actor(actor_key)["id"]
+            aid = ctx.discovery.lookup_actor(actor_key, user_id=principal.user_id, allowed_library_keys=allowed_libs)["id"]
             if aid:
                 actor_key = ctx.discovery._resolve_actor_name_by_id(aid)
         if not actor_key:

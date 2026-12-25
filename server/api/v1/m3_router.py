@@ -26,7 +26,7 @@ from server.ai.subtitle_access import SubtitleAccess
 from server.context import AppContext
 from server.plugins import purposes
 from server.plugins.manager import PluginManifestError
-from server.rbac import assert_can_download, assert_can_use_ai, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
+from server.rbac import assert_can_edit_meta, assert_can_download, assert_can_use_ai, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
 
 
 class StoryRequest(BaseModel):
@@ -1408,11 +1408,16 @@ def build_m3_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         body = await request.json()
+        allowed_libs = resolve_allowed_library_keys(ctx, _user)
+        can_persist = _user.is_admin or _user.can_edit_meta
+        if isinstance(body, dict) and "persist" in body and bool(body.get("persist")) and not can_persist:
+            assert_can_edit_meta(_user)
         try:
             return await asyncio.to_thread(
                 ctx.search_curate.lookup_avwiki_aliases,
                 str((body or {}).get("actor_name") or ""),
-                persist=bool((body or {}).get("persist", True)),
+                persist=bool((body or {}).get("persist", True)) if can_persist else False,
+                allowed_library_keys=allowed_libs,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1758,12 +1763,13 @@ def build_m3_router() -> APIRouter:
 
         if actor_name:
             aid = 0
+            allowed_libs = resolve_allowed_library_keys(ctx, principal)
             with ctx.db.catalog_db() as cconn:
                 r = cconn.execute(
                     "SELECT id FROM actors WHERE lower(canonical_name)=lower(?) LIMIT 1",
                     (actor_name,),
                 ).fetchone()
-                if r:
+                if r and (allowed_libs is None or ctx.discovery.is_actor_visible(int(r["id"]), allowed_libs, user_id=principal.user_id)):
                     aid = int(r["id"])
             res = ctx.search_curate.start_radar_sync_bg(
                 user_id=principal.user_id,
