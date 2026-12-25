@@ -1986,10 +1986,14 @@ export const DetailPage: React.FC = () => {
                 size="md"
                 active={detail.favorite}
                 onClick={async () => {
-                  await toggleFavorite(detail.id, !detail.favorite);
-                  void qc.invalidateQueries({ queryKey: ['personal-memory'] });
-                  pushToast(detail.favorite ? '已取消收藏' : '已加入收藏 ♥', 'accent');
-                  void qc.invalidateQueries({ queryKey: ['item', metaId] });
+                  try {
+                    await toggleFavorite(detail.id, !detail.favorite);
+                    void qc.invalidateQueries({ queryKey: ['personal-memory'] });
+                    pushToast(detail.favorite ? '已取消收藏' : '已加入收藏 ♥', 'accent');
+                    void qc.invalidateQueries({ queryKey: ['item', metaId] });
+                  } catch (err) {
+                    pushToast(err instanceof Error ? err.message : '收藏状态更新失败，请稍后重试', 'danger');
+                  }
                 }}
               >
                 <Heart className={`w-4 h-4 ${detail.favorite ? 'fill-current' : ''}`} />
@@ -3074,7 +3078,7 @@ export const DetailPage: React.FC = () => {
                       ) : null}
                       {h.picked ? (
                         <div className="absolute top-1.5 left-1.5 flex items-center gap-1 z-10 max-w-[calc(100%-0.75rem)]">
-                          <span className="px-1.5 py-0.5 rounded bg-[var(--accent)]/85 text-[10px] font-semibold text-white truncate">
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--accent)]/85 text-[10px] font-semibold text-[var(--on-accent)] truncate">
                             我选的{highlightLabel ? ` · ${highlightLabel}` : ''}
                           </span>
                           {h.live_clip ? (
@@ -4541,10 +4545,13 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
                           className="h-10 min-w-[96px] rounded-lg bg-white p-1 cursor-pointer object-contain" />
                       ) : captchaImg.trim().startsWith('<svg') ? (
                         // 第三方 SVG 仅作为图片加载，避免将其脚本或事件属性插入页面。
-                        <div
-                          className="h-10 min-w-[96px] rounded-lg bg-white p-1 cursor-pointer"
-                          dangerouslySetInnerHTML={{ __html: '<img alt="验证码" class="h-full mx-auto" src="data:image/svg+xml,' + encodeURIComponent(captchaImg) + '">' }}
-                        />
+                        <div className="h-10 min-w-[96px] rounded-lg bg-white p-1 cursor-pointer flex items-center justify-center">
+                          <img
+                            alt="验证码"
+                            className="h-full mx-auto"
+                            src={`data:image/svg+xml,${encodeURIComponent(captchaImg)}`}
+                          />
+                        </div>
                       ) : null}
                     </button>
                     <input
@@ -4576,10 +4583,14 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
                 size="sm"
                 onClick={async () => {
                   if (!urlInput.trim()) return;
-                  await importSubtitleUrl(itemId, urlInput.trim());
-                  setUrlInput('');
-                  pushToast('字幕 URL 导入成功', 'accent');
-                  await refetch();
+                  try {
+                    await importSubtitleUrl(itemId, urlInput.trim());
+                    setUrlInput('');
+                    pushToast('字幕导入成功', 'accent');
+                    await refetch();
+                  } catch (err) {
+                    pushToast(err instanceof Error ? err.message : '字幕链接导入失败，请检查地址后重试', 'danger');
+                  }
                 }}
               >
                 导入

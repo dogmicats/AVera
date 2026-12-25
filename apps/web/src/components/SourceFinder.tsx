@@ -219,7 +219,10 @@ export function LinkFinder({ code, scope, catalogId }: { code: string; scope: st
   const rows = links.data?.items ?? sniff.data?.items ?? [];
   const copy = async (value: string) => {
     if (await copyToClipboard(value)) pushToast('已复制', 'accent');
-    else window.prompt('浏览器未允许自动复制，请手动复制', value);
+    else {
+      const { showManualCopyDialog } = await import('@/components/ui/ConfirmDialog');
+      await showManualCopyDialog(value);
+    }
   };
   return (
     <div className="space-y-2 min-w-0">

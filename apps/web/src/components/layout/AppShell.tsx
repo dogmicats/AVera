@@ -45,6 +45,7 @@ import { useNavigationWarmup } from '@/api/warmRoutes';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 import { fetchClientConfig, setMyRating, toggleFavorite } from '@/api/client';
 import { GlassIconButton } from '@/components/ui/GlassKit';
+import { GlobalConfirmHost } from '@/components/ui/ConfirmDialog';
 import { TransferEntry } from '@/components/downloads/TransferEntry';
 import { GlobalOverlays } from '@/components/overlays/GlobalOverlays';
 import { TonightDock, TonightEntry, TonightProvider, useTonight } from '@/components/Tonight';
@@ -94,6 +95,7 @@ const MOBILE_NAV_ITEMS = [
   { to: '/', label: '首页', icon: Home, end: true },
   { to: '/library', label: '片库', icon: Film },
   { to: '/discover', label: '发现', icon: Compass },
+  { to: '/radar', label: '追更', icon: Radar },
   { to: '/mine', label: '我的', icon: User },
 ];
 
@@ -665,9 +667,9 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                       </span>
                       <button
                         type="button"
-                        title="新建智能片单（前往高级筛选组合条件并保存）"
-                        aria-label="新建我的片单"
-                        onClick={() => navigate('/filter')}
+                        title="前往筛选并保存为新分组"
+                        aria-label="新建分组"
+                        onClick={() => navigate('/advanced-filter')}
                         className="p-0.5 rounded-md text-white/40 hover:text-[var(--ink)] hover:bg-white/[0.08] transition-colors cursor-pointer"
                       >
                         <Plus className="w-3.5 h-3.5" />
@@ -1306,9 +1308,10 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               to={to}
               end={end}
               className={({ isActive }) => {
-                const active = isActive || (to === '/library' && location.pathname.startsWith('/radar'));
+                const active = isActive
+                  || (to === '/radar' && (location.pathname.startsWith('/radar') || location.pathname.startsWith('/downloads') || location.pathname === '/library/picks'));
                 return [
-                  'flex flex-col items-center justify-center gap-0.5 px-3 py-1 rounded-full text-[10px] font-medium transition-colors',
+                  'flex flex-col items-center justify-center gap-0.5 px-2.5 py-1 rounded-full text-[10px] font-medium transition-colors',
                   active ? 'text-[var(--ink)] bg-[rgba(var(--accent-rgb),0.24)]' : 'text-[var(--tab-idle)]',
                 ].join(' ');
               }}
@@ -1322,6 +1325,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
 
       {/* 今晚候选浮条与并排比对抽屉 */}
       <TonightDock />
+      <GlobalConfirmHost />
 
       {/* 写作记录悬浮面板（仅登录、非遮挡、非演示且展开时挂载） */}
       {!isImmersiveRoute && canShowWriting && writingMenuOpen ? (

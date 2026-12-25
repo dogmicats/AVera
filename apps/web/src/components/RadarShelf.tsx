@@ -501,7 +501,8 @@ function RadarShelfDetailView({
       if (await copyToClipboard(value)) {
         pushToast('已复制番号', 'accent');
       } else {
-        window.prompt('浏览器未允许自动复制，请手动复制', value);
+        const { showManualCopyDialog } = await import('@/components/ui/ConfirmDialog');
+        await showManualCopyDialog(value);
       }
     },
     [pushToast],

@@ -463,7 +463,15 @@ function ActorGallery({ id, name, avatars, activeLivePortrait }: { id: number; n
                 ) : null}
                 {canEditGallery ? (
                   <button aria-label="移除写真" disabled={busy}
-                    onClick={() => { if (window.confirm('移除这张写真（自动抓取的杂图将永久屏蔽）？')) edit.mutate({ remove: p.raw_url || p.url }); }}
+                    onClick={async () => {
+                      const { askConfirm } = await import('@/components/ui/ConfirmDialog');
+                      if (await askConfirm({
+                        title: '移除写真',
+                        message: '确定移除这张写真吗？自动抓取的杂图将被屏蔽不再出现。',
+                        confirmLabel: '确认移除',
+                        danger: true,
+                      })) edit.mutate({ remove: p.raw_url || p.url });
+                    }}
                     className="absolute top-2 right-2 rounded-full bg-black/70 p-2 cursor-pointer md:opacity-0 group-hover:opacity-100 focus:opacity-100">
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>

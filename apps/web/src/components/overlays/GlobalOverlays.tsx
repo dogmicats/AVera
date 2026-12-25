@@ -1757,9 +1757,13 @@ const QuickLookModal: React.FC = () => {
                 title={merged.favorite ? '取消收藏' : '加入收藏'}
                 aria-label={merged.favorite ? '取消收藏' : '加入收藏'}
                 onClick={async () => {
-                  await toggleFavorite(merged.id, !merged.favorite);
-                  pushToast(merged.favorite ? '已取消收藏' : '已加入收藏 ♥', 'accent');
-                  void qc.invalidateQueries();
+                  try {
+                    await toggleFavorite(merged.id, !merged.favorite);
+                    pushToast(merged.favorite ? '已取消收藏' : '已加入收藏 ♥', 'accent');
+                    void qc.invalidateQueries();
+                  } catch (err) {
+                    pushToast(err instanceof Error ? err.message : '收藏更新失败，请稍后重试', 'danger');
+                  }
                 }}
               >
                 <Heart className="w-3.5 h-3.5" />
@@ -1821,8 +1825,19 @@ const QuickTagModal: React.FC = () => {
       }
     };
     void load();
-    return () => { ++session.current; controller.abort(); };
-  }, [tagModalItem]);
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeTagModal();
+      }
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => {
+      ++session.current;
+      controller.abort();
+      window.removeEventListener('keydown', onEsc);
+    };
+  }, [tagModalItem, closeTagModal]);
 
   if (!tagModalItem) return null;
 
@@ -1835,6 +1850,9 @@ const QuickTagModal: React.FC = () => {
       onClick={closeTagModal}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="归类到收藏夹"
         className="w-full max-w-md rounded-3xl glass-bar edge-light p-6 space-y-4"
         onClick={(e) => e.stopPropagation()}
       >
@@ -2178,9 +2196,12 @@ const ConnectServerModal: React.FC = () => {
       void startQrSession();
       return;
     }
+    let cancelled = false;
     const timer = window.setInterval(async () => {
+      if (cancelled) return;
       try {
         const res = await transport.pollQrLogin(qrCode);
+        if (cancelled) return;
         if (res.status === 'approved') {
           setQrStatus('approved');
           setQrMsg('手机端已确认，正在进入 AVera…');
@@ -2195,7 +2216,10 @@ const ConnectServerModal: React.FC = () => {
         // ignore transient poll errors
       }
     }, 2000);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [connectModalOpen, step, qrCode, completeQrLogin]);
 
   if (!connectModalOpen) return null;
@@ -2227,6 +2251,9 @@ const ConnectServerModal: React.FC = () => {
   return (
     <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="登录与连接服务"
         data-testid="avera-login-modal"
         className="w-full max-w-[440px] rounded-3xl glass-bar edge-light p-6 sm:p-7 space-y-5 shadow-[0_28px_80px_rgba(0,0,0,0.75)]"
       >
@@ -2774,6 +2801,9 @@ const ShortcutsModal: React.FC = () => {
       }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="快捷键设置与指南"
         className="w-full max-w-xl max-h-[85vh] overflow-y-auto rounded-3xl glass-bar edge-light p-6 space-y-5"
         onClick={(e) => e.stopPropagation()}
       >

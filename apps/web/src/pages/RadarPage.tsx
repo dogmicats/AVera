@@ -3050,7 +3050,8 @@ export const RadarPage: React.FC = () => {
     if (ok) {
       pushToast(message, 'accent');
     } else {
-      window.prompt('浏览器未允许自动复制，请手动复制', value);
+      const { showManualCopyDialog } = await import('@/components/ui/ConfirmDialog');
+      await showManualCopyDialog(value);
     }
   };
 
@@ -4346,28 +4347,15 @@ export const RadarPage: React.FC = () => {
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
                 {stateFilter === 'wanted' && !transport.isDemoMode() && !bossMode && (
-                  <>
-                    {canDownloadAccess && (
-                      <PrimaryCta
-                        size="sm"
-                        disabled={dispatchingReadyWanted || busy}
-                        title="将「想看」中已有可用资源且尚未入队的影片，一键批量发往默认云盘下载"
-                        onClick={() => void handleDispatchReadyWanted()}
-                      >
-                        <Download className={`size-3.5 ${dispatchingReadyWanted ? 'animate-pulse' : ''}`} />
-                        {dispatchingReadyWanted ? '提交中…' : '一键发往云盘'}
-                      </PrimaryCta>
-                    )}
-                    <GlassCapsule
-                      size="sm"
-                      disabled={recheckingWanted || busy}
-                      title="对已发售但暂缺匹配源的想看作品执行一次全网复查（每部 6 小时冷却）"
-                      onClick={() => void handleRecheckWanted()}
-                    >
-                      <RefreshCw className={`size-3.5 ${recheckingWanted ? 'animate-spin' : ''}`} />
-                      {recheckingWanted ? '复查中…' : '复查缺源想看'}
-                    </GlassCapsule>
-                  </>
+                  <GlassCapsule
+                    size="sm"
+                    disabled={recheckingWanted || busy}
+                    title="对已发售但暂缺匹配源的想看作品执行一次全网复查（每部 6 小时冷却）"
+                    onClick={() => void handleRecheckWanted()}
+                  >
+                    <RefreshCw className={`size-3.5 ${recheckingWanted ? 'animate-spin' : ''}`} />
+                    {recheckingWanted ? '复查中…' : '复查缺源想看'}
+                  </GlassCapsule>
                 )}
                 <GlassCapsule size="sm" active={filtersOpen} aria-expanded={filtersOpen} disabled={busy}
                   onClick={() => setFiltersOpen(v => !v)}>

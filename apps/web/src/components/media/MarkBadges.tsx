@@ -1,6 +1,7 @@
 import React from 'react';
 import { HardDrive, Sparkles } from 'lucide-react';
 import type { CardTitleField, MediaItem } from '@/types/amane';
+export type { CardTitleField };
 
 export const DEFAULT_CARD_TITLE_FIELDS: CardTitleField[] = ['number', 'title', 'actors'];
 
@@ -114,7 +115,7 @@ export const MarkBadges: React.FC<MarkBadgesProps> = ({
 
   const toneForMark = (m: string): string => {
     if (m === '中字' || m === 'CC') {
-      return 'bg-[var(--accent)] text-white border border-white/25 shadow-[0_2px_8px_rgba(0,0,0,0.45)] font-semibold';
+      return 'bg-[var(--accent)] text-[var(--on-accent)] border border-white/25 shadow-[0_2px_8px_rgba(0,0,0,0.45)] font-semibold';
     }
     if (m === '无码' || m === '流出') {
       return 'bg-black/82 backdrop-blur-md text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.55)] shadow-[0_2px_8px_rgba(0,0,0,0.5)] font-semibold';

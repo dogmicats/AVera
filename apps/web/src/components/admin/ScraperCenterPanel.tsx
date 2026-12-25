@@ -231,7 +231,7 @@ const OUTCOME_BADGE: Record<string, { label: string; cls: string }> = {
   failed: { label: '处理失败', cls: 'bg-rose-500/15 text-rose-300 border-rose-400/35' },
   running: { label: '处理中…', cls: 'bg-[rgba(var(--accent-rgb),0.22)] text-[var(--ink)] border-[var(--ink)]' },
   pending: { label: '排队等待', cls: 'bg-white/10 text-[var(--text-dim)] border-white/15' },
-  deferred_night: { label: '待夜间窗口', cls: 'bg-indigo-500/15 text-indigo-200 border-indigo-400/30' },
+  deferred_night: { label: '已排入夜间空闲处理', cls: 'bg-indigo-500/15 text-indigo-200 border-indigo-400/30' },
 };
 
 const FIELD_LABELS: Record<string, string> = {
@@ -2216,9 +2216,9 @@ export const ScraperCenterPanel: React.FC<{
                       onChange={(e) => setNewAffixKind(e.target.value as 'prefix' | 'suffix' | 'contains')}
                       className="px-2.5 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white text-xs"
                     >
-                      <option value="prefix" className="bg-[#161215]">前缀</option>
-                      <option value="suffix" className="bg-[#161215]">后缀</option>
-                      <option value="contains" className="bg-[#161215]">任意位置</option>
+                      <option value="prefix" className="bg-[var(--bg-raised)]">前缀</option>
+                      <option value="suffix" className="bg-[var(--bg-raised)]">后缀</option>
+                      <option value="contains" className="bg-[var(--bg-raised)]">任意位置</option>
                     </select>
                     <input
                       value={newAffix}
