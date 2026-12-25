@@ -8,6 +8,8 @@
 
 [第二批实拍](FEATURE_STORYBOARDS.md#pilots)沿用 1080p、30 帧。演示目录使用 IPX-643 的片段和同名 NFO，《十日之约》是演示库自填片名。按字段更新使用本地索引中的发行日期。加番号结果和字段预览图均截自同一批实机操作。
 
+[第三批实拍](FEATURE_STORYBOARDS.md#pilots)聚焦追更与查缺。演员查缺使用离线索引，ABF-199 和 ABF-168 配同片的本地展示图。系列订阅拍到保存回执。整段导入用示例片单，画面放大原有的去重提示。
+
 ## 后续改稿的八项检查
 
 1. 删掉页面上解释“这是示例”“仅本页生效”的小字。涉及数据去向的具体问题放在隐私问答里。
@@ -55,7 +57,7 @@
 | 模块 | 原图 | 对照重点 |
 | --- | --- | --- |
 | 建库 · 片源 | [片源选项](../showcase/assets/source-tabs.png) · [仅资料](../showcase/assets/source-only.png) · [缺片列表](../showcase/assets/catalogue-only.png) · [IPX-643 的文件](../showcase/assets/files.png)（[窄屏](../showcase/assets/files-mobile.png)） | 同一页对照没有视频的作品与一部作品的两份文件。 |
-| 建库 · 接入 | [接入来源](../showcase/assets/source-intake.png)（[窄屏](../showcase/assets/intake-mobile.png)） · [待审池](../showcase/assets/radar.png) · [订阅](../showcase/assets/subscribe.png)（[窄屏](../showcase/assets/subscribe-mobile.png)） · [等特定版本](../showcase/assets/waiting.png) | 先说明扫描与 NFO 导入，再看订阅、追新和洗版。 |
+| 建库 · 接入 | [接入来源](../showcase/assets/source-intake.png)（[窄屏](../showcase/assets/intake-mobile.png)） · [旧作补全](../showcase/assets/guide-actor-gaps.webp) · [系列订阅](../showcase/assets/guide-series.webp) · [粘贴番号](../showcase/assets/guide-paste.webp) · [等特定版本](../showcase/assets/waiting.png) | 先说明扫描与 NFO 导入，再看订阅、追新和洗版。 |
 | 丰富档案 · 自动维护 | [管理与设置总览](../showcase/assets/admin-overview.png) · [定期维护](../showcase/assets/caretaker.png)（[窄屏](../showcase/assets/caretaker-mobile.png)） · [全库补字幕](../showcase/assets/auto-subtitle.png) · [外挂字幕](../showcase/assets/subtitles.png) · [两份候选](../showcase/assets/score.png) · [播放页字幕翻译与补缺](../showcase/assets/sub-translate.png) | 总览展示设置项模糊搜索、「图片与章节」、片库管家与后台任务；后台开关、补字幕任务、手动搜索与播放页补译分开看。84 分和 54 分取自在线搜索，均标着「正文已验」。 |
 | 丰富档案 · 演员 | [桃乃木かな](../showcase/assets/portrait-safe.png)（[窄屏](../showcase/assets/portrait-mobile.png)） · [人设衣橱](../showcase/assets/outfits.png)（[窄屏](../showcase/assets/outfits-mobile.png)） · [生涯出品曲线](../showcase/assets/career-rich.png)（[窄屏](../showcase/assets/career-mobile.png)） | 演员的别名和简介、13 种造型、按年份统计的作品。 |
 | 丰富档案 · 写真与剧照 | [公开写真](../showcase/assets/actor-photos.png)（[窄屏](../showcase/assets/actor-photos-mobile.png)） · [剧照瀑布流](../showcase/assets/actor-stills.png)（[窄屏](../showcase/assets/actor-stills-mobile.png)） | 同一位演员。保留写真刷新、动态预览、换一批和画面上的作品预览标记。仅模糊敏感图像区域。 |
