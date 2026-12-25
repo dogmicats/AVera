@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { RadarCoverage, RadarFollow } from '@/types/amane';
 import type { RadarSubscription } from '@/api/averaV1';
 import { GalleryDialog } from '@/components/overlays/GalleryDialog';
+import { useApp } from '@/state/appStore';
 
 const sources: Record<string, string> = {
   avbase: 'AVBase', javdb: 'JavDB', javbus: 'JavBus', r18dev_local: 'R18 离线库', fanza: 'FANZA', javdatabase: 'JavDatabase', plugin: '扩展来源',
@@ -63,6 +64,7 @@ type RosterPanel = 'roster' | 'sources' | null;
 export function RadarRoster({ actors, busy, demo, openActor, check }: {
   actors: Actor[]; busy: boolean; demo: boolean; openActor: (id: number, name: string) => void; check: (names: string[]) => void;
 }) {
+  const { bossMode } = useApp();
   const [panel, setPanel] = useState<RosterPanel>(null);
   const [query, setQuery] = useState('');
   const [group, setGroup] = useState('全部');
@@ -70,12 +72,17 @@ export function RadarRoster({ actors, busy, demo, openActor, check }: {
   const [chosen, setChosen] = useState<string[]>([]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
 
+  useEffect(() => {
+    if (bossMode) setPanel(null);
+  }, [bossMode]);
+
   const filters: Record<string, (a: Actor) => boolean> = {
     全部: () => true,
     有缺片: a => a.follow.missing_count > 0,
     仅追新作: a => a.subscription?.mode === 'new_only',
     含旧作补全: a => a.subscription?.mode === 'full_backfill',
     待续查: a => checkpoint(a.meta),
+    仅单一来源: a => contributing(a.meta).size === 1,
   };
   for (const [key, label] of Object.entries(sources)) {
     filters[label + ' 未出结果'] = a => !contributing(a.meta).has(key);
@@ -135,7 +142,7 @@ export function RadarRoster({ actors, busy, demo, openActor, check }: {
         </button>
       </div>
 
-      {panel && (
+      {panel && !bossMode && (
         <GalleryDialog
           title={panel === 'sources' ? '来源覆盖' : '追更名单'}
           onClose={() => setPanel(null)}

@@ -11,10 +11,13 @@ export function GalleryDialog({ title, tools, onClose, children }: {
   onClose: () => void;
   children: React.ReactNode;
 }) {
-  const { lightbox } = useApp();
+  const { lightbox, bossMode } = useApp();
   const heading = useId();
   const panel = useRef<HTMLDivElement>(null);
   const lastControl = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
     const previous = document.activeElement;
     panel.current?.focus({ preventScroll: true });
@@ -29,6 +32,18 @@ export function GalleryDialog({ title, tools, onClose, children }: {
     }
   }, [lightbox]);
 
+  useEffect(() => {
+    if (lightbox || bossMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onCloseRef.current();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightbox, bossMode]);
+
   return createPortal(
     <div className="fixed inset-0 z-[60] grid place-items-center bg-black/70 backdrop-blur-md p-3 sm:p-6"
       inert={!!lightbox} onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
@@ -36,18 +51,26 @@ export function GalleryDialog({ title, tools, onClose, children }: {
         className="glass-card w-full max-w-3xl max-h-[90dvh] flex flex-col overflow-hidden shadow-2xl outline-none text-white"
         onFocus={e => { lastControl.current = e.target; }}
         onKeyDown={e => {
-          if (lightbox) return;
+          if (lightbox || bossMode) return;
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            onClose();
+            return;
+          }
           e.stopPropagation();
-          if (e.key === 'Escape') onClose();
           if (e.key !== 'Tab') return;
-          const controls = e.currentTarget.querySelectorAll<HTMLElement>('button:enabled, a[href], [tabindex="0"]');
+          const controls = e.currentTarget.querySelectorAll<HTMLElement>(
+            'button:enabled, input:enabled, select:enabled, textarea:enabled, summary, a[href], [tabindex="0"]',
+          );
           const first = controls[0], last = controls[controls.length - 1];
+          if (!first || !last) return;
           if (e.shiftKey && (e.target === first || e.target === panel.current)) {
             e.preventDefault();
-            last?.focus();
+            last.focus();
           } else if (!e.shiftKey && e.target === last) {
             e.preventDefault();
-            first?.focus();
+            first.focus();
           }
         }}>
         <header className="flex items-center flex-wrap gap-2 sm:gap-4 px-4 py-3 border-b border-[var(--stroke)]">

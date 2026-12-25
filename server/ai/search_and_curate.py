@@ -42,6 +42,10 @@ from server.media.classifier import catalog_content_type, content_type_filter
 from server.providers.base import compute_marks
 from server.scraper.rule_packs import RulePackManager
 
+# A discover-only profile is public only while it has no catalog links.
+_ACTOR_VISIBLE_SQL = "(EXISTS (SELECT 1 FROM item_actors ia JOIN catalog_sources cs ON cs.item_id=ia.item_id WHERE ia.actor_id=actors.id AND cs.library_key IN (SELECT value FROM json_each(?))) OR (actors.profile_source='discover' AND NOT EXISTS (SELECT 1 FROM item_actors WHERE actor_id=actors.id)))"
+
+
 _COMPILATION_TITLE_RE = re.compile(
     r"(BEST|ベスト|総集編|合集|精选|精選|COMPLETE|コンプリート|8時間|12時間|4時間|240分|480分|大全集|豪華版|BOX|"
     r"\bcompilation\b|\bbest\s+of\b|\bmega\s*pack\b|\bbehind\s+the\s+scenes\b|\bbts\b|\btrailer\b|\bpreview\b|"
@@ -1548,7 +1552,7 @@ class SearchAndCurateService:
             pass
 
 
-    def _catalog_actor_names(self, actor_name: str, extra_aliases: list[str] | None = None) -> tuple[int, list[str]]:
+    def _catalog_actor_names(self, actor_name: str, extra_aliases: list[str] | None = None, *, allowed_library_keys: set[str] | None = None) -> tuple[int, list[str]]:
         """Resolve canonical name + split aliases from catalog.db, ordering Japanese kana names first."""
         raw_target = str(actor_name or "").strip()
         if not raw_target:
@@ -1564,14 +1568,16 @@ class SearchAndCurateService:
                     collected.append(p)
 
         with self.db.catalog_db() as conn:
+            visible = " AND " + _ACTOR_VISIBLE_SQL if allowed_library_keys is not None else ""
+            scope_args = (json.dumps(sorted(allowed_library_keys)),) if allowed_library_keys is not None else ()
             row = conn.execute(
-                "SELECT id, canonical_name, aliases_json FROM actors WHERE lower(canonical_name)=lower(?) LIMIT 1",
-                (raw_target,),
+                "SELECT id, canonical_name, aliases_json FROM actors WHERE lower(canonical_name)=lower(?)" + visible + " LIMIT 1",
+                (raw_target, *scope_args),
             ).fetchone()
             if not row:
                 for cand in conn.execute(
-                    "SELECT id, canonical_name, aliases_json FROM actors WHERE aliases_json LIKE ? LIMIT 20",
-                    (f"%{raw_target}%",),
+                    "SELECT id, canonical_name, aliases_json FROM actors WHERE aliases_json LIKE ?" + visible + " LIMIT 20",
+                    (f"%{raw_target}%", *scope_args),
                 ).fetchall():
                     try:
                         als = json.loads(cand["aliases_json"] or "[]")
@@ -2256,6 +2262,7 @@ class SearchAndCurateService:
     def cleanup_radar_noise(self, *, user_id: int = 1) -> dict:
         """Consolidate orphan actor aliases, merge hyphen/equivalent duplicates, and fold noise transactionally."""
         folded = merged = 0
+        allowed_libs = inventory_scope(self.db, user_id)
         with self.db.user_db() as conn:
             followed_actors = {
                 str(r[0])
@@ -2269,7 +2276,7 @@ class SearchAndCurateService:
             )
             alias_to_followed: dict[str, str] = {}
             for fa in followed_actors:
-                _, names = self._catalog_actor_names(fa)
+                _, names = self._catalog_actor_names(fa, allowed_library_keys=allowed_libs)
                 for nm in names:
                     key = nm.casefold()
                     if key != fa.casefold():
@@ -2469,11 +2476,11 @@ class SearchAndCurateService:
         return out[:limit]
 
     def _actor_releases(self, aid, ak, local_nums, full, limit=300, cursor=None, known=None, *, extra_aliases=None,
-                        previous_numbers=None):
+                        previous_numbers=None, allowed_library_keys=None):
         cursor = cursor if cursor is not None else {}
         incremental_known = known
         known = None if full else known
-        resolved_aid, candidate_names = self._catalog_actor_names(ak, extra_aliases=extra_aliases)
+        resolved_aid, candidate_names = self._catalog_actor_names(ak, extra_aliases=extra_aliases, allowed_library_keys=allowed_library_keys)
         aid = aid or resolved_aid
         # Route Western / OF / English-named performers to StashDB / FansDB / TPDB first!
         is_non_jav_actor = False
@@ -2647,9 +2654,14 @@ class SearchAndCurateService:
                 )
         return catalogue_releases(self, kind, target, full, _norm_number, known, cursor)
 
-    def _actor_id(self, name):
+    def _actor_id(self, name, *, allowed_library_keys=None):
         with self.db.catalog_db() as conn:
-            actor = conn.execute("SELECT id FROM actors WHERE canonical_name=? COLLATE NOCASE", (name,)).fetchone()
+            sql = "SELECT id FROM actors WHERE canonical_name=? COLLATE NOCASE"
+            args = [name]
+            if allowed_library_keys is not None:
+                sql += " AND " + _ACTOR_VISIBLE_SQL
+                args.append(json.dumps(sorted(allowed_library_keys)))
+            actor = conn.execute(sql, args).fetchone()
         return actor[0] if actor else 0
 
     def _owned_numbers(self, user_id: int = 1):
@@ -2764,8 +2776,14 @@ class SearchAndCurateService:
     def start_radar_sync_bg(self, actor_id=0, mode="incremental", pool_service=None, user_id=1,
                             *, manual=False, actor_name="", due_at=None, selected_names=None):
         if actor_id:
+            scope = inventory_scope(self.db, user_id)
             with self.db.catalog_db() as conn:
-                row = conn.execute("SELECT canonical_name FROM actors WHERE id=?", (actor_id,)).fetchone()
+                sql = "SELECT canonical_name FROM actors WHERE id=?"
+                args = [actor_id]
+                if scope is not None:
+                    sql += " AND " + _ACTOR_VISIBLE_SQL
+                    args.append(json.dumps(sorted(scope)))
+                row = conn.execute(sql, args).fetchone()
             if not row:
                 return dict(ok=False, syncing=False, error="演员不存在")
             actor_name = row[0]
@@ -2966,10 +2984,13 @@ class SearchAndCurateService:
             if kind == "actor" and not callable(fetcher):
                 try:
                     call_kwargs = {"extra_aliases": sub_aliases} if sub_aliases else {}
+                    actor_scope = inventory_scope(self.db, user_id)
+                    if actor_scope is not None:
+                        call_kwargs["allowed_library_keys"] = actor_scope
                     if scan.batches:
                         call_kwargs["previous_numbers"] = scan.seen
                     batch, reason = self._actor_releases(
-                        self._actor_id(actor), actor, owned_numbers, full, 300 if full else 12,
+                        self._actor_id(actor, allowed_library_keys=actor_scope), actor, owned_numbers, full, 300 if full else 12,
                         sub_rule["_resume"].setdefault(actor, {}), known,
                         **call_kwargs,
                     )
@@ -3194,6 +3215,7 @@ class SearchAndCurateService:
         persist: bool = True,
         local_only: bool = False,
         transport: Any | None = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         """Discover former/alternate stage names from local actors table, built-in rename map & AVWIKI."""
         import httpx
@@ -3219,10 +3241,12 @@ class SearchAndCurateService:
 
         # 2. Existing catalog actors table aliases
         with self.db.catalog_db() as cconn:
-            for r in cconn.execute(
-                "SELECT id, canonical_name, aliases_json FROM actors WHERE lower(canonical_name) = lower(?) OR aliases_json LIKE ?",
-                (nm, f"%{nm}%"),
-            ).fetchall():
+            sql = "SELECT id, canonical_name, aliases_json FROM actors WHERE (lower(canonical_name) = lower(?) OR aliases_json LIKE ?)"
+            args = [nm, f"%{nm}%"]
+            if allowed_library_keys is not None:
+                sql += " AND " + _ACTOR_VISIBLE_SQL
+                args.append(json.dumps(sorted(allowed_library_keys)))
+            for r in cconn.execute(sql, args).fetchall():
                 try:
                     names = [r["canonical_name"], *json.loads(r["aliases_json"] or "[]")]
                 except (ValueError, TypeError):
@@ -3274,7 +3298,7 @@ class SearchAndCurateService:
             pass
 
         if persist and aliases:
-            self._persist_actor_aliases(nm, aliases)
+            self._persist_actor_aliases(nm, aliases, allowed_library_keys=allowed_library_keys)
         return {
             "ok": True,
             "actor_name": nm,
@@ -3282,13 +3306,25 @@ class SearchAndCurateService:
             "avwiki_hit": avwiki_hit,
         }
 
-    def _persist_actor_aliases(self, nm: str, aliases: list[str]) -> None:
+    def _user_can_edit_meta(self, user_id: int) -> bool:
+        with self.db.user_db() as conn:
+            row = conn.execute(
+                "SELECT role, can_edit_meta FROM users WHERE id=? AND NOT is_disabled", (user_id,),
+            ).fetchone()
+        if row is None and user_id == 1:
+            return True
+        return bool(row and (row["role"] == "admin" or row["can_edit_meta"]))
+
+    def _persist_actor_aliases(self, nm: str, aliases: list[str], *, allowed_library_keys: set[str] | None = None) -> None:
         from server.db.actor_identity import remember
 
         with self.db.catalog_db() as cconn:
-            rows = cconn.execute(
-                "SELECT id FROM actors WHERE lower(canonical_name) = lower(?)", (nm,),
-            ).fetchall()
+            sql = "SELECT id FROM actors WHERE lower(canonical_name) = lower(?)"
+            args = [nm]
+            if allowed_library_keys is not None:
+                sql += " AND " + _ACTOR_VISIBLE_SQL
+                args.append(json.dumps(sorted(allowed_library_keys)))
+            rows = cconn.execute(sql, args).fetchall()
             if len(rows) == 1:
                 remember(cconn, rows[0]["id"], aliases, utc_now_iso())
 
@@ -3305,7 +3341,8 @@ class SearchAndCurateService:
                     return
                 if not conn.execute("SELECT 1 FROM users WHERE id=? AND NOT is_disabled", (uid,)).fetchone():
                     return
-            result = self.lookup_avwiki_aliases(name, persist=False)
+            scope = inventory_scope(self.db, uid)
+            result = self.lookup_avwiki_aliases(name, persist=False, allowed_library_keys=scope)
             aliases = list(result.get("aliases") or [])
             if not aliases:
                 return
@@ -3324,7 +3361,8 @@ class SearchAndCurateService:
                     "UPDATE radar_subscriptions SET aliases_json=? WHERE id=? AND user_id=?",
                     (json.dumps(merged, ensure_ascii=False), subscription["id"], uid),
                 )
-            self._persist_actor_aliases(name, aliases)
+            if self._user_can_edit_meta(uid):
+                self._persist_actor_aliases(name, aliases, allowed_library_keys=inventory_scope(self.db, uid))
         except (OSError, ValueError, TypeError, sqlite3.Error):
             # The saved rule, local names and check history remain usable offline.
             return
@@ -3412,10 +3450,11 @@ class SearchAndCurateService:
                     **{key: lf[key] for key in ("last_sync", "last_status", "last_error", "last_fetched",
                                                 "last_attempt", "last_added", "last_sources")},
                 })
+        allowed_libs = inventory_scope(self.db, user_id)
         for item in out:
             if item.get("kind") == "actor":
                 tv = str(item.get("target_value") or "").strip()
-                _, cat_names = self._catalog_actor_names(tv, extra_aliases=item.get("aliases") or [])
+                _, cat_names = self._catalog_actor_names(tv, extra_aliases=item.get("aliases") or [], allowed_library_keys=allowed_libs)
                 merged_aliases = [n for n in cat_names if n.casefold() != tv.casefold()]
                 if merged_aliases:
                     item["aliases"] = merged_aliases
@@ -3455,8 +3494,9 @@ class SearchAndCurateService:
         aliases: list[str] = []
         if k == "actor" and fetch_avwiki:
             try:
-                av = (self.lookup_avwiki_aliases(tv, persist=False, local_only=True)
-                      if defer_aliases else self.lookup_avwiki_aliases(tv, persist=True))
+                scope = inventory_scope(self.db, user_id)
+                av = (self.lookup_avwiki_aliases(tv, persist=False, local_only=True, allowed_library_keys=scope)
+                      if defer_aliases else self.lookup_avwiki_aliases(tv, persist=self._user_can_edit_meta(user_id), allowed_library_keys=scope))
                 aliases = list(av.get("aliases") or [])
             except Exception:
                 aliases = []

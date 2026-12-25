@@ -1457,7 +1457,9 @@ function RadarCover({ item, full = false }: { item: RadarItem; full?: boolean })
       </span>}
       {/* 换图时整体替换容器，图片被外部包装后也无需从原父级移除 img。 */}
       {url && <span key={url} className="contents"><img src={transport.resolveMediaUrl(url)} alt={item.number}
-        loading={full ? 'eager' : 'lazy'} onError={() => setFailed(prev => new Set(prev).add(url))}
+        loading={full ? 'eager' : 'lazy'}
+        onLoad={e => { if (e.currentTarget.naturalWidth === 0) setFailed(prev => new Set(prev).add(url)); }}
+        onError={() => setFailed(prev => new Set(prev).add(url))}
         className={full ? 'col-start-1 row-start-1 w-full max-h-[46dvh] object-contain' :
           'absolute inset-0 size-full object-cover transition-transform duration-500 group-hover:scale-[1.035]'} /></span>}
     </span>
@@ -1800,7 +1802,13 @@ export const RadarPage: React.FC = () => {
   } | null>(null);
   const [showNoise, setShowNoise] = useState(false);
   const [preview, setPreview] = useState<RadarItem | null>(null);
+  const [failedAvatars, setFailedAvatars] = useState<Set<string>>(() => new Set());
+  const [failedStills, setFailedStills] = useState<Set<string>>(() => new Set());
   const [sniffing, setSniffing] = useState('');
+
+  useEffect(() => {
+    setFailedStills(new Set());
+  }, [preview?.number]);
 
   const { data: poolResRaw, refetch: refetchPool, isLoading: poolLoading, isFetching: refreshingPool, isError: poolError } = useQuery({
     queryKey: ['v1-pool-items', authKey, channel, stateFilter, poolSearch, offset, facetKey, since],
@@ -2152,10 +2160,10 @@ export const RadarPage: React.FC = () => {
   } = useQuery({
     queryKey: ['radar', 'feed', radarTab, actorId, authKey, actorName],
     queryFn: () => fetchRadar(radarTab, actorId, true, actorName),
-    enabled: mode === 'radar',
+    enabled: mode === 'radar' && !bossMode,
     staleTime: 0,
     placeholderData: keepPreviousData,
-    refetchInterval: ({ state: { data } }) => startingSync || data?.syncing || data?.sync_state?.running ? 1800 : false,
+    refetchInterval: ({ state: { data } }) => !bossMode && (startingSync || data?.syncing || data?.sync_state?.running) ? 1800 : false,
   });
   const running = Boolean(radarData?.syncing || radarData?.sync_state?.running);
   const syncing = startingSync || running;
@@ -2988,6 +2996,16 @@ export const RadarPage: React.FC = () => {
     setSniffing('');
     setSyncingFeedKey('');
     setCheckingFeedStatus(false);
+    setPreview(null);
+    setDrawer(null);
+    setRadarMenuOpen(false);
+    setMoreOpen(false);
+    setCluesOpen(false);
+    setFiltersOpen(false);
+    setCreatePoolOpen(false);
+    setPolicyOpen(false);
+    setQuickPick(null);
+    setTargetOpenId(null);
   }, [bossMode]);
 
   const handleSniff = async (ck: string, source?: SniffSource) => {
@@ -3069,7 +3087,7 @@ export const RadarPage: React.FC = () => {
   const { data: subscriptions = [], isError: subscriptionError, refetch: reloadSubscriptions } = useQuery({
     queryKey: ['radar', 'subscriptions', authKey],
     queryFn: fetchRadarSubscriptions,
-    enabled: mode === 'radar' && !transport.isDemoMode(),
+    enabled: mode === 'radar' && !transport.isDemoMode() && !bossMode,
     staleTime: 0,
   });
 
@@ -3130,6 +3148,8 @@ export const RadarPage: React.FC = () => {
     setBatchNames([]); setSyncTargetActorId(null);
     setPreview(null);
     setPreviewPoolAnchor(null);
+    setFailedAvatars(new Set());
+    setFailedStills(new Set());
     previewTriggerRef.current = null;
     pendingAnchorRef.current = '';
     if (prevKey !== authKey) {
@@ -3168,14 +3188,24 @@ export const RadarPage: React.FC = () => {
     };
   }, [authKey]);
 
-  // 窄屏横向筛选条：切页或返回定位后确保当前选中 role="tab" 可见。
+  // 窄屏横向筛选条：切页、返回定位或计数徽标到位后确保当前选中 role="tab" 可见（仅调横向容器，不触碰页面纵向滚动）。
   useEffect(() => {
     if (mode !== 'pool') return;
     const tabEl = poolTabRefs.current[stateFilter || 'all'];
-    if (tabEl && typeof tabEl.scrollIntoView === 'function') {
-      tabEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const barEl = tabEl?.parentElement;
+    if (!tabEl || !barEl || barEl.scrollWidth <= barEl.clientWidth) return;
+    const barRect = barEl.getBoundingClientRect();
+    const tabRect = tabEl.getBoundingClientRect();
+    if (tabRect.width <= 0 || barRect.width <= 0) return;
+    if (tabRect.left < barRect.left + 4) {
+      barEl.scrollLeft = Math.max(0, barEl.scrollLeft + (tabRect.left - barRect.left - 6));
+    } else if (tabRect.right > barRect.right - 4) {
+      barEl.scrollLeft = Math.min(
+        barEl.scrollWidth - barEl.clientWidth,
+        barEl.scrollLeft + (tabRect.right - barRect.right + 6),
+      );
     }
-  }, [mode, stateFilter, channel]);
+  }, [mode, stateFilter, channel, poolRes?.counts, poolSummary]);
   useEffect(() => {
     if (!radarData) return;
     if (running) {
@@ -4281,7 +4311,7 @@ export const RadarPage: React.FC = () => {
             <div
               role="tablist"
               aria-label="挑选视图"
-              className="flex w-full min-w-0 items-center gap-0.5 overflow-x-auto no-scrollbar rounded-full glass-bar edge-light-subtle p-0.5 text-xs whitespace-nowrap md:w-auto md:flex-1"
+              className="flex w-full min-w-0 items-center gap-0.5 overflow-x-auto no-scrollbar rounded-full glass-bar edge-light-subtle px-1 py-0.5 scroll-px-1 text-xs whitespace-nowrap md:w-auto md:flex-1"
             >
               {visiblePoolFilters.map(st => {
                 const filteredView = Boolean(channel || poolSearch || age || period || gapActor !== undefined);
@@ -5478,8 +5508,20 @@ export const RadarPage: React.FC = () => {
                         onClick={() => { setActorId(f.actor_id, name); setRadarTab('all'); }}>
                         <span className="relative grid place-items-center rounded-full size-8 shrink-0 bg-[var(--bg-root)]/70 text-xs font-medium">
                           {name.slice(0, 1)}
-                          {f.avatar && <img src={transport.resolveMediaUrl(f.avatar)} loading="lazy" alt=""
-                            className="absolute inset-0 size-full rounded-full object-cover object-top" onError={e => { e.currentTarget.hidden = true; }} />}
+                          {f.avatar && !failedAvatars.has(f.avatar) && (
+                            <img
+                              src={transport.resolveMediaUrl(f.avatar)}
+                              loading="lazy"
+                              alt=""
+                              className="absolute inset-0 size-full rounded-full object-cover object-top"
+                              onLoad={e => {
+                                if (e.currentTarget.naturalWidth === 0) {
+                                  setFailedAvatars(prev => new Set(prev).add(f.avatar!));
+                                }
+                              }}
+                              onError={() => setFailedAvatars(prev => new Set(prev).add(f.avatar!))}
+                            />
+                          )}
                           {cardSyncing && (
                             <span className="absolute -top-0.5 -right-0.5 grid size-3.5 place-items-center rounded-full bg-[var(--soft)] text-[var(--ink)]">
                               <RefreshCw className="size-2.5 animate-spin" />
@@ -5507,7 +5549,7 @@ export const RadarPage: React.FC = () => {
             const canExpandActors = actorEntries.length > 4;
             return (
               <div className="space-y-2">
-                <div className="flex items-center gap-2 min-w-0">
+                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
                   <RadarRoster key={authKey} actors={actorEntries} busy={syncing || saving} demo={transport.isDemoMode() || bossMode}
                     openActor={(id, name) => {setActorId(id, name); setRadarTab('all');}}
                     check={names => void handleSync('incremental', 0, names)} />
@@ -5515,13 +5557,13 @@ export const RadarPage: React.FC = () => {
                     <HorizontalScrollRail
                       railRef={actorRail}
                       ariaLabel="追更演员列表"
-                      className="min-w-0 flex-1"
+                      className="order-last basis-full w-full min-w-0 sm:order-none sm:basis-auto sm:w-auto sm:flex-1"
                       trackClassName="flex items-center gap-2 pb-0.5"
                     >
                       {actorChips}
                     </HorizontalScrollRail>
                   ) : (
-                    <div className="flex-1 text-xs text-[var(--text-dim)]">
+                    <div className="order-last basis-full w-full text-xs text-[var(--text-dim)] sm:order-none sm:basis-auto sm:w-auto sm:flex-1">
                       已展开全部 <strong className="text-white tabular-nums">{actorEntries.length}</strong> 位追更演员，点击即可筛选
                     </div>
                   )}
@@ -5530,7 +5572,7 @@ export const RadarPage: React.FC = () => {
                       size="sm"
                       active={actorStripExpanded}
                       aria-expanded={actorStripExpanded}
-                      className="shrink-0"
+                      className="ml-auto shrink-0 sm:ml-0"
                       onClick={() => setActorStripExpanded((v) => !v)}
                       title={actorStripExpanded ? '收起为单行横条' : `向下展开全部 ${actorEntries.length} 位追更演员`}
                     >
@@ -5931,15 +5973,31 @@ export const RadarPage: React.FC = () => {
                     <p className="text-xs text-[var(--text-dim)]">演员 · {previewAttribution.actorLabel}</p>
                   ) : null}
                 </div>
-                {!!preview.stills?.length && <div className="flex gap-2 overflow-x-auto pb-1">
-                  {preview.stills.map((url, index) => (
-                    <button key={`${index}-${url}`} className="shrink-0 cursor-zoom-in"
-                      onClick={() => openLightbox((preview.stills || []).map(url => ({ url, title: preview.number })), index)}>
-                      <img alt={`${preview.number} 剧照 ${index + 1}`} src={transport.resolveMediaUrl(url)}
-                        className="h-24 rounded-xl object-cover" loading="lazy" onError={e => { e.currentTarget.parentElement!.hidden = true; }} />
-                    </button>
-                  ))}
-                </div>}
+                {(() => {
+                  const visibleStills = (preview.stills ?? []).filter(url => url && !failedStills.has(url));
+                  if (!visibleStills.length) return null;
+                  return (
+                    <div className="flex gap-2 overflow-x-auto pb-1">
+                      {visibleStills.map((url, index) => (
+                        <button key={`${index}-${url}`} type="button" className="shrink-0 cursor-zoom-in"
+                          onClick={() => openLightbox(visibleStills.map(src => ({ url: src, title: preview.number })), index)}>
+                          <img
+                            alt={`${preview.number} 剧照 ${index + 1}`}
+                            src={transport.resolveMediaUrl(url)}
+                            className="h-24 rounded-xl object-cover"
+                            loading="lazy"
+                            onLoad={e => {
+                              if (e.currentTarget.naturalWidth === 0) {
+                                setFailedStills(prev => new Set(prev).add(url));
+                              }
+                            }}
+                            onError={() => setFailedStills(prev => new Set(prev).add(url))}
+                          />
+                        </button>
+                      ))}
+                    </div>
+                  );
+                })()}
                 <div className="flex flex-wrap gap-2">
                   {blockedPreview && <span className="text-xs text-[var(--gold)]">{preview.pick_reason || (preview.pick_state === 'uncertain' ? '来源记录待核对，暂不挑选' : '已有任务，可在下载中心查看')}</span>}
                   {canChoose(preview) && <PrimaryCta size="lg" disabled={gridProps.busy}

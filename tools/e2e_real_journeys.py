@@ -740,6 +740,144 @@ def run_all_journeys() -> dict[str, str]:
                 assert shorts_seek_t >= 16, f"Shorts rapid 3x ArrowRight dropped seeks: got {shorts_seek_t}s"
                 results["J11_actors_and_shorts_regressions"] = "PASS"
 
+                # ---------------- J12: Radar & Downloads Regressions (RBAC, DownloadServiceSettings, Roster, Dialog Esc, Mobile 390px) ----------------
+                # 1. Multi-library RBAC & metadata-edit permission isolation on Radar endpoints
+                assert httpx.post(
+                    f"{base}/api/user/radar/follow",
+                    headers=v_hdr,
+                    json={"actor_id": actor_priv_id},
+                    timeout=5.0,
+                ).status_code == 404
+                r_follow_priv_name = httpx.post(
+                    f"{base}/api/user/radar/follow",
+                    headers=v_hdr,
+                    json={"actor_key": "私密演员", "follow": True},
+                    timeout=5.0,
+                )
+                assert r_follow_priv_name.status_code == 200 and r_follow_priv_name.json().get("actor_id") == 0
+                assert httpx.get(
+                    f"{base}/api/user/radar/actor/{actor_priv_id}",
+                    headers=v_hdr,
+                    timeout=5.0,
+                ).status_code == 404
+                r_viewer_radar = httpx.get(f"{base}/api/user/radar", headers=v_hdr, timeout=5.0).json()
+                priv_follow_rows = [f for f in (r_viewer_radar.get("follows") or []) if f.get("name") == "私密演员"]
+                assert priv_follow_rows and priv_follow_rows[0].get("actor_id") == 0 and not priv_follow_rows[0].get("avatar")
+                r_sync_priv = httpx.post(f"{base}/api/v1/radar/sync", headers=v_hdr, json={"actor_id": actor_priv_id}, timeout=5.0).json()
+                r_sync_none = httpx.post(f"{base}/api/v1/radar/sync", headers=v_hdr, json={"actor_id": 999999}, timeout=5.0).json()
+                assert r_sync_priv == r_sync_none
+                assert httpx.post(
+                    f"{base}/api/v1/radar/avwiki-aliases",
+                    headers=v_hdr,
+                    json={"actor_name": "测试演员甲", "persist": True},
+                    timeout=5.0,
+                ).status_code == 403
+
+                # 2. Admin #/admin?tab=downloads (DownloadServiceSettings offset=0, limit=1 -> zero 422 error banner)
+                dl_422_urls: list[str] = []
+                def _track_dl_422(resp) -> None:
+                    if "/api/v1/downloads" in resp.url and resp.status >= 400:
+                        dl_422_urls.append(f"{resp.status}:{resp.url}")
+                page.on("response", _track_dl_422)
+                page.set_viewport_size({"width": 1280, "height": 800})
+                page.goto(f"{base}/#/admin?tab=downloads", wait_until="networkidle")
+                page.wait_for_timeout(500)
+                page.remove_listener("response", _track_dl_422)
+                assert not dl_422_urls, f"DownloadServiceSettings triggered HTTP error: {dl_422_urls}"
+                assert "暂时无法读取下载服务连接状态" not in page.locator("body").inner_text()
+
+                # 3. RadarRoster '仅单一来源' filter + GalleryDialog focused/blurred Escape & BossMode unmount
+                from server.db.connection import DatabaseManager as _DBM, utc_now_iso as _now_iso
+                _db = _DBM(Path(seed["data_dir"]) / "db", Path(seed["data_dir"]) / "assets" / "backups")
+                _ts = _now_iso()
+                with _db.user_db() as _uc:
+                    for _nm, _srcs in (("测试演员甲", '["javdb"]'), ("测试演员乙", '["r18dev","javdb"]')):
+                        _uc.execute(
+                            "INSERT OR REPLACE INTO radar_subscriptions (user_id, kind, target_value, mode, noise_preset_enabled, exclude_keywords_json, aliases_json, baseline_date, created_at, updated_at) "
+                            "VALUES (1, 'actor', ?, 'new_only', 1, '[]', '[]', '2025-01-01', ?, ?)",
+                            (_nm, _ts, _ts),
+                        )
+                        _uc.execute(
+                            "INSERT OR REPLACE INTO radar_follows (user_id, actor_key, created_at, last_sync, last_status, last_error, last_fetched) "
+                            "VALUES (1, ?, ?, ?, 'ok', '', 2)",
+                            (_nm, _ts, _ts),
+                        )
+                        _uc.execute(
+                            "INSERT OR REPLACE INTO radar_checks (user_id, kind, target_value, last_attempt, last_sync, last_status, last_error, last_fetched, last_added, last_sources, resume_json) "
+                            "VALUES (1, 'actor', ?, ?, ?, 'ok', '', 2, 1, ?, '{}')",
+                            (_nm, _ts, _ts, _srcs),
+                        )
+                page.goto(f"{base}/#/radar", wait_until="networkidle")
+                page.wait_for_timeout(500)
+                page.get_by_role("button", name="管理名单").first.click()
+                page.wait_for_timeout(200)
+                assert page.locator("[role='dialog']").count() == 1
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(200)
+                assert page.locator("[role='dialog']").count() == 0, "Focused Escape failed to close GalleryDialog"
+
+                page.get_by_role("button", name="管理名单").first.click()
+                page.wait_for_timeout(200)
+                page.get_by_role("tab", name="来源覆盖").click()
+                page.wait_for_timeout(200)
+                page.locator("button", has_text="查看仅单一来源的").first.click()
+                page.wait_for_timeout(200)
+                assert page.locator("select[aria-label='筛选追更名单']").input_value() == "仅单一来源"
+                assert page.locator("[role='dialog'] article").count() == 1
+                page.evaluate("() => document.activeElement && document.activeElement.blur && document.activeElement.blur()")
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(200)
+                assert page.locator("[role='dialog']").count() == 0, "Blurred Escape failed to close GalleryDialog"
+
+                page.get_by_role("button", name="管理名单").first.click()
+                page.wait_for_timeout(200)
+                page.keyboard.press("F9")
+                page.wait_for_timeout(200)
+                assert page.locator("[role='dialog']").count() == 0, "GalleryDialog stayed mounted during Boss Mode"
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(200)
+
+                # 4. Mobile 390px Pool active rightmost tab ('全部') unclipped & StoredLinks zero overflow
+                assert httpx.post(
+                    f"{base}/api/v1/pool/import-batch",
+                    headers=admin_hdr,
+                    json={"source_channel": "manual_mcp", "items": [{"body": "SONE-801 SONE-802"}]},
+                    timeout=5.0,
+                ).status_code == 200
+                assert httpx.post(
+                    f"{base}/api/v1/downloads/links/save",
+                    headers=admin_hdr,
+                    json={
+                        "selected_uri": "magnet:?xt=urn:btih:8888888888888888888888888888888888888888&dn=SONE-801-4K.mp4",
+                        "title": "SONE-801 4K 收藏链接回归验证",
+                        "origin": "manual",
+                    },
+                    timeout=5.0,
+                ).status_code == 200
+
+                page.set_viewport_size({"width": 390, "height": 844})
+                page.goto(f"{base}/#/library/picks?state=all", wait_until="networkidle")
+                page.wait_for_timeout(450)
+                pool_390_check = page.evaluate("""() => {
+                    const tab = document.querySelector('[role="tablist"] [role="tab"][aria-selected="true"]');
+                    const bar = tab && tab.parentElement;
+                    if (!tab || !bar) return { ok: false };
+                    const tr = tab.getBoundingClientRect();
+                    const br = bar.getBoundingClientRect();
+                    return {
+                        ok: tr.left >= br.left - 1 && tr.right <= br.right + 1,
+                        overflow: document.documentElement.scrollWidth - window.innerWidth,
+                    };
+                }""")
+                assert pool_390_check.get("ok") and pool_390_check.get("overflow", 99) <= 0, f"Mobile 390px pool tab clip/overflow: {pool_390_check}"
+
+                page.goto(f"{base}/#/downloads?tab=links", wait_until="networkidle")
+                page.wait_for_timeout(450)
+                assert "SONE-801" in page.locator("body").inner_text()
+                dl_overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
+                assert dl_overflow <= 0, f"Mobile 390px downloads links overflow: {dl_overflow}px"
+                results["J12_radar_and_downloads_regressions"] = "PASS"
+
                 browser.close()
 
             assert not page_errors, f"Uncaught browser page errors: {page_errors}"

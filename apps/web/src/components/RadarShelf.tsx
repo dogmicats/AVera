@@ -11,6 +11,7 @@ import {
   Lock,
   RefreshCw,
   Search,
+  Shield,
   User,
   X,
 } from 'lucide-react';
@@ -269,7 +270,12 @@ function ShelfImage({
           alt={alt}
           loading="lazy"
           decoding="async"
-          onLoad={() => {
+          onLoad={(e) => {
+            if (e.currentTarget.naturalWidth === 0) {
+              setFailed(true);
+              onLoadError?.();
+              return;
+            }
             setLoaded(true);
             onLoadSuccess?.();
           }}
@@ -428,7 +434,7 @@ function RadarShelfDetailView({
 }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
-  const { openLightbox, pushToast } = useApp();
+  const { bossMode, openLightbox, pushToast } = useApp();
   const [coverReady, setCoverReady] = useState(false);
   const [coverFailed, setCoverFailed] = useState(false);
   const [plotExpanded, setPlotExpanded] = useState(false);
@@ -438,7 +444,7 @@ function RadarShelfDetailView({
   const detailQuery = useQuery({
     queryKey: ['radar-shelf-detail', scope, number],
     queryFn: () => fetchRadarShelfDetail(number),
-    enabled: Boolean(number),
+    enabled: Boolean(number) && !bossMode,
     retry: false,
     staleTime: 0,
   });
@@ -951,6 +957,7 @@ function RadarShelfDetailView({
 }
 
 function RadarShelfWorkspace({ scope, isAdmin }: { scope: string; isAdmin: boolean }) {
+  const { bossMode } = useApp();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const location = useLocation();
@@ -1054,7 +1061,7 @@ function RadarShelfWorkspace({ scope, isAdmin }: { scope: string; isAdmin: boole
         offset,
         limit: RADAR_SHELF_DEFAULT_LIMIT,
       }),
-    enabled: !isDetail,
+    enabled: !isDetail && !bossMode,
     staleTime: 0,
     retry: false,
   });
@@ -1398,7 +1405,7 @@ function RadarShelfWorkspace({ scope, isAdmin }: { scope: string; isAdmin: boole
 }
 
 export function RadarShelf() {
-  const { authUser, transportCfg } = useApp();
+  const { authUser, bossMode, transportCfg } = useApp();
   const isDemo = transport.isDemoMode();
   const scope = authUser ? getAccountSessionKey(authUser, transportCfg) : '';
 
@@ -1432,6 +1439,14 @@ export function RadarShelf() {
             icon={<Lock className="size-5" />}
             title="请先登录查看订阅资料"
             desc="订阅资料按当前账号隔离展示，登录后可查看待入库、想看与合集线索。"
+          />
+        </div>
+      ) : bossMode ? (
+        <div className="relative z-10 max-w-2xl mx-auto px-4 py-8">
+          <EmptyGlassState
+            icon={<Shield className="size-5" />}
+            title="隐私遮罩已开启"
+            desc="已隐藏订阅资料与详情内容，关闭老板键后自动恢复。"
           />
         </div>
       ) : (

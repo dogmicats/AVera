@@ -30,7 +30,7 @@ export function DownloadServiceSettings() {
     setLoading(true);
     setError('');
     try {
-      const next = await listDownloads('active', 1, 0);
+      const next = await listDownloads('active', 0, 1);
       if (seq !== seqRef.current) return;
       setData(next);
     } catch {
