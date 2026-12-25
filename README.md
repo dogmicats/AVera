@@ -75,7 +75,7 @@
 > [!TIP]
 > **新玩家开箱即用，老玩家无痛衔接**
 > - **默认只读不折腾，想整理也能放心一键来**：摆脱对目录与文件名的依赖后，只读扫描就足以搭起整座片库，NAS 默认 `:ro` 只读挂载即可；哪天想把本地硬盘理干净，也可以单独放开某个文件夹，先预览每条改动再改名整理（字幕自动跟随）或导出 NFO 与封面，换下来的旧版先进回收站随时可还原。
-> - **完整承接旧库心血**：优先读取视频旁同名 `.nfo`（及 `movie.nfo`），并内置 **Emby / Jellyfin / Jvedio / Amane** 三步搬家向导，把你在旧工具里攒下的收藏、评分、已看、进度与笔记一起带过来。
+> - **完整承接旧库心血**：优先读取视频旁同名 `.nfo`（及 `movie.nfo`），并内置 **Emby / Jellyfin / Jvedio / Amane** 三步搬家向导，按来源迁入你在旧工具里攒下的收藏、评分、已看、进度与笔记。
 > - **低门槛、高上限**：选好目录就能直接享受到完整顺手的核心体验；想进一步折腾个性化定制、大模型或扩展玩法时，更深一层的功能随时待命，绝不打扰日常使用。
 
 <br>
@@ -89,13 +89,13 @@
 **可元数据才是本地片库真正的核心资产。** AVera 将元数据与视频文件彻底解耦：**作品档案与元数据是永久本体，视频只是挂在作品下随时可增删替换的片源**（本地多版本、网盘、STRM、离线冷盘，甚至暂时没有片源）。
 
 - **从「听说想看」到「追全补缺」都在同一座片库里**<br>
-  还没下载也能先建档收藏、完整呈现在演员共演与系列谱系中。追更雷达区分「补齐历史」与「仅追新作」，对照库存标出「仅有资料」的缺片；也支持一键批量导入番号（粘贴清单或整段文本自动提取去重），配合浏览器伴侣把站外想看直接送入。
+  还没下载也能先建档收藏、完整呈现在演员共演与系列谱系中。「订阅雷达」会对照库存标出缺片，追演员时查全部作品，追系列或厂牌可选「补齐历史」或「仅追新作」；也支持一键批量导入番号（粘贴清单或整段文本自动提取去重），配合浏览器伴侣把站外想看直接送入。
 - **文件随意来去，元数据、收藏与记忆稳如磐石**<br>
   本地多画质、网盘与 STRM 同挂一页，绝不出现重复海报。洗版换 4K、删旧版或拔掉冷盘，整套资料、剧照、章节与你的收藏、评分、片单纹丝不动；播放进度与批注则精准留在各自原文件上，多版本切换不串秒。
 - **精准洗版追踪**<br>
   想给手头已有的影片升级画质或中字，可以直接指定目标条件（例如「本地 4K 中字」），且要求条件都落在**同一份视频**上——就算硬盘里已经有一份 4K 无字版和一份 720p 中字版，AVera 依然会继续等，直到真正达标的新版本入库并在首页动态提醒。
 - **磁力嗅探与下载中心**<br>
-  内置资源嗅探，挑片时磁力与电驴一视同仁，且不默认配置下载器。不接任何工具时，也能先把磁力与 ED2K 链接收进**下载中心**随时搜索、批量复制；有需要时再通过右侧抽屉式设置接入插件或可选工具，支持主通道失败自动转备用队列、到盘自动核验入库与一键清理失效记录。
+  内置资源嗅探，挑片时磁力与电驴一视同仁，且不默认配置下载器。不接任何工具时，也能先把磁力与 ED2K 链接收进**下载中心**随时搜索、批量复制；有需要时再通过右侧抽屉式设置接入插件或可选工具，支持主通道提交失败后自动转备用队列、一键清理失败记录。选好网盘目录对应的片库后，还会自动核对下载的影片是否已入库。
 
 <br>
 
@@ -161,21 +161,21 @@ NSFW 内容的公开资料天然残缺——影片标签笼统、各站信息零
 
 无论你心里有明确条件、只剩一点模糊印象，还是压根没想好看什么，都有顺手的入口：
 
-- **完善的搜索引擎 + 高级筛选与自定义分组**<br>
-  精准搜索、模糊匹配一步到位（拼音、放宽匹配与本地自然语言拆条件），实在形容不清还能一键呼唤 AI 自然语言细读；也能用高级筛选叠加观看状态、年份、字幕与出演年龄，并把常用组合存成分组，像传统媒体库一样挂在首页自由浏览，不用在硬盘上反复建文件夹、挪文件。
+- **完善的搜索引擎 + 高级筛选与自定义片单**<br>
+  精准搜索、模糊匹配一步到位（拼音、放宽匹配与本地自然语言拆条件），接入模型后，还能用「AI 找片」细读你的描述；也能用高级筛选叠加观看状态、年份、字幕与出演年龄，连「视觉造型」和「剧情桥段」都能一起筛。选好后点「保存为我的片单」，非私密片单还能像传统媒体库一样挂在首页自由浏览，不用在硬盘上反复建文件夹、挪文件。
 - **只记得画面或一段桥段，照样精准找回**<br>
   记得造型或氛围，在画廊里按频道翻图或点「找类似画面」跨片找相似镜头；记得某个剧情桥段，直接检索全库拆解好的章节标题、梗概与提炼的代表台词——例如搜「养育」即可命中 IPX-643 第一幕「姐弟困境」（命中代表台词时精准定位到 **00:14**，否则跳到章首），选完版本立刻开播。
 - **还没想好看什么，交给灵感入口**<br>
-  翻一翻附带推荐理由的每日推荐，玩划卡盲盒（抽片 / 抽演员），或打开刷一刷直接滑正片片段，对眼了无缝接着看完整正片。
+  翻一翻附带推荐理由的每日推荐，玩划卡盲盒（抽片 / 抽演员），或打开「刷一刷」滑几段「长片高光」，对眼了无缝接着看完整正片。也能切到「国产小片」或「短剧连刷」。
 - **边逛边暂存，挑出今晚最想看的那部**<br>
-  逛片库遇到几部都有眼缘，先顺手加进「今晚候选」暂存（不污染长期收藏）；逛完并排预览各自带时间点的正片画面，看中哪一帧直接点画面开播，今晚没排上的点「留到以后」。
+  逛片库遇到几部都有眼缘，先顺手加进「今晚候选」暂存（不污染长期收藏）；逛完并排预览各自带时间点的正片画面，看中哪一帧直接点画面开播，今晚没排上的点「移入稍后再看」。
 
 <br>
 
 <p align="center">
   <img src="showcase/assets/search-speech.png" width="840" alt="按描述找识别出桃乃木かな、2021 年和中字">
   <br>
-  <sub><b>自然语言拆条件</b>：本地即可把一句大白话拆成可逐项增删的筛选胶囊，无需配置模型</sub>
+  <sub><b>自然语言拆条件</b>：本地即可把一句大白话拆成可逐项增删的筛选胶囊，无需配置模型（图中「按描述找」是旧版按钮，新版未接模型时显示「语义找片」）</sub>
 </p>
 
 <br>
@@ -226,9 +226,9 @@ NSFW 内容的公开资料天然残缺——影片标签笼统、各站信息零
 - **按幕看片，告别两小时盲拖**<br>
   两小时长片按剧情章节清晰展开，支持一键「只看剧情」、进度条画面预览、外挂字幕实时微调以及 `mpv` 直连；切换同一部片的不同版本时同名字幕跟着一起切，关掉字幕后下次重开也不会自己弹回来。
 - **视觉小说与故事书架：把一部影片读成图文轻小说**<br>
-  告别干瘪的一段剧情简介。接入大模型后，AVera 以原片画面作插画、用细腻的文学叙事将整部影片重构为连贯长篇（如 IPX-643 十章长篇《十日之约》），在发现页的**「故事书架」**里将「已成书」与「选稿台」分开管理，支持纸张、字号、行距与三档无声高清章节短动图切换（静帧纯享 / 精选呼吸 / 每章主图）。支持多重视角交织重读同一场戏——读到心动之处，**轻触插画即可步入正片的对应瞬间**，也支持边播边读。
+  告别干瘪的一段剧情简介。接入大模型后，AVera 以原片画面作插画、用细腻的文学叙事将整部影片重构为连贯长篇（如 IPX-643 十章长篇《十日之约》），在**「故事书架 → 视觉小说书架」**里将「已成书」与「未成书 · 选稿台」分开管理，支持纸张、字号、行距与三档无声高清章节短动图切换（静帧纯享 / 精选呼吸 / 每章主图）。支持多重视角交织重读同一场戏——读到心动之处，**轻触插画即可步入正片的对应瞬间**，也支持边播边读。
 - **观影记忆与口味画像：越用越懂你**<br>
-  观影途中遇到值得私藏的片刻，可以随时留下评分与评论、按 **`S`** 截帧或存成动图，也能随手记下一条时间轴亮点标记（自动关联当前时间与所看版本）。日后在「我的 → 足迹」翻阅高光画册或搜回笔记，一键准确回到当时的那一幕；这些沉淀下来的偏好也会在口味画像里持续雕琢每日推荐，在「更懂我 / 均衡 / 多惊喜」之间自由掌控探索尺度。
+  观影途中遇到值得私藏的片刻，可以随时留下评分与评论、按 **`S`** 截帧或存成动图，也能随手记下一条时间轴亮点标记（自动关联当前时间与所看版本）。日后在「我的 → 足迹」翻阅高光截帧或搜回时间轴批注，一键准确回到当时的那一幕；这些沉淀下来的偏好也会在口味画像里持续雕琢每日推荐，在「更懂我 / 均衡 / 多惊喜」之间自由掌控探索尺度。
 
 <br>
 
@@ -289,13 +289,13 @@ NSFW 内容的公开资料天然残缺——影片标签笼统、各站信息零
 作为 **AI 原生**影音库，AVera 通过标准远程 **MCP（Streamable HTTP）** 将片库能力按权限开放给你常用的 AI 助手——不只是对话查片，更能让 AI 直接替你建智能片单、追更查缺、排查异常，甚至编写私有插件扩展更强的玩法。
 
 - **只读**：查影片、演员、统计或排查刮削异常
-- **整理片库**：一句话建动态智能片单、管订阅、查缺与找字幕，改动可逐条撤销
-- **管理服务**：调整服务配置；另开「允许编写私有插件」后，可让 AI 编写并试跑个人插件
+- **整理片库**：一句话建动态智能片单、管订阅、查缺与找字幕。助手改过的收藏、稍后再看和评分，可从最近 20 条记录里逐条撤销。你后来手动改过的，以你的为准
+- **管理服务**：调整服务配置；另开「允许外部 AI 编写私有插件」后，可让 AI 编写并试跑个人插件
 
 > 「把还没看过的中字片建成一张智能片单。」<br>
 > <sub>——建好后，新入库的中字片自动加入，看完的自动移出</sub>
 >
-> 「我知道 XXX.XXX.XX 这个站点一直在更新破解版和磁力链接，希望能导入我的 AVera 待审池，让我知道哪些我还没有，再自行选择要留下哪些。」<br>
+> 「我知道 XXX.XXX.XX 这个站点一直在更新破解版和磁力链接，希望能导入 AVera 的『片库挑选』，让我知道哪些我还没有，再自行选择要留下哪些。」<br>
 > <sub>——用大白话提需求就行，AI 会按内置 SDK 帮你写好私有插件，你审核确认后再试跑、启用</sub>
 
 <p>
@@ -359,7 +359,7 @@ Longtime favorites like Emby, Jellyfin, Stash, Jvedio, Amane, MDCx, and JavSP �
 - **Truly out-of-the-box — low floor, high ceiling**: Packed with rich metadata and subtitle sources for an effortless core experience right away, with simple one-click presets up front and deep customization tucked neatly away until you want it. Because the library no longer depends on rigid folder trees, read-only access (`:ro`) is all AVera needs — and whenever you *do* want to tidy a drive, you can opt in per folder to preview renames (subtitles move alongside videos), export `.nfo`/posters, and send replaced editions to a restorable recycle bin. Also reads existing `.nfo` files, migrates from Emby/Jellyfin/Jvedio/Amane, and supports in-app scheduled updates with automatic rollback.
 - **Overcoming incomplete NSFW metadata**: Native workflows for JAV, Western, Hentai, independent creators/Twitter stars (with live trending creators and automatic grouping/clear face avatars), and AI adult shorts (with watching shelf and source search) — paired with resilient multi-source metadata merging (auto-unifying Simplified/Traditional/Japanese performer names and falling back smoothly if a site changes address), three-language content-verified subtitle search (plus Japanese timeline fallback, AI translation, and per-version subtitle memory), rich performer profiles (dynamic portraits, outfits, career curve, frequent co-stars), local CPU-friendly visual similarity search (**SigLIP 2**) with custom private gallery channels, and optional LLM chapter breakdown.
 - **Understand the film, and grow with your taste**: Experience stories before and during playback through AI chapters, extracted scenes, and literary **Visual Novels** gathered on your Story Bookshelf and illustrated with frames from the film (supporting multi-perspective rereading, seamless playback entry, and side-by-side companion reading). Capture your own memories as you watch — ratings, reviews, timeline highlights, frame captures (`S`), and GIF clips tied to the exact version — while shaping tunable recommendations.
-- **AI-Native via MCP**: Connect your favorite AI assistant over Streamable HTTP MCP with three scoped permission tiers (Read-only, Curate, Admin) to search, build dynamic smart playlists, track missing works, diagnose scraping, or even author private plugins — with per-item undo for assistant library edits.
+- **AI-Native via MCP**: Connect your favorite AI assistant over Streamable HTTP MCP with three scoped permission tiers (Read-only, Curate, Admin) to search, build dynamic smart playlists, track missing works, diagnose scraping, or even author private plugins — with per-item undo for recent changes to favorites, Watch Later, and ratings.
 
 > First release downloads are not public yet. Open `showcase/index.html` locally in your browser to explore real NAS screenshots and play three non-explicit excerpts linked directly from Chapter 1 of the interactive visual novel.
 
