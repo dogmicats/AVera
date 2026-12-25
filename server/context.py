@@ -264,6 +264,7 @@ class AppContext:
             self.query_builder,
             self.search_curate,
             self.vision,
+            discovery_enabled=settings.discovery_enabled,
         )
         self.vision.assets_dir = settings.assets_dir
         self.vision.local_resolver = self.resolve_local_media_path

@@ -160,6 +160,10 @@ function OutfitAlbum({ outfit, actor, dimension, onClose }: {
   const peerTitle = WARDROBE_DIM_META.find((m) => m.key === dimension)?.peerTitle || '还有谁也这么穿';
   const peers = peersResp?.actors ?? [];
   const resolvedTermIds = peersResp?.term_ids?.length ? peersResp.term_ids : termIds;
+  const [brokenPeerUrls, setBrokenPeerUrls] = useState<Record<string, boolean>>({});
+  const markPeerUrlBroken = React.useCallback((url: string) => {
+    setBrokenPeerUrls((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  }, []);
 
   const openStyleWall = () => {
     const sp = new URLSearchParams({ tab: 'gallery', gv: dimension, gmode: 'actors', glabel: outfit.name });
@@ -262,7 +266,10 @@ function OutfitAlbum({ outfit, actor, dimension, onClose }: {
             {peers.length > 0 ? (
               <div className="flex gap-3 overflow-x-auto pb-2">
                 {peers.map((peer) => {
-                  const coverUrl = peer.cover || peer.avatar || '';
+                  const coverCandidates = [peer.cover, peer.avatar]
+                    .map((u) => (u?.trim() ? transport.resolveMediaUrl(u.trim()) : ''))
+                    .filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
+                  const coverUrl = coverCandidates.find((u) => !brokenPeerUrls[u]) || '';
                   return (
                     <button
                       key={`${peer.actor_id}-${peer.name}`}
@@ -281,12 +288,26 @@ function OutfitAlbum({ outfit, actor, dimension, onClose }: {
                     >
                       {coverUrl ? (
                         <img
+                          key={coverUrl}
+                          ref={(img) => {
+                            if (img && img.complete && img.naturalWidth === 0) {
+                              queueMicrotask(() => markPeerUrlBroken(coverUrl));
+                            }
+                          }}
                           loading="lazy"
-                          src={transport.resolveMediaUrl(coverUrl)}
+                          src={coverUrl}
                           alt={peer.name}
+                          onLoad={(e) => {
+                            if (e.currentTarget.naturalWidth === 0) markPeerUrlBroken(coverUrl);
+                          }}
+                          onError={() => markPeerUrlBroken(coverUrl)}
                           className="size-full object-cover object-top group-hover:scale-105 transition-transform duration-500"
                         />
-                      ) : null}
+                      ) : (
+                        <div className="size-full flex items-center justify-center bg-white/[0.04] text-2xl font-bold text-[var(--text-faint)] pb-8">
+                          {(peer.name || '?').slice(0, 1)}
+                        </div>
+                      )}
                       <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/92 via-black/40 to-transparent" />
                       <div className="absolute bottom-2 inset-x-2.5">
                         <div className="text-xs font-bold text-white truncate drop-shadow">{peer.name}</div>
@@ -338,6 +359,18 @@ function ActorGallery({ id, name, avatars, activeLivePortrait }: { id: number; n
   const [adding, setAdding] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [broken, setBroken] = useState<Set<string>>(new Set());
+  const [loadedUrls, setLoadedUrls] = useState<Record<string, boolean>>({});
+  const markPhotoBroken = React.useCallback((url: string) => {
+    setBroken((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      return next;
+    });
+  }, []);
+  const markPhotoLoaded = React.useCallback((url: string) => {
+    setLoadedUrls((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  }, []);
   const { data: galState, isError, refetch } = useQuery({
     queryKey: ['actor-gallery', id],
     queryFn: () => fetchActorGalleryState(id),
@@ -439,46 +472,70 @@ function ActorGallery({ id, name, avatars, activeLivePortrait }: { id: number; n
       {shownPhotos.length > 0 ? (
         <div className="space-y-3">
           <div className="columns-2 sm:columns-3 md:columns-4 lg:columns-5 xl:columns-6 gap-2.5 [column-fill:_balance]">
-            {shownPhotos.map((p, i) => (
-              <div
-                key={p.raw_url || p.url}
-                className="group relative mb-2.5 break-inside-avoid rounded-2xl overflow-hidden border border-white/10 hover:border-[rgba(var(--ink-rgb),0.55)] bg-black/40 shadow-lg transition-all"
-              >
-                <button
-                  type="button"
-                  className="block w-full cursor-zoom-in"
-                  onClick={() => openLightbox(photos.map(({ url }) => ({ url, title: name })), i)}
+            {shownPhotos.map((p, i) => {
+              const isLoaded = Boolean(loadedUrls[p.url]);
+              return (
+                <div
+                  key={p.raw_url || p.url}
+                  className="group relative mb-2.5 break-inside-avoid rounded-2xl overflow-hidden border border-white/10 hover:border-[rgba(var(--ink-rgb),0.55)] bg-black/40 shadow-lg transition-all"
                 >
-                  <img
-                    loading="lazy"
-                    src={transport.resolveMediaUrl(p.url)}
-                    alt={`${name} 写真 ${i + 1}`}
-                    className="w-full h-auto max-h-[420px] object-cover object-top block transition-transform duration-300 group-hover:scale-[1.03]"
-                    onError={() => setBroken(prev => new Set(prev).add(p.url))}
-                  />
-                </button>
-                {p.url.split('?')[0].toLowerCase().endsWith('.gif') ? (
-                  <span className="pointer-events-none absolute bottom-2 left-2 px-1.5 py-0.5 rounded-full bg-black/65 backdrop-blur-md text-[10px] font-medium text-white/90">
-                    动图
-                  </span>
-                ) : null}
-                {canEditGallery ? (
-                  <button aria-label="移除写真" disabled={busy}
-                    onClick={async () => {
-                      const { askConfirm } = await import('@/components/ui/ConfirmDialog');
-                      if (await askConfirm({
-                        title: '移除写真',
-                        message: '确定移除这张写真吗？自动抓取的杂图将被屏蔽不再出现。',
-                        confirmLabel: '确认移除',
-                        danger: true,
-                      })) edit.mutate({ remove: p.raw_url || p.url });
-                    }}
-                    className="absolute top-2 right-2 rounded-full bg-black/70 p-2 cursor-pointer md:opacity-0 group-hover:opacity-100 focus:opacity-100">
-                    <Trash2 className="w-3.5 h-3.5" />
+                  <button
+                    type="button"
+                    className={[
+                      'block w-full cursor-zoom-in',
+                      isLoaded ? '' : 'aspect-[3/4] bg-white/[0.04] animate-pulse',
+                    ].join(' ')}
+                    onClick={() => openLightbox(photos.map(({ url }) => ({ url, title: name })), i)}
+                  >
+                    <img
+                      ref={(img) => {
+                        if (!img || !img.complete) return;
+                        if (img.naturalWidth === 0) {
+                          queueMicrotask(() => markPhotoBroken(p.url));
+                        } else if (!isLoaded) {
+                          queueMicrotask(() => markPhotoLoaded(p.url));
+                        }
+                      }}
+                      loading="lazy"
+                      src={transport.resolveMediaUrl(p.url)}
+                      alt={`${name} 写真 ${i + 1}`}
+                      className={[
+                        'w-full object-cover object-top block transition-all duration-300 group-hover:scale-[1.03]',
+                        isLoaded ? 'h-auto max-h-[420px] opacity-100' : 'h-full opacity-0',
+                      ].join(' ')}
+                      onLoad={(e) => {
+                        if (e.currentTarget.naturalWidth === 0) {
+                          markPhotoBroken(p.url);
+                        } else {
+                          markPhotoLoaded(p.url);
+                        }
+                      }}
+                      onError={() => markPhotoBroken(p.url)}
+                    />
                   </button>
-                ) : null}
-              </div>
-            ))}
+                  {p.url.split('?')[0].toLowerCase().endsWith('.gif') ? (
+                    <span className="pointer-events-none absolute bottom-2 left-2 px-1.5 py-0.5 rounded-full bg-black/65 backdrop-blur-md text-[10px] font-medium text-white/90">
+                      动图
+                    </span>
+                  ) : null}
+                  {canEditGallery ? (
+                    <button aria-label="移除写真" disabled={busy}
+                      onClick={async () => {
+                        const { askConfirm } = await import('@/components/ui/ConfirmDialog');
+                        if (await askConfirm({
+                          title: '移除写真',
+                          message: '确定移除这张写真吗？自动抓取的杂图将被屏蔽不再出现。',
+                          confirmLabel: '确认移除',
+                          danger: true,
+                        })) edit.mutate({ remove: p.raw_url || p.url });
+                      }}
+                      className="absolute top-2 right-2 rounded-full bg-black/70 p-2 cursor-pointer md:opacity-0 group-hover:opacity-100 focus:opacity-100">
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  ) : null}
+                </div>
+              );
+            })}
           </div>
           {photos.length > 12 && (
             <div className="flex justify-center">
@@ -514,6 +571,7 @@ function isPlaceholderStillUrl(raw: string): boolean {
 interface ActorStillTileProps {
   stillUrl: string;
   liveUrl?: string;
+  ratio?: number;
   index: number;
   title?: string;
   onClick: () => void;
@@ -524,6 +582,7 @@ interface ActorStillTileProps {
 const ActorStillTile: React.FC<ActorStillTileProps> = ({
   stillUrl,
   liveUrl,
+  ratio,
   index,
   title,
   onClick,
@@ -533,6 +592,7 @@ const ActorStillTile: React.FC<ActorStillTileProps> = ({
   const stillImgRef = React.useRef<HTMLImageElement | null>(null);
   const liveImgRef = React.useRef<HTMLImageElement | null>(null);
   const [liveLoadedSrc, setLiveLoadedSrc] = useState('');
+  const safeRatio = typeof ratio === 'number' && Number.isFinite(ratio) && ratio > 0 ? ratio : 16 / 9;
 
   React.useEffect(() => {
     const img = stillImgRef.current;
@@ -566,7 +626,8 @@ const ActorStillTile: React.FC<ActorStillTileProps> = ({
       type="button"
       onClick={onClick}
       title={title}
-      className="relative block w-full text-left break-inside-avoid glass-card overflow-hidden cursor-pointer group hover:border-[rgba(var(--ink-rgb),0.55)] transition-colors"
+      style={{ aspectRatio: String(safeRatio) }}
+      className="relative block w-full text-left break-inside-avoid glass-card bg-white/[0.04] overflow-hidden cursor-pointer group hover:border-[rgba(var(--ink-rgb),0.55)] transition-colors"
     >
       <img
         ref={stillImgRef}
@@ -580,7 +641,7 @@ const ActorStillTile: React.FC<ActorStillTileProps> = ({
           }
         }}
         onError={() => onStillBroken(stillUrl)}
-        className="w-full block group-hover:scale-[1.03] transition-transform duration-300 motion-reduce:transform-none"
+        className="w-full h-full object-cover block group-hover:scale-[1.03] transition-transform duration-300 motion-reduce:transform-none"
       />
       {shouldPlayLive && liveUrl ? (
         <img
@@ -708,6 +769,10 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
   }, []);
   const [brokenStillUrls, setBrokenStillUrls] = useState<Set<string>>(() => new Set());
   const [brokenLiveUrls, setBrokenLiveUrls] = useState<Set<string>>(() => new Set());
+  const [brokenCoActorUrls, setBrokenCoActorUrls] = useState<Record<string, boolean>>({});
+  const markCoActorUrlBroken = React.useCallback((url: string) => {
+    setBrokenCoActorUrls((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  }, []);
   React.useEffect(() => {
     const nextOutfit = searchParams.get('wardrobe') || '';
     const nextDim = searchParams.get('wdim');
@@ -1017,6 +1082,7 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
       stillUrl: string;
       mid: number;
       liveUrl: string;
+      ratio: number;
     }> = [];
     for (const st of actorStills) {
       const rawUrl = String(st.url || st.image || '').trim();
@@ -1040,7 +1106,9 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
         liveUrl = resolved;
         break;
       }
-      out.push({ rawUrl, stillUrl, mid, liveUrl });
+      const rawRatio = Number(st.ratio);
+      const ratio = Number.isFinite(rawRatio) && rawRatio > 0 ? rawRatio : 16 / 9;
+      out.push({ rawUrl, stillUrl, mid, liveUrl, ratio });
     }
     return out;
   }, [actorStills, brokenStillUrls, brokenLiveUrls]);
@@ -1187,6 +1255,9 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
                   key={avatarKey}
                   src={avatar}
                   alt={actor.name}
+                  onLoad={(e) => {
+                    if (e.currentTarget.naturalWidth === 0) setBrokenAvatarKey(avatarKey);
+                  }}
                   onError={() => setBrokenAvatarKey(avatarKey)}
                   className="w-full h-full object-cover object-top"
                 />
@@ -1340,6 +1411,7 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
                 }
                 pushToast('演员收藏状态已更新', 'accent');
                 void qc.invalidateQueries({ queryKey: ['actor', actorId] });
+                void qc.invalidateQueries({ queryKey: ['actors'] });
               }}
             >
               <Heart className={`w-3.5 h-3.5 ${actor?.favorite ? 'fill-current' : ''}`} />
@@ -1699,6 +1771,7 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
                   key={st.stillUrl}
                   stillUrl={st.stillUrl}
                   liveUrl={allowStillMotion && !lightbox && liveStillIndices.has(idx) ? st.liveUrl : undefined}
+                  ratio={st.ratio}
                   index={idx}
                   title={st.mid > 0 ? '点击前往对应影片详情' : undefined}
                   onClick={() => {
@@ -1905,7 +1978,12 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
         <section>
           <SectionHeader title="常合作共演" subtitle="点击姓名进档案，点合作次数直接筛选并定位共演作品" />
           <div className="flex flex-wrap gap-3">
-            {coActors.map((ca) => (
+            {coActors.map((ca) => {
+              const coCandidates = [ca.avatar, ca.image]
+                .map((u) => (u?.trim() ? transport.resolveMediaUrl(u.trim()) : ''))
+                .filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
+              const coImgUrl = coCandidates.find((u) => !brokenCoActorUrls[u]) || '';
+              return (
               <div
                 key={ca.id}
                 className="glass-card px-3.5 py-2 flex items-center gap-2.5"
@@ -1918,8 +1996,24 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
                 >
                   <span className="relative w-9 h-9 rounded-full overflow-hidden bg-[var(--soft)] grid place-items-center text-sm shrink-0">
                     {ca.name.slice(0, 1)}
-                    {(ca.avatar || ca.image) && <img src={transport.resolveMediaUrl(ca.avatar || ca.image)} alt="" loading="lazy"
-                      className="absolute inset-0 w-full h-full object-cover object-top" onError={e => { e.currentTarget.hidden = true; }} />}
+                    {coImgUrl ? (
+                      <img
+                        key={coImgUrl}
+                        ref={(img) => {
+                          if (img && img.complete && img.naturalWidth === 0) {
+                            queueMicrotask(() => markCoActorUrlBroken(coImgUrl));
+                          }
+                        }}
+                        src={coImgUrl}
+                        alt=""
+                        loading="lazy"
+                        className="absolute inset-0 w-full h-full object-cover object-top"
+                        onLoad={(e) => {
+                          if (e.currentTarget.naturalWidth === 0) markCoActorUrlBroken(coImgUrl);
+                        }}
+                        onError={() => markCoActorUrlBroken(coImgUrl)}
+                      />
+                    ) : null}
                   </span>
                   <span className="text-xs font-medium text-white hover:text-[var(--ink)]">{ca.name}</span>
                 </button>
@@ -1937,7 +2031,8 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
                   </button>
                 ) : null}
               </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       ) : null}

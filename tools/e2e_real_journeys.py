@@ -159,19 +159,28 @@ def _seed_dirty_reality_sandbox(root: Path) -> dict[str, str]:
             canonical_key="SECRET-999",
             number="SECRET-999",
             title="受限账号绝不可见的私密影片",
-            actors=["私密演员"],
+            actors=["私密演员", "测试演员甲"],
+            series="绝密私享系列",
             poster_path=str(poster_ok),
         )
         upsert_catalog_source(
             cconn, item_id=i3, provider="local", library_key="lib_private",
             file_path=str(mp4_b), is_online=True,
         )
+        cconn.execute(
+            "UPDATE actors SET avatar_path=? WHERE canonical_name='演员丙'",
+            ("/api/user/photo/broken_nonexistent_e2e_avatar.jpg",),
+        )
+        actor_pub_id = int(cconn.execute("SELECT id FROM actors WHERE canonical_name='测试演员甲'").fetchone()[0])
+        actor_priv_id = int(cconn.execute("SELECT id FROM actors WHERE canonical_name='私密演员'").fetchone()[0])
     return {
         "data_dir": str(data_dir),
         "item1_id": str(i1),
         "s1_a": str(s1_a),
         "s1_b": str(s1_b),
         "s1_priv": str(s1_priv),
+        "actor_pub_id": str(actor_pub_id),
+        "actor_priv_id": str(actor_priv_id),
     }
 
 
@@ -621,6 +630,115 @@ def run_all_journeys() -> dict[str, str]:
                 e2e1_hist = next((x for x in hist_items if x.get("canonical_key") == "E2E-001"), {})
                 assert round(float(e2e1_hist.get("position") or 0)) == 24, f"MiniPlayer close lost watch history: {e2e1_hist}"
                 results["J10_player_and_miniplayer_regressions"] = "PASS"
+
+                # --- J11: Actors RBAC/Avatar/Rating/Favorite-Back & Shorts MiniPlayer/BossMode/Seek ---
+                actor_pub_id = int(seed["actor_pub_id"])
+                actor_priv_id = int(seed["actor_priv_id"])
+
+                # 1. Restricted viewer must NEVER see private-only actors, private film counts, private series/co-actors, or edit gallery
+                v_actors = httpx.get(f"{base}/api/user/actors", headers=v_hdr, timeout=5.0).json().get("items", [])
+                v_actor_names = {a["name"]: a["count"] for a in v_actors}
+                assert "私密演员" not in v_actor_names and v_actor_names.get("测试演员甲") == 1, f"Actor list leaked private data: {v_actor_names}"
+                assert httpx.get(f"{base}/api/user/actors/{actor_priv_id}", headers=v_hdr, timeout=5.0).status_code == 404
+                assert httpx.get(f"{base}/api/v1/actors/{actor_priv_id}", headers=v_hdr, timeout=5.0).status_code == 404
+                assert httpx.get(f"{base}/api/user/actors/{actor_pub_id}", headers=v_hdr, timeout=5.0).json().get("count") == 1
+                v_pub_media = [x.get("number") for x in httpx.get(f"{base}/api/user/actors/{actor_pub_id}/media", headers=v_hdr, timeout=5.0).json().get("items", [])]
+                assert "SECRET-999" not in v_pub_media and "E2E-001" in v_pub_media, f"Actor media leaked private film: {v_pub_media}"
+                v_pub_series = [x.get("name") for x in httpx.get(f"{base}/api/user/actors/{actor_pub_id}/series", headers=v_hdr, timeout=5.0).json().get("items", [])]
+                assert "绝密私享系列" not in v_pub_series, f"Actor series leaked private series: {v_pub_series}"
+                v_pub_co = [x.get("name") for x in httpx.get(f"{base}/api/user/actors/{actor_pub_id}/co-actors", headers=v_hdr, timeout=5.0).json().get("items", [])]
+                assert "私密演员" not in v_pub_co, f"Actor co-actors leaked private costar: {v_pub_co}"
+                assert httpx.get(f"{base}/api/user/actors/lookup?name=私密演员", headers=v_hdr, timeout=5.0).json().get("id") == 0
+                assert httpx.get(f"{base}/api/v1/actors/私密演员/universe", headers=v_hdr, timeout=5.0).status_code == 404
+                assert httpx.post(
+                    f"{base}/api/user/actors/{actor_pub_id}/gallery",
+                    headers=v_hdr,
+                    json={"url": "https://example.com/nope.jpg"},
+                    timeout=5.0,
+                ).status_code == 403
+                assert httpx.post(
+                    f"{base}/api/v1/shorts/feedback",
+                    headers=v_hdr,
+                    json={"canonical_key": "SECRET-999", "action": "like", "heat_level": 2},
+                    timeout=5.0,
+                ).status_code in (403, 404)
+
+                # 2. ActorsPage broken avatar fallback + ActorDetailPage favorite & ★5 rating -> ★4+ filter & Back sync
+                page.set_viewport_size({"width": 1280, "height": 800})
+                page.goto(f"{base}/#/actors?ct=all", wait_until="networkidle")
+                page.wait_for_timeout(500)
+                broken_actor_imgs = page.evaluate(
+                    "() => Array.from(document.querySelectorAll('img')).filter(i => i.complete && i.naturalWidth === 0).length"
+                )
+                assert broken_actor_imgs == 0, f"ActorsPage rendered broken avatar <img> instead of monogram fallback: {broken_actor_imgs}"
+
+                page.get_by_text("测试演员甲").first.click()
+                page.wait_for_url(f"**/actors/{actor_pub_id}**", timeout=8000)
+                page.wait_for_timeout(500)
+                page.get_by_role("button", name="收藏演员").click()
+                page.wait_for_timeout(350)
+                assert httpx.post(
+                    f"{base}/api/user/facets/actor/{actor_pub_id}/rating",
+                    headers=admin_hdr,
+                    json={"stars": 5},
+                    timeout=5.0,
+                ).status_code == 200
+                r_4plus = httpx.get(f"{base}/api/user/actors?rating=4", headers=admin_hdr, timeout=5.0).json().get("items", [])
+                assert any(a.get("name") == "测试演员甲" for a in r_4plus), f"★4+ actor filter dropped 5-star actor: {r_4plus}"
+
+                page.go_back()
+                page.wait_for_url("**/actors**", timeout=8000)
+                page.wait_for_timeout(450)
+                page.get_by_role("button", name="仅收藏").click()
+                page.wait_for_timeout(400)
+                assert page.get_by_text("测试演员甲").count() > 0, "ActorsPage did not sync favorite state after returning from ActorDetailPage"
+
+                # 3. MiniPlayerBar must auto-pause and hide when entering /shorts (zero dual-video overlap)
+                page.goto(f"{base}/#/play/{iid1}", wait_until="domcontentloaded")
+                page.get_by_role("button", name="迷你小窗").wait_for(state="visible", timeout=10000)
+                page.get_by_role("button", name="迷你小窗").click()
+                page.wait_for_timeout(400)
+                page.evaluate("() => { window.location.hash = '#/shorts?mode=highlights'; }")
+                page.wait_for_selector("[role='tablist'][aria-label='刷一刷频道切换']", timeout=10000)
+                page.wait_for_function("() => document.querySelectorAll('video').length === 1", timeout=10000)
+                assert page.locator("button[title='关闭小窗']").count() == 0, "MiniPlayerBar collided on /shorts"
+
+                # 4. ShortsPage BossMode (F9 -> Escape) state sync + rapid ArrowRight seek
+                unmute_btn = page.get_by_role("button", name="点击开启声音")
+                if unmute_btn.count() > 0:
+                    unmute_btn.first.click()
+                    page.wait_for_timeout(250)
+                page.keyboard.press("F9")
+                page.wait_for_timeout(250)
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(300)
+                shorts_after_boss = page.evaluate("""() => {
+                    const v = document.querySelector('video');
+                    return {
+                        muted: v ? v.muted : null,
+                        paused: v ? v.paused : null,
+                        hasUnmutePill: Boolean(document.querySelector("button[aria-label='点击开启声音']")),
+                    };
+                }""")
+                assert shorts_after_boss == {"muted": True, "paused": True, "hasUnmutePill": True}, f"Shorts BossMode UI desynced: {shorts_after_boss}"
+
+                e2e1_queue_btn = page.locator("[data-shorts-drawer='true'] button:has-text('E2E-001')")
+                if e2e1_queue_btn.count() > 0:
+                    e2e1_queue_btn.first.click()
+                    page.wait_for_function(
+                        "() => { const v = document.querySelector('video'); return v && v.readyState >= 1 && v.duration >= 30; }",
+                        timeout=10000,
+                    )
+                page.evaluate("() => { const v = document.querySelector('video'); v.pause(); v.currentTime = 2; }")
+                page.wait_for_timeout(150)
+                shorts_seek_t = page.evaluate("""() => {
+                    for (let i = 0; i < 3; i++) {
+                        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+                    }
+                    return Math.round(document.querySelector('video').currentTime);
+                }""")
+                assert shorts_seek_t >= 16, f"Shorts rapid 3x ArrowRight dropped seeks: got {shorts_seek_t}s"
+                results["J11_actors_and_shorts_regressions"] = "PASS"
 
                 browser.close()
 

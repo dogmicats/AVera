@@ -2238,9 +2238,9 @@ class VisionIntelligenceService:
                 "total_actors": len(peers), "actors": peers[:max(1, min(100, int(limit)))],
                 "gallery_query": {"groups": [[t] for t in resolved[:4]]}}
 
-    def actor_universe(self, actor_name: str) -> dict[str, Any]:
+    def actor_universe(self, actor_name: str, *, user_id: int = 1, allowed_library_keys: set[str] | None = None) -> dict[str, Any]:
         """Living Actor Universe: career span, co-stars graph, and Wardrobe Showcase (hides <2-item groups)."""
-        with self.db.catalog_db() as cconn:
+        with self.db.catalog_for_user(user_id) as cconn:
             arow = cconn.execute(
                 "SELECT * FROM actors WHERE canonical_name = ? OR aliases_json LIKE ?",
                 (actor_name, f'%"{actor_name}"%'),
@@ -2249,9 +2249,13 @@ class VisionIntelligenceService:
             aliases = json.loads(arow["aliases_json"] or "[]") if arow else []
             films = cconn.execute(
                 "SELECT id, canonical_key, number, title, actors_json, tags_json, release_date, poster_path, fanart_path, extrafanart_json "
-                "FROM catalog_items WHERE actors_json LIKE ? ORDER BY release_date DESC",
-                (f'%"{canon}"%',),
+                "FROM catalog_items WHERE actors_json LIKE ? AND (? OR EXISTS "
+                "(SELECT 1 FROM catalog_sources cs WHERE cs.item_id=catalog_items.id AND cs.library_key IN (SELECT value FROM json_each(?)))) ORDER BY release_date DESC",
+                (f'%"{canon}"%', allowed_library_keys is None, json.dumps(list(allowed_library_keys or []))),
             ).fetchall()
+
+        if allowed_library_keys is not None and not films:
+            raise FileNotFoundError("演员不存在")
 
         costars: dict[str, int] = {}
         years: list[int] = []
@@ -2276,7 +2280,7 @@ class VisionIntelligenceService:
                 "still_count": len(stills),
             })
 
-        wardrobe = self.build_actor_wardrobe(int(arow["id"]))["outfits"] if arow else []
+        wardrobe = self.build_actor_wardrobe(int(arow["id"]), user_id=user_id, allowed_library_keys=allowed_library_keys)["outfits"] if arow else []
         wardrobe = [item for item in wardrobe if item["count"] >= 2]
         top_costars = [
             {"name": k, "shared_films": v}

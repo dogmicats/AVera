@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -77,7 +77,14 @@ export const ActorsPage: React.FC = () => {
   const scope = authUser ? getAccountSessionKey(authUser, transportCfg) : '';
   const entry = location.state?.underlayKey ?? location.key;
   const returnKey = useMemo(() => ['actors-return', scope, entry], [scope, entry]);
-  const [saved] = useState(() => nav === 'POP' && scope ? qc.getQueryData<ActorReturn>(returnKey) : undefined);
+  const searchReturnKey = useMemo(() => ['actors-return', scope, location.search], [scope, location.search]);
+  const [saved] = useState(() => {
+    if (nav !== 'POP' || !scope) return undefined;
+    return (
+      qc.getQueryData<ActorReturn>(returnKey) ??
+      qc.getQueryData<ActorReturn>(searchReturnKey)
+    );
+  });
   const [searchParams, setSearchParams] = useSearchParams();
   const groupKey = searchParams.get('group')?.trim() || '';
   const { data: smartGroups = [] } = useQuery({
@@ -110,6 +117,10 @@ export const ActorsPage: React.FC = () => {
   const [birthplace, setBirthplace] = useState(saved?.birthplace ?? '');
   const [debouncedBirthplace, setDebouncedBirthplace] = useState(saved?.birthplace ?? '');
   const [hoveredActorId, setHoveredActorId] = useState<number | null>(null);
+  const [brokenAvatars, setBrokenAvatars] = useState<Record<string, boolean>>({});
+  const markAvatarBroken = useCallback((url: string) => {
+    setBrokenAvatars((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  }, []);
   const { key: navKey } = useLocation();
   const [livePrefEnabled, setLivePrefEnabled] = useState(() => { try { return window.localStorage.getItem('avera.livePortrait.enabled') !== '0'; } catch { return true; } });
   const [prefersReducedMotion, setPrefersReducedMotion] = useState(() => { try { return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches); } catch { return false; } });
@@ -211,20 +222,84 @@ export const ActorsPage: React.FC = () => {
   const items = useMemo(() => (data?.pages ?? []).flatMap((p) => p.items), [data]);
   const total = data?.pages?.[0]?.total ?? items.length;
 
-  const restored = React.useRef(false);
+  const restored = useRef(false);
+  const scrollYRef = useRef<number>(saved?.top ?? 0);
+  const scrollInputAtRef = useRef<number>(0);
+  const stateSnapshotRef = useRef({
+    drawerOpen,
+    rating,
+    hasImageOnly,
+    ageBand,
+    heightBand,
+    cupBand,
+    birthplace,
+  });
+  stateSnapshotRef.current = {
+    drawerOpen,
+    rating,
+    hasImageOnly,
+    ageBand,
+    heightBand,
+    cupBand,
+    birthplace,
+  };
+
   React.useLayoutEffect(() => {
     if (!saved || restored.current || !items.length) return;
     restored.current = true;
+    scrollYRef.current = saved.top;
     window.scrollTo(0, saved.top);
   }, [saved, items.length]);
+
+  useEffect(() => {
+    if (!scope) return;
+    const persistReturn = (top: number) => {
+      const snap: ActorReturn = { ...stateSnapshotRef.current, top };
+      qc.setQueryData<ActorReturn>(returnKey, snap);
+      qc.setQueryData<ActorReturn>(searchReturnKey, snap);
+    };
+    const markUserScrollIntent = () => {
+      scrollInputAtRef.current = Date.now();
+    };
+    const onScroll = () => {
+      const y = window.scrollY;
+      if (y > 0 || Date.now() - scrollInputAtRef.current < 400) {
+        scrollYRef.current = y;
+        persistReturn(y);
+      }
+    };
+    window.addEventListener('wheel', markUserScrollIntent, { passive: true });
+    window.addEventListener('touchmove', markUserScrollIntent, { passive: true });
+    window.addEventListener('keydown', markUserScrollIntent, { passive: true });
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      window.removeEventListener('wheel', markUserScrollIntent);
+      window.removeEventListener('touchmove', markUserScrollIntent);
+      window.removeEventListener('keydown', markUserScrollIntent);
+      window.removeEventListener('scroll', onScroll);
+    };
+  }, [qc, scope, returnKey, searchReturnKey]);
+
   React.useLayoutEffect(() => {
     if (!scope) return;
-    const remember = () => qc.setQueryData<ActorReturn>(returnKey, {
-      drawerOpen, rating, hasImageOnly, ageBand, heightBand, cupBand, birthplace, top: window.scrollY,
-    });
+    const remember = () => {
+      const top = window.scrollY > 0 ? window.scrollY : scrollYRef.current;
+      const snapshot: ActorReturn = {
+        drawerOpen,
+        rating,
+        hasImageOnly,
+        ageBand,
+        heightBand,
+        cupBand,
+        birthplace,
+        top,
+      };
+      qc.setQueryData<ActorReturn>(returnKey, snapshot);
+      qc.setQueryData<ActorReturn>(searchReturnKey, snapshot);
+    };
     remember();
     return () => { remember(); };
-  }, [qc, scope, returnKey, drawerOpen, rating, hasImageOnly, ageBand, heightBand, cupBand, birthplace]);
+  }, [qc, scope, returnKey, searchReturnKey, drawerOpen, rating, hasImageOnly, ageBand, heightBand, cupBand, birthplace]);
 
   const resetFilters = () => {
     setRating('');
@@ -451,11 +526,20 @@ export const ActorsPage: React.FC = () => {
                   className="group glass-card p-3 flex flex-col items-center text-center cursor-pointer"
                 >
                   <div className="relative w-full aspect-square rounded-2xl overflow-hidden bg-black/40 border border-[var(--stroke)] mb-3">
-                    {avatar ? (
+                    {avatar && !brokenAvatars[avatar] ? (
                       <img
+                        ref={(img) => {
+                          if (img && img.complete && img.naturalWidth === 0) {
+                            queueMicrotask(() => markAvatarBroken(avatar));
+                          }
+                        }}
                         src={avatar}
                         alt={actor.name}
                         loading="lazy"
+                        onLoad={(e) => {
+                          if (e.currentTarget.naturalWidth === 0) markAvatarBroken(avatar);
+                        }}
+                        onError={() => markAvatarBroken(avatar)}
                         className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-500"
                       />
                     ) : (

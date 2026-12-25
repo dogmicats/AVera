@@ -382,7 +382,7 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/actors/lookup")
     def v1_actor_lookup(name: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.lookup_actor(name, user_id=_user.user_id)
+        return ctx.discovery.lookup_actor(name, user_id=_user.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, _user))
 
     @router.get("/actors/{actor_id}")
     def v1_actor_detail(actor_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -395,30 +395,43 @@ def build_m35_router() -> APIRouter:
 
     @router.post("/actors/{actor_id}/favorite")
     async def v1_actor_fav(actor_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
+        if allowed_libs is not None and not ctx.discovery.is_actor_visible(actor_id, allowed_libs, user_id=principal.user_id):
+            raise HTTPException(status_code=404, detail="演员不存在")
         body = await request.json()
         fav = str(body.get("favorite", True)).lower() not in ("0", "false", "no")
         return ctx.discovery.set_actor_favorite(actor_id, fav, user_id=principal.user_id)
 
     @router.get("/actors/{actor_id}/stills")
     def v1_actor_stills(actor_id: int, limit: int = 12, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        allowed_libs = resolve_allowed_library_keys(ctx, _user)
+        if allowed_libs is not None and not ctx.discovery.is_actor_visible(actor_id, allowed_libs, user_id=_user.user_id):
+            raise HTTPException(status_code=404, detail="演员不存在")
         return ctx.discovery.get_actor_stills(
             actor_id, limit=limit, allowed_library_keys=resolve_allowed_library_keys(ctx, _user), ctx=ctx,
         )
 
     @router.get("/actors/{actor_id}/series")
     def v1_actor_series(actor_id: int, limit: int = 24, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.get_actor_series(actor_id, user_id=_user.user_id, limit=limit, sign_fn=_sign_fn(ctx))
+        return ctx.discovery.get_actor_series(actor_id, user_id=_user.user_id, limit=limit, sign_fn=_sign_fn(ctx), allowed_library_keys=resolve_allowed_library_keys(ctx, _user))
 
     @router.get("/actors/{actor_id}/co-actors")
     def v1_actor_co(actor_id: int, limit: int = 24, offset: int = 0, search: str = "", gender: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.get_actor_co_actors(actor_id, user_id=_user.user_id, limit=limit, offset=offset, search=search, gender=gender)
+        return ctx.discovery.get_actor_co_actors(actor_id, user_id=_user.user_id, limit=limit, offset=offset, search=search, gender=gender, allowed_library_keys=resolve_allowed_library_keys(ctx, _user))
 
     @router.get("/actors/{actor_id}/gallery")
     def v1_actor_gallery(actor_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
+        if allowed_libs is not None and not ctx.discovery.is_actor_visible(actor_id, allowed_libs, user_id=principal.user_id):
+            raise HTTPException(status_code=404, detail="演员不存在")
         return ctx.discovery.list_actor_gallery(actor_id, user_id=principal.user_id)
 
     @router.post("/actors/{actor_id}/gallery")
     async def v1_actor_gallery_add(actor_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(principal)
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
+        if allowed_libs is not None and not ctx.discovery.is_actor_visible(actor_id, allowed_libs, user_id=principal.user_id):
+            raise HTTPException(status_code=404, detail="演员不存在")
         body = await request.json()
         try:
             return ctx.discovery.add_actor_gallery_url(actor_id, str(body.get("url") or ""), user_id=principal.user_id)
@@ -427,6 +440,10 @@ def build_m35_router() -> APIRouter:
 
     @router.post("/actors/{actor_id}/gallery/upload")
     async def v1_actor_gallery_upload(actor_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(principal)
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
+        if allowed_libs is not None and not ctx.discovery.is_actor_visible(actor_id, allowed_libs, user_id=principal.user_id):
+            raise HTTPException(status_code=404, detail="演员不存在")
         body = await request.json()
         try:
             return ctx.discovery.upload_actor_gallery_photo(actor_id, str(body.get("data") or ""), str(body.get("ext") or ""), user_id=principal.user_id)
@@ -435,6 +452,10 @@ def build_m35_router() -> APIRouter:
 
     @router.delete("/actors/{actor_id}/gallery")
     def v1_actor_gallery_del(actor_id: int, url: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(principal)
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
+        if allowed_libs is not None and not ctx.discovery.is_actor_visible(actor_id, allowed_libs, user_id=principal.user_id):
+            raise HTTPException(status_code=404, detail="演员不存在")
         return ctx.discovery.delete_actor_gallery_url(actor_id, url, user_id=principal.user_id)
 
     # --- Item Relations, Collections, Watch Later, Ratings, Daily & Banners ---

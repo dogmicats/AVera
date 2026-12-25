@@ -212,7 +212,9 @@ export const ShortsPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { isLiked, toggleLikeShort, linkReceipt, scope } = useScopedShortLikes();
-  const { pushToast } = useApp();
+  const { pushToast, bossMode } = useApp();
+  const bossModeRef = useRef(bossMode);
+  bossModeRef.current = bossMode;
   const location = useLocation();
   const navigationType = useNavigationType();
   const cache = useQueryClient();
@@ -268,6 +270,7 @@ export const ShortsPage: React.FC = () => {
   const [batchSeed, setBatchSeed] = useState(saved?.batch ?? 0);
   const [index, setIndex] = useState(saved?.index ?? 0);
   const [drawerOpen, setDrawerOpen] = useState(true);
+  const [dramaSheetOpen, setDramaSheetOpen] = useState(false);
   const [actualDurationSec, setActualDurationSec] = useState(0);
 
   const initializedDramaKeyRef = useRef<string>('');
@@ -308,6 +311,7 @@ export const ShortsPage: React.FC = () => {
       setIndex(0);
       setActualDurationSec(0);
       setLoopSingle(false);
+      setDramaSheetOpen(false);
       try {
         localStorage.setItem(SHORTS_MODE_STORAGE_KEY, nextMode);
       } catch {
@@ -437,10 +441,15 @@ export const ShortsPage: React.FC = () => {
   const [paused, setPaused] = useState(false);
   const [clipElapsedSec, setClipElapsedSec] = useState(0);
   const [heartBurst, setHeartBurst] = useState(false);
-  const [actorImgFailed, setActorImgFailed] = useState<Record<number, boolean>>({});
+  const [actorImgFailed, setActorImgFailed] = useState<Record<string, boolean>>({});
+  const [dramaPosterFailed, setDramaPosterFailed] = useState<Record<string, boolean>>({});
+  const markDramaPosterFailed = useCallback((url: string) => {
+    setDramaPosterFailed((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  }, []);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const pendingSeekTimeRef = useRef<{ target: number; ts: number } | null>(null);
   const enteredAtRef = useRef<number>(Date.now());
   const lastWheelAtRef = useRef<number>(0);
   const clickTimerRef = useRef<number | null>(null);
@@ -514,6 +523,24 @@ export const ShortsPage: React.FC = () => {
     if (!activeDrama) return [];
     return buildDramaShortsItems(activeDrama);
   }, [activeDrama]);
+
+  const hasMultipleSeasons = useMemo(() => {
+    const seasons = new Set(
+      dramaItems.map((ep) => (typeof ep.season === 'number' && ep.season > 0 ? ep.season : 1)),
+    );
+    return seasons.size > 1;
+  }, [dramaItems]);
+
+  const formatCompactEpisodeLabel = useCallback(
+    (ep: ShortsItem, epIdx: number) => {
+      const epNum = ep.episode_number || epIdx + 1;
+      if (hasMultipleSeasons) {
+        return `S${ep.season || 1}·第${epNum}集`;
+      }
+      return `第 ${epNum} 集`;
+    },
+    [hasMultipleSeasons],
+  );
 
   // Initialize episode index when switching active drama
   useEffect(() => {
@@ -669,12 +696,24 @@ export const ShortsPage: React.FC = () => {
   );
 
   useEffect(() => {
+    if (!bossMode) return;
+    setPaused(true);
+    setMuted(true);
+    const v = videoRef.current;
+    if (v) {
+      v.muted = true;
+      if (!v.paused) v.pause();
+    }
+  }, [bossMode]);
+
+  useEffect(() => {
     advanced.current = false;
     enteredAtRef.current = Date.now();
     lastReportedPosRef.current = -1;
+    pendingSeekTimeRef.current = null;
     setActualDurationSec(0);
     setClipElapsedSec(isFullPlay ? (current?.start || 0) : 0);
-    setPaused(false);
+    setPaused(bossModeRef.current);
   }, [current?.meta_id, current?.file_key, current?.start, batchSeed, index, mode, isFullPlay]);
 
   const effectiveDurMax = useMemo(() => {
@@ -694,8 +733,7 @@ export const ShortsPage: React.FC = () => {
     const v = videoRef.current;
     if (!v) return;
     if (v.paused) {
-      void v.play().catch(() => {});
-      setPaused(false);
+      void v.play().then(() => setPaused(false)).catch(() => setPaused(true));
     } else {
       v.pause();
       setPaused(true);
@@ -705,21 +743,47 @@ export const ShortsPage: React.FC = () => {
   const seekRelative = useCallback(
     (deltaSec: number) => {
       if (!current) return;
+      const v = videoRef.current;
+      const now = Date.now();
+      const pending = pendingSeekTimeRef.current;
+      const usePending = pending !== null && now - pending.ts < 800;
+
       if (isFullPlay) {
-        const cap = effectiveDurMax > 0 ? effectiveDurMax - 0.5 : Math.max(0, clipElapsedSec + deltaSec);
-        const nextPos = Math.max(0, Math.min(cap, clipElapsedSec + deltaSec));
+        const liveBase = usePending
+          ? pending.target
+          : v && Number.isFinite(v.currentTime)
+            ? v.currentTime
+            : currentPosRef.current;
+        const liveDur =
+          v && Number.isFinite(v.duration) && v.duration > 0
+            ? v.duration
+            : effectiveDurMax;
+        const cap = liveDur > 0 ? Math.max(0, liveDur - 0.5) : Math.max(0, liveBase + deltaSec);
+        const nextPos = Math.max(0, Math.min(cap, liveBase + deltaSec));
+        pendingSeekTimeRef.current = { target: nextPos, ts: now };
+        currentPosRef.current = nextPos;
         setClipElapsedSec(nextPos);
-        if (videoRef.current) videoRef.current.currentTime = nextPos;
+        if (v) v.currentTime = nextPos;
         return;
       }
+
       const durMax = Math.max(1, current.dur || 25);
-      const nextRel = Math.max(0, Math.min(durMax - 0.5, clipElapsedSec + deltaSec));
+      const liveAbs = usePending
+        ? pending.target
+        : v && Number.isFinite(v.currentTime)
+          ? v.currentTime
+          : current.start + currentPosRef.current;
+      const liveRel = Math.max(0, liveAbs - current.start);
+      const nextRel = Math.max(0, Math.min(durMax - 0.5, liveRel + deltaSec));
+      const nextAbs = current.start + nextRel;
+      pendingSeekTimeRef.current = { target: nextAbs, ts: now };
+      currentPosRef.current = nextRel;
       setClipElapsedSec(nextRel);
-      if (videoRef.current) {
-        videoRef.current.currentTime = current.start + nextRel;
+      if (v) {
+        v.currentTime = nextAbs;
       }
     },
-    [current, isFullPlay, effectiveDurMax, clipElapsedSec],
+    [current, isFullPlay, effectiveDurMax],
   );
 
   const toggleLike = useCallback(
@@ -772,7 +836,19 @@ export const ShortsPage: React.FC = () => {
   }, [scopeOpen]);
 
   useEffect(() => {
-    if (!current || scopeOpen) return;
+    if (!dramaSheetOpen) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDramaSheetOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [dramaSheetOpen]);
+
+  useEffect(() => {
+    if (!current || scopeOpen || dramaSheetOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
       if (document.querySelector('dialog[open],[role="dialog"]')) return;
@@ -797,6 +873,7 @@ export const ShortsPage: React.FC = () => {
       } else if (e.key === 'm' || e.key === 'M') {
         setMuted((v) => !v);
       } else if (e.key === 'l' || e.key === 'L') {
+        if (mode === 'drama') return;
         toggleLike(current);
         setHeartBurst(true);
         if (burstTimerRef.current) window.clearTimeout(burstTimerRef.current);
@@ -804,6 +881,9 @@ export const ShortsPage: React.FC = () => {
       } else if (e.key === 'i' || e.key === 'I') {
         setDrawerOpen((o) => !o);
       } else if (e.key === 'Enter') {
+        if (e.target instanceof Element && e.target.closest('button, a, [role="button"], [role="tab"]')) {
+          return;
+        }
         e.preventDefault();
         jumpToFullMovie();
       } else if (e.key === ' ') {
@@ -813,11 +893,13 @@ export const ShortsPage: React.FC = () => {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [goNext, goPrev, seekRelative, toggleLike, jumpToFullMovie, togglePlayPause, current, scopeOpen]);
+  }, [goNext, goPrev, seekRelative, toggleLike, jumpToFullMovie, togglePlayPause, current, scopeOpen, dramaSheetOpen, mode]);
 
   useEffect(() => {
     const v = videoRef.current;
     if (!v || !current || transport.isDemoMode()) return;
+    const isPrivacyProtected = () =>
+      bossModeRef.current || Boolean(document.querySelector('dialog[aria-label="隐私保护"][open]'));
     const onLoaded = () => {
       if (Number.isFinite(v.duration) && v.duration > 0) {
         setActualDurationSec(v.duration);
@@ -825,7 +907,12 @@ export const ShortsPage: React.FC = () => {
       if (current.start > 0 && (!Number.isFinite(v.duration) || current.start < v.duration - 1.5)) {
         v.currentTime = current.start;
       }
-      void v.play().catch(() => {});
+      if (isPrivacyProtected()) {
+        if (!v.paused) v.pause();
+        setPaused(true);
+      } else {
+        void v.play().catch(() => {});
+      }
     };
     const onDurationChange = () => {
       if (Number.isFinite(v.duration) && v.duration > 0) {
@@ -863,7 +950,12 @@ export const ShortsPage: React.FC = () => {
       if (mode === 'cn_clips' && loopSingle) {
         v.currentTime = 0;
         setClipElapsedSec(0);
-        void v.play().catch(() => {});
+        if (isPrivacyProtected()) {
+          if (!v.paused) v.pause();
+          setPaused(true);
+        } else {
+          void v.play().catch(() => {});
+        }
         return;
       }
       if (mode === 'drama') {
@@ -1410,6 +1502,10 @@ export const ShortsPage: React.FC = () => {
 
   const handleCanvasClick = () => {
     if (!current) return;
+    if (mode === 'drama') {
+      togglePlayPause();
+      return;
+    }
     if (clickTimerRef.current) {
       window.clearTimeout(clickTimerRef.current);
       clickTimerRef.current = null;
@@ -1455,6 +1551,186 @@ export const ShortsPage: React.FC = () => {
         ).length
       : 0;
 
+  const dramaSheetNode =
+    dramaSheetOpen && mode === 'drama' && activeDrama ? (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="短剧选集"
+        className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/72 backdrop-blur-md p-0 sm:p-4"
+        onClick={() => setDramaSheetOpen(false)}
+      >
+        <div
+          className="w-full max-w-xl max-h-[82dvh] flex flex-col rounded-t-3xl sm:rounded-3xl bg-[#16121A]/96 border border-[var(--stroke-hi)] edge-light shadow-2xl overflow-hidden text-xs text-[var(--text-primary)]"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between gap-2 px-4 sm:px-5 py-3.5 border-b border-[var(--stroke)]">
+            <div className="flex items-center gap-2 min-w-0">
+              <ListVideo className="w-4 h-4 text-[var(--ink)] shrink-0" />
+              <div className="min-w-0">
+                <h2 className="text-sm font-bold text-white truncate">{activeDrama.title}</h2>
+                <div className="text-[11px] text-[var(--text-dim)] tabular-nums">
+                  当前第 {index + 1} / {dramaItems.length} 集 · 已看 {dramaWatchedCount} 集
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <GlassCapsule
+                size="sm"
+                onClick={() => {
+                  setDramaSheetOpen(false);
+                  navigate(`/dramas/${encodeURIComponent(activeDrama.key)}`);
+                }}
+              >
+                <Clapperboard className="w-3 h-3 text-[var(--ink)]" />
+                <span>前往剧集详情页</span>
+              </GlassCapsule>
+              <button
+                type="button"
+                aria-label="关闭短剧选集"
+                onClick={() => setDramaSheetOpen(false)}
+                className="p-1.5 rounded-full text-[var(--text-dim)] hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-5">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-white/80">
+                <span className="inline-flex items-center gap-1.5">
+                  <ListVideo className="w-3.5 h-3.5 text-[var(--ink)]" /> 本剧选集
+                </span>
+                <span className="text-[10px] text-[var(--text-dim)] tabular-nums">
+                  点击原地切集
+                </span>
+              </div>
+              <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
+                {dramaItems.map((ep, epIdx) => {
+                  const isCurrentEp = epIdx === index;
+                  const isDone = Boolean(
+                    ep.finished || localFinishedKeys[`${ep.meta_id}:${ep.file_key || ''}`],
+                  );
+                  const compactLabel = formatCompactEpisodeLabel(ep, epIdx);
+                  const fullLabel = ep.episode_label || compactLabel;
+                  return (
+                    <button
+                      key={`sheet-${ep.meta_id}-${ep.file_key || epIdx}`}
+                      type="button"
+                      title={fullLabel}
+                      onClick={() => {
+                        jumpToEpisode(epIdx);
+                        setDramaSheetOpen(false);
+                      }}
+                      className={[
+                        'relative px-2.5 py-2 rounded-xl border text-left transition-colors cursor-pointer',
+                        isCurrentEp
+                          ? 'bg-[var(--soft)]/80 border-[var(--accent)]/70 text-white'
+                          : isDone
+                            ? 'bg-emerald-500/[0.08] hover:bg-emerald-500/[0.15] border-emerald-400/25 text-white/80'
+                            : 'bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.06] text-white/85',
+                      ].join(' ')}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[11px] font-semibold truncate tabular-nums">
+                          {compactLabel}
+                        </span>
+                        {isCurrentEp ? (
+                          <Play className="w-3 h-3 text-[var(--ink)] fill-[var(--ink)] shrink-0" />
+                        ) : isDone ? (
+                          <Check className="w-3 h-3 text-emerald-300 shrink-0" />
+                        ) : null}
+                      </div>
+                      <div className="text-[9px] text-[var(--text-dim)] truncate mt-0.5 tabular-nums">
+                        {isCurrentEp
+                          ? '正在播放'
+                          : isDone
+                            ? '已看完'
+                            : ep.start > 0
+                              ? `续播 ${formatTime(ep.start)}`
+                              : ep.dur > 0
+                                ? formatTime(ep.dur)
+                                : '未看'}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {playableDramas.length > 1 ? (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-white/80">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Clapperboard className="w-3.5 h-3.5 text-[var(--ink)]" /> 切换其他短剧
+                  </span>
+                  <span className="text-[10px] text-[var(--text-dim)] tabular-nums">
+                    {playableDramas.length} 部可刷
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  {playableDramas.map((d) => {
+                    const active = d.key === activeDrama.key;
+                    return (
+                      <button
+                        key={`sheet-drama-${d.key}`}
+                        type="button"
+                        onClick={() => {
+                          selectDrama(d.key);
+                          setDramaSheetOpen(false);
+                        }}
+                        className={[
+                          'w-full flex items-center gap-2.5 p-1.5 rounded-xl border text-left transition-colors cursor-pointer',
+                          active
+                            ? 'bg-[var(--soft)]/65 border-[var(--accent)]/60'
+                            : 'bg-white/[0.025] hover:bg-white/[0.06] border-white/[0.05]',
+                        ].join(' ')}
+                      >
+                        <div className="w-10 h-12 rounded-lg overflow-hidden bg-black/50 shrink-0 flex items-center justify-center">
+                          {d.poster_url && !dramaPosterFailed[d.poster_url] ? (
+                            <img
+                              key={d.poster_url}
+                              ref={(img) => {
+                                if (img && img.complete && img.naturalWidth === 0 && d.poster_url) {
+                                  const failedUrl = d.poster_url;
+                                  queueMicrotask(() => markDramaPosterFailed(failedUrl));
+                                }
+                              }}
+                              src={transport.resolveMediaUrl(d.poster_url)}
+                              alt=""
+                              onLoad={(e) => {
+                                if (e.currentTarget.naturalWidth === 0 && d.poster_url) {
+                                  markDramaPosterFailed(d.poster_url);
+                                }
+                              }}
+                              onError={() => {
+                                if (d.poster_url) markDramaPosterFailed(d.poster_url);
+                              }}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <Clapperboard className="w-4 h-4 text-white/40" />
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-medium text-white/95 truncate">{d.title}</div>
+                          <div className="text-[10px] text-[var(--text-dim)] mt-0.5 tabular-nums">
+                            共 {d.available || d.episodes.length} 集可播
+                            {d.resume ? ` · 续看 ${d.resume.episode_label || ''}` : ''}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    ) : null;
+
   return (
     <div
       ref={stageRef}
@@ -1485,8 +1761,12 @@ export const ShortsPage: React.FC = () => {
             {/* 模糊封面氛围底 */}
             {posterUrl ? (
               <img
+                key={`bg-${posterUrl}`}
                 src={posterUrl}
                 alt=""
+                onError={(e) => {
+                  e.currentTarget.style.display = 'none';
+                }}
                 className="absolute inset-0 w-full h-full object-cover blur-3xl scale-125 opacity-45"
               />
             ) : null}
@@ -1500,7 +1780,20 @@ export const ShortsPage: React.FC = () => {
                   src={streamUrl}
                   muted={muted}
                   playsInline
-                  autoPlay
+                  autoPlay={!bossMode}
+                  onPlay={() => setPaused(false)}
+                  onPause={(e) => {
+                    if (!e.currentTarget.ended) setPaused(true);
+                  }}
+                  onVolumeChange={(e) => setMuted(e.currentTarget.muted)}
+                  onSeeked={(e) => {
+                    if (
+                      pendingSeekTimeRef.current &&
+                      Math.abs(e.currentTarget.currentTime - pendingSeekTimeRef.current.target) < 0.8
+                    ) {
+                      pendingSeekTimeRef.current = null;
+                    }
+                  }}
                   onWaiting={() => setVideoWaiting(true)}
                   onCanPlay={() => setVideoWaiting(false)}
                   onPlaying={() => setVideoWaiting(false)}
@@ -1514,8 +1807,12 @@ export const ShortsPage: React.FC = () => {
                 <div className="w-full h-full flex flex-col items-center justify-center gap-3 p-6">
                   {posterUrl ? (
                     <img
+                      key={`cover-${posterUrl}`}
                       src={posterUrl}
                       alt={current.title}
+                      onError={(e) => {
+                        e.currentTarget.style.display = 'none';
+                      }}
                       className="max-h-[78%] max-w-[92%] rounded-2xl shadow-2xl object-contain"
                     />
                   ) : null}
@@ -1584,6 +1881,8 @@ export const ShortsPage: React.FC = () => {
                 {muted ? (
                   <button
                     type="button"
+                    aria-label="点击开启声音"
+                    title="点击开启声音"
                     onClick={() => setMuted(false)}
                     className="px-2.5 py-1 rounded-full bg-black/65 hover:bg-black/80 backdrop-blur-md border border-white/20 text-white inline-flex items-center gap-1 cursor-pointer shrink-0"
                   >
@@ -1623,6 +1922,7 @@ export const ShortsPage: React.FC = () => {
                     <button
                       type="button"
                       onClick={openScopeDialog}
+                      aria-label="调整刷片范围"
                       title="配置刷一刷片源、片单、大类、状态与时长范围"
                       className={[
                         'px-2.5 py-1 rounded-full backdrop-blur-md border inline-flex items-center gap-1.5 cursor-pointer max-w-[180px]',
@@ -1638,6 +1938,8 @@ export const ShortsPage: React.FC = () => {
                     </button>
                     <button
                       type="button"
+                      aria-label="换一批"
+                      title="换一批"
                       onClick={() => {
                         setIndex(0);
                         setBatchSeed((s) => s + 1);
@@ -1725,6 +2027,7 @@ export const ShortsPage: React.FC = () => {
                   aria-label="播放进度"
                   onChange={(e) => {
                     const nextVal = Number(e.target.value);
+                    pendingSeekTimeRef.current = null;
                     setClipElapsedSec(nextVal);
                     if (videoRef.current) {
                       videoRef.current.currentTime = isFullPlay ? nextVal : current.start + nextVal;
@@ -1799,6 +2102,7 @@ export const ShortsPage: React.FC = () => {
                     aria-label="播放进度"
                     onChange={(e) => {
                       const nextVal = Number(e.target.value);
+                      pendingSeekTimeRef.current = null;
                       setClipElapsedSec(nextVal);
                       if (videoRef.current) {
                         videoRef.current.currentTime = isFullPlay ? nextVal : current.start + nextVal;
@@ -1813,8 +2117,8 @@ export const ShortsPage: React.FC = () => {
                     <ExternalLink className="w-3 h-3" /> {mode === 'drama' ? '全屏精看' : '接着看正片'}
                   </GlassCapsule>
                   {mode === 'drama' && activeDrama ? (
-                    <GlassCapsule size="sm" onClick={() => navigate(`/dramas/${encodeURIComponent(activeDrama.key)}`)}>
-                      选集 ({index + 1}/{items.length})
+                    <GlassCapsule size="sm" onClick={() => setDramaSheetOpen(true)}>
+                      <ListVideo className="w-3 h-3" /> 选集 ({index + 1}/{items.length})
                     </GlassCapsule>
                   ) : mode === 'cn_clips' && current.actor_id ? (
                     <GlassCapsule
@@ -1846,11 +2150,20 @@ export const ShortsPage: React.FC = () => {
                     onClick={() => current.actor_id && navigate(`/actors/${current.actor_id}`)}
                     className="w-11 h-11 rounded-full overflow-hidden border-2 border-[var(--accent-2)] shadow-lg cursor-pointer bg-[#221A2B] flex items-center justify-center text-xs font-bold text-white"
                   >
-                    {current.actor_img && !actorImgFailed[current.meta_id] ? (
+                    {current.actor_img && !actorImgFailed[current.actor_img] ? (
                       <img
                         src={transport.resolveMediaUrl(current.actor_img)}
                         alt={current.actor}
-                        onError={() => setActorImgFailed((prev) => ({ ...prev, [current.meta_id]: true }))}
+                        onLoad={(e) => {
+                          if (e.currentTarget.naturalWidth === 0 && current.actor_img) {
+                            setActorImgFailed((prev) => ({ ...prev, [current.actor_img!]: true }));
+                          }
+                        }}
+                        onError={() => {
+                          if (current.actor_img) {
+                            setActorImgFailed((prev) => ({ ...prev, [current.actor_img!]: true }));
+                          }
+                        }}
                         className="w-full h-full object-cover object-top"
                       />
                     ) : (
@@ -1940,10 +2253,25 @@ export const ShortsPage: React.FC = () => {
                   {/* 短剧模式顶部剧集信息卡 */}
                   <div className="p-4 space-y-3 border-b border-white/[0.07]">
                     <div className="flex items-start gap-3">
-                      {activeDrama.poster_url ? (
+                      {activeDrama.poster_url && !dramaPosterFailed[activeDrama.poster_url] ? (
                         <img
+                          key={activeDrama.poster_url}
+                          ref={(img) => {
+                            if (img && img.complete && img.naturalWidth === 0 && activeDrama.poster_url) {
+                              const failedUrl = activeDrama.poster_url;
+                              queueMicrotask(() => markDramaPosterFailed(failedUrl));
+                            }
+                          }}
                           src={transport.resolveMediaUrl(activeDrama.poster_url)}
                           alt={activeDrama.title}
+                          onLoad={(e) => {
+                            if (e.currentTarget.naturalWidth === 0 && activeDrama.poster_url) {
+                              markDramaPosterFailed(activeDrama.poster_url);
+                            }
+                          }}
+                          onError={() => {
+                            if (activeDrama.poster_url) markDramaPosterFailed(activeDrama.poster_url);
+                          }}
                           className="w-12 h-16 rounded-xl object-cover border border-white/10 shrink-0"
                         />
                       ) : (
@@ -1991,16 +2319,19 @@ export const ShortsPage: React.FC = () => {
                           {index + 1} / {dramaItems.length}
                         </span>
                       </div>
-                      <div className="grid grid-cols-3 gap-1.5">
+                      <div className="grid grid-cols-2 xl:grid-cols-3 gap-1.5">
                         {dramaItems.map((ep, epIdx) => {
                           const isCurrentEp = epIdx === index;
                           const isDone = Boolean(
                             ep.finished || localFinishedKeys[`${ep.meta_id}:${ep.file_key || ''}`],
                           );
+                          const compactLabel = formatCompactEpisodeLabel(ep, epIdx);
+                          const fullLabel = ep.episode_label || compactLabel;
                           return (
                             <button
                               key={`${ep.meta_id}-${ep.file_key || epIdx}`}
                               type="button"
+                              title={fullLabel}
                               onClick={() => jumpToEpisode(epIdx)}
                               className={[
                                 'relative px-2 py-2 rounded-xl border text-left transition-colors cursor-pointer',
@@ -2013,7 +2344,7 @@ export const ShortsPage: React.FC = () => {
                             >
                               <div className="flex items-center justify-between gap-1">
                                 <span className="text-[11px] font-semibold truncate tabular-nums">
-                                  {ep.episode_label || `第${epIdx + 1}集`}
+                                  {compactLabel}
                                 </span>
                                 {isCurrentEp ? (
                                   <Play className="w-3 h-3 text-[var(--ink)] fill-[var(--ink)] shrink-0" />
@@ -2064,10 +2395,25 @@ export const ShortsPage: React.FC = () => {
                                 ].join(' ')}
                               >
                                 <div className="w-10 h-12 rounded-lg overflow-hidden bg-black/50 shrink-0 flex items-center justify-center">
-                                  {d.poster_url ? (
+                                  {d.poster_url && !dramaPosterFailed[d.poster_url] ? (
                                     <img
+                                      key={d.poster_url}
+                                      ref={(img) => {
+                                        if (img && img.complete && img.naturalWidth === 0 && d.poster_url) {
+                                          const failedUrl = d.poster_url;
+                                          queueMicrotask(() => markDramaPosterFailed(failedUrl));
+                                        }
+                                      }}
                                       src={transport.resolveMediaUrl(d.poster_url)}
                                       alt=""
+                                      onLoad={(e) => {
+                                        if (e.currentTarget.naturalWidth === 0 && d.poster_url) {
+                                          markDramaPosterFailed(d.poster_url);
+                                        }
+                                      }}
+                                      onError={() => {
+                                        if (d.poster_url) markDramaPosterFailed(d.poster_url);
+                                      }}
                                       className="w-full h-full object-cover"
                                     />
                                   ) : (
@@ -2125,11 +2471,20 @@ export const ShortsPage: React.FC = () => {
                           className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer group"
                         >
                           <div className="w-9 h-9 rounded-full overflow-hidden border border-[var(--accent-2)] bg-[#221A2B] flex items-center justify-center text-xs font-bold text-white shrink-0">
-                            {current.actor_img && !actorImgFailed[current.meta_id] ? (
+                            {current.actor_img && !actorImgFailed[current.actor_img] ? (
                               <img
                                 src={transport.resolveMediaUrl(current.actor_img)}
                                 alt={current.actor}
-                                onError={() => setActorImgFailed((prev) => ({ ...prev, [current.meta_id]: true }))}
+                                onLoad={(e) => {
+                                  if (e.currentTarget.naturalWidth === 0 && current.actor_img) {
+                                    setActorImgFailed((prev) => ({ ...prev, [current.actor_img!]: true }));
+                                  }
+                                }}
+                                onError={() => {
+                                  if (current.actor_img) {
+                                    setActorImgFailed((prev) => ({ ...prev, [current.actor_img!]: true }));
+                                  }
+                                }}
                                 className="w-full h-full object-cover object-top"
                               />
                             ) : (
@@ -2281,7 +2636,15 @@ export const ShortsPage: React.FC = () => {
                               >
                                 <div className="w-16 h-10 rounded-lg overflow-hidden bg-black/50 shrink-0 relative">
                                   {thumb ? (
-                                    <img src={thumb} alt="" className="w-full h-full object-cover" />
+                                    <img
+                                      key={thumb}
+                                      src={thumb}
+                                      alt=""
+                                      onError={(e) => {
+                                        e.currentTarget.style.display = 'none';
+                                      }}
+                                      className="w-full h-full object-cover"
+                                    />
                                   ) : null}
                                   {isCurrent ? (
                                     <span className="absolute inset-0 bg-black/35 flex items-center justify-center text-[9px] font-bold text-white">
@@ -2331,6 +2694,7 @@ export const ShortsPage: React.FC = () => {
         </>
       ) : null}
       {scopeDialogNode}
+      {dramaSheetNode}
     </div>
   );
 };
