@@ -1,10 +1,10 @@
 # AVera 展示升级 · 内容核对与功能导览拍摄提案
 
-**建议先试拍「穿搭和剧情一起选」。** 这支 12 秒的小片能回答一个静态结果页讲不清的问题——刚才选的造型还在吗，为什么加上剧情以后，首页的片单里还能找到同一部作品？接下来再拍「一部电影，两个版本」和「从一句台词到那一秒」。三支各自可以单独看。
+**三支是试拍顺序。** 全部拍摄建议已经分配到官网 17 节，每节一支主片，另有 63 支按具体问题选看的短片。先试 [穿搭和剧情一起选](FEATURE_STORYBOARDS.md#shot-02)，再试多版本和对白跳播。所有镜头都处于方案阶段。
 
-[逐节取舍](#treatments) · [三支分镜](#scripts) · [画面与验收](#craft) · [本地预览](../showcase/index.html) · [新版短片](../showcase/assets/avera-30s.mp4)
+[完整分镜 · 80 支 / 269 镜](FEATURE_STORYBOARDS.md#contents) · [新旧功能核对](FEATURE_STORYBOARDS.md#changes) · [按素材排拍摄](FEATURE_STORYBOARDS.md#schedule) · [各节怎么放](#treatments) · [试拍](#scripts) · [画面与验收](#craft) · [本地官网](../showcase/index.html)
 
-**本轮范围**　发布展示。以 `41f4729` 的发布材料为起点，追加核对到 `e92f2f9` 的刮削和预告片入口。README、首页、已有长片的网页版本和 30 秒新版在本地交付。功能导览只校准操作说明、链接和联合筛选实拍。下面的导览结构和小视频均待评议，未开拍。业务功能、发布、部署和转公开均不在本轮。
+**范围**　上一轮制作了首页和 README 的视频入口。README 原有长文已经恢复，只校准了过时细节。本次补全导览分镜和取景依据，同步更新[功能导览](../showcase/features.html)里的文字、按钮名和入口。首页、README、长短片与现有导览布局均沿用原版。下面保留前一轮网站核对记录，最新的分镜、入口及拍摄前提见[分镜册](FEATURE_STORYBOARDS.md)。未拍导览短片，未发布。
 
 ## 读者打开三处入口时分别想知道什么
 
@@ -16,7 +16,7 @@
 
 | 旧入口和问题 | 现在应展示的内容 | 核对位置 |
 | --- | --- | --- |
-| 原 README 用大段竞品对比开场，长表和下文重复 | 先让读者看见一部作品可以先收藏、再挂片源、换版仍能认出。用同一条线接到选片，保留单独的迁移与安装入口 | [片源与版本](../showcase/features.html#wait) · [迁移向导](../apps/web/src/components/admin/MigrationWizardPanel.tsx) |
+| README 增加视频后要保留原有长文 | 片头增加 30 秒入口，保留对照表、章节顺序与实拍。按钮名称、筛选条件和功能边界按当前入口小幅修正 | [片源与版本](../showcase/features.html#wait) · [迁移向导](../apps/web/src/components/admin/MigrationWizardPanel.tsx) |
 | 旧短片与已确认长片的演员、拆解页和片单样本不同 | 沿用长片同一作品、同一套章节和原片时间，展示造型和桥段的真实交集。不把示例命中数当宣传句 | [筛选页](../apps/web/src/pages/AdvancedFilterPage.tsx) · [宣传片取景](ART.md) |
 | 「更多筛选 → 保存为分组」仍被写成统一路径 | 高级筛选支持包含、排除视觉造型和剧情桥段。能自动更新的条件可存动态片单，涉及个人打卡等记录时按界面提示私密保存 | [高级筛选 · 第 1254 行](../apps/web/src/pages/AdvancedFilterPage.tsx) · [片单保存 · 第 1670 行](../apps/web/src/pages/AdvancedFilterPage.tsx) |
 | 多个页面沿用「订阅池」「待审池」和旧分组叫法 | 侧栏分别提供订阅雷达、我的片单、视觉画廊和故事书架。「片库挑选」看待选作品，视觉频道收图，片单收作品 | [导航 · 第 63 行](../apps/web/src/components/layout/AppShell.tsx) |
@@ -38,7 +38,7 @@
 
 | 本机对照 | 原稿 | 新稿 |
 | --- | ---: | ---: |
-| README 行数 | 365 | 174 |
+| README 行数（含视频入口，已恢复原文结构） | 365 | 377 |
 | 首页正文字符数，含隐藏板块和试读 | 5,929 | 1,473 |
 | 桌面首页高度，1440 × 944 | 4,384 px | 2,389 px |
 | 手机首页高度，390 × 844 | 6,213 px | 2,661 px |
@@ -51,79 +51,42 @@
 - 首页 23 组视窗尺寸覆盖 320 至 1920 像素宽。浏览器检查包含本地文件、项目子路径、首次直接跳章、键盘、播放失败、无脚本、试读三处回跳和旧链接。未远程发布，线上 GitHub 的动图处理和匿名播放仍待发布时验证。
 
 <a name="treatments"></a>
-## 功能导览的下一版
+## 现有导览与拍摄位置
 
-现有导览保留 17 个主题锚点和 47 处可放大实拍。390 像素宽时整页约 34,124 像素高。仅搜索与筛选一节就有十组图。读者得自己猜出这几张图之间点了哪里。适合拍视频的地方，正是两张图之间发生的那一步。
+官网保留 17 个主题锚点和 47 处可放大实拍。新加的[手动建档](../showcase/features.html#add-number)、[复查想看](../showcase/features.html#wanted-review)和[刷片范围](../showcase/features.html#shorts)都能直接定位。更多界面变动按[18 组新旧入口](FEATURE_STORYBOARDS.md#changes)查找，每组都能跳到具体分镜。
 
-**先让人按问题找入口。** 页面开头给三条直达链接，分别是「接手老片库」「想看这一类」「找回某一段」。保留原有目录与全部深链接。桌面左边目录，右边读内容。手机上只留一个可展开目录，点进去直接抵达该节。先放结果、入口和很短的动作示范，参数表与完整静图收进该节下方。安装命令、权限、风险提示和可复制内容始终可读。
+**建议原位取景。** 保留当前目录、步骤说明与全部深链接。将来试拍时，优先在原图位置试放主片。选看短片跟着各自的小标题走，同一动作多处用到时只拍一次。参数、权限与风险提示始终能停下来读。
 
-| 原有位置 | 建议形式 | 要给人看清的动作或结果 |
-| --- | --- | --- |
-| [建库与迁移](../showcase/features.html#import) | 保留图文 | 来源能带走哪些字段，NFO 怎么匹配，都需要对照。先放目录和迁移表，首张作品卡链接到版本演示。 |
-| [追更与查缺](../showcase/features.html#follow) | 第二批 · 8 秒 | 点一位演员，选择仅追新作或补齐历史，打开片库挑选。结果为空就换已验证样本，不用假通知。 |
-| [作品与版本](../showcase/features.html#wait) | 首批 · 9 秒 | 同一海报下看到两份片源，再选一份开播。等待 4K 中字的同文件规则用一行文字摆在旁边。 |
-| [字幕与补译](../showcase/features.html#subtitles) | 保留对照图 | 中字比例、覆盖范围和补译前后需要停读。用两张同位置截图和一条原轴、译轨说明。 |
-| [演员与人设衣橱](../showcase/features.html#cast) | 第二批 · 9 秒 | 从一个人的穿搭到同款造型墙，再点另一位演员。生活写真留作独立静图，不拿剧照代替。 |
-| [视觉画廊](../showcase/features.html#similar) | 第二批 · 8 秒 | 剧照瀑布流里选一张，找类似画面，再排除一个条件。最后停在图墙，避免和作品片单混淆。 |
-| [剧情章节](../showcase/features.html#extra) | 共用重温演示 | 章节卡保留标题、简介和时间，点代表台词看搜索演示。剧情标签另链到联合筛选。 |
-| [各类收藏](../showcase/features.html#categories) | 保留分类卡 | 每类给一张有辨识度的结果。系列缺集、创作者别名、工作室新作和短剧选集都要能停下来看。 |
-| [搜索与高级筛选](../showcase/features.html#choose) | 首批 · 12 秒 + 9 秒 | 分开讲清「还想看这种」和「只记得一句」。关键词放宽和移除条件用短图注。 |
-| [随便逛逛](../showcase/features.html#explore) | 第二批 · 8 秒 | 刷一刷里上下换两部作品，标题和海报同时变，接着看正片。三种频道各自支持的范围仍用文字列明。 |
-| [今晚候选](../showcase/features.html#tonight) | 第二批 · 8 秒 | 留两部候选，展开并排取样，从其中一帧开播。必须看出是哪一部、哪一格被点中。 |
-| [章节与播放](../showcase/features.html#play) | 共用重温演示 | 保留进度条、章节和字幕抽屉实拍。用 00:14 对白落点作播放结果，避免再录一支播放器漫游。 |
-| [视觉小说](../showcase/features.html#novel) | 先让人亲手试 | 保留《十日之约》可点击插图。后续只给同屏伴读拍一段，点下一章，原片和段落一起动。 |
-| [高光与批注](../showcase/features.html#memory) | 第二批 · 8 秒 | 播放时记一笔，回我的观影记录搜这几个字，再点回到这一幕。只用演示账号新写的中性短句。 |
-| [口味与统计](../showcase/features.html#taste) | 保留图文 | 推荐比例与打卡报告需要慢读。给出调节入口和脱敏预览，不拍私人记录或虚构推荐立刻改变。 |
-| [外部助手与插件](../showcase/features.html#mcp) | 保留权限表 | 只读、整理、管理三档及插件额外授权要逐项核对。保留复制入口和如何撤销，画面里不放令牌。 |
-| [快捷键与主题](../showcase/features.html#controls) | 保留速查 | 按键和设置要随时能查。主题可用相同构图的两张对照图，无需播放。 |
+**本地检查**　Chrome 以 1440、390、320 像素宽分别检查。正文没有横向溢出，改动的站内链接可达，实拍可放大并按 Esc 关闭。390 像素宽时整页约 35,231 像素高，主片和选看短片适合按需加载。窄屏为浏览器模拟。
+
+| 现有位置 | 每节主片，点片名看分镜 | 选看编号 | 仍然保留的说明 |
+| --- | --- | --- | --- |
+| [建库与迁移](../showcase/features.html#import) | [71 先加番号，片源以后再来](FEATURE_STORYBOARDS.md#shot-71) · 14 秒 | [04](FEATURE_STORYBOARDS.md#shot-04) · [05](FEATURE_STORYBOARDS.md#shot-05) · [06](FEATURE_STORYBOARDS.md#shot-06) · [61](FEATURE_STORYBOARDS.md#shot-61) · [78](FEATURE_STORYBOARDS.md#shot-78) | 目录建库演示看 04。NFO 优先级、迁移字段、旧库备份和搭建命令留在原文。 |
+| [追更与查缺](../showcase/features.html#follow) | [07 她演过的，我还漏了哪部](FEATURE_STORYBOARDS.md#shot-07) · 14 秒 | [08](FEATURE_STORYBOARDS.md#shot-08) · [09](FEATURE_STORYBOARDS.md#shot-09) · [69](FEATURE_STORYBOARDS.md#shot-69) · [72](FEATURE_STORYBOARDS.md#shot-72) | 演员查全部作品。仅追新作和补齐历史用系列或厂牌。想看复查看 72，涉及投递时先交代默认去向。 |
+| [作品与版本](../showcase/features.html#wait) | [01 一部电影，两个版本](FEATURE_STORYBOARDS.md#shot-01) · 9 秒 | [10](FEATURE_STORYBOARDS.md#shot-10) · [11](FEATURE_STORYBOARDS.md#shot-11) · [12](FEATURE_STORYBOARDS.md#shot-12) · [13](FEATURE_STORYBOARDS.md#shot-13) · [14](FEATURE_STORYBOARDS.md#shot-14) · [74](FEATURE_STORYBOARDS.md#shot-74) | 保留同文件判断、目录权限、投递范围和失败处理说明。批量换盘只在预览核对可改项目，已发出的任务不演成能任意撤回。 |
+| [字幕与补译](../showcase/features.html#subtitles) | [15 两份都叫中字，留哪份](FEATURE_STORYBOARDS.md#shot-15) · 13 秒 | [16](FEATURE_STORYBOARDS.md#shot-16) · [17](FEATURE_STORYBOARDS.md#shot-17) · [70](FEATURE_STORYBOARDS.md#shot-70) · [77](FEATURE_STORYBOARDS.md#shot-77) | 字幕语言、正文评分、模型费用与外发范围保留对照。来源健康和缺漏提示需能停读。 |
+| [演员与人设衣橱](../showcase/features.html#cast) | [19 还有谁也这么穿](FEATURE_STORYBOARDS.md#shot-19) · 13 秒 | [18](FEATURE_STORYBOARDS.md#shot-18) · [20](FEATURE_STORYBOARDS.md#shot-20) · [64](FEATURE_STORYBOARDS.md#shot-64) | 照片墙、履历和账号说明可放大。同一演员跨作品的动作交给短片。 |
+| [视觉画廊](../showcase/features.html#similar) | [23 衣服留下，人换一个](FEATURE_STORYBOARDS.md#shot-23) · 14 秒 | [22](FEATURE_STORYBOARDS.md#shot-22) · [24](FEATURE_STORYBOARDS.md#shot-24) | 内置模型与资源要求、个性化排序、暂停记录偏好和最近浏览分别用图文。画廊收图，作品片单见 02。 |
+| [剧情章节与桥段](../showcase/features.html#extra) | [26 还想看这种剧情](FEATURE_STORYBOARDS.md#shot-26) · 13 秒 | [25](FEATURE_STORYBOARDS.md#shot-25) | 章节图有时间，详情里的桥段标签跨作品，台词落在一句话上。三种结果分开。 |
+| [不同类型的收藏](../showcase/features.html#categories) | [30 一部短剧，一季之内](FEATURE_STORYBOARDS.md#shot-30) · 12 秒 | [27](FEATURE_STORYBOARDS.md#shot-27) · [28](FEATURE_STORYBOARDS.md#shot-28) · [29](FEATURE_STORYBOARDS.md#shot-29) · [76](FEATURE_STORYBOARDS.md#shot-76) | 五张分类卡各配自己的动作。JAV 复用 01、07，其他类型各看一支。 |
+| [搜索与高级筛选](../showcase/features.html#choose) | [02 穿搭和剧情一起选](FEATURE_STORYBOARDS.md#shot-02) · 12 秒 | [21](FEATURE_STORYBOARDS.md#shot-21) · [31](FEATURE_STORYBOARDS.md#shot-31) · [32](FEATURE_STORYBOARDS.md#shot-32) · [33](FEATURE_STORYBOARDS.md#shot-33) · [34](FEATURE_STORYBOARDS.md#shot-34) · [63](FEATURE_STORYBOARDS.md#shot-63) · [66](FEATURE_STORYBOARDS.md#shot-66) · [73](FEATURE_STORYBOARDS.md#shot-73) | 保留关键词示例、需要模型的步骤及私密条件。台词检索复用 03。 |
+| [推荐、盲选与刷一刷](../showcase/features.html#explore) | [39 滑到喜欢的那部，接着看](FEATURE_STORYBOARDS.md#shot-39) · 12 秒 | [35](FEATURE_STORYBOARDS.md#shot-35) · [36](FEATURE_STORYBOARDS.md#shot-36) · [37](FEATURE_STORYBOARDS.md#shot-37) · [38](FEATURE_STORYBOARDS.md#shot-38) · [40](FEATURE_STORYBOARDS.md#shot-40) · [41](FEATURE_STORYBOARDS.md#shot-41) · [75](FEATURE_STORYBOARDS.md#shot-75) | 保留三个频道的可选范围，推荐理由直达 53，作品候选直达 42。 |
+| [今晚候选](../showcase/features.html#tonight) | [42 拿正片比一比](FEATURE_STORYBOARDS.md#shot-42) · 12 秒 | [43](FEATURE_STORYBOARDS.md#shot-43) | 临时比选和持久待看分清。手机按顺序看，电脑并排看。 |
+| [播放与跳转](../showcase/features.html#play) | [03 从一句台词到那一秒](FEATURE_STORYBOARDS.md#shot-03) · 9 秒 | [44](FEATURE_STORYBOARDS.md#shot-44) · [45](FEATURE_STORYBOARDS.md#shot-45) · [46](FEATURE_STORYBOARDS.md#shot-46) | 播放入口参见 01。M 静音、Esc 先收抽屉、兼容模式和外部播放留速查，细节随 45、49 复核。 |
+| [视觉小说](../showcase/features.html#novel) | [47 把一部片写成一本书](FEATURE_STORYBOARDS.md#shot-47) · 15 秒 | [48](FEATURE_STORYBOARDS.md#shot-48) · [49](FEATURE_STORYBOARDS.md#shot-49) · [68](FEATURE_STORYBOARDS.md#shot-68) · [79](FEATURE_STORYBOARDS.md#shot-79) · [80](FEATURE_STORYBOARDS.md#shot-80) | 《十日之约》插图可直接试播。文风、上一稿和伴读分开讲。三种导出格式留在可查说明里。 |
+| [高光、批注与收藏](../showcase/features.html#memory) | [51 只记得自己写过「接电话」](FEATURE_STORYBOARDS.md#shot-51) · 13 秒 | [50](FEATURE_STORYBOARDS.md#shot-50) · [52](FEATURE_STORYBOARDS.md#shot-52) · [62](FEATURE_STORYBOARDS.md#shot-62) · [65](FEATURE_STORYBOARDS.md#shot-65) | 保留不同版本、离线、原文件变化时的提示。 |
+| [口味与观影统计](../showcase/features.html#taste) | [53 为什么推荐这部](FEATURE_STORYBOARDS.md#shot-53) · 13 秒 | [54](FEATURE_STORYBOARDS.md#shot-54) | 保留探索比例和报告字段说明。不要用剪辑假装改一次偏好就会立即换一墙片。 |
+| [外部助手与插件](../showcase/features.html#mcp) | [55 请助手建一张片单](FEATURE_STORYBOARDS.md#shot-55) · 13 秒 | [56](FEATURE_STORYBOARDS.md#shot-56) · [57](FEATURE_STORYBOARDS.md#shot-57) · [67](FEATURE_STORYBOARDS.md#shot-67) | 保留三档权限表、可复制的接入步骤与插件风险。页面演示不展示凭据。 |
+| [快捷键与主题](../showcase/features.html#controls) | [58 手不离键盘，连翻几部](FEATURE_STORYBOARDS.md#shot-58) · 8 秒 | [59](FEATURE_STORYBOARDS.md#shot-59) · [60](FEATURE_STORYBOARDS.md#shot-60) | 保留按键速查、平台差异和配色对照。 |
 
 <a name="scripts"></a>
-## 首批分镜
+## 三支试拍与后续取景
 
-三个例子分开取材。拍摄顺序建议先做造型与剧情，再做台词，最后做版本。页面阅读顺序仍跟着建库、挑片和重温走。下面是拍法与需补的连续镜头，旧实拍只作为构图参考。
+1. [02 穿搭和剧情一起选](FEATURE_STORYBOARDS.md#shot-02)。检验观众能不能跟上两个条件、认出同一部作品，并在保存后找到片单。
+2. [01 一部电影，两个版本](FEATURE_STORYBOARDS.md#shot-01)。检验一张海报与两份文件的关系能否只靠画面讲清楚。
+3. [03 从一句台词到那一秒](FEATURE_STORYBOARDS.md#shot-03)。从命中词、选版时间到播放器原句，验证跳播落点。
 
-### 01　一部电影，两个版本 · 9 秒
-
-**同一部片，为什么只占一张海报？**　[对应导览](../showcase/features.html#wait)
-
-| 时段 | 画面 | 观众跟得上的动作 |
-| --- | --- | --- |
-| 0–2 秒 | 先认出这张海报 | 从片库点进 IPX-643，停在同一份作品档案。保留侧栏和整页轮廓，海报不要脱离界面。 |
-| 2–6 秒 | 展开「文件与版本」 | 让两份文件在同一页并列出现。把焦点从作品名移到版本行，点播放后再选其中一份。 |
-| 6–9 秒 | 确认正在看的版本 | 进播放器，留出能看清版本或来源的时间。若当前界面没有版本标识，退回同一份作品档案收尾。 |
-
-用一句话点题即可——「收藏一部，版本随你选。」让人能说出收藏跟着作品走，开播时才选文件。不要硬给两份实拍文件贴上 4K 和中字标记。
-
-**需要的素材**　重新录同一部作品从详情到选版的连续操作。现有 IPX-643 素材可校对两份文件和播放器，完整片库起手、选版后的返回动作要补。
-
-### 02　穿搭和剧情一起选 · 12 秒
-
-**同样穿着职业装，有没有上司和下属的故事？**　[对应导览](../showcase/features.html#advanced-filters)
-
-| 时段 | 画面 | 观众跟得上的动作 |
-| --- | --- | --- |
-| 0–3 秒 | 先选一身造型 | 全屏露出高级筛选，从「视觉造型」点「OL装」。保留条件栏和下面的海报墙。 |
-| 3–6 秒 | 再加一个桥段 | 转到「剧情桥段」，点「职场上下级」。镜头保持在同一位置，让观众看见刚才那项还在。 |
-| 6–9 秒 | 让结果停一停 | 收起条件，停在第三张 ABW-265。用鼠标自然经过海报，随后移向「保存为我的片单」。 |
-| 9–12 秒 | 回到首页还有它 | 确认保存，等成功提示后从侧栏或首页打开刚存的片单。把 ABW-265 留在同一视线里。 |
-
-用一句话点题即可——「挑完造型，再挑剧情。」一眼能认出是哪两个条件一起生效，存下的是作品片单。这个结果不承诺两项发生在同一时间。
-
-**需要的素材**　先做这支。ABW-265 已有连续取景依据，沿用同一账号和演示库。重新录下真实点击，不把长片中的两张动效卡当软件按钮。
-
-### 03　从一句台词到那一秒 · 9 秒
-
-**搜到的明明是一句话，为什么还要自己拖进度条？**　[对应导览](../showcase/features.html#dialogue)
-
-| 时段 | 画面 | 观众跟得上的动作 |
-| --- | --- | --- |
-| 0–3 秒 | 只输入记得的两个字 | 在新版全库搜索输入「养育」。等桥段结果补回来，停在 IPX-643 的对白上。 |
-| 3–6 秒 | 让时间跟着这句话走 | 点中台词，选版框接着显示目标 00:14。留出半秒看清目标和原片版本，选中实测文件。 |
-| 6–9 秒 | 播到她说这句话 | 原片从约 00:14 开播。保留播放器上的原生字幕和进度，读完一句再停。 |
-
-用一句话点题即可——「只记得一句，也能跳到这一句。」观众能分清章节开头和对白落点。这个例子是 IPX-643 的《十日之约》，不能接到凉森的画面上。
-
-**需要的素材**　重录新版全库搜索框和结果到选版的连续界面，复用此前核过的真实台词位置。若版本变化，先核对同一份片源和字幕。
+其余各支同样有逐秒分镜。比如从[无视频建档](FEATURE_STORYBOARDS.md#shot-71)到[等特定版本](FEATURE_STORYBOARDS.md#shot-10)，从[换人或换场景](FEATURE_STORYBOARDS.md#shot-23)到[跨作品找桥段](FEATURE_STORYBOARDS.md#shot-26)，从[执笔成书](FEATURE_STORYBOARDS.md#shot-47)到[同屏伴读](FEATURE_STORYBOARDS.md#shot-49)。拍摄按[九组素材](FEATURE_STORYBOARDS.md#schedule)集中取景，页面按观众要解决的问题展示。
 
 <a name="craft"></a>
 ## 画面、交互与可替换性
@@ -141,6 +104,6 @@
 1. 先用「穿搭和剧情一起选」比较现有静图和拟拍的 12 秒版本。关声音，只看一遍。请第一次使用的人指出点了哪两项、为什么结果变少、下次到哪里打开。能认出同一张海报，也能说清保存的是作品片单，才值得采用这种拍法。
 2. 台词片随机停在选版和开播两处，核对作品、字幕和落点。对不上时重录那一段。首尾是不同作品、同一个演员换了片、造型和剧情仅在同库出现，都不能剪成一条因果链。
 3. 桌面、手机各走一次点击、暂停、重看和缩放。检查字幕遮挡、深链接、离开视口、禁用脚本与断网回退。用网络记录确认打开页面不会请求所有影片。
-4. 建议先交可替换的 1080p 样片和窄屏取景对照。先看动作是否读得懂，再决定其余部分。眼下不制作导览影片。
+4. 建议先交可替换的 1080p 样片和窄屏取景对照。先看动作是否读得懂，再安排后面的取景顺序。眼下不制作导览影片。
 
 **范围说明**　已有视频与页面均属本地预览。展示材料使用范围和线上验收见[上线核对](LAUNCH.md)与[素材记录](ART.md)。本轮核对基于本机实屏、历史实拍与当前代码，未开展新用户试验或跨端正式验收。
