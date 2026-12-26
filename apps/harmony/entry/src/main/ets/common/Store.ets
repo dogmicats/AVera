@@ -27,10 +27,12 @@ export interface StoreUserMe {
   can_edit_meta: boolean;
   max_concurrent_sessions: number;
   allowed_library_ids: string[] | null;
+  local_scope?: string;
 }
 
 const KEY_SERVER_ID: string = 'avera_server_id';
 const KEY_PAGE_SESSION: string = 'avera_page_session';
+const KEY_OFFLINE_SCOPE: string = 'avera_offline_scope';
 
 const PREF_NAME: string = 'amane_pref';
 const KEY_LAN_AMANE: string = 'amane_base';
@@ -81,6 +83,10 @@ function tokenFingerprint(raw: string): string {
     h = (((h << 5) + h) + raw.charCodeAt(i)) | 0;
   }
   return `${raw.length}:${(h >>> 0).toString(16)}`;
+}
+
+function encodeScopeSegment(prefix: string, raw: string): string {
+  return `${prefix}_${encodeURIComponent(raw).replace(/_/g, '%5F').replace(/\./g, '%2E').replace(/\*/g, '%2A').replace(/%/g, '_')}`;
 }
 
 export function trimBase(raw: string): string {
@@ -141,6 +147,8 @@ export class Store {
   private signedPlayUrls: Map<string, SignedUrlEntry> = new Map<string, SignedUrlEntry>();
   private sessionEpoch: number = 1;
   private accountEpoch: number = 1;
+  private meServerKey: string = '';
+  private lastOfflineScope: string = '';
   private vaultPromise: Promise<void> | undefined = undefined;
   mode: string = MODE_AUTO;
   ready: boolean = false;
@@ -210,6 +218,7 @@ export class Store {
     const loaded: string = await SecureVault.loadToken(this.store, KEY_TOKEN_LEGACY);
     if (loaded.length > 0 && this.token.length === 0) {
       this.token = loaded;
+      Downloader.syncScope();
     }
   }
 
@@ -244,6 +253,7 @@ export class Store {
       this.sessionEpoch++;
       this.signedPlayUrls.clear();
       ExperienceFocus.syncSession();
+      Downloader.syncScope();
     } catch (error) {
       const err = error as BusinessError;
       console.error(`[avera] saveAsync prefs: ${err.code}`);
@@ -278,6 +288,7 @@ export class Store {
       this.sessionEpoch++;
       this.signedPlayUrls.clear();
       ExperienceFocus.syncSession();
+      Downloader.syncScope();
     } catch (error) {
       const err = error as BusinessError;
       console.error(`[avera] save prefs: ${err.code}`);
@@ -379,10 +390,14 @@ export class Store {
 
   applyMe(me: StoreUserMe | undefined): void {
     const prev: StoreUserMe | undefined = this.me;
-    const userChanged: boolean = prev !== undefined && (
-      me === undefined || prev.user_id !== me.user_id || prev.username !== me.username
-    );
+    const prevLs: string = prev !== undefined && prev.local_scope !== undefined ? prev.local_scope.trim() : '';
+    const nextLs: string = me !== undefined && me.local_scope !== undefined ? me.local_scope.trim() : '';
     this.me = me;
+    this.meServerKey = me !== undefined ? this.serverScopeKey() : '';
+    const nextScope: string = this.offlineScope();
+    const userChanged: boolean = (prev !== undefined && (
+      me === undefined || prev.user_id !== me.user_id || prev.username !== me.username || prevLs !== nextLs
+    )) || (this.lastOfflineScope.length > 0 && nextScope !== this.lastOfflineScope);
     if (userChanged) {
       this.accountEpoch++;
       this.sessionEpoch++;
@@ -393,6 +408,8 @@ export class Store {
       Tonight.reset();
       ExperienceFocus.resetSession();
     }
+    this.persistOfflineScope(nextScope, me === undefined && (prev !== undefined || this.lastOfflineScope.length > 0));
+    Downloader.syncScope();
     const isAdm: boolean = this.isAdmin();
     AppStorage.setOrCreate('averaUserRole', me !== undefined ? me.role : 'admin');
     AppStorage.setOrCreate('averaUserName', me !== undefined ? me.username : '');
@@ -421,6 +438,8 @@ export class Store {
     this.imageToken = '';
     this.ready = false;
     this.me = undefined;
+    this.meServerKey = '';
+    this.persistOfflineScope('', true);
     this.libraries = [];
     this.favIds.clear();
     this.detailCache.clear();
@@ -477,6 +496,57 @@ export class Store {
       }
     }
     return true;
+  }
+
+  private serverScopeKey(): string {
+    const s: AccountSession = this.captureSession();
+    if (s.serverId.trim().length > 0) {
+      return `sid:${s.serverId.trim()}`;
+    }
+    const cur: string = trimBase(this.user);
+    if (cur.length > 0 && cur !== s.lanBase && cur !== s.wanBase) {
+      return `url:${cur}`;
+    }
+    return (s.lanBase.length > 0 || s.wanBase.length > 0) ? `url:${s.lanBase}|${s.wanBase}` : '';
+  }
+
+  /** 当前账号与服务器的离线隔离作用域（非凭据稳定键；未确认归属返回空串）。 */
+  offlineScope(): string {
+    const srv: string = this.serverScopeKey();
+    if (this.me !== undefined) {
+      if (this.meServerKey.length > 0 && srv.length > 0 && srv !== this.meServerKey
+        && !(this.meServerKey.startsWith('url:') && srv.startsWith('sid:'))) {
+        return '';
+      }
+      const ls: string = this.me.local_scope !== undefined ? this.me.local_scope.trim() : '';
+      if (ls.length > 0) {
+        return encodeScopeSegment('ls', ls);
+      }
+      const uname: string = this.me.username.trim();
+      const libs: string = this.me.allowed_library_ids === null
+        ? 'all' : JSON.stringify(this.me.allowed_library_ids.slice().sort());
+      return (srv.length > 0 && (this.me.user_id > 0 || uname.length > 0))
+        ? encodeScopeSegment('fb', `${srv}|u:${this.me.user_id}:${uname}|lib:${libs}`) : '';
+    }
+    const tokHash: string = tokenFingerprint(this.token);
+    const saved: string = (srv.length > 0 && tokHash.length > 0) ? this.prefString(KEY_OFFLINE_SCOPE, '') : '';
+    if (saved.length > 0) {
+      const p: string[] = saved.split('\n');
+      if (p.length === 3 && p[0] === srv && p[1] === tokHash && p[2].length > 0) {
+        return p[2];
+      }
+    }
+    return '';
+  }
+
+  private persistOfflineScope(scope: string, clear: boolean = false): void {
+    const srv: string = this.serverScopeKey();
+    if (scope.length > 0 && srv.length > 0) {
+      this.prefSetString(KEY_OFFLINE_SCOPE, `${srv}\n${tokenFingerprint(this.token)}\n${scope}`);
+    } else if (clear) {
+      this.prefSetString(KEY_OFFLINE_SCOPE, '');
+    }
+    this.lastOfflineScope = scope;
   }
 
   private streamCacheScope(): string {
@@ -558,7 +628,8 @@ export class Store {
             can_cast: r['can_cast'] === undefined ? true : Boolean(r['can_cast']),
             can_edit_meta: Boolean(r['can_edit_meta']),
             max_concurrent_sessions: typeof r['max_concurrent_sessions'] === 'number' ? (r['max_concurrent_sessions'] as number) : 0,
-            allowed_library_ids: allowed
+            allowed_library_ids: allowed,
+            local_scope: typeof r['local_scope'] === 'string' ? (r['local_scope'] as string).trim() : ''
           });
         }
       } catch (_ignored) {
@@ -573,6 +644,8 @@ export class Store {
       ? cfg.playback_source : 'avera.local';
     this.libraries = Array.isArray(cfg.libraries) ? cfg.libraries : [];
     this.ready = true;
+    this.persistOfflineScope(this.offlineScope());
+    Downloader.syncScope();
     ExperienceFocus.onSessionReady();
   }
 
@@ -780,20 +853,15 @@ export class Store {
   }
 
   localSubtitle(id: string): string {
-    if (id.length === 0) {
-      return '';
-    }
-    const raw: string = this.prefString('offline_subs', '');
+    const scope: string = id.length > 0 ? this.offlineScope() : '';
+    const raw: string = scope.length > 0 ? this.prefString(`offline_subs:${scope}`, '') : '';
     if (raw.length === 0) {
       return '';
     }
     try {
       const map = JSON.parse(raw) as Record<string, string>;
       const p = map[id];
-      if (p === undefined || p === null || p.length === 0) {
-        return '';
-      }
-      return `file://${p}`;
+      return (p !== undefined && p !== null && Downloader.isScopedPath(p, scope)) ? `file://${p}` : '';
     } catch (err) {
       return '';
     }

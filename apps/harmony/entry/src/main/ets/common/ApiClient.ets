@@ -50,6 +50,7 @@ export interface UserMeInfo {
   hidden_on_login: boolean;
   allowed_library_ids: string[] | null;
   can_download: boolean;
+  local_scope?: string;
   can_use_ai: boolean;
   ai_daily_budget_usd: number | null;
   can_cast: boolean;
@@ -539,6 +540,7 @@ export class ApiClient {
       allowed_library_ids: allowedLibs,
       can_download: r['can_download'] === undefined ? true : asBool(r['can_download']),
       can_use_ai: r['can_use_ai'] === undefined ? true : asBool(r['can_use_ai']),
+      local_scope: asStr(r['local_scope']),
       ai_daily_budget_usd: budget,
       can_cast: r['can_cast'] === undefined ? true : asBool(r['can_cast']),
       can_edit_meta: asBool(r['can_edit_meta']),

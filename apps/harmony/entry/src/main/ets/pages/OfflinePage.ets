@@ -3,6 +3,7 @@ import { setPageFullScreen } from '../common/PageFullscreen';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { Downloader, OfflineTask } from '../common/Downloader';
+import { AccountSession, Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 import { GlassBack, GlassBox, PageTitle } from '../view/GlassKit';
 import {
@@ -74,6 +75,7 @@ struct OfflinePage {
   }
 
   private confirmOrphans(): void {
+    const session: AccountSession = Store.I.captureSession();
     AlertDialog.show({
       title: '清理残留文件？',
       message: `盘上有 ${this.orphanFiles} 个文件（${this.mb(this.orphanBytes)}）不在列表中，清理不影响现有离线影片。`,
@@ -81,6 +83,7 @@ struct OfflinePage {
         value: '清理',
         fontColor: Theme.DANGER,
         action: () => {
+          if (!Store.I.isSessionCurrent(session)) { return; }
           const freed: number = Downloader.clearOrphans();
           promptAction.showToast({
             message: freed > 0 ? `已释放 ${this.mb(freed)}` : '没有可清理的文件',
@@ -170,6 +173,7 @@ struct OfflinePage {
   }
 
   private confirmRemove(t: OfflineTask): void {
+    const session: AccountSession = Store.I.captureSession();
     AlertDialog.show({
       title: '删除这份缓存？',
       message: '手机将释放对应空间，影片本身不受影响。',
@@ -181,6 +185,7 @@ struct OfflinePage {
         value: '删除',
         fontColor: Theme.DANGER,
         action: () => {
+          if (!Store.I.isSessionCurrent(session)) { return; }
           Downloader.remove(t.mid, t.key);
           this.refresh();
         }
@@ -189,6 +194,7 @@ struct OfflinePage {
   }
 
   private confirmClear(): void {
+    const session: AccountSession = Store.I.captureSession();
     AlertDialog.show({
       title: '清空所有离线缓存？',
       message: `将删除 ${this.tasks.length} 份缓存，释放约 ${this.mb(this.totalBytes)}。`,
@@ -200,6 +206,7 @@ struct OfflinePage {
         value: '清空',
         fontColor: Theme.DANGER,
         action: () => {
+          if (!Store.I.isSessionCurrent(session)) { return; }
           Downloader.clearAll();
           this.refresh();
         }
@@ -217,6 +224,7 @@ struct OfflinePage {
     for (let i = 0; i < plan.length; i++) {
       freed += plan[i].total;
     }
+    const session: AccountSession = Store.I.captureSession();
     AlertDialog.show({
       title: '按最久未看清理？',
       message: `将删除 ${plan.length} 部最久未看的缓存，释放约 ${this.mb(freed)}。`,
@@ -228,6 +236,7 @@ struct OfflinePage {
         value: `清理 ${plan.length} 部`,
         fontColor: Theme.DANGER,
         action: () => {
+          if (!Store.I.isSessionCurrent(session)) { return; }
           const n: number = Downloader.purgeOldest();
           this.refresh();
           promptAction.showToast({ message: `已清理 ${n} 部缓存`, duration: 1800 });

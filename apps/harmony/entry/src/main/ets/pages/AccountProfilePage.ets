@@ -72,7 +72,8 @@ struct AccountProfilePage {
         can_cast: m.can_cast,
         can_edit_meta: m.can_edit_meta,
         max_concurrent_sessions: m.max_concurrent_sessions,
-        allowed_library_ids: m.allowed_library_ids
+        allowed_library_ids: m.allowed_library_ids,
+        local_scope: m.local_scope
       });
     } catch (_err) {
       this.toast('读取账号信息失败，请检查网络连接');
