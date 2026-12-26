@@ -823,7 +823,9 @@ class AutoIngestPipeline:
                 st_out = fn(job, cfg, user_id=user_id)
                 results[f"stage{st_num}"] = st_out
                 stage = st_num
-                if yield_to_focus and stage < 4 and any(k != canonical_key for k in self.browse_priority()):
+                if yield_to_focus and stage < 4 and any(
+                    key != canonical_key for group in self.browse_priority() for key in group
+                ):
                     self._save_job_progress(canonical_key, stage, "pending", results)
                     return {"ok": True, "stage": stage, "state": "pending", "canonical_key": canonical_key}
                 self._save_job_progress(canonical_key, stage, "running", results)
