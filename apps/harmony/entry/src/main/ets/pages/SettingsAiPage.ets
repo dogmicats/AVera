@@ -991,23 +991,31 @@ struct SettingsAiPage {
   }
 
   private async doStartBackfill(): Promise<void> {
+    if (this.paused) { this.flash('AI 分析已暂停，请先恢复后再启动回填'); return; }
     try {
       const raw: string = await startBackfill(this.backfillBatch);
-      let resp: BackfillStartResp = { ok: true };
-      try {
-        resp = JSON.parse(raw) as BackfillStartResp;
-      } catch (e2) {
-        // fallback ok
-      }
-      if (!resp.ok) {
+      const resp: BackfillStartResp = JSON.parse(raw) as BackfillStartResp;
+      if (resp.ok !== true) {
         this.flash(resp.error !== undefined && resp.error.length > 0 ? resp.error : '无法启动回填');
         return;
       }
-      this.bfRunning = true;
-      this.bfStatus = 'running';
-      this.bfStage = '正在扫描待回填候选影片…';
-      this.bfGraceUntil = Date.now() + 8000;
-      this.flash(`已启动单并发温和回填（本批最多 ${this.backfillBatch} 部）`);
+      if (resp.already_running === true) {
+        this.flash(resp.total !== undefined && resp.total > 0 ? `已有回填任务运行中（原批 ${resp.total} 部），未新增` : '已有回填任务运行中，未新增');
+      } else if (resp.total === 0) {
+        this.bfRunning = false; this.bfGraceUntil = 0;
+        this.flash('暂没有待回填的影片');
+        this.pollBackfillUsage();
+        return;
+      } else if (resp.running === true && resp.total !== undefined && resp.total > 0) {
+        this.bfStage = '正在扫描待回填候选影片…';
+        this.flash(`已启动单并发温和回填（本批 ${resp.total} 部）`);
+      } else {
+        this.bfGraceUntil = 0;
+        this.flash('已提交回填请求，正在刷新状态');
+      }
+      if (resp.already_running === true || resp.running === true) {
+        this.bfRunning = true; this.bfStatus = 'running'; this.bfGraceUntil = Date.now() + 8000;
+      }
       this.ensureBackfillPolling();
       setTimeout(() => {
         this.pollBackfillUsage();

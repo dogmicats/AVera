@@ -244,6 +244,9 @@ export interface BackfillStartResp {
   limit?: number;
   message?: string;
   error?: string;
+  already_running?: boolean;
+  running?: boolean;
+  total?: number;
 }
 
 export interface UsageLogRow {
