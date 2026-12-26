@@ -17,7 +17,7 @@ def counts():
 
 _PLAY_PATHS = ("/api/v1/media/play/", "/api/v1/media/download/", "/api/v1/stream/",
                "/api/user/play/", "/api/user/streams/", "/api/user/cast/", "/api/v1/cast/")
-_WRITERS = ("avera-vision-", "avera-nonjav-enrich-", "avera-mig-", "manual-", "averascan-",
+_WRITERS = ("avera-vision-", "avera-nonjav-enrich-", "avera-mig-", "manual-", "averascan-", "avera-scan-",
             "read-", "cast-", "avera-still-webp-", "wd-", "siglip-install", "r18-index",
             "radar-sync", "gal-fill-", "gf-probe-bg", "gf-idx-bg")
 _PAID = ("avera-chapters-", "subtitle-", "avera-sub-auto-", "story-", "novel-", "avera-translate-")
