@@ -66,7 +66,9 @@ def test_viewer_can_only_get_signed_mobile_artifact(api, channel):
     assert "servers" not in reply.json()["release"] and str(folder) not in reply.text
     assert reply.json()["release"]["notes"] == data["notes"]
     path = ENDPOINT + "/" + data["sha256"]
-    result = client.get(path)
+    compressed = client.get(path, headers={"Accept-Encoding": "gzip"})
+    assert compressed.content == apk and "no-store" in compressed.headers["cache-control"]
+    result = client.get(path, headers={"Accept-Encoding": "identity"})
     assert result.content == apk
     assert result.headers["content-length"] == str(len(apk))
     assert "no-store" in result.headers["cache-control"]

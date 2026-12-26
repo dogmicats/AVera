@@ -239,9 +239,9 @@ def test_mount_fast_path_and_explicit_refresh_never_open_the_video(api, tmp_path
     b = a.replace("=1", "=2")
     f.write_text(b, encoding="utf-8")
     reads = []
-    def read_text(path):
+    def read_text(path, *, raise_io=False):
         reads.append(path)
-        return read_reference(path)
+        return read_reference(path, raise_io=raise_io)
     monkeypatch.setattr("server.providers.local_dir.read_reference", read_text)
     provider.scan_library("local-refs", tmp_path, is_cloud_mount=True)
     assert not reads

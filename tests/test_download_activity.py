@@ -34,12 +34,13 @@ def test_overview_counts_only_no_provider_calls_and_isolated(api):
     assert mine["setup"] and it["needs_setup"] and it["kind"] == "cloud"
     assert it["title"] == "Owner only" and it["progress"] is None
     assert "pause" in it["actions"] and "cancel" not in it["actions"]
+    assert "mark_arrived" not in it["actions"]
     assert recv.calls == []
     with txn(ctx) as c:
         c.execute("UPDATE download_tasks SET state='downloaded',progress=100,title='https://example.invalid'")
     complete, = overview(client)["items"]
     assert "待入库" in complete["status"] and complete["bucket"] == "active"
-    assert "example.invalid" not in complete["title"] and complete["actions"] == ["check"]
+    assert "example.invalid" not in complete["title"] and complete["actions"] == ["check", "mark_arrived"]
     assert recv.calls == []
 
 

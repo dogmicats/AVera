@@ -47,7 +47,7 @@ def test_stills_drop_placeholder_and_failed_download(api, monkeypatch):
 
 
 def test_rescrape_keeps_existing_art_when_downloads_fail(api, monkeypatch):
-    import threading
+    from types import SimpleNamespace
     _, ctx = api
     iid = _catalog(ctx, KEY)
     old = ["/existing/still.webp"]
@@ -60,7 +60,7 @@ def test_rescrape_keeps_existing_art_when_downloads_fail(api, monkeypatch):
     monkeypatch.setattr(ctx.scraper, "fetch_sources_with_telemetry", lambda *a, **kw: ({"javdb": record}, {}, {}))
     monkeypatch.setattr(ctx.scraper, "_download_and_crop_cover", lambda *a, **kw: None)
     monkeypatch.setattr(ctx.scraper, "_localize_stills_webp", lambda *a: [])
-    monkeypatch.setattr(threading.Thread, "start", lambda self: self.run())
+    monkeypatch.setattr(ctx.scraper, "_still_localize_pool", SimpleNamespace(submit=lambda fn, *args: fn(*args)), raising=False)
     assert ctx.scraper.scrape_number(KEY, persist=True)["ok"]
     with ctx.db.catalog_db() as c:
         row = c.execute("SELECT poster_path,fanart_path,extrafanart_json FROM catalog_items WHERE id=?", (iid,)).fetchone()

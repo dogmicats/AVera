@@ -95,7 +95,7 @@ def test_official_rule_migration(api):
 
 def test_real_still_download_relay(api, monkeypatch):
     import io
-    import threading
+    from types import SimpleNamespace
     from PIL import Image
     _, ctx = api
     key = "ABW-265"
@@ -112,7 +112,7 @@ def test_real_still_download_relay(api, monkeypatch):
     monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler)))
     monkeypatch.setattr(ctx.scraper, "fetch_sources_with_telemetry", lambda *a, **k: (records, {}, {}))
     monkeypatch.setattr(ctx.scraper, "_download_and_crop_cover", lambda *a, **k: None)
-    monkeypatch.setattr(threading.Thread, "start", lambda self: self.run())
+    monkeypatch.setattr(ctx.scraper, "_still_localize_pool", SimpleNamespace(submit=lambda fn, *args: fn(*args)), raising=False)
     assert ctx.scraper.scrape_number(key, use_cache=False)["ok"]
     with ctx.db.catalog_db() as conn:
         saved = json.loads(conn.execute("SELECT extrafanart_json FROM catalog_items WHERE id=?", (iid,)).fetchone()[0])
