@@ -158,7 +158,7 @@ export const SectionHeader: React.FC<{
   action?: React.ReactNode;
 }> = ({ title, subtitle, badge, action }) => (
   <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5 mb-4 min-w-0 max-w-full">
-    <div className="min-w-0 flex-1">
+    <div className="min-w-[min(100%,11rem)] flex-1">
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
         <h2 className="text-lg font-bold tracking-tight text-[var(--text-primary)] break-words sm:whitespace-nowrap">
           {title}
