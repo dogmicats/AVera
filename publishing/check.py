@@ -17,6 +17,8 @@ SITE = ROOT / "showcase"
 PAGES = ("index", "features", "experience", "guide", "help", "release", "404")
 # Approval applies to individual files. Do not bulk-update these values on a directory.
 ART = {
+    "guide-53.webp": "f490a3a4b34abd3c7cc3f878402f91f5022bce22cac6be6ccf44562cad49a2b7",
+    "guide-54.webp": "9fec8b1021cc0625ad17db744a7a8351ea72c4b6e08309f77e468b6e414c5504",
     "guide-58.webp": "d7f44be5810e4efe645c5bd063fd4ea37af55110d54adaedeff46363deece161",
     "guide-59.webp": "946b1aab613aea6241493385a1fa7338e9090f2087cb9f4520d7d6619c9be819",
     "guide-60.webp": "32e25cfacd959c6d45477905e09259d8552b468ce61d0a50e035193b25d64e3a",
@@ -181,6 +183,8 @@ ART = {
 }
 # Reviewed product films, feature demos and excerpts. Publication rights are a separate launch check.
 CLIPS = {
+    "guide-53.mp4": "87848cdeef7de7c08c54870665f65693f990994e6ea005a8617888b35dbcf464",
+    "guide-54.mp4": "4d1359fecf5dd74d3a3f86c41c33454e37cce9a93f39880dd4af4cdb5b823770",
     "guide-58.mp4": "d64a71424cd8598b7af109a6d98ac4151153850c509be51e9e5766dd205376aa",
     "guide-59.mp4": "f2d04ed1726ce9a54583a91e02fd0c91964f54ab8442f16e1b58a272791c1141",
     "guide-60.mp4": "e9d80b95d28348ec3bf94ddd0777e66a3101b68a078841ae2733d0c8489d4f36",
