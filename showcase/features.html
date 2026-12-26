@@ -466,54 +466,52 @@
 <section id="choose">
   <p class="eyebrow">03 / 挑片 · 搜索与筛选</p>
   <h2>全库搜索怎么用？</h2>
-  <p>点顶栏的搜索框，或在网页按 <kbd>Ctrl</kbd> + <kbd>F</kbd>。先输演员、片名或番号，也可以把年份、字幕等要求一起说。结果会先列出匹配作品，再补充桥段和剧照。下方早期实拍把这两种用法分成了两个按钮。管理员搜一个库里没有的完整番号时，还可以从空结果页直接<strong>一键刮削入库</strong>。要一次添加多个，去<a class="text-link" href="#add-number">片库加番号</a>。</p>
-  <figure class="shot">
-    <a class="magnify" href="assets/search.png" data-zoom aria-label="放大查看全库搜索有关键词和按描述找两种方式，搜索范围包括影片、演员、标签、系列、片商和导演">
-      <picture><source media="(min-width: 681px)" srcset="assets/search.png" width="1344" height="236"><img src="assets/search-mobile.png" alt="全库搜索有关键词和按描述找两种方式，搜索范围包括影片、演员、标签、系列、片商和导演" width="584" height="236" loading="lazy" decoding="async"></picture>
-    </a>
-    <figcaption>输入拼音也能看到搜索建议。只想查人名，就把搜索范围限定在「演员」。</figcaption>
-  </figure>
+  <p>点顶栏的搜索框，或在网页按 <kbd>Ctrl</kbd> + <kbd>F</kbd>。先输演员、片名或番号，也可以把年份、字幕等要求一起说。结果会先列出匹配作品，再补充桥段和剧照。输入拼音也能看到搜索建议。只想查人名，就把搜索范围限定在「演员」。管理员搜一个库里没有的完整番号时，还可以从空结果页直接<strong>一键刮削入库</strong>。要一次添加多个，去<a class="text-link" href="#add-number">片库加番号</a>。</p>
+
   <h3 id="keywords">组合多个关键词</h3>
   <p>用空格隔开几个词，影片默认要同时符合。比如搜<strong>「桃乃木 IPX」</strong>，就能找到同时匹配演员名和番号前缀的片子。</p>
-  <figure class="shot">
-    <a class="magnify" href="assets/search-words.png" data-zoom aria-label="放大查看关键词「桃乃木 IPX」全部符合，找到 54 部">
-      <picture><source media="(max-width: 680px)" srcset="assets/search-words-mobile.png" width="584" height="222"><img src="assets/search-words.png" alt="关键词「桃乃木 IPX」全部符合，找到 54 部" width="1344" height="222" loading="lazy" decoding="async"></picture>
-    </a>
-    <figcaption>两个词同时匹配，这个片库里有 54 部。</figcaption>
-  </figure>
+
   <p>记不准其中一个词，就选<strong>「放宽为任一词符合」</strong>。搜到的范围会扩大，再选「改回全部符合」就能收窄。</p>
-  <figure class="shot">
-    <a class="magnify" href="assets/search-any.png" data-zoom aria-label="放大查看放宽为任一词符合，找到 337 部">
-      <picture><source media="(max-width: 680px)" srcset="assets/search-any-mobile.png" width="584" height="222"><img src="assets/search-any.png" alt="放宽为任一词符合，找到 337 部" width="1344" height="222" loading="lazy" decoding="async"></picture>
-    </a>
-    <figcaption>同样的搜索词，符合任意一个就有 337 部。</figcaption>
+  <figure id="demo-31" class="shot guide-demo">
+    <a class="magnify" href="assets/guide-31.webp" data-zoom aria-label="放大查看搜索桃乃木 IPX，同时匹配演员与番号前缀"><img src="assets/guide-31.webp" width="1920" height="1080" alt="搜索桃乃木 IPX，同时匹配演员与番号前缀" loading="lazy" decoding="async"></a>
+    <figcaption>
+      <a class="btn guide-play" href="assets/guide-31.mp4" data-demo="两个词，只记准了一个" aria-label="看操作，两个词，只记准了一个，19 秒">看操作 <time datetime="PT18.7S">0:19</time></a>
+      <span>放宽后多了 <strong>IPX-873</strong>。它的番号对得上，演员却换了人。收回条件，再看它还在不在。</span>
+    </figcaption>
   </figure>
   <h3 id="natural-search">用自然语言组合条件</h3>
-  <p>试试「想看桃乃木的 2021 年中字片」。需要按描述组合条件时，点搜索框旁的魔法棒，按界面提示选择本地查找或 AI 查找。还可以加上「没看过」「不要合集」。</p>
-  <figure class="shot">
-    <a class="magnify" href="assets/search-speech.png" data-zoom aria-label="放大查看按描述找把「想看桃乃木的2021年中字片」拆成桃乃木かな、2021 和中字，找到 6 部">
-      <picture><source media="(max-width: 680px)" srcset="assets/search-speech-mobile.png" width="620" height="335"><img src="assets/search-speech.png" alt="按描述找把「想看桃乃木的2021年中字片」拆成桃乃木かな、2021 和中字，找到 6 部" width="1344" height="284" loading="lazy" decoding="async"></picture>
-    </a>
-    <figcaption>桃乃木かな、2021 年、中字，三个条件一起匹配到 6 部。</figcaption>
-  </figure>
+  <p>输入「想看桃乃木的 2022 年中字片」，按回车。搜索框下面会列出演员、年份和字幕要求。还可以加上「没看过」「不要合集」。</p>
+
   <p>如果字幕可有可无，去掉<strong>「中字」</strong>就行，演员和年份会保留。选「恢复全部条件」可以回到刚才的结果。</p>
-  <figure class="shot">
-    <a class="magnify" href="assets/search-relaxed.png" data-zoom aria-label="放大查看去掉「中字」，保留桃乃木かな和 2021 年，找到 9 部，可恢复全部条件">
-      <picture><source media="(max-width: 680px)" srcset="assets/search-relaxed-mobile.png" width="620" height="285"><img src="assets/search-relaxed.png" alt="去掉「中字」，保留桃乃木かな和 2021 年，找到 9 部，可恢复全部条件" width="1344" height="236" loading="lazy" decoding="async"></picture>
-    </a>
-    <figcaption>放宽字幕要求后，同一位演员、同一年的作品增加到 9 部。</figcaption>
+  <figure id="demo-32" class="shot guide-demo">
+    <a class="magnify" href="assets/guide-32.webp" data-zoom aria-label="放大查看去掉中字，保留桃乃木かな和 2022 年，找到两部作品"><img src="assets/guide-32.webp" width="1920" height="1080" alt="去掉中字，保留桃乃木かな和 2022 年，找到两部作品" loading="lazy" decoding="async"></a>
+    <figcaption>
+      <a class="btn guide-play" href="assets/guide-32.mp4" data-demo="没搜到？试着去掉一个条件" aria-label="看操作，没搜到？试着去掉一个条件，19 秒">看操作 <time datetime="PT19.0S">0:19</time></a>
+      <span>这次三个条件一起搜，结果是空的。去掉<strong>中字</strong>，就找到了 IPX-885 和 IPX-795。</span>
+    </figcaption>
   </figure>
   <p>本地按描述找可以在片库里完成。启用<strong>AI 找片</strong>后，按回车或点搜索才会向配置的模型提交搜索词。</p>
+  <details id="demo-63"><summary>哪一步才会用到 AI？ · 0:19</summary><div>
+    <figure class="shot guide-demo">
+      <a class="magnify" href="assets/guide-63.webp" data-zoom aria-label="放大查看AI 深度找片给出与结婚有关的作品和匹配理由"><img src="assets/guide-63.webp" width="1920" height="1080" alt="AI 深度找片给出与结婚有关的作品和匹配理由" loading="lazy" decoding="async"></a>
+      <figcaption>
+        <a class="btn guide-play" href="assets/guide-63.mp4" data-demo="点下搜索，才会问 AI" aria-label="看操作，点下搜索，才会问 AI，19 秒">看操作 <time datetime="PT18.9S">0:19</time></a>
+        <span>试着搜<strong>「结婚」</strong>。提交后，看看 ABW-265 海报下面那行粉字，那里写着它为什么入选。</span>
+      </figcaption>
+    </figure>
+  </div></details>
   <p class="link-row"><a href="#dialogue">搜剧情桥段直达章节 ↘</a><a href="#advanced-filters">看高级筛选 ↘</a></p>
   <h3 id="costars">只看两人一起演的片</h3>
-  <p>在桃乃木かな的<strong>常合作共演</strong>里，点中田一平旁边的「合作 6 次」，就能筛出两人一起拍的 6 部。</p>
-  <figure class="shot">
-        <a class="magnify" href="assets/partners.png" data-zoom aria-label="放大查看桃乃木かな的常合作共演里，中田一平排在第一位"><picture><source media="(max-width: 680px)" srcset="assets/partners-mobile.png" width="563" height="371"><img src="assets/partners.png" alt="桃乃木かな的常合作共演里，中田一平排在第一位" width="1550" height="273" loading="lazy" decoding="async"></picture></a>
-      </figure>
-  <p>点进去就能看到两人合作的 6 部，包括只有资料、还没收视频的 <span class="catalog-number">IPX-708</span>，以及挂着多个版本的 <span class="catalog-number">IPX-643</span>。</p>
-  <figure class="shot">
-        <a class="magnify" href="assets/paired.png" data-zoom aria-label="放大查看共演筛选结果，包含只有资料的 IPX-708 和有多个版本的 IPX-643"><picture><source media="(max-width: 680px)" srcset="assets/paired-mobile.png" width="926" height="1085"><img src="assets/paired.png" alt="共演筛选结果，包含只有资料的 IPX-708 和有多个版本的 IPX-643" width="1550" height="477" loading="lazy" decoding="async"></picture></a>
-      </figure>
+  <p>在桃乃木かな的<strong>常合作共演</strong>里，点中田一平的名字能看他的档案。想找两人一起拍的片，就点名字旁边的<strong>合作次数</strong>。</p>
+
+
+  <figure id="demo-21" class="shot guide-demo">
+    <a class="magnify" href="assets/guide-21.webp" data-zoom aria-label="放大查看桃乃木かな与中田一平共演的 IPX-708 和 IPX-643"><img src="assets/guide-21.webp" width="1920" height="1080" alt="桃乃木かな与中田一平共演的 IPX-708 和 IPX-643" loading="lazy" decoding="async"></a>
+    <figcaption>
+      <a class="btn guide-play" href="assets/guide-21.mp4" data-demo="只看他俩一起演的片" aria-label="看操作，只看他俩一起演的片，17 秒">看操作 <time datetime="PT17.3S">0:17</time></a>
+      <span>演示库里，<strong>IPX-643</strong> 有片源，IPX-708 只有资料。点「清除」就能回到她的全部作品。</span>
+    </figcaption>
+  </figure>
   <h3 id="advanced-filters">一起筛造型和剧情</h3>
   <p>从全库搜索打开<strong>高级筛选</strong>，也可以点侧栏「我的片单」旁的<strong>＋</strong>。在「视觉造型」选「OL装」，再到「剧情桥段」选「职场上下级」。点击词条表示包含，点旁边的减号可以排除。</p>
   <p>结果里的每部作品都具备这两条线索，具体出现在什么时间，到章节里看。没有词条时，先检查相应的剧照和剧情分析是否已经完成。</p>
