@@ -93,6 +93,8 @@ def check_versions(root: Path, release_mode: bool = False) -> int:
         channel = manifest.get("channel")
         if channel not in ("dev", "rc", "release"):
             errors.append(f"release-manifest.json: invalid channel {channel!r}")
+        elif release_mode and channel != "release":
+            errors.append(f"release-manifest.json: --release requires channel 'release', found {channel!r}")
         server_base = base(manifest.get("server"), "manifest server")
         min_base = base(manifest.get("min_server"), "manifest min_server")
         actual_server = base(version, "VERSION")
