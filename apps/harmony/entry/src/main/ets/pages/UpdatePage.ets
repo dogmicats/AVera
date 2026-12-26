@@ -176,8 +176,6 @@ struct UpdatePage {
       return;
     }
     this.upBusy = true;
-    this.upState = 'downloading';
-    this.upMessage = `正在升级到 ${target}…`;
     const r: ApplyResult = await Updater.applyUpgrade(target, '');
     if (!r.ok) {
       this.upState = 'failed';
@@ -187,6 +185,20 @@ struct UpdatePage {
       return;
     }
     this.upBusy = false;
+    if (r.accepted === false) {
+      const active: boolean = this.upState === 'downloading' || this.upState === 'verifying'
+        || this.upState === 'switching' || this.upState === 'restarting' || this.upState === 'upgrading';
+      if (!active) {
+        this.upState = 'upgrading';
+        this.upMessage = r.msg;
+      } else if (this.upMessage.length === 0) {
+        this.upMessage = r.msg;
+      }
+      promptAction.showToast({ message: r.msg, duration: 2200 });
+      return;
+    }
+    this.upState = 'downloading';
+    this.upMessage = `正在升级到 ${target}…`;
     promptAction.showToast({ message: '已受理，正在后台升级', duration: 2000 });
     this.startPolling();
   }
@@ -258,13 +270,13 @@ struct UpdatePage {
     }
     this.upBusy = true;
     const target: string = this.serverLatest.length > 0 ? this.serverLatest : '';
-    const ok: boolean = await Updater.requestUpgrade(target);
-    if (ok) {
+    const r: ApplyResult = await Updater.requestUpgrade(target);
+    if (r.ok) {
       this.upState = 'upgrading';
-      this.upMessage = '已交给机器上的助手，通常 1 分钟内开始';
-      promptAction.showToast({ message: '已开始，稍后回这一页看结果', duration: 2200 });
+      this.upMessage = r.accepted === false ? r.msg : '已交给机器上的助手，通常 1 分钟内开始';
+      promptAction.showToast({ message: r.accepted === false ? r.msg : '已开始，稍后回这一页看结果', duration: 2200 });
     } else {
-      promptAction.showToast({ message: '没发出去，检查服务端是否在线', duration: 2000 });
+      promptAction.showToast({ message: r.msg.length > 0 ? r.msg : '没发出去，检查服务端是否在线', duration: 2000 });
     }
     this.upBusy = false;
   }

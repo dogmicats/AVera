@@ -172,6 +172,7 @@ export interface ApplyResult {
   ok: boolean;
   /** ok=false 时是原因；ok=true 且非空表示「没受理」的说明（如正在升级中）。 */
   msg: string;
+  accepted?: boolean;
 }
 
 function str(o: Record<string, Object>, k: string): string {
@@ -180,6 +181,22 @@ function str(o: Record<string, Object>, k: string): string {
     return '';
   }
   return `${v}`;
+}
+
+function parseApplyResult(raw: string): ApplyResult {
+  const unconfirmed: ApplyResult = { ok: false, accepted: false, msg: '未能确认受理，请核对状态' };
+  if (raw.trim().length === 0) { return unconfirmed; }
+  let parsed: Object | null = null;
+  try { parsed = JSON.parse(raw) as Object | null; } catch { return unconfirmed; }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) { return unconfirmed; }
+  const o: Record<string, Object> = parsed as Record<string, Object>;
+  const msg: string = str(o, 'message');
+  const okVal: string = str(o, 'ok');
+  const accVal: string = str(o, 'accepted');
+  if (okVal === 'false') { return { ok: false, accepted: false, msg: msg.length > 0 ? msg : '升级请求未受理' }; }
+  if (accVal === 'false') { return { ok: true, accepted: false, msg: msg.length > 0 ? msg : '正在升级，稍等' }; }
+  if (accVal === 'true' || (okVal === 'true' && accVal.length === 0)) { return { ok: true, accepted: true, msg: '' }; }
+  return unconfirmed;
 }
 
 function num(o: Record<string, Object>, k: string): number {
@@ -335,9 +352,7 @@ export class Updater {
       const body: string = JSON.stringify({ version: version, sha256: sha256 });
       const raw: string = await httpPost(`${Store.I.user}/api/user/upgrade/apply`,
         Store.I.token, body);
-      const o = JSON.parse(raw) as Record<string, Object>;
-      const accepted: boolean = `${o['accepted']}` === 'true';
-      return { ok: true, msg: accepted ? '' : str(o, 'message') };
+      return parseApplyResult(raw);
     } catch (err) {
       const e = err as BusinessError;
       console.info(`[amane] upgrade apply: ${e.code} ${e.message}`);
@@ -359,15 +374,15 @@ export class Updater {
   }
 
   /** 「现在升级」：只投一个请求，定时器 ≤1 分钟内动手。 */
-  static async requestUpgrade(version: string): Promise<boolean> {
+  static async requestUpgrade(version: string): Promise<ApplyResult> {
     try {
-      await httpPut(`${Store.I.user}/api/user/upgrade/request`, Store.I.token,
+      const raw: string = await httpPut(`${Store.I.user}/api/user/upgrade/request`, Store.I.token,
         JSON.stringify({ version: version }));
-      return true;
+      return parseApplyResult(raw);
     } catch (err) {
       const e = err as BusinessError;
       console.info(`[amane] upgrade request: ${e.code} ${e.message}`);
-      return false;
+      return { ok: false, msg: '' };
     }
   }
 
