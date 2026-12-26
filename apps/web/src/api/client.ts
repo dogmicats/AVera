@@ -758,6 +758,7 @@ export interface ChaptersBackfillEstimate {
 export interface ChaptersBackfillStatus {
   ok?: boolean;
   running: boolean;
+  already_running?: boolean;
   total: number;
   done: number;
   ok_count: number;

@@ -293,11 +293,25 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
   }, toastMsg: string) => {
     setAutopilotBusy(true);
     try {
-      await transport.request('/api/v1/subtitles/autopilot', {
+      const res = await transport.request<{ ok?: boolean; running?: boolean; run_started?: boolean }>('/api/v1/subtitles/autopilot', {
         method: 'POST',
         body: JSON.stringify(patch),
       });
-      pushToast(toastMsg, 'accent');
+      if (patch.run_now) {
+        if (res?.ok === false) {
+          pushToast('启动后台自动补字幕巡检失败', 'danger');
+        } else if (res?.run_started === true) {
+          pushToast(toastMsg, 'accent');
+        } else if (res?.running) {
+          pushToast('后台自动补字幕巡检已在运行，未重复启动', 'info');
+        } else if (res?.run_started === false) {
+          pushToast('未启动新一轮后台自动补字幕巡检', 'info');
+        } else {
+          pushToast('已提交后台自动补字幕巡检请求', 'accent');
+        }
+      } else {
+        pushToast(toastMsg, 'accent');
+      }
       await Promise.all([refetchAutopilot(), refetchHealth(), refetchTasks()]);
     } catch (e) {
       pushToast(e instanceof Error ? e.message : '更新后台自动补字幕失败', 'danger');

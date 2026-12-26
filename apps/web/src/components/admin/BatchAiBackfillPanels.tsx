@@ -439,9 +439,24 @@ export const BatchAiBackfillPanels: React.FC = () => {
                 size="sm"
                 disabled={(chapEst?.pending_total ?? 1) === 0}
                 onClick={async () => {
-                  await startChaptersBackfill(chapLimit);
-                  pushToast(`已启动 ${chapLimit} 部后台剧情拆解`, 'accent');
-                  await refetchChapStatus();
+                  try {
+                    const res = await startChaptersBackfill(chapLimit);
+                    const total = typeof res?.total === 'number' && Number.isFinite(res.total) ? res.total : null;
+                    if (res?.already_running) {
+                      pushToast('已有剧情拆解任务在运行，未新增批次', 'info');
+                    } else if (res?.ok === false) {
+                      pushToast(res.last_error || '启动剧情拆解失败', 'danger');
+                    } else if (total !== null && total <= 0) {
+                      pushToast('当前无可拆解内容', 'info');
+                    } else if (total !== null) {
+                      pushToast(`已启动 ${total} 部后台剧情拆解`, 'accent');
+                    } else {
+                      pushToast('已提交后台剧情拆解请求', 'accent');
+                    }
+                    await refetchChapStatus();
+                  } catch (e) {
+                    pushToast(e instanceof Error ? e.message : '启动剧情拆解失败', 'danger');
+                  }
                 }}
               >
                 <Play className="w-3.5 h-3.5" /> 开始拆解 {chapLimit} 部
@@ -614,9 +629,24 @@ export const BatchAiBackfillPanels: React.FC = () => {
                 size="sm"
                 disabled={transPending === 0}
                 onClick={async () => {
-                  await startTranslateBackfillBg(transLimit, true);
-                  pushToast(`已启动 ${transLimit} 部后台中文补译`, 'accent');
-                  await Promise.all([refetchTransStatus(), refetchTransPlan()]);
+                  try {
+                    const res = await startTranslateBackfillBg(transLimit, true);
+                    const total = typeof res?.total === 'number' && Number.isFinite(res.total) ? res.total : null;
+                    if (res?.already_running) {
+                      pushToast('已有中文补译任务在运行，未新增批次', 'info');
+                    } else if (res?.ok === false) {
+                      pushToast(res.stopped_reason || '启动中文补译失败', 'danger');
+                    } else if (total !== null && total <= 0) {
+                      pushToast('当前无可补译内容', 'info');
+                    } else if (total !== null) {
+                      pushToast(`已启动 ${total} 部后台中文补译`, 'accent');
+                    } else {
+                      pushToast('已提交后台中文补译请求', 'accent');
+                    }
+                    await Promise.all([refetchTransStatus(), refetchTransPlan()]);
+                  } catch (e) {
+                    pushToast(e instanceof Error ? e.message : '启动中文补译失败', 'danger');
+                  }
                 }}
               >
                 <Play className="w-3.5 h-3.5" /> 开始补译 {transLimit} 部

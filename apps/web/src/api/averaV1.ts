@@ -2942,6 +2942,7 @@ export async function saveTranslatePolicy(patch: Partial<TranslatePolicy>): Prom
 export interface TranslateBackfillStatus {
   ok?: boolean;
   running: boolean;
+  already_running?: boolean;
   total: number;
   done: number;
   translated: number;
