@@ -956,23 +956,52 @@
   <p class="eyebrow">AI Native / 外部助手与插件</p>
   <h2>用 MCP 连接你的 AI 助手</h2>
   <p>MCP 让你常用的 AI 助手能直接操作 AVera。生成剧情章节和视觉小说用的大模型另行配置。</p>
+  <figure id="demo-55" class="shot guide-demo">
+    <a class="magnify" href="assets/guide-55.webp" data-zoom aria-label="放大查看AVera 的「我的 → 片单」里出现自动更新的「周末看」"><img src="assets/guide-55.webp" width="1920" height="1080" alt="AVera 的「我的 → 片单」里出现自动更新的「周末看」" loading="lazy" decoding="async"></a>
+    <figcaption>
+      <a class="btn guide-play" href="assets/guide-55.mp4" data-demo="请助手建一张片单" aria-label="看操作，请助手建一张片单，28 秒">看操作 <time datetime="PT28.2S">0:28</time></a>
+      <span>「把还没看的中字片存成一张片单，叫周末看。」在独立的 MCP 演示客户端发出请求，再到 AVera 打开<strong>周末看 → 条件</strong>，核对「中字」和「仅看未播」。</span>
+    </figcaption>
+  </figure>
   <h3>开通与接入</h3>
   <p>管理员在<strong>管理与设置</strong>顶部搜「MCP」，打开<strong>连接外部 AI（MCP）</strong>，复制服务器地址。在 AI 客户端添加远程 MCP 服务，选择 Streamable HTTP，粘贴地址。</p>
-  <figure class="shot">
-    <a class="magnify" href="assets/mcp-entry.png" data-zoom aria-label="放大查看管理工作台导航条，高亮显示「插件与连接」与「连接 AI（MCP）」"><img src="assets/mcp-entry.png" alt="管理工作台导航条，「插件与连接」与「连接 AI（MCP）」处于高亮状态" width="1154" height="136" loading="lazy" decoding="async"></a>
-  </figure>
+
   <p>在 AVera 里给连接取名，选好权限后创建令牌。把令牌填进客户端的 Bearer Token 栏，别发到对话里。要断开这台客户端，在「我的授权」里撤销这项连接。</p>
-  <figure class="shot narrow">
-    <a class="magnify" href="assets/mcp-grants.png" data-zoom aria-label="放大查看「2 授予访问权限」面板，含连接名称与只读、整理片库、管理服务三档权限"><picture><source media="(max-width: 680px)" srcset="assets/mcp-mobile.png" width="360" height="446"><img src="assets/mcp-grants.png" alt="「2 授予访问权限」面板，可填连接名称并在只读、整理片库、管理服务三档权限中选择" width="560" height="434" loading="lazy" decoding="async"></picture></a>
-  </figure>
+  <details id="demo-67"><summary>换电脑后，怎么只断开旧连接？ · 0:18</summary><div>
+    <figure class="shot guide-demo">
+      <a class="magnify" href="assets/guide-67.webp" data-zoom aria-label="放大查看我的授权里有只读的旧笔记本和可整理片库的书房助手"><img src="assets/guide-67.webp" width="1920" height="1080" alt="我的授权里有只读的旧笔记本和可整理片库的书房助手" loading="lazy" decoding="async"></a>
+      <figcaption>
+        <a class="btn guide-play" href="assets/guide-67.mp4" data-demo="只断开一台助手" aria-label="看操作，只断开一台助手，18 秒">看操作 <time datetime="PT17.8S">0:18</time></a>
+        <span>在<strong>我的授权</strong>里只撤销「旧笔记本」。旧连接已无法查询，书房助手还能查到「周末看」。</span>
+      </figcaption>
+    </figure>
+  </div></details>
   <h3>不同目标选什么权限</h3>
   <dl class="view-routes">
     <div><dt>只读</dt><dd>查找影片和演员，查看刮削记录，排查资料缺漏。</dd></div>
-    <div><dt>整理片库</dt><dd>管理个人收藏、评分、订阅和片单。例如，请助手建一张「还没看的中字片」，再用同一账号去<strong>我的 → 片单</strong>核对结果。「助手最近改动」只列当前账号最近 20 条收藏、稍后看和评分变更，仍可撤销的条目能逐条恢复。</dd></div>
+    <div><dt>整理片库</dt><dd>管理个人收藏、评分、订阅和片单。例如，请助手把没看过的中字片存进「周末看」，再用同一账号去<strong>我的 → 片单</strong>核对结果。「助手最近改动」只列当前账号最近 20 条收藏、稍后看和评分变更，仍可撤销的条目能逐条恢复。</dd></div>
     <div><dt>管理服务</dt><dd>可以调整服务设置。要请助手写插件，还需单独授权。</dd></div>
   </dl>
+  <details id="demo-56"><summary>助手刚加的收藏，怎么撤销？ · 0:26</summary><div>
+    <figure class="shot guide-demo">
+      <a class="magnify" href="assets/guide-56.webp" data-zoom aria-label="放大查看助手最近改动显示 ABW-265 从未收藏变成已收藏，右侧有撤销按钮"><img src="assets/guide-56.webp" width="1920" height="1080" alt="助手最近改动显示 ABW-265 从未收藏变成已收藏，右侧有撤销按钮" loading="lazy" decoding="async"></a>
+      <figcaption>
+        <a class="btn guide-play" href="assets/guide-56.mp4" data-demo="撤销助手加的收藏" aria-label="看操作，撤销助手加的收藏，26 秒">看操作 <time datetime="PT26.2S">0:26</time></a>
+        <span>在<strong>助手最近改动</strong>里对准 ABW-265，点「撤销」。回到作品页，收藏标记已经消失。</span>
+      </figcaption>
+    </figure>
+  </div></details>
   <h3>自己开发或定制私有插件</h3>
   <p>给当前连接授予<strong>管理服务</strong>权限。由管理员打开<strong>高级设置 · 允许外部 AI 编写私有插件</strong>。用示例 Compose 部署时，将插件目录 <code>/plugins</code> 改为可写，媒体目录保持只读。</p>
+  <details id="demo-57"><summary>请助手写插件，要开什么权限？ · 0:27</summary><div>
+    <figure class="shot guide-demo">
+      <a class="magnify" href="assets/guide-57.webp" data-zoom aria-label="放大查看能让 AI 做什么的搜索结果并列显示插件开发与能力清单、可信插件开发"><img src="assets/guide-57.webp" width="1920" height="1080" alt="能让 AI 做什么的搜索结果并列显示插件开发与能力清单、可信插件开发" loading="lazy" decoding="async"></a>
+      <figcaption>
+        <a class="btn guide-play" href="assets/guide-57.mp4" data-demo="请助手写插件，要开什么权限" aria-label="看操作，请助手写插件，要开什么权限，27 秒">看操作 <time datetime="PT27.3S">0:27</time></a>
+        <span>展开<strong>能让 AI 做什么</strong>，搜「插件」。查开发规范只需只读权限。允许写插件还有单独的开关，演示中保持关闭。</span>
+      </figcaption>
+    </figure>
+  </div></details>
   <p>例如，给助手一份公开样例，让它把片名、别名和发行日映射到对应字段。先检查生成的插件和试跑结果，再决定是否启用。开发说明在仓库的 <a class="text-link" href="https://github.com/dogmicats/AVera/tree/main/skills/avera-plugin-builder">插件开发指南</a>。</p>
   <p class="link-row"><a href="index.html#ai-native">回首页看助手用法 ↗</a><a href="help.html#mcp-access">MCP 授权与数据去向 ↗</a><a href="help.html#models">不接大模型能不能用？</a></p>
 </section>
