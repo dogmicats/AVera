@@ -107,3 +107,29 @@ def test_conflicting_cancel_proof_can_only_be_checked(api, conflict):
     checked = client.post(path, json={"action": "check", "revision": result["revision"]}).json()
     assert checked["cancel_status"] == "confirmed" and checked["state"] == "cancelled"
     assert sum(op == "cancel" for op, _ in calls) == 1
+
+
+def test_unconfirmed_remote_failure_stays_checkable_and_out_of_batch_dismissal(api):
+    client, ctx = api
+    receiver = attach(ctx)
+    ctx.downloads.dispatch.enabled = True
+    connect(client)
+    task = now(ctx, order(client, 0))
+
+    def check(current, **reply):
+        path = f"{BASE}/tasks/{current['task_id']}"
+        receiver.query = reply
+        result = client.post(path, json={"action": "check", "revision": current["revision"]})
+        assert result.is_success
+        return result.json()
+
+    pending = check(task, state="failed", issue="remote_cancelled", confirmed=False, final=False)
+    assert pending["state"] == "needs_review" and "check" in pending["actions"]
+    assert "cancel_status" not in pending
+    assert client.post(BASE + "/review/batch", json={"action": "dismiss_failed"}).json()["dismissed"] == 0
+    resumed = check(pending, state="running", progress=43)
+    assert resumed["state"] == "running" and resumed["progress"] == 43
+    receiver.result = dict(state="submitted", remote_id="legacy")
+    legacy = check(now(ctx, order(client, 1)), state="failed", issue="remote_cancelled")
+    assert legacy["state"] == "failed" and legacy["cancel_status"] == "confirmed"
+    assert len(sent(receiver)) == 2

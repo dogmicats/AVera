@@ -69,6 +69,8 @@ def _receipt(task, answer, *, query):
     if query and state in (*RETRYABLE, "unavailable"):
         return dict(issue="waiting_login" if state == "waiting_login" else "query_later")
     if query and state == "failed" and accepted:
+        if not obs.settled(answer):
+            return dict(state="needs_review", issue="")
         try:
             remote = q.remote_identifier(answer.get("remote_id", accepted))
         except ValueError:
@@ -676,7 +678,7 @@ class Dispatch:
                 # _receipt fills missing identifiers and normalizes unknown issues
                 # for display. Neither default constitutes a terminal receipt.
                 if (answer.get("remote_id") != current["remote_id"] or answer.get("issue") != changes["issue"]
-                        or answer.get("file_created", False) is not False or not obs.settled(answer)):
+                        or answer.get("file_created", False) is not False):
                     changes = dict(state="needs_review", issue="")
                     effective = "needs_review"
             if effective in obs.LIVE:
