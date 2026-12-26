@@ -157,11 +157,9 @@ def link_matches_wait_target(marks: list[str] | set[str], wait_target: dict | No
     if wait_target.get("subtitled") and "中字" not in mset:
         return False
     min_res = int(wait_target.get("min_resolution") or 0)
-    if min_res >= 2160 and "4K" not in mset:
-        return False
-    if min_res >= 1080 and not (mset & {"4K", "1080P"}):
-        return False
-    return True
+    resolution = max((height for mark, height in (("4K", 2160), ("1080P", 1080), ("720P", 720))
+                      if mark in mset), default=0)
+    return resolution >= min_res
 
 
 def _link_size_bytes(uri: str) -> int:

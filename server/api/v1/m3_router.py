@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -205,6 +205,13 @@ def _dump_wait_target(target: WaitTarget | None) -> dict[str, Any] | None:
     if not data.get("min_edition"):
         data.pop("min_edition", None)
     return data
+
+
+class WantedDispatchPayload(BaseModel):
+    limit: Any = 50
+    item_ids: list[Annotated[int, Field(strict=True, gt=0, le=9223372036854775807)]] = Field(
+        default_factory=list, description="Omit for all wanted items. An empty list selects none."
+    )
 
 
 class PoolTargetPayload(BaseModel, extra="forbid"):
@@ -2007,7 +2014,7 @@ def build_m3_router() -> APIRouter:
         }
 
     @router.post("/pool/wanted/dispatch-ready")
-    def dispatch_ready_wanted(response: Response, body: dict[str, Any] | None = Body(default=None),
+    def dispatch_ready_wanted(response: Response, body: WantedDispatchPayload | None = Body(default=None),
                               principal: AuthPrincipal = Depends(require_user),
                               ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         from server.ingest.pool import dispatch_ready_wanted_items
@@ -2015,9 +2022,10 @@ def build_m3_router() -> APIRouter:
             raise HTTPException(403, "请登录本人的账号后再下载。")
         assert_can_download(principal)
         response.headers["Cache-Control"] = "private, no-store"
-        value = (body or {}).get("limit", 50)
+        item_ids = body.item_ids if body and "item_ids" in body.model_fields_set else None
+        value = body.limit if body else 50
         limit = max(1, min(100, value)) if type(value) is int else 50
-        return dispatch_ready_wanted_items(ctx, principal.user_id, limit=limit)
+        return dispatch_ready_wanted_items(ctx, principal.user_id, item_ids=item_ids, limit=limit)
 
     @router.post("/pool/wanted/recheck")
     def recheck_wanted_pool(
@@ -2038,13 +2046,17 @@ def build_m3_router() -> APIRouter:
         wanted_res = ctx.pool.list_pool(state="wanted", limit=100, user_id=principal.user_id)
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat()
         candidates = []
+        ready_ids = []
         skipped_cooldown = 0
         for it in wanted_res.get("items") or []:
             work = it.get("work") or {}
             if it.get("target_met"):
                 continue
             rstate = work.get("resource_state") or ""
-            if rstate in ("ready", "upcoming"):
+            if rstate == "ready":
+                ready_ids.append(it["id"])
+                continue
+            if rstate == "upcoming":
                 continue
             sniffed_at = work.get("sniffed_at") or ""
             if sniffed_at and sniffed_at > cutoff:
@@ -2076,12 +2088,12 @@ def build_m3_router() -> APIRouter:
                 "matching_resource_count": match_cnt,
             })
         auto_dispatched = 0
-        if newly_matched_ids:
+        if newly_matched_ids or ready_ids:
             try:
                 assert_can_download(principal)
                 from server.ingest.pool import dispatch_ready_wanted_items
                 auto_dispatched = dispatch_ready_wanted_items(
-                    ctx, principal.user_id, item_ids=newly_matched_ids, only_auto_download=True
+                    ctx, principal.user_id, item_ids=newly_matched_ids + ready_ids, only_auto_download=True, limit=eff_limit
                 )["dispatched"]
             except Exception:
                 # Resource discovery remains useful even when downloading is unavailable.

@@ -26,6 +26,28 @@ from server.scraper.quality import quality_score_of
 _RADAR_CHANNELS = ("actor_radar", "western_radar")
 
 
+def _wanted_rows(db, user_id, item_ids):
+    if item_ids == []:
+        return
+    scope = "user_id=? AND decision='wanted'"
+    args = [user_id]
+    if item_ids is not None:
+        scope += " AND id IN (SELECT value FROM json_each(?))"
+        args.append(json.dumps(item_ids))
+    # Bound this pass to existing IDs. Do not hold a read cursor across reservations.
+    with db.user_db() as conn:
+        last = conn.execute(f"SELECT max(id) FROM subscription_pool_items WHERE {scope}", args).fetchone()[0]
+    cursor = 0
+    while last and cursor < last:
+        with db.user_db() as conn:
+            rows = conn.execute(f"SELECT id,canonical_key,meta_json FROM subscription_pool_items WHERE {scope} "
+                                "AND id>? AND id<=? ORDER BY id LIMIT 100", (*args, cursor, last)).fetchall()
+        if not rows:
+            break
+        cursor = rows[-1]["id"]
+        yield from rows
+
+
 def dispatch_ready_wanted_items(ctx, user_id: int, *, item_ids: list[int] | None = None,
                                 only_auto_download: bool = False, limit: int = 50) -> dict[str, Any]:
     """Reserve new wanted downloads through the ordinary selection transaction."""
@@ -33,18 +55,10 @@ def dispatch_ready_wanted_items(ctx, user_id: int, *, item_ids: list[int] | None
     from server.ingest.work_cards import listing, link_matches_wait_target
 
     limit = max(1, min(100, int(limit)))
-    if item_ids is not None and not item_ids:
-        rows = []
-    else:
-        with ctx.db.user_db() as conn:
-            sql = "SELECT id,canonical_key,meta_json FROM subscription_pool_items WHERE user_id=? AND decision='wanted'"
-            args: list[Any] = [user_id]
-            if item_ids is not None:
-                sql += " AND id IN (SELECT value FROM json_each(?))"
-                args.append(json.dumps(item_ids))
-            rows = [dict(r) for r in conn.execute(sql + " ORDER BY id", args)]
-    candidates = []
-    for row in rows:
+    dispatched = skipped = failed = examined = 0
+    for row in _wanted_rows(ctx.db, user_id, item_ids):
+        if dispatched >= limit:
+            break
         try:
             meta = json.loads(row['meta_json'] or '{}')
             if not isinstance(meta, dict):
@@ -53,11 +67,7 @@ def dispatch_ready_wanted_items(ctx, user_id: int, *, item_ids: list[int] | None
             continue
         if only_auto_download and meta.get('auto_download') is not True:
             continue
-        candidates.append((row, meta))
-        if len(candidates) >= limit:
-            break
-    dispatched = skipped = failed = 0
-    for row, meta in candidates:
+        examined += 1
         try:
             with ctx.db.user_db() as conn:
                 existing = conn.execute("SELECT 1 FROM download_tasks WHERE user_id=? AND work_key=? AND state!='cancelled' LIMIT 1",
@@ -96,7 +106,7 @@ def dispatch_ready_wanted_items(ctx, user_id: int, *, item_ids: list[int] | None
             # A receiver or its preview can be offline; never retry an uncertain submission.
             failed += 1
     return {'ok': True, 'dispatched': dispatched, 'skipped': skipped, 'failed': failed,
-            'total_candidates': len(candidates), 'message': '已检查想看资源和默认下载去向。'}
+            'total_candidates': examined, 'message': '已检查想看资源和默认下载去向。'}
 
 
 def apply_radar_choice(conn, user_id: int, ck: str, state: str, now: str) -> None:
