@@ -35,7 +35,7 @@ from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mou
 from server.media.scene_art import still_refs
 
 TAGGER_VER = 3
-POLICY = 4
+POLICY = 5
 FAMILY_MARGIN = 0.004
 _DEBIAS_MIN_BATCH = 32
 _DEBIAS_Z_POS = 1.65
@@ -181,7 +181,7 @@ CONCEPTS: dict[str, Concept] = {
         "maid",
         ("a woman wearing a black and white french maid uniform with white apron and frilled headband", "a french maid costume dress with ruffled white apron and maid headdress", "a cosplay french maid outfit with frilly white apron"),
         ("nude bare skin or plain black panties without a maid apron", "a man in a plain white dress shirt collar", "a casual t-shirt or ordinary office suit without apron"),
-        0.076, 0.018,
+        0.068, 0.014,
     ),
     "kimono": Concept(
         "kimono",
@@ -289,7 +289,7 @@ CONCEPTS: dict[str, Concept] = {
         "battlesuit",
         ("a tight battle suit armor costume with hero style", "a futuristic combat bodysuit costume"),
         ("ordinary casual clothes like a t-shirt", 'a business suit in an office in this scene', "a plain swimsuit or lingerie without futuristic armor"),
-        0.078, 0.018,
+        0.070, 0.014,
     ),
     # look ----------------------------------------------------------------
     "long-hair": Concept(
@@ -719,7 +719,7 @@ def _score(engine: Any, active_space: str, vectors: list[Any], reference=None) -
                     continue
             elif not strong and (best < .09 or margin < .03 or (not double and (best < .25 or margin < .10))):
                 continue
-            if term in ("white-shirt", "mirror-selfie", "fishnets", "maid", "effects", "battlesuit") and (not double or runner < .75*best):
+            if term in ("white-shirt", "mirror-selfie", "fishnets", "effects") and (not double or runner < .75*best):
                 continue
             if term == "mirror-selfie" and runner < .07:
                 continue

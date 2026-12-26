@@ -4,6 +4,7 @@ import json
 import secrets
 import threading
 import time
+import pytest
 
 from server.domains.actor_warmup import ActorWarmup, MAX_JOBS, RECENT, _KEY
 from server.media import live_portrait as live
@@ -389,7 +390,60 @@ def test_automatic_preheat_does_not_crowd_out_a_manual_actor(api):
     finally:
         allow.set()
     wait_job(q, 2, ["error"])
-    assert checked == [1, 3, 2]
+    assert checked == [1, 3, 1, 2]
+
+
+def test_manual_live_portrait_preempts_running_auto_and_preserves_checkpoint(api, monkeypatch):
+    _, ctx = api
+    service = ctx.discovery
+    q = service.warmup
+    q.interval = 2
+    started = threading.Event()
+    window = {"ids": [42], "offset": 2, "turns": 0, "encoded": 0}
+    monkeypatch.setattr("server.media.live_portrait.requester_allowed", lambda *a: True)
+    monkeypatch.setattr(service, "_actor_row", lambda aid: {})
+    monkeypatch.setattr("server.domains.discovery.get_live_portrait_path", lambda assets, aid: aid == 2)
+    monkeypatch.setattr("server.domains.discovery.local_actor_films", lambda *a: [1])
+    monkeypatch.setattr(service, "_get_actor_ref_features", lambda *a: None)
+    monkeypatch.setattr(service, "_live_portrait", lambda *a: ("/portrait", "local_video"))
+
+    def sample(*args, **kwargs):
+        kwargs["checkpoint"](window)
+        started.set()
+        assert kwargs["stop"].wait(4)
+        return {"reason": "stopped"}
+
+    monkeypatch.setattr("server.domains.discovery.generate_actor_live_portrait", sample)
+    q.generate = service.generate_live_portrait
+    q.resume(allow_automatic=True)
+    q.enqueue(1, automatic=True)
+    try:
+        assert started.wait(3)
+        assert service.generate_live_portrait(2, automatic=True)["busy"]
+        assert not q._cancel.is_set()
+        result = service.generate_live_portrait(2)
+        assert result["ok"] and result["cached"]
+        wait_job(q, 1, ["pending"])
+        with q._gate:
+            assert q._jobs[1]["window"] == window
+            assert q._jobs[1]["auto"]
+    finally:
+        q.close()
+
+
+@pytest.mark.parametrize("promote", [False, True])
+def test_manual_enqueue_cancels_other_active_auto(api, monkeypatch, promote):
+    _, ctx = api
+    q = ctx.discovery.warmup
+    monkeypatch.setattr(q, "start", lambda: None)
+    q.resume(allow_automatic=True)
+    q.enqueue(1, automatic=True)
+    if promote:
+        q.enqueue(2, automatic=True)
+    q._active = 1
+    assert not q._cancel.is_set()
+    assert not q.enqueue(2)["auto"]
+    assert q._cancel.is_set()
 
 
 def test_pausing_photos_blocks_detail_autofill_but_not_explicit_refresh(api, monkeypatch):

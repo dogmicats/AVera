@@ -295,11 +295,20 @@ class ActorWarmup:
                                for lane in LANES}, jobs=[p for j in jobs if (p := self._public(j, details=True))["state"] != "idle"],
                         scheduled=not self._disabled)
 
+    def preempt_auto(self) -> bool:
+        with self._gate:
+            if self._active and self._jobs.get(self._active, {}).get("auto"):
+                self._cancel.set()
+                return True
+            return False
+
     def enqueue(self, aid: int, *, regenerate=False, automatic=False, requester=None,
                 avatar_revision=None, works=frozenset(), reconsider=None):
         with self._gate:
             if self._closed:
                 return dict(state="error", message="服务正在重启，原头像已保留，请稍后重试。")
+            if not automatic and self._active and self._active != aid and self._jobs.get(self._active, {}).get("auto"):
+                self._cancel.set()
             job = self._jobs.get(aid)
             if reconsider is not None and (
                 not automatic or self.reconsider(aid, avatar_revision, works) != reconsider

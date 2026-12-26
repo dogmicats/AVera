@@ -2583,7 +2583,11 @@ class DiscoveryDomainService:
             actor = self._actor_row(actor_id)
         except FileNotFoundError:
             return {"ok": False, "reason": "gone", "error": "演员不存在，请刷新演员列表。"}
-        if not self._live_lock.acquire(blocking=False):
+        acquired = self._live_lock.acquire(blocking=False)
+        if not acquired and not sampling.get("automatic"):
+            self.warmup.preempt_auto()
+            acquired = self._live_lock.acquire(timeout=8.0)
+        if not acquired:
             return {"ok": False, "busy": True, "error": "正在制作另一张动态肖像，请稍后再试。"}
         try:
             if not regenerate and get_live_portrait_path(self.assets_dir, actor_id):

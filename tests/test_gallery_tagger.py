@@ -329,7 +329,7 @@ def test_policy_upgrade_preserves_manual_marks_and_skips_unverified(api):
     assert tagger.upgrade_outdated_policy(ctx, batch_size=1, max_batches=5) == 1
     with ctx.db.user_db() as conn:
         current = json.loads(conn.execute("SELECT attrs_json FROM still_attrs WHERE canonical_key=? AND still_ref=?", ("UPGRADE-A", str(path))).fetchone()[0])
-        assert current["gallery_v1"]["policy"] == 4
+        assert current["gallery_v1"]["policy"] == 5
         assert current["manual_mark"] == {"keep": True}
         assert conn.execute("SELECT attrs_json FROM still_attrs WHERE canonical_key=? AND still_ref=?", ("UPGRADE-B", str(unverified))).fetchone()[0] == old
     assert tagger.upgrade_outdated_policy(ctx) == 0
