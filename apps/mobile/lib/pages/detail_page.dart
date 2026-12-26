@@ -1327,18 +1327,20 @@ class _DetailPageState extends State<DetailPage> {
     try {
       final res = await app.api.postJson(
         '/api/v1/scraper/recompute/${Uri.encodeComponent(d.item.canonicalKey)}',
-        body: const {'persist': true},
       );
       if (!mounted) return;
       final ok = res['ok'] == true;
       if (!ok) {
-        final reason = '${res['reason_human'] ?? res['error'] ?? res['message'] ?? '暂无有效缓存，请改用联网重新刮削'}';
+        final detail = '${res['detail'] ?? ''}'.trim();
+        final reason = detail.isNotEmpty
+            ? detail
+            : '${res['reason_human'] ?? res['error'] ?? res['message'] ?? '暂无有效缓存，请改用联网重新刮削'}';
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(reason)));
         return;
       }
-      final persisted = res['persisted'] != false;
+      final persisted = res['persisted'] == true;
       final changed = (res['changed_fields'] is List) ? (res['changed_fields'] as List).length : null;
-      await _load();
+      if (persisted) await _load();
       if (mounted) {
         final msg = !persisted
             ? '快速重刮仅生成预览，未写回片库'
