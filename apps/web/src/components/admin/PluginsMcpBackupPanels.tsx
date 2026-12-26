@@ -1522,6 +1522,13 @@ export const BackupAndStoragePanel: React.FC = () => {
     return v >= 1024 ? `${(v / 1024).toFixed(2)} GB` : `${v.toFixed(1)} MB`;
   };
   const visibleBackups = showAllBackups ? backups : backups.slice(0, 5);
+  const sumCount = (v: unknown): number => {
+    if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+    if (!v || typeof v !== 'object') return 0;
+    return Object.values(v as Record<string, unknown>).reduce<number>((s, n) => s + (typeof n === 'number' && Number.isFinite(n) ? n : 0), 0);
+  };
+  const readErr = (res: Record<string, unknown> | null | undefined, fallback: string) =>
+    [res?.detail, res?.error, res?.message].find((v): v is string => typeof v === 'string' && v.trim().length > 0) ?? fallback;
 
   return (
     <div className="space-y-6">
@@ -1556,7 +1563,11 @@ export const BackupAndStoragePanel: React.FC = () => {
             size="sm"
             onClick={async () => {
               try {
-                await triggerHotBackup();
+                const res = await triggerHotBackup();
+                if (res?.ok === false) {
+                  pushToast(readErr(res, '创建备份失败，请检查服务连接或磁盘空间'), 'danger');
+                  return;
+                }
                 pushToast('备份已创建', 'accent');
                 await refetchBackups();
                 await refetchRb();
@@ -1572,6 +1583,10 @@ export const BackupAndStoragePanel: React.FC = () => {
             onClick={async () => {
               try {
                 const data = await exportV1Backup();
+                if (data?.ok === false) {
+                  pushToast(readErr(data, '导出备份失败，请稍后重试'), 'danger');
+                  return;
+                }
                 const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
@@ -1595,19 +1610,27 @@ export const BackupAndStoragePanel: React.FC = () => {
               className="hidden"
               onChange={(e) => {
                 const file = e.target.files?.[0];
+                e.target.value = '';
                 if (!file) return;
                 const reader = new FileReader();
                 reader.onload = async () => {
                   try {
                     const parsed = JSON.parse(String(reader.result || '{}')) as Record<string, unknown>;
-                    const preview = (await importV1Backup({ ...parsed, mode: 'merge', dry_run: true })) as Record<string, unknown>;
-                    const applied = (preview.applied ?? preview.counts ?? {}) as Record<string, number>;
-                    const skipped = Number(preview.skipped ?? 0);
-                    const totalNew = Object.values(applied).reduce((acc, v) => acc + (typeof v === 'number' ? v : 0), 0);
-                    const summary = `合并导入预演：预计写入 ${totalNew} 项，跳过较旧/重复 ${skipped} 项（不会覆盖你更新过的本地资料，且不包含原始视频和磁盘字幕文件）。确认继续导入？`;
+                    const preview = await importV1Backup({ ...parsed, mode: 'merge', dry_run: true });
+                    if (preview?.ok === false) {
+                      pushToast(readErr(preview, '导入预演失败'), 'danger');
+                      return;
+                    }
+                    const summary = `合并导入预演：预计写入 ${sumCount(preview?.applied ?? preview?.counts)} 项，跳过 ${sumCount(preview?.skipped)} 项（不包含原始视频和磁盘字幕文件）。确认继续导入？`;
                     if (!window.confirm(summary)) return;
-                    await importV1Backup({ ...parsed, mode: 'merge', dry_run: false });
-                    pushToast('备份已合并导入（较新本地资料已保留）', 'accent');
+                    const result = await importV1Backup({ ...parsed, mode: 'merge', dry_run: false });
+                    const applied = sumCount(result?.applied ?? result?.counts);
+                    const skipped = sumCount(result?.skipped);
+                    if (result?.ok === false) {
+                      pushToast(readErr(result, `合并导入未完成：写入 ${applied} 项，跳过 ${skipped} 项`), 'danger');
+                    } else {
+                      pushToast(`合并导入完成：写入 ${applied} 项，跳过 ${skipped} 项`, 'accent');
+                    }
                     await refetchRb();
                   } catch (err) {
                     pushToast(err instanceof Error ? err.message : '导入失败', 'danger');
@@ -1623,11 +1646,19 @@ export const BackupAndStoragePanel: React.FC = () => {
               onClick={async () => {
                 if (!window.confirm('确认恢复到上次导入前的自动保护备份？')) return;
                 try {
-                  await executeBackupRollback();
-                  pushToast('已恢复到导入前的状态', 'accent');
-                  await refetchRb();
+                  const res = await executeBackupRollback();
+                  const restored = sumCount(res?.restored);
+                  const skipped = sumCount(res?.skipped);
+                  if (res?.ok === true && skipped === 0) {
+                    pushToast(`已完全恢复到导入前状态（恢复 ${restored} 项）`, 'accent');
+                  } else {
+                    const detail = readErr(res, '');
+                    pushToast(`未完全恢复：恢复 ${restored} 项，跳过 ${skipped} 项${skipped > 0 ? '（较新改动已保留）' : ''}${detail ? `；${detail}` : ''}`, 'danger');
+                  }
                 } catch (err) {
                   pushToast(err instanceof Error ? err.message : '撤销导入失败，请稍后重试', 'danger');
+                } finally {
+                  await refetchRb();
                 }
               }}
             >
@@ -1692,7 +1723,7 @@ export const BackupAndStoragePanel: React.FC = () => {
               </span>
             </div>
             <span className="inline-flex items-center gap-1 text-[var(--ink)]">
-              <CheckCircle2 className="w-3.5 h-3.5" /> 运行正常
+              <CheckCircle2 className="w-3.5 h-3.5" /> 已获取版本信息（备份与导出状态以实际操作结果为准）
             </span>
           </div>
         ) : null}
