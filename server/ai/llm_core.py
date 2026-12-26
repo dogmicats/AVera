@@ -310,6 +310,10 @@ def in_time_window(cfg: LLMConfig, now: dt.datetime | None = None) -> bool:
     return h >= cfg.window_start_hour or h < cfg.window_end_hour
 
 
+_LEGACY_BACKFILL = ("metadata_translate", "translate_meta", "plot_split", "plot_split_backfill",
+                    "chapters", "analyze_chapters", "creator_norm", "creator_normalize")
+
+
 class LLMCore:
     """Enforces all 7 hard fuses around every OpenAI-compatible chat completion call."""
 
@@ -506,26 +510,32 @@ class LLMCore:
 
     def today_usage(self, pool: str = "backfill") -> dict[str, Any]:
         today_prefix = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
-        backfill_tasks = (
-            "('metadata_translate', 'translate_meta', 'plot_split', 'plot_split_backfill', "
-            "'chapters', 'analyze_chapters', 'creator_norm', 'creator_normalize')"
-        )
-        task_filter = f"task_type {'IN' if pool == 'backfill' else 'NOT IN'} {backfill_tasks}"
+        return self._daily_ledger(pool, today_prefix)[0]
+
+    def _daily_ledger(self, pool, today_prefix):
+        # Old entries (and normal routes) keep their historical task classification.
+        # A cross-pool call has an explicit prefix and keeps the original task name.
+        task_filter = f"""(CASE WHEN note GLOB 'pool:backfill|*' THEN 'backfill'
+                           WHEN note GLOB 'pool:light|*' THEN 'light'
+                           WHEN task_type IN {_LEGACY_BACKFILL} THEN 'backfill'
+                           ELSE 'light' END) = ?"""
         with self.db.user_db() as conn:
             row = conn.execute(
                 f"SELECT COUNT(*) AS calls, COALESCE(SUM(tok_in),0) AS tok_in, "
                 f"COALESCE(SUM(tok_out),0) AS tok_out, COALESCE(SUM(cost),0) AS cost "
                 f"FROM llm_usage_log WHERE created_at LIKE ? AND {task_filter}",
-                (f"{today_prefix}%",),
+                (f"{today_prefix}%", pool),
             ).fetchone()
             ok_rows = conn.execute(
                 f"SELECT id, note FROM llm_usage_log WHERE created_at LIKE ? AND {task_filter} AND status = 'ok'",
-                (f"{today_prefix}%",),
+                (f"{today_prefix}%", pool),
             ).fetchall()
         # P1-3: Count distinct canonical_key items (falling back to unique ok calls when untagged)
         distinct_items: set[str] = set()
         for r in ok_rows:
             note = str(r["note"] or "")
+            if note.startswith("pool:"):
+                note = note.partition("|")[2]
             if note.startswith("ck:"):
                 distinct_items.add(note.split("|", 1)[0])
             else:
@@ -545,7 +555,7 @@ class LLMCore:
             "token_limit": limit,
             "cost_usd": cost,
             "cost": cost,
-        }
+        }, distinct_items
 
     def usage_summary(self) -> dict[str, Any]:
         with self.db.user_db() as conn:
@@ -575,8 +585,10 @@ class LLMCore:
 
     def _log_usage(
         self, task_type: str, tok_in: int, tok_out: int, status: str, note: str = "", *, user_id: int = 1,
-        profile: dict[str, Any] | None = None,
+        profile: dict[str, Any] | None = None, pool: str | None = None,
     ) -> float:
+        if pool and pool != ("backfill" if task_type in _LEGACY_BACKFILL else "light"):
+            note = f"pool:{pool}|{note}"
         profile = profile or resolve_profile_for_task(self.cfg, task_type)
         cost = (tok_in * profile["price_in_per_m"] + tok_out * profile["price_out_per_m"]) / 1_000_000
         with self.db.user_db() as conn:
@@ -613,14 +625,19 @@ class LLMCore:
         elif proxy:
             kwargs["proxy"] = proxy
         with httpx.Client(**kwargs) as client:
-            resp = client.post(url, headers=headers, json=body)
+            def send(payload):
+                if self.cfg.paused:
+                    raise LLMFuseTrippedError("LLM 调度已处于紧急暂停状态，请在设置中恢复后再运行。")
+                return client.post(url, headers=headers, json=payload)
+
+            resp = send(body)
             if resp.status_code == 400 and ("thinking" in body or "reasoning_effort" in body):
                 _, switch = _rejection(resp)
                 if switch and switch in body:
                     # Keep the compatibility retry only for a rejected optional
                     # field. Don't resend unrelated requests or cache a guess.
                     fallback = {k: v for k, v in body.items() if k != switch}
-                    resp = client.post(url, headers=headers, json=fallback)
+                    resp = send(fallback)
                     if resp.is_success:
                         self._no_thinking_endpoints.add(signature)
             return resp
@@ -747,6 +764,8 @@ class LLMCore:
                 result["ok"] = True
             else:
                 result["error"] = "模型未返回消息，请检查接口兼容性。"
+        except LLMFuseTrippedError as exc:
+            result["error"] = str(exc)
         except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError, httpx.InvalidURL):
             result["error"] = "无法获取模型回复，请检查网络、代理和接口格式。"
         result["latency_ms"] = round((time.perf_counter() - start) * 1000, 1)
@@ -775,6 +794,8 @@ class LLMCore:
         item_key: str = "",
         user_id: int = 1,
     ) -> dict[str, Any]:
+        if pool not in ("backfill", "light"):
+            raise ValueError("无效的模型额度池。")
         # Fuse #7: emergency pause
         if self.cfg.paused:
             raise LLMFuseTrippedError("LLM 调度已处于紧急暂停状态，请在设置中恢复后再运行。")
@@ -818,7 +839,8 @@ class LLMCore:
             if self._circuit_tripped:
                 raise LLMFuseTrippedError(f"LLM 熔断器已触发停机：{self._trip_reason}")
             # Fuse #1: dual-pool daily budget ceiling (count deduplicated canonical_key items!)
-            usage = self.today_usage(pool)
+            today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+            usage, counted = self._daily_ledger(pool, today)
             if usage["tok_total"] >= usage["token_limit"]:
                 raise LLMFuseTrippedError(
                     f"今日 {pool} 池额度已触顶（{usage['tok_total']}/{usage['token_limit']} tokens），自动挂起保护。"
@@ -828,17 +850,7 @@ class LLMCore:
                 raise LLMFuseTrippedError("今日剩余 token 额度不足以发起请求。")
             body["max_tokens"] = min(body["max_tokens"], remaining - est_in)
             if pool == "backfill" and usage["items_count"] >= self.cfg.daily_backfill_item_limit:
-                already_counted = False
-                if item_key:
-                    today_prefix = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
-                    with self.db.user_db() as conn:
-                        already_counted = bool(
-                            conn.execute(
-                                "SELECT 1 FROM llm_usage_log WHERE created_at LIKE ? AND status = 'ok' AND (note = ? OR substr(note, 1, length(?) + 1) = ? || '|') AND task_type IN ('metadata_translate', 'translate_meta', 'plot_split', 'plot_split_backfill', 'chapters', 'analyze_chapters', 'creator_norm', 'creator_normalize') LIMIT 1",
-                                (f"{today_prefix}%", f"ck:{item_key}", f"ck:{item_key}", f"ck:{item_key}"),
-                            ).fetchone()
-                        )
-                if not already_counted:
+                if not item_key or f"ck:{item_key}" not in counted:
                     raise LLMFuseTrippedError(
                         f"今日批量回填影片数已达上限（{usage['items_count']}/{self.cfg.daily_backfill_item_limit}），自动挂起。"
                     )
@@ -846,27 +858,27 @@ class LLMCore:
             try:
                 resp = self._post_chat(profile, body, min(9.5, self.cfg.timeout_sec) if search else self.cfg.timeout_sec)
             except httpx.HTTPError as exc:
-                self._handle_transient_error(task_type, est_in, "network error", user_id=user_id, profile=profile)
+                self._handle_transient_error(task_type, est_in, "network error", user_id=user_id, profile=profile, pool=pool)
                 raise LLMFuseTrippedError("模型请求未能完成，请检查服务连接或代理后重试。") from exc
 
             # Fuse #3: 401/402/403 -> immediate global trip on strike 1 (0 retries!)
             if resp.status_code in (401, 402, 403):
                 self._circuit_tripped = True
                 self._trip_reason = f"鉴权或余额异常 HTTP {resp.status_code}，已立即全局停机（0 重试）"
-                self._log_usage(task_type, est_in, 0, f"http_{resp.status_code}", self._trip_reason, user_id=user_id, profile=profile)
+                self._log_usage(task_type, est_in, 0, f"http_{resp.status_code}", self._trip_reason, user_id=user_id, profile=profile, pool=pool)
                 raise LLMFuseTrippedError(self._trip_reason)
 
             if resp.status_code in (400, 422):
                 category, _ = _rejection(resp)
                 code = f"HTTP {resp.status_code}"
                 phase = _request_phase(task_type)
-                self._handle_transient_error(task_type, est_in, f"{code} {category}", user_id=user_id, profile=profile)
+                self._handle_transient_error(task_type, est_in, f"{code} {category}", user_id=user_id, profile=profile, pool=pool)
                 hint = _REJECTION_HINTS[category]
                 if self._circuit_tripped:
                     hint += " 连续异常后已暂停，请在 AI 模型设置里检查后恢复。"
                 raise LLMFuseTrippedError(f"{phase}未完成（{code}）。{hint}")
             if resp.status_code >= 400:
-                self._handle_transient_error(task_type, est_in, f"HTTP {resp.status_code}", user_id=user_id, profile=profile)
+                self._handle_transient_error(task_type, est_in, f"HTTP {resp.status_code}", user_id=user_id, profile=profile, pool=pool)
                 raise LLMFuseTrippedError(f"LLM 返回错误 HTTP {resp.status_code}")
 
             try:
@@ -879,11 +891,11 @@ class LLMCore:
                     blocked, finish = True, "refusal"
                 raw_text = "" if blocked else str(choice["message"]["content"] or "")
             except Exception as exc:
-                self._handle_transient_error(task_type, est_in, "malformed response", user_id=user_id, profile=profile)
+                self._handle_transient_error(task_type, est_in, "malformed response", user_id=user_id, profile=profile, pool=pool)
                 raise LLMFuseTrippedError("模型返回格式异常，请在 AI 模型设置里核对接口兼容性。") from exc
 
             if blocked:
-                self._log_usage(task_type, est_in, 0, "error", finish, user_id=user_id, profile=profile)
+                self._log_usage(task_type, est_in, 0, "error", finish, user_id=user_id, profile=profile, pool=pool)
                 reason = ("模型明确拒绝了这次请求，未说明可确认的原因。" if finish == "refusal"
                           else "服务商返回了内容安全策略拦截标记。")
                 raise LLMRefusalError(f"{_request_phase(task_type)}未完成。{reason}可以继续查看原有资料。")
@@ -894,7 +906,7 @@ class LLMCore:
             tok_out = int(u.get("completion_tokens") or estimate_tokens(clean_text))
             self._consecutive_errors = 0
             note_tag = f"ck:{item_key}" if item_key else ""
-            cost = self._log_usage(task_type, tok_in, tok_out, "ok", note_tag, user_id=user_id, profile=profile)
+            cost = self._log_usage(task_type, tok_in, tok_out, "ok", note_tag, user_id=user_id, profile=profile, pool=pool)
             return {
                 "text": clean_text,
                 **({"truncated": finish in {"length", "max_tokens", "max_output_tokens"},
@@ -907,10 +919,10 @@ class LLMCore:
             }
 
     def _handle_transient_error(
-        self, task_type: str, est_in: int, reason: str, *, user_id: int, profile: dict[str, Any],
+        self, task_type: str, est_in: int, reason: str, *, user_id: int, profile: dict[str, Any], pool: str,
     ) -> None:
         self._consecutive_errors += 1
         if self._consecutive_errors >= 3:
             self._circuit_tripped = True
             self._trip_reason = f"连续 3 次异常触发三振熔断：{reason}"
-        self._log_usage(task_type, est_in, 0, "error", reason, user_id=user_id, profile=profile)
+        self._log_usage(task_type, est_in, 0, "error", reason, user_id=user_id, profile=profile, pool=pool)
