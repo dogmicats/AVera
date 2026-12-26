@@ -1,4 +1,4 @@
-"""MIT starter action plugin inheriting legacy single-source `local_delete` with strict safety boundaries."""
+"""AVera starter action plugin inheriting legacy single-source `local_delete` with strict safety boundaries."""
 
 from __future__ import annotations
 

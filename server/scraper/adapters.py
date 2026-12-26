@@ -1,4 +1,4 @@
-"""Extensible clean-room MIT scraper adapters.
+"""Extensible clean-room scraper adapters.
 
 Covers mainstream censored, Chinese titles/community scores, amateur (SIRO/LUXU/GANA/MIUM),
 FC2-PPV, uncensored (1Pondo/Caribbeancom/10musume/Pacopacomama/Muramura/Heyzo/Tokyo-Hot),
@@ -1979,7 +1979,7 @@ def build_default_adapters(
     *,
     transport: httpx.BaseTransport | None = None,
 ) -> list[BaseScraperAdapter]:
-    """Instantiate built-in MIT adapters in deterministic scheduling order."""
+    """Instantiate built-in adapters in deterministic scheduling order."""
     return [
         JavDBAdapter(rules, proxy_router, transport=transport),
         JavDatabaseAdapter(rules, proxy_router, transport=transport),

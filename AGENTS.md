@@ -11,7 +11,7 @@
 
 ## 1. 项目真相源
 
-AVera（AV + Era），统一 3D 蔷薇丝带 A、包名 `io.github.dogmicats.avera`。单轨 MIT 仓 `dogmicats/AVera` 私有孵化，按公开标准维护。V1.0 验收并获准后转公开。镜像 `ghcr.io/dogmicats/avera:latest`，重算力走可选外挂。日常验收 `:8780` 和旧服 `:8770`、上游 `:8000` 隔离。
+AVera（AV + Era），统一 3D 蔷薇丝带 A、包名 `io.github.dogmicats.avera`。`dogmicats/AVera` 单轨私有孵化，自有代码采用 [PolyForm Noncommercial 1.0.0](LICENSE)，第三方组件沿用各自许可，按公开标准维护。V1.0 验收并获准后转公开。镜像 `ghcr.io/dogmicats/avera:latest`，重算力走可选外挂。日常验收 `:8780` 和旧服 `:8770`、上游 `:8000` 隔离。
 
 ## 2. 角色与写入范围
 

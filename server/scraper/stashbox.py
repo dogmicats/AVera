@@ -1,4 +1,4 @@
-"""Clean-room MIT Stash-Box GraphQL Client (StashDB / FansDB / Any Self-Hosted Stash-Box Instance).
+"""Clean-room Stash-Box GraphQL Client (StashDB / FansDB / Any Self-Hosted Stash-Box Instance).
 
 Supports:
   1. `find_scenes_by_fingerprints(oshash, duration)` — match local Western/OF/Fansly videos even when totally renamed!

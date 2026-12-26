@@ -1,4 +1,4 @@
-"""Clean-room MIT ThePornDB (TPDB / MetadataAPI) REST Client.
+"""Clean-room ThePornDB (TPDB / MetadataAPI) REST Client.
 
 Covers:
   - Western mainstream & independent scenes (`/scenes`)

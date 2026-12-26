@@ -1,4 +1,4 @@
-"""MIT starter automation plugin inheriting legacy `favorite_ingest` server-side queue."""
+"""AVera starter automation plugin inheriting legacy `favorite_ingest` server-side queue."""
 
 from __future__ import annotations
 

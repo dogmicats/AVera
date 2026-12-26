@@ -221,7 +221,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
     app = FastAPI(
         title="AVera Server API",
         version=VERSION,
-        description="AVera unified private media management & AI curation brain (MIT).",
+        description="AVera unified private media management & AI curation brain (PolyForm Noncommercial 1.0.0).",
         lifespan=lifespan,
     )
     app.state.ctx = ctx

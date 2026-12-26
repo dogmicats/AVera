@@ -1,4 +1,4 @@
-"""MIT automation plugin sending real deduplicated HTTP POST Webhooks on Caretaker alerts & events."""
+"""AVera automation plugin sending real deduplicated HTTP POST Webhooks on Caretaker alerts & events."""
 
 from __future__ import annotations
 

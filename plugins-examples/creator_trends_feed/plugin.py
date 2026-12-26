@@ -1,4 +1,4 @@
-"""MIT. Each JSON item needs canonical_name. RSS uses one creator per item."""
+"""Each JSON item needs canonical_name. RSS uses one creator per item."""
 import html
 import json
 import re

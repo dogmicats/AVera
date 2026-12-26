@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Clean MIT offline Chinese studio prefix dictionary (code prefix -> canonical studio name, zero external links).",
+  "description": "Offline AVera Chinese studio prefix dictionary (code prefix -> canonical studio name, zero external links).",
   "studios": {
     "MD": "麻豆传媒",
     "MDX": "麻豆传媒",

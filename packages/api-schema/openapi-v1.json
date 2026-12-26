@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "AVera Server API",
-    "description": "AVera unified private media management & AI curation brain (MIT).",
+    "description": "AVera unified private media management & AI curation brain (PolyForm Noncommercial 1.0.0).",
     "version": "0.3.5-m3.5.1"
   },
   "paths": {

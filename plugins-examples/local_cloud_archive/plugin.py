@@ -1,4 +1,4 @@
-"""Local + Cloud Dual-Backup & Archive Wash-Exemption Plugin (MIT).
+"""Local + Cloud Dual-Backup & Archive Wash-Exemption Plugin.
 
 Demonstrates AVera's 6-slot plugin architecture end-to-end:
   1. `api.register_wash_filter(...)`: Automatically protects local+cloud backup pairs, archive directories,

@@ -1,4 +1,4 @@
-"""MIT starter action plugin inheriting the legacy `ok_rating` quick-pass habit externally."""
+"""AVera starter action plugin inheriting the legacy `ok_rating` quick-pass habit externally."""
 
 from __future__ import annotations
 

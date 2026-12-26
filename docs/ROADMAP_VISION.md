@@ -1,7 +1,7 @@
 # AVera 产品愿景、战略定位与完全体 V1.0 演进总纲
 
 > **文档归属**：统筹 / 策划角色维护 · 全局最高层级规划总纲。  
-> **发布哲学**：**单轨私有孵化（`private` 仓内 M0 → M5 逐层验收冻结，全程严守 100% 公开 MIT 纯净标准、零私密历史），对外一鸣惊人（待 M5 完全体 `AVera v1.0.0` 验收签字后一键转 `public` 正式发布，绝不发半成品）**。
+> **发布哲学**：**单轨私有孵化（`private` 仓内 M0 → M5 逐层验收冻结，自有代码遵循 [PolyForm Noncommercial 1.0.0](../LICENSE)，保留第三方许可、零私密历史），对外一鸣惊人（待 M5 完全体 `AVera v1.0.0` 验收签字后一键转 `public` 正式发布，绝不发半成品）**。
 
 ---
 
@@ -47,7 +47,7 @@ flowchart TD
         S4["外部订阅 / 油猴浏览器伴侣 / 磁力与 ED2K 嗅探（插件化）"]
     end
 
-    subgraph Core["对中 · AVera 统一智能大脑 server/ (MIT · FastAPI + Uvicorn)"]
+    subgraph Core["对中 · AVera 统一智能大脑 server/ (FastAPI + Uvicorn)"]
         Cat["catalog.db · canonical_key 跨源稳定主键 + 多版本 sources"]
         Usr["user.db · 观影记忆 / AI 剧情 / 色卡 / 剧照向量 / 雷达 / 完整度账本"]
         Scrape["自研抗脆弱刮削与六道治理引擎（Tier 0/1/2 分级 + 热更规则包）"]
@@ -88,7 +88,7 @@ flowchart TD
 ## 3. Monorepo 顶层目录蓝图
 
 ```text
-AVera/                            # 100% 纯净 MIT 单轨开源仓 (dogmicats/AVera)
+AVera/                            # 单轨主仓，自有代码适用根目录 LICENSE (dogmicats/AVera)
 ├── AGENTS.md                     # 跨角色协作宪章与 9 条黄金红线
 ├── docs/                         # 总策划 7 份权威蓝图（愿景 / 数据刮削 / 管家生态 / AI 体验 / 五端契约 / 工程治理 / 全端 UI 规范）
 ├── packages/
@@ -130,7 +130,7 @@ AVera/                            # 100% 纯净 MIT 单轨开源仓 (dogmicats/A
 - **服务端（`server/`）：只换外层框架壳，绝不扔掉已验证核心源码**：
   - 仅替换外层 `ThreadingHTTPServer` 与单库耦合壳子为 `FastAPI + Uvicorn` + `catalog.db/user.db`；
   - 对于旧仓 `amane-user/api/*.py`、`extensions/public/*.py`、词典数据与 8 大成熟算法（字幕 v3 与任务中心、SRT 行号拆解 + 7 道保险丝、刷一刷 4 档隐形波浪升温、OKLCH 4 色色卡、剧照 `sqlite-vec` 零样本拆解、多源演员雷达与合集降噪、拼音/简繁/三维融合检索、双维口味画像），**必须以旧源码真实函数、SQL 条件、权重公式与边界保护为直接代码底本迁入并原地拆模块重构**，严禁“看一眼旧文件总结成几句话、扔掉原代码另写一版缩水实现”。
-- **旧仓 `self` 私有能力承接与隔离原则（零丢失个人日用能力 + 主仓 100% MIT 纯净）**：
+- **旧仓 `self` 私有能力承接与隔离原则（零丢失个人日用能力 + 主仓不含私有扩展）**：
   - 上游 `sqzw-x/amane` GPL-3.0 源码、一切凭据/密钥永不入主仓；
   - 旧 `self` 版私有扩展（`pending_pick`、`favorite_ingest`、`local_delete`、`ok_rating`、`facet_merge` 等）与个人自动化链路**绝不丢弃**：
     - 其中通用高价值能力（如洗版决策滑卡、订阅去重、分类/演员合并、翻译补全）已升维内化进 AVera 核心订阅池与自治管家；
@@ -225,7 +225,7 @@ AVera/                            # 100% 纯净 MIT 单轨开源仓 (dogmicats/A
 
 | 内部里程碑 | 核心交付目标 | 硬性验收门禁（不通过不进下一阶段） |
 |---|---|---|
-| **M0 · 创世建制** | 初始化 Monorepo、MIT LICENSE、根目录 `AGENTS.md`、顶层 7 份设计总纲与治理规范、`packages/design-tokens` 自动生成器、`packages/api-schema` Golden 基准、版本与 `pre-push` 密钥扫描门禁、`compose.dev-sandbox.yml` | CI 绿灯、Token 三端生成跑通、零私密文件 |
+| **M0 · 创世建制** | 初始化 Monorepo、根许可证、根目录 `AGENTS.md`、顶层 7 份设计总纲与治理规范、`packages/design-tokens` 自动生成器、`packages/api-schema` Golden 基准、版本与 `pre-push` 密钥扫描门禁、`compose.dev-sandbox.yml` | CI 绿灯、Token 三端生成跑通、零私密文件 |
 | **M1 · 双库大脑、三源底座与无痛迁移** | `FastAPI + Uvicorn`、`catalog.db` & `user.db`（`canonical_key` + 多版本 + `user_id` 预留）、冷热目录解耦（`/data/db` vs `/data/assets`）与多级 WebP 缩略图管线、`LocalDir/NFO/STRM` & `EmbyJellyfin` & `LegacyAmane` Provider + 跨环境路径前缀映射、四通道精细化分流代理、安全会话（Cookie/429/CSRF/HMAC 签名 URL）、`/api/user/*` 兼容层、**全量旧版数据无痛迁移引擎（Web 向导 + `migrate_v3.py`：覆盖 30+ 用户表/手工覆盖转锁/字幕与封面文件/AI 与翻译缓存/幂等增量追平）**、自动定时热备与升级前强制快照、Web Direct Stream Remux | `:8780` 只读挂真片库 + 跑通旧版全量迁移与增量追平后，对账单零遗漏、Golden 回归与旧服一致；多源切换与升级回滚验证通过 |
 | **M2 · 自研抗脆弱刮削与治理引擎** | 番号与多版本解析器、Tier 0/1/2 可扩展分级刮削 + 字段级确定性优先级链、规则包热更机制、演员实体统一 + 标签清洗 + 人脸感知裁图、异常分诊收件箱与前后缀自学习、LLM 统一计价补译、预告片底层多源按需流式能力（默认功能开关隐藏，不作为 V1.0 必发项）、智能洗版与多版本管家 | 实测真片库（含正常片、脏命名片、多版本、冷盘、单源 403 故障注入）：单源挂掉不卡入库、产出格式高度一致、异常条目均带可执行解法 |
 | **M3 · 全场景 AI 体验、自治管家与开放生态** | 完整搬运并升级 AI 体验（字幕三级兜底 + 行号拆解 + 7 道保险丝、视觉轻小说故事模式、OKLCH 动态色卡、刷一刷隐形波浪升温、剧照 `sqlite-vec` 零样本拆解、人设衣橱、视觉频道、反差翻卡盲盒、三维融合检索、动态智能片单与片段精选、多源雷达）；落地**刮削后本地文件整理与重命名引擎（Organizer：默认关闭/干跑预览/伴生字幕联动/同盘原子移动与硬链/一键撤销台账）**、**片库自治管家（SLA 看门狗 + 战报卡片与次级处理页 + 外部心跳）**、**分来源订阅池（物理分离+库存实时联动+滑卡审片）**、磁力/ED2K 嗅探、**六槽位插件引擎（同步把旧 `self` 私有能力以 `/plugins` 外部插件形式平滑接过来）**与**原生 MCP Server** | 自治管家能静默跑通并交成果战报卡片，故障超 SLA 必告警并可一键交由 MCP AI 诊断调优；文件整理干跑/伴生搬迁/一键撤销验证零丢片零覆盖；插件热加载与旧 `self` 插件接入验收通过 |
