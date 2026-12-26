@@ -23,7 +23,7 @@ from server.domains.library_art import apply_detail_art, stills_pending
 from server.domains.catalog_removal import MetadataRemoval, removal_revision
 from server.domains.source_parts import order_parts, part_fields
 from server.network.windows_home import local_control
-from server.auth import AuthPrincipal, is_lan_ip
+from server.auth import SESSION_COOKIE_NAME, AuthPrincipal, is_lan_ip
 from server.config import DEFAULT_PORT, FINISH_RATIO, MDNS_SERVICE_TYPE, VERSION, ProxyChannelsConfig
 from server.context import AppContext
 from server.db.canonical import normalize_number
@@ -493,7 +493,18 @@ def build_v1_router() -> APIRouter:
         return ctx.lan_discovery.build_public_payload()
 
     @router.get("/capabilities")
-    def capabilities(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def capabilities(request: Request, response: Response, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["Vary"] = "Authorization, Cookie"
+        # Only interactive admin sessions can prefill the migration wizard.
+        # This public startup probe must not record activity or fall back from a stale bearer.
+        scheme, _, value = request.headers.get("authorization", "").strip().partition(" ")
+        bearer = scheme.lower() == "bearer"
+        sid = value.strip() if bearer else request.cookies.get(SESSION_COOKIE_NAME, "").strip()
+        show_paths = False
+        if sid and "token" not in request.query_params:
+            session = ctx.auth._resolve_session(sid, "bearer" if bearer else "cookie", touch=False)
+            show_paths = session is not None and session.is_admin
         return {
             "version": VERSION,
             "setup_required": not ctx.auth.has_any_user(),
@@ -518,12 +529,12 @@ def build_v1_router() -> APIRouter:
             },
             "plugins": ctx.plugins.capabilities_summary(),
             "storage": {
-                "db_dir": str(ctx.settings.db_dir),
-                "assets_dir": str(ctx.settings.assets_dir),
+                "db_dir": str(ctx.settings.db_dir) if show_paths else "",
+                "assets_dir": str(ctx.settings.assets_dir) if show_paths else "",
                 "decoupled": ctx.settings.db_dir.resolve() != ctx.settings.assets_dir.resolve(),
-                "default_legacy_dir": ctx.settings.legacy_amane_dir,
-                "default_legacy_user_dir": ctx.settings.legacy_user_dir,
-                "default_legacy_resources_dir": ctx.settings.legacy_resources_dir,
+                "default_legacy_dir": ctx.settings.legacy_amane_dir if show_paths else "",
+                "default_legacy_user_dir": ctx.settings.legacy_user_dir if show_paths else "",
+                "default_legacy_resources_dir": ctx.settings.legacy_resources_dir if show_paths else "",
             },
         }
 
