@@ -88,6 +88,7 @@ export interface BrowseRequest {
   offset: number;
   limit: number;
   incognito: boolean;
+  seed?: number;
 }
 
 export interface BrowseResponse {

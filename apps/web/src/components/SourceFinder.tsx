@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Copy, FileSearch, Magnet } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
@@ -23,15 +23,29 @@ type LibraryMatchProps =
       shelf?: undefined;
       scope: string;
       onAssigned?: (result: { item_id: number; old_item_id: number }) => void;
+      externalOpen?: boolean;
+      onExternalOpenChange?: (open: boolean) => void;
+      hideTrigger?: boolean;
     }
   | {
       item?: undefined;
       shelf: ShelfFileTarget;
       scope: string;
       onAssigned?: (result: { item_id: number; old_item_id: number }) => void;
+      externalOpen?: boolean;
+      onExternalOpenChange?: (open: boolean) => void;
+      hideTrigger?: boolean;
     };
 
-export function LibraryMatch({ item, shelf, scope, onAssigned }: LibraryMatchProps) {
+export function LibraryMatch({
+  item,
+  shelf,
+  scope,
+  onAssigned,
+  externalOpen,
+  onExternalOpenChange,
+  hideTrigger = false,
+}: LibraryMatchProps) {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const { authUser, pushToast } = useApp();
@@ -46,11 +60,28 @@ export function LibraryMatch({ item, shelf, scope, onAssigned }: LibraryMatchPro
   const itemId = item?.id ?? 0;
   const targetNumber = shelf ? shelfNumber : (item?.number || '');
   const targetTitle = shelf ? (shelf.title || '') : (item?.title || '');
-  const [open, setOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
+  const isControlled = typeof externalOpen === 'boolean';
+  const open = isControlled ? externalOpen : internalOpen;
+  const setOpen = (next: boolean) => {
+    if (isControlled) onExternalOpenChange?.(next);
+    else setInternalOpen(next);
+  };
   const [input, setInput] = useState(targetNumber);
   const [term, setTerm] = useState('');
   const [page, setPage] = useState(0);
   const [pick, setPick] = useState<FileCandidate | null>(null);
+  const prevControlledOpenRef = useRef(false);
+  useEffect(() => {
+    if (!isControlled) return;
+    if (open && !prevControlledOpenRef.current) {
+      setTerm(input.trim());
+      setPage(0);
+      setPick(null);
+    }
+    prevControlledOpenRef.current = open;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isControlled, open]);
   const files = useQuery({
     queryKey: isShelf
       ? ['radar-shelf-files', scope, shelfNumber, term, page]
@@ -59,7 +90,7 @@ export function LibraryMatch({ item, shelf, scope, onAssigned }: LibraryMatchPro
       isShelf
         ? findRadarShelfFiles(shelfNumber, term, page * 20)
         : findLibraryFiles(itemId, term, page * 20),
-    enabled: isShelf ? open && canUseShelf && Boolean(shelfNumber) : itemId > 0,
+    enabled: isShelf ? open && canUseShelf && Boolean(shelfNumber) : itemId > 0 && (open || !hideTrigger),
     staleTime: 0,
     retry: false,
   });
@@ -121,6 +152,7 @@ export function LibraryMatch({ item, shelf, scope, onAssigned }: LibraryMatchPro
   const search = () => { setTerm(input.trim()); setPage(0); setPick(null); pair.reset(); };
   const fromLabel = pick ? [pick.number, pick.title].filter(Boolean).join(' ') : '';
   const toLabel = [targetNumber, targetTitle].filter(Boolean).join(' ');
+  if (hideTrigger && !open && !pick && !(files.data?.assigned?.length)) return null;
   return (
     <div className="space-y-2 min-w-0">
       {!isShelf && files.data?.assigned.map(f => (
@@ -129,13 +161,15 @@ export function LibraryMatch({ item, shelf, scope, onAssigned }: LibraryMatchPro
           <GlassCapsule size="sm" disabled={pair.isPending} onClick={() => setPick(f)}>撤销指定</GlassCapsule>
         </div>
       ))}
-      <GlassCapsule size="sm" disabled={pair.isPending} active={open} onClick={() => {
-        if (!open) search();
-        setPick(null);
-        setOpen(!open);
-      }}>
-        <FileSearch className="size-4" />{open ? '收起查找' : '指定库内文件'}
-      </GlassCapsule>
+      {!hideTrigger ? (
+        <GlassCapsule size="sm" disabled={pair.isPending} active={open} onClick={() => {
+          if (!open) search();
+          setPick(null);
+          setOpen(!open);
+        }}>
+          <FileSearch className="size-4" />{open ? '收起查找' : '指定库内文件'}
+        </GlassCapsule>
+      ) : null}
       {open && !pick && (
         <div className="space-y-2">
           <form className="flex gap-2 items-center" onSubmit={e => { e.preventDefault(); search(); }}>
@@ -257,29 +291,66 @@ export function LinkFinder({ code, scope, catalogId }: { code: string; scope: st
 export function SourceFinder({ item, compact = false }: { item: MediaItem; compact?: boolean }) {
   const { authUser, transportCfg } = useApp();
   const [sniffOpen, setSniffOpen] = useState(false);
+  const [libMatchOpen, setLibMatchOpen] = useState(false);
   if (!authUser || transport.isDemoMode()) return null;
   const scope = getAccountSessionKey(authUser, transportCfg);
   const code = item.canonical_key || item.number;
   const canSniff = code && !['cn_selfie', 'clip', 'comic_3d'].includes(item.content_type || '')
     && !code.startsWith('NONSTD-') && !/[/?#]/.test(code);
+  const isAdmin = authUser.role === 'admin';
   const needsImmediateSniff = Boolean(canSniff && (item.is_online === false || item.source_count === 0));
 
-  if (compact && !needsImmediateSniff) {
+  if (compact) {
+    if (!canSniff && !isAdmin) return null;
     return (
-      <div className="pt-2 border-t border-white/[0.06] space-y-2.5 text-xs text-[var(--text-dim)]" key={scope + item.id}>
+      <div className="space-y-2.5 text-xs text-[var(--text-dim)]" key={scope + item.id}>
         <div className="flex flex-wrap items-center gap-2">
           {canSniff ? (
-            <GlassCapsule size="sm" active={sniffOpen} onClick={() => setSniffOpen((v) => !v)}>
+            <GlassCapsule
+              size="sm"
+              active={sniffOpen}
+              onClick={() => {
+                setSniffOpen((v) => {
+                  const next = !v;
+                  if (next) setLibMatchOpen(false);
+                  return next;
+                });
+              }}
+            >
               <Magnet className="size-3.5 text-[var(--ink)]" />
               {sniffOpen ? '收起搜源' : '搜寻其他版本'}
             </GlassCapsule>
           ) : null}
-          {authUser.role === 'admin' ? <LibraryMatch item={item} scope={scope} /> : null}
+          {isAdmin ? (
+            <GlassCapsule
+              size="sm"
+              active={libMatchOpen}
+              onClick={() => {
+                setLibMatchOpen((v) => {
+                  const next = !v;
+                  if (next) setSniffOpen(false);
+                  return next;
+                });
+              }}
+            >
+              <FileSearch className="size-3.5 text-[var(--ink)]" />
+              {libMatchOpen ? '收起查找' : '指定库内文件'}
+            </GlassCapsule>
+          ) : null}
         </div>
         {canSniff && sniffOpen ? (
           <div className="pt-1">
             <LinkFinder code={code} scope={scope} catalogId={item.id} />
           </div>
+        ) : null}
+        {isAdmin ? (
+          <LibraryMatch
+            item={item}
+            scope={scope}
+            externalOpen={libMatchOpen}
+            onExternalOpenChange={setLibMatchOpen}
+            hideTrigger
+          />
         ) : null}
       </div>
     );
@@ -292,7 +363,7 @@ export function SourceFinder({ item, compact = false }: { item: MediaItem; compa
         : <details><summary className="cursor-pointer py-2">查找其他版本</summary>
             <LinkFinder code={code} scope={scope} catalogId={item.id} />
           </details>)}
-      {authUser.role === 'admin' && <LibraryMatch item={item} scope={scope} />}
+      {isAdmin && <LibraryMatch item={item} scope={scope} />}
     </div>
   );
 }

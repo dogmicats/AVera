@@ -121,8 +121,15 @@ function renderReportPng(data: ShareReportPayload, mode: SatisfactionLabelMode):
     { label: '活跃天数 / 最长连看', val: `${data.activeDays} 天`, sub: `最长连续 ${data.maxStreak} 天打卡` },
     {
       label: peakMinuteLabel,
-      val: data.avgMinute > 0 ? `第 ${Math.round(data.avgMinute)} 分钟` : formatPeakHour(data.peakHour),
-      sub: `火力峰值 ${formatPeakHour(data.peakHour)}`,
+      val: data.avgMinute > 0 ? `第 ${Math.round(data.avgMinute)} 分` : '待片内打卡',
+      sub:
+        data.avgMinute <= 0
+          ? data.peakHour >= 0
+            ? `常在 ${String(data.peakHour).padStart(2, '0')}:00 时段打卡 · 播放时打卡记分钟`
+            : '播放视频时点打卡可记录片内分钟'
+          : data.peakHour >= 0
+            ? `常在 ${String(data.peakHour).padStart(2, '0')}:00 时段打卡`
+            : '按播放器内打卡时刻统计',
     },
   ];
   const cardW = (W - 144 - 28) / 2;
@@ -335,9 +342,17 @@ export const ShareableReportCardModal: React.FC<{
                 {cardMode === 'direct' ? '平均交卷时刻' : '平均高光时刻'}
               </div>
               <div className="text-lg font-extrabold text-white mt-0.5 tabular-nums">
-                {data.avgMinute > 0 ? `第 ${Math.round(data.avgMinute)} 分钟` : formatPeakHour(data.peakHour)}
+                {data.avgMinute > 0 ? `第 ${Math.round(data.avgMinute)} 分` : '待片内打卡'}
               </div>
-              <div className="text-[10px] text-[var(--text-faint)]">峰值 {formatPeakHour(data.peakHour)}</div>
+              <div className="text-[10px] text-[var(--text-faint)]">
+                {data.avgMinute <= 0
+                  ? data.peakHour >= 0
+                    ? `常在 ${String(data.peakHour).padStart(2, '0')}:00 时段打卡 · 播放时打卡记分钟`
+                    : '播放视频时点打卡可记录片内分钟'
+                  : data.peakHour >= 0
+                    ? `常在 ${String(data.peakHour).padStart(2, '0')}:00 时段打卡`
+                    : '按播放器内打卡时刻统计'}
+              </div>
             </div>
           </div>
 

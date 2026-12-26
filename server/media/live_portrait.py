@@ -379,15 +379,15 @@ def _group_target(refs, bgr, faces, assets_dir, *, observations=None, shape=None
     scores = []
     for i, face in enumerate(faces):
         if observations is None:
-            ok, sim = verify_actor_identity(refs, bgr, [face], assets_dir, min_cos=.36)
+            ok, sim = verify_actor_identity(refs, bgr, [face], assets_dir, min_cos=.30)
         else:
-            ok, sim = verify_vectors(refs, [observations[i]], assets_dir, min_cos=.36)
+            ok, sim = verify_vectors(refs, [observations[i]], assets_dir, min_cos=.30)
         if (ok and sim < 0) or not -1 <= sim <= 1.00001:
             return None  # identity model unavailable or invalid observation
         scores.append((sim, i, ok))
     scores.sort(reverse=True)
     best, idx, matched = scores[0]
-    if not matched or best < .36 or best - scores[1][0] < .06:
+    if not matched or best < .30 or best - scores[1][0] < .045:
         return None
     height, width = shape if shape is not None else bgr.shape[:2]
     cw, ch, left, top = _portrait_rect(faces[idx], width, height)
@@ -398,7 +398,7 @@ def _group_target(refs, bgr, faces, assets_dir, *, observations=None, shape=None
     return faces[idx], best
 
 
-def _evaluate(jpg: bytes, ref_features, assets_dir, *, info=None):
+def _evaluate(jpg: bytes, ref_features, assets_dir, *, info=None, solo_credit: bool = False):
     limit_cv2_threads()
     info = info if info is not None else inspect_portrait_bytes(jpg, video_frame=True)
     if info.get("reject_reason") == "excess_faces":
@@ -434,16 +434,17 @@ def _evaluate(jpg: bytes, ref_features, assets_dir, *, info=None):
         detail = info["sharpness"][next(i for i, f in enumerate(faces) if f is face)]
     else:
         detail = _portrait_detail(bgr, _portrait_rect(face, w, h), bounds)
-    if not math.isfinite(detail) or detail < 30:
+    if not math.isfinite(detail) or detail < 18:
         info["skip"] = "unclear"
         return None
     if count == 1:
+        min_cos = .23 if solo_credit else .25
         if measurements is None:
-            match, sim = verify_actor_identity(ref_features or [], bgr, faces, assets_dir, min_cos=.28)
+            match, sim = verify_actor_identity(ref_features or [], bgr, faces, assets_dir, min_cos=min_cos)
         else:
-            match, sim = verify_vectors(ref_features or [], list(measurements), assets_dir, min_cos=.28)
+            match, sim = verify_vectors(ref_features or [], list(measurements), assets_dir, min_cos=min_cos)
         info["similarity"] = sim
-        if not match or (ref_features and not .28 <= sim <= 1.00001):
+        if not match or (ref_features and not min_cos <= sim <= 1.00001):
             info["skip"] = "identity"
             return None
     score = confidence * min(area, .25) * (1 + max(0., sim))
@@ -484,7 +485,7 @@ def _lead(info):
             or info.get("skip") == "identity" and .20 <= info.get("similarity", -1.) < .28)
 
 
-def _motion_plan(evidence, source, refs, assets, ts, duration, pose, verify, cancelled, deadline):
+def _motion_plan(evidence, source, refs, assets, ts, duration, pose, verify, cancelled, deadline, *, solo_credit=False):
     def observe(at):
         if round(at*1000) == round(ts*1000):
             return pose
@@ -494,7 +495,7 @@ def _motion_plan(evidence, source, refs, assets, ts, duration, pose, verify, can
             return None
         if info.get("reject_reason") == "detector_unavailable":
             raise portrait_motion.Unavailable
-        if _evaluate(jpg, refs, assets, info=info):
+        if _evaluate(jpg, refs, assets, info=info, solo_credit=solo_credit):
             return info["pose"]
         return None
 
@@ -651,6 +652,12 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
             try:
                 verify()
                 duration = _sample_length(path, length)
+                if length <= 0 and duration > 0 and getattr(source, "file_id", 0) > 0:
+                    try:
+                        with db.catalog_db() as conn:
+                            conn.execute("UPDATE catalog_sources SET duration_sec=? WHERE id=? AND duration_sec<=0", (duration, source.file_id))
+                    except Exception:
+                        pass
                 durations[iid] = duration
                 points = _timestamps(duration, seed_offset)
                 if source and not seed_offset:
@@ -726,7 +733,7 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
             continue
         visited.add(iid)
         decoded += 1
-        result = _evaluate(jpg, ref_features, assets_dir, info=info)
+        result = _evaluate(jpg, ref_features, assets_dir, info=info, solo_credit=(cast_sizes.get(iid, 2) == 1))
         if (result is None and source and ref_features and nearby_budget > 0 and _lead(info)):
             dur = durations.get(iid, 0)
             if dur <= 0 or dur > 3:
@@ -766,7 +773,7 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                                 "error": "本地人脸检测组件暂不可用。请检查安装文件后重试，原头像已保留。"}
                     if not n_info or n_info.get("reject_reason") == "invalid_image":
                         continue
-                    n_res = _evaluate(n_jpg, ref_features, assets_dir, info=n_info)
+                    n_res = _evaluate(n_jpg, ref_features, assets_dir, info=n_info, solo_credit=(cast_sizes.get(iid, 2) == 1))
                     if n_res:
                         result = n_res
                         ts = near_ts
@@ -819,7 +826,7 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                         try:
                             plan = _motion_plan(
                                 evidence, sources[iid], ref_features, assets_dir, ts,
-                                durations.get(iid, 0), pose, verify_enc, encode_cancelled, encode_deadline)
+                                durations.get(iid, 0), pose, verify_enc, encode_cancelled, encode_deadline, solo_credit=(cast_sizes.get(iid, 2) == 1))
                         except portrait_motion.Unavailable:
                             return {"ok": False, "reason": "detector_unavailable",
                                     "error": "本地人脸检测组件暂不可用。请检查安装文件后重试，原头像已保留。"}

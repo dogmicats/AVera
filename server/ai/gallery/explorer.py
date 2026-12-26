@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime
 import hashlib
 import json
+import random
 import threading
 from itertools import islice
 import time
@@ -436,7 +437,12 @@ class Gallery:
             eligible, key=lambda t: (t not in CLASSICS, -len(eligible[t]), t))]
         return groups, singles
 
-    def _featured(self, combos, single):
+    def _featured(self, combos, single, *, seed=0):
+        if seed:
+            combos, single = list(combos), list(single)
+            rng = random.Random(f"{self._revision}:{seed}")
+            rng.shuffle(combos)
+            rng.shuffle(single)
         # Reject redundant combinations by comparing their actual photo sets.
         # The category tabs always retain their independent, rare entries.
         shown = []
@@ -492,7 +498,10 @@ class Gallery:
                     if card:
                         yield card
 
-    def _alternatives(self, frequent):
+    def _alternatives(self, frequent, *, seed=0):
+        if seed:
+            frequent = list(frequent)
+            random.Random(f"{self._revision}:{seed}:alternatives").shuffle(frequent)
         for source in frequent:
             original, rest = Query.read(source["query"]).expand()
             if (rest or len(original.groups) < 2 or original.refs or original.words & ACTIVE_ONLY
@@ -518,8 +527,9 @@ class Gallery:
                             yield card
                             break
 
-    def sections(self, view):
+    def sections(self, view, *, seed=0):
         self.covers.view = view
+        self.covers.seed = seed
         rows = []
         def add(name, title, cards):
             if group := list(cards):
@@ -549,10 +559,10 @@ class Gallery:
             for record in ("saved", "visits"):
                 frequent.extend(islice(self._records(record), 6))
             frequent.extend(islice(self._common(), 3))
-        add("featured", "精选画面", self._featured(combos, single))
+        add("featured", "精选画面", self._featured(combos, single, seed=seed))
         add("frequent", "你常看的方向" if self.personalized else "已固定", frequent)
         if self.personalized:
-            add("alternate", "换个口味", islice(self._alternatives(frequent), 6))
+            add("alternate", "换个口味", islice(self._alternatives(frequent, seed=seed), 6))
         return rows
 
     def browse(self, options):
@@ -617,7 +627,7 @@ class Gallery:
                 "unthemed": len(self.unthemed),
             },
             revision=self.revision(), preferences=self.state["prefs"], tabs=_tab_names(self.singles),
-            terms=terms, sections=[] if exploring else self.sections(options.view),
+            terms=terms, sections=[] if exploring else self.sections(options.view, seed=options.seed),
             photos=[self.photo(p, effective) for p in selected],
             total=len(ranked), works=len({p.iid for p in ranked}), more=limit < len(ranked),
             suggestions=refine(ranked, effective) if ranked else [],

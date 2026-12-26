@@ -513,43 +513,72 @@ export const WorkIntent: React.FC<WorkIntentProps> = ({ itemId, onOpenVersion, p
     if (!hint) return null;
     return <button type="button" className="text-xs text-[var(--ink)]" onClick={onManage}>{hint} ›</button>;
   }
-  // 文件页里「已满足且无进行中/异常任务」的订阅记录，收成一行安静状态条，不抢版本列表的主角位。
-  const hasActiveOrAttentionJob = jobs.some((j) => {
+  // 文件页里对已有片源的收录状态，始终收成安静的一行状态条（仅在存在进行中/异常任务时附加一行任务提醒），不抢版本列表的主角位。
+  const attentionJobs = jobs.filter((j) => {
     const st = formatJobState(j.state);
     return st.needsReview || ['进行中', '排队中', '已暂停', '失败'].includes(st.label);
   });
-  const isCompactSatisfiedInFiles =
-    placement === 'files' &&
-    data.owned &&
-    !isWanted &&
-    !isTombstoned &&
-    !isDeferred &&
-    !isReadOnlyStage &&
-    !targetArrivedOffline &&
-    !hasActiveOrAttentionJob &&
-    (data.target_met || isFulfilled);
 
-  if (isCompactSatisfiedInFiles) {
+  if (placement === 'files' && data.owned) {
     const completedProviders = dedupeTexts(
       jobs
         .filter((j) => formatJobState(j.state).label === '已完成')
         .map((j) => (sanitizeText(j.provider) === 'thunder' ? '迅雷' : sanitizeText(j.provider))),
     );
+    const quietBadge = isTombstoned
+      ? '已跳过'
+      : targetArrivedOffline
+        ? '目标版暂离线'
+        : isWanted
+          ? '想看'
+          : isDeferred
+            ? '稍后决定'
+            : data.target_met
+              ? '目标已满足'
+              : statusLabel || '已收录';
     const summaryBits = [
-      completedProviders.length > 0 ? `经由${completedProviders.join(' / ')}下载收录` : origins.length > 0 ? `来自${origins[0]}` : '已在库中',
-      savedTargetText ? `已满足 ${savedTargetText}` : '',
+      completedProviders.length > 0
+        ? `经由${completedProviders.join(' / ')}下载收录`
+        : origins.length > 0
+          ? `来自${origins[0]}`
+          : '',
+      savedTargetText
+        ? data.target_met
+          ? `已满足 ${savedTargetText}`
+          : `等待 ${savedTargetText}`
+        : '',
+      isReadOnlyStage ? (progressLabel || READ_ONLY_STAGE_TEXT[stage] || '当前状态只读') : '',
+      !isReadOnlyStage && isWanted && resourceCount > 0 ? `已有 ${resourceCount} 条资源线索` : '',
     ].filter(Boolean);
+
     return (
       <section aria-label="收录状态" className="min-w-0 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-white/[0.025] px-3 py-2 text-xs">
           <div className="flex flex-wrap items-center gap-2 min-w-0 text-[11px] text-[var(--text-dim)]">
-            <span className="inline-flex items-center gap-1 text-[var(--ink)] font-medium shrink-0">
+            <span
+              className={`inline-flex items-center gap-1 font-medium shrink-0 ${
+                targetArrivedOffline
+                  ? 'text-[var(--gold)]'
+                  : isTombstoned
+                    ? 'text-[var(--text-faint)]'
+                    : 'text-[var(--ink)]'
+              }`}
+            >
               <CheckCircle2 className="w-3.5 h-3.5" />
-              {data.target_met ? '目标已满足' : '已收录'}
+              {quietBadge}
             </span>
             {summaryBits.length > 0 ? <span className="truncate">{summaryBits.join(' · ')}</span> : null}
           </div>
           <div className="flex flex-wrap items-center gap-3 shrink-0 text-[11px]">
+            {canJumpMatchedVersion ? (
+              <button
+                type="button"
+                onClick={() => onOpenVersion?.(matchedSourceId)}
+                className="cursor-pointer font-medium text-[var(--ink)] hover:underline"
+              >
+                定位版本 ›
+              </button>
+            ) : null}
             {hasJobs ? (
               <button
                 type="button"
@@ -559,18 +588,55 @@ export const WorkIntent: React.FC<WorkIntentProps> = ({ itemId, onOpenVersion, p
                 下载记录 ›
               </button>
             ) : null}
-            <button
-              type="button"
-              aria-expanded={targetOpen}
-              disabled={Boolean(submitting)}
-              onClick={toggleTargetPanel}
-              className="inline-flex cursor-pointer items-center gap-1 text-[var(--text-dim)] hover:text-[var(--ink)] transition-colors"
-            >
-              <span>{hasSavedTarget ? '修改等待条件' : '等其他版本'}</span>
-              <ChevronDown className={`size-3 transition-transform ${targetOpen ? 'rotate-180' : ''}`} />
-            </button>
+            {!isReadOnlyStage && isWanted ? (
+              <button
+                type="button"
+                disabled={Boolean(submitting)}
+                onClick={() => void submitChoice('cancel')}
+                className="cursor-pointer text-[var(--text-dim)] hover:text-white transition-colors disabled:opacity-50"
+              >
+                {submitting === 'cancel' ? '处理中…' : '取消想看'}
+              </button>
+            ) : null}
+            {!isReadOnlyStage ? (
+              <button
+                type="button"
+                aria-expanded={targetOpen}
+                disabled={Boolean(submitting)}
+                onClick={toggleTargetPanel}
+                className="inline-flex cursor-pointer items-center gap-1 text-[var(--text-dim)] hover:text-[var(--ink)] transition-colors"
+              >
+                <span>{hasSavedTarget ? '修改等待条件' : '等其他版本'}</span>
+                <ChevronDown className={`size-3 transition-transform ${targetOpen ? 'rotate-180' : ''}`} />
+              </button>
+            ) : null}
           </div>
         </div>
+        {attentionJobs.length > 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--gold)]/30 bg-[var(--gold)]/[0.07] px-3 py-1.5 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2 min-w-0 text-[var(--text-dim)]">
+              {attentionJobs.slice(0, 2).map((job, idx) => {
+                const st = formatJobState(job.state);
+                const provider = sanitizeText(job.provider) === 'thunder' ? '迅雷' : sanitizeText(job.provider);
+                const prog = st.label === '进行中' ? formatJobProgress(job.progress) : '';
+                return (
+                  <span key={`${String(job.task_id ?? idx)}-${idx}`} className="inline-flex items-center gap-1.5">
+                    <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${st.tone}`}>{st.label}</span>
+                    {provider ? <span className="text-[var(--text-primary)]">{provider}</span> : null}
+                    {prog ? <span className="tabular-nums text-[var(--text-faint)]">{prog}</span> : null}
+                  </span>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() => navigate(hasReviewJob ? '/downloads?tab=review' : '/downloads')}
+              className="cursor-pointer font-medium text-[var(--gold)] hover:underline shrink-0"
+            >
+              前往下载中心 ›
+            </button>
+          </div>
+        ) : null}
         {localError ? <p className="text-xs text-[var(--danger)]">{localError}</p> : null}
         {targetEditor}
       </section>

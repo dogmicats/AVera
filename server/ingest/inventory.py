@@ -167,3 +167,40 @@ class OwnedEdition:
             target.subtitled or bool(advanced.get("subtitled")),
         )
         return self.measured.meets(requested)
+
+
+def _heal_rows(ctx, rows):
+    from server.providers.fs_probe import PathState, probe_path
+    found = []
+    for row in rows:
+        result = probe_path(ctx.resolve_local_media_path(row["file_path"]))
+        size = getattr(result.stat, "st_size", 0)
+        if result.state == PathState.PRESENT_FILE and size > 0:
+            found.append((int(size), int(row["id"]), row["file_path"]))
+    if not found:
+        return 0
+    changed = 0
+    with ctx.db.catalog_db() as conn:
+        for size, source_id, path in found:
+            cursor = conn.execute("UPDATE catalog_sources SET is_online=1, file_size=CASE WHEN file_size>0 THEN file_size ELSE ? END, updated_at=CURRENT_TIMESTAMP WHERE id=? AND file_path=? AND is_online=0 AND is_strm=0 AND provider IN ('local','legacy_amane')", (size, source_id, path))
+            changed += cursor.rowcount
+    if changed:
+        ctx.query_builder.invalidate_catalog()
+    return changed
+
+
+def heal_item_offline_sources(ctx, item_id: int) -> int:
+    with ctx.db.catalog_db() as conn:
+        rows = conn.execute("SELECT id,file_path FROM catalog_sources WHERE item_id=? AND is_online=0 AND is_strm=0 AND provider IN ('local','legacy_amane') AND file_path!=''", (item_id,)).fetchall()
+    return _heal_rows(ctx, rows) if rows else 0
+
+
+def heal_false_offline_sources(ctx, *, max_checks: int = 800) -> int:
+    from server.providers.fs_probe import PathState, probe_path
+    with ctx.db.catalog_db() as conn:
+        libs = conn.execute("SELECT library_key,root_path FROM libraries WHERE provider IN ('local','legacy_amane') AND root_path!=''").fetchall()
+        reachable = [r["library_key"] for r in libs if probe_path(ctx.resolve_local_media_path(r["root_path"])).state == PathState.PRESENT_DIR]
+        if not reachable or max_checks <= 0:
+            return 0
+        rows = conn.execute("SELECT id,file_path FROM catalog_sources WHERE is_online=0 AND is_strm=0 AND provider IN ('local','legacy_amane') AND file_path!='' AND library_key IN (SELECT value FROM json_each(?)) LIMIT ?", (json.dumps(reachable), max_checks)).fetchall()
+    return _heal_rows(ctx, rows)

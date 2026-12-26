@@ -227,7 +227,9 @@ export const PlayerPage: React.FC = () => {
   );
   const [plotOnly, setPlotOnly] = useState(initialPlotOnly);
   const [skipBackFrom, setSkipBackFrom] = useState<number | null>(null);
-  const [remuxMode, setRemuxMode] = useState<'auto' | 'direct' | 'remux'>('auto');
+  const [remuxMode, setRemuxMode] = useState<'auto' | 'direct' | 'remux' | 'transcode'>('auto');
+  const [transcodeOriginSec, setTranscodeOriginSec] = useState(0);
+  const autoTranscodeTriedRef = useRef<string>('');
   const [nativeState, setNativeState] = useState<NativeMpvState | null>(null);
   const [nativeReadyToken, setNativeReadyToken] = useState('');
   const [subOffMark, setSubOffMark] = useState({ scope: '', seq: 0 });
@@ -330,6 +332,7 @@ export const PlayerPage: React.FC = () => {
     desktop_smb_path?: string;
     play_direct?: string;
     play_remux?: string;
+    play_transcode?: string;
     version_tags?: string[];
     is_online?: number | boolean;
     duration_sec?: number;
@@ -479,13 +482,18 @@ export const PlayerPage: React.FC = () => {
 
   const needsRemuxInWeb = !useNativeMpv && mayNeedExternalPlayer(primarySource?.file_path || detail?.files?.[0]?.path);
   const effectiveRemux = remuxMode === 'remux' || (remuxMode === 'auto' && needsRemuxInWeb);
+  const isTranscodeMode = !useNativeMpv && remuxMode === 'transcode' && Boolean(primarySource?.play_transcode);
 
-  const signedStreamPath = effectiveRemux
-    ? primarySource?.play_remux || primarySource?.play_direct
-    : primarySource?.play_direct || primarySource?.play_remux;
+  const signedStreamPath = isTranscodeMode && primarySource?.play_transcode
+    ? `${primarySource.play_transcode}${transcodeOriginSec > 0 ? `${primarySource.play_transcode.includes('?') ? '&' : '?'}start=${Math.floor(transcodeOriginSec)}` : ''}`
+    : effectiveRemux
+      ? primarySource?.play_remux || primarySource?.play_direct
+      : primarySource?.play_direct || primarySource?.play_remux;
   const canSwitchToRemux =
-    !effectiveRemux && !(primarySource as { is_strm?: boolean } | undefined)?.is_strm &&
+    !effectiveRemux && !isTranscodeMode && !(primarySource as { is_strm?: boolean } | undefined)?.is_strm &&
     Boolean(primarySource?.play_remux && primarySource.play_remux !== primarySource.play_direct);
+  const canSwitchToTranscode =
+    !useNativeMpv && remuxMode !== 'transcode' && Boolean(primarySource?.play_transcode);
 
   // Wait until item/source metadata resolves so <video> NEVER fires a throwaway cloud stream that collides on FUSE!
   const waitingForKeyedSource = Boolean(effectiveKey) && !matchedSource && Boolean(canonicalKey) && v1Loading;
@@ -524,7 +532,19 @@ export const PlayerPage: React.FC = () => {
   // Never invent a two-hour cut while metadata is pending or a link has expired.
   const sourceSeconds = Number(primarySource?.duration_sec || 0);
   const catalogSeconds = v1Sources.length <= 1 && !requestedSourceMissing ? Number(detail?.duration || 0) : 0;
-  const totalSec = [duration, sourceSeconds, catalogSeconds].find(n => Number.isFinite(n) && n > 0) ?? 0;
+  const knownSourceSeconds = [sourceSeconds, catalogSeconds].find((n) => Number.isFinite(n) && n > 0) ?? 0;
+  const totalSec = (
+    isTranscodeMode || effectiveRemux
+      ? [sourceSeconds, catalogSeconds, duration]
+      : [duration, sourceSeconds, catalogSeconds]
+  ).find((n) => Number.isFinite(n) && n > 0) ?? 0;
+  const transcodeOffset = isTranscodeMode ? transcodeOriginSec : 0;
+  const transcodeOffsetRef = useRef(transcodeOffset);
+  transcodeOffsetRef.current = transcodeOffset;
+  const isTranscodeModeRef = useRef(isTranscodeMode);
+  isTranscodeModeRef.current = isTranscodeMode;
+  const knownSourceSecondsRef = useRef(knownSourceSeconds);
+  knownSourceSecondsRef.current = knownSourceSeconds;
 
   const activeSourceToken = useNativeMpv
     ? streamReady && absPlayUrl
@@ -700,10 +720,35 @@ export const PlayerPage: React.FC = () => {
   const noVideoTrackRef = useRef<{ token: string; time: number; at: number } | null>(null);
   const hasVideoDimensions = (v: HTMLVideoElement): boolean => v.videoWidth > 0 && v.videoHeight > 0;
   const resetNoVideoTrackState = () => { noVideoTrackRef.current = null; };
+  const tryAutoSwitchToTranscode = (reasonHud: string): boolean => {
+    const tryKey = `${metaId}:${primarySourceFileKey}`;
+    if (
+      useNativeMpv ||
+      remuxMode === 'transcode' ||
+      !primarySource?.play_transcode ||
+      autoTranscodeTriedRef.current === tryKey
+    ) {
+      return false;
+    }
+    autoTranscodeTriedRef.current = tryKey;
+    const resumeSec = Math.max(
+      0,
+      Math.floor(confirmedPlayedRef.current?.pos || liveCurrentTimeRef.current || validStartSec || 0),
+    );
+    setTranscodeOriginSec(resumeSec);
+    setPlayError('');
+    setBuffering(true);
+    setRemuxMode('transcode');
+    flashHud(reasonHud);
+    return true;
+  };
   const failNoVideoTrackPlayback = (v: HTMLVideoElement) => {
     resetNoVideoTrackState();
     if (!v.paused) v.pause();
     clearUnstableBuffer();
+    if (tryAutoSwitchToTranscode('当前视频编码浏览器不支持直播，已自动切换兼容模式')) {
+      return;
+    }
     setBuffering(false);
     setPlaying(false);
     if (hideTimerRef.current !== null) {
@@ -804,8 +849,15 @@ export const PlayerPage: React.FC = () => {
         v.readyState >= 2 && hasVideoDimensions(v) &&
         Number.isFinite(v.currentTime)
       ) {
-        pos = v.currentTime;
-        if (Number.isFinite(v.duration) && v.duration > 0) dur = v.duration;
+        const offset = isTranscodeModeRef.current ? transcodeOffsetRef.current : 0;
+        pos = v.currentTime + offset;
+        if (isTranscodeModeRef.current) {
+          if (knownSourceSecondsRef.current > 0) {
+            dur = knownSourceSecondsRef.current;
+          }
+        } else if (Number.isFinite(v.duration) && v.duration > 0) {
+          dur = v.duration;
+        }
         ended = ended || v.ended;
       }
     } else {
@@ -816,8 +868,14 @@ export const PlayerPage: React.FC = () => {
       }
     }
 
-    const effectiveDur = Number.isFinite(dur) && dur > 0 ? dur
-      : totalSecRef.current.token === session.sourceToken ? totalSecRef.current.seconds : 0;
+    const effectiveDur =
+      isTranscodeModeRef.current && knownSourceSecondsRef.current > 0
+        ? knownSourceSecondsRef.current
+        : Number.isFinite(dur) && dur > 0
+          ? dur
+          : totalSecRef.current.token === session.sourceToken
+            ? totalSecRef.current.seconds
+            : 0;
     const finished = useNativeMpvRef.current ? effectiveDur > 0 && pos / effectiveDur >= 0.95 : ended;
     if (!(pos > 5 || finished)) return;
 
@@ -1135,6 +1193,8 @@ export const PlayerPage: React.FC = () => {
     clearRequestedTarget();
     clearFirstFrame();
     setActiveKeyOverride('');
+    setRemuxMode('auto');
+    setTranscodeOriginSec(0);
     initialSeekConsumedRef.current = false;
     missingKeyNotifiedRef.current = '';
     const initTime = fileKey ? 0 : validStartSec;
@@ -1388,7 +1448,7 @@ export const PlayerPage: React.FC = () => {
     };
   }, [selectedSubId, activeSubId, activeSubName, activeSubUrl, activeSubSourceId, subtitlesLoaded, metaId, useNativeMpv, nativeSubReady, nativeReadyToken, shouldOffNative, subOffMark]);
 
-  // 字幕偏移实时生效（Web + libmpv 双向同步）
+  // 字幕偏移实时生效（Web + libmpv 双向同步；转码管道流同步扣除服务端起点偏移）
   useEffect(() => {
     if (useNativeMpv) {
       void desktopBridge.mpvCommand('sub_delay', subOffset);
@@ -1397,12 +1457,12 @@ export const PlayerPage: React.FC = () => {
       setSubBlobUrl('');
       return;
     }
-    const shifted = shiftVttTimestamps(rawVtt, subOffset);
+    const shifted = shiftVttTimestamps(rawVtt, subOffset - (isTranscodeMode ? transcodeOriginSec : 0));
     const blob = new Blob([shifted], { type: 'text/vtt' });
     const url = URL.createObjectURL(blob);
     setSubBlobUrl(url);
     return () => URL.revokeObjectURL(url);
-  }, [rawVtt, subOffset, useNativeMpv]);
+  }, [rawVtt, subOffset, useNativeMpv, isTranscodeMode, transcodeOriginSec]);
 
   // 定期上报播放进度（支持 Web HTML5 与桌面原生 libmpv 双模式，补齐 pagehide/切后台/卸载兜底）
   useEffect(() => {
@@ -1469,6 +1529,19 @@ export const PlayerPage: React.FC = () => {
         const targetSec = nextPlot.start_ms / 1000;
         if (useNativeMpv) {
           void desktopBridge.mpvCommand('seek', targetSec);
+        } else if (isTranscodeMode) {
+          const nextOrigin = Math.floor(targetSec);
+          liveCurrentTimeRef.current = targetSec;
+          setCurrentTime(targetSec);
+          if (nextOrigin !== transcodeOriginSec) {
+            initialSeekConsumedRef.current = true;
+            clearRequestedTarget();
+            setPlayError('');
+            setBuffering(true);
+            setTranscodeOriginSec(nextOrigin);
+          } else if (videoRef.current) {
+            videoRef.current.currentTime = Math.max(0, targetSec - transcodeOriginSec);
+          }
         } else if (videoRef.current) {
           videoRef.current.currentTime = targetSec;
         }
@@ -1485,6 +1558,21 @@ export const PlayerPage: React.FC = () => {
     setCurrentTime(clamped);
     if (useNativeMpv) {
       void desktopBridge.mpvCommand('seek', clamped);
+    } else if (isTranscodeMode) {
+      const nextOrigin = Math.floor(clamped);
+      if (nextOrigin !== transcodeOriginSec) {
+        initialSeekConsumedRef.current = true;
+        clearRequestedTarget();
+        setPlayError('');
+        setBuffering(true);
+        setTranscodeOriginSec(nextOrigin);
+      } else if (videoRef.current && videoRef.current.readyState >= 1) {
+        try {
+          videoRef.current.currentTime = Math.max(0, clamped - transcodeOriginSec);
+        } catch {
+          // Wait for stream readiness if local relative seek is not yet available.
+        }
+      }
     } else if (videoRef.current) {
       if (activeSourceToken) {
         setRequestedTarget(activeSourceToken, clamped, true);
@@ -1551,7 +1639,7 @@ export const PlayerPage: React.FC = () => {
         if (!v || !isCurrentVideoEvent(v) || v.seeking || v.readyState < 2 || !hasVideoDimensions(v)) {
           return pushToast('请等画面出现后再截取', 'info');
         }
-        at = v.currentTime;
+        at = v.currentTime + transcodeOffset;
       }
       await snapHighlightFrame(metaId, at * 1000, primarySourceId);
       void qc.invalidateQueries({ queryKey: ['highlights', metaId] });
@@ -1578,7 +1666,8 @@ export const PlayerPage: React.FC = () => {
   const handleMinimizeToFloat = () => {
     flushPlaybackSession(playbackSessionRef.current, true);
     const v = !useNativeMpv ? videoRef.current : null;
-    const liveTime = v && Number.isFinite(v.currentTime) ? v.currentTime : liveCurrentTimeRef.current;
+    const liveTime =
+      v && Number.isFinite(v.currentTime) ? v.currentTime + transcodeOffset : liveCurrentTimeRef.current;
     const liveMuted = v ? v.muted : muted;
     const liveVolume = v && Number.isFinite(v.volume) ? v.volume : volume;
     const liveRate = v && Number.isFinite(v.playbackRate) && v.playbackRate > 0 ? v.playbackRate : rate;
@@ -1965,12 +2054,15 @@ export const PlayerPage: React.FC = () => {
             >
               <Minimize2 className="w-3.5 h-3.5 shrink-0" /> 迷你小窗
             </GlassCapsule>
-            {!useNativeMpv && effectiveRemux ? (
+            {!useNativeMpv && (effectiveRemux || isTranscodeMode) ? (
               <GlassCapsule
                 size="sm"
                 active
-                onClick={() => setRemuxMode('direct')}
-                title="当前为兼容转封装模式，点击切回直通播放"
+                onClick={() => {
+                  setTranscodeOriginSec(0);
+                  setRemuxMode('direct');
+                }}
+                title="当前为兼容播放模式，点击切回直通播放"
                 className="whitespace-nowrap shrink-0"
               >
                 兼容模式
@@ -2136,7 +2228,7 @@ export const PlayerPage: React.FC = () => {
                   if (session.sourceToken === activeSourceToken && session.metadataReady) {
                     session.paused = false;
                     if (!session.hasPlayed && !v.seeking && Number.isFinite(v.currentTime)) {
-                      session.playingStartedAtPos = v.currentTime;
+                      session.playingStartedAtPos = v.currentTime + transcodeOffset;
                       session.playingStartedAtMs = Date.now();
                     }
                   }
@@ -2146,6 +2238,14 @@ export const PlayerPage: React.FC = () => {
                   if (!isCurrentVideoEvent(v)) return;
                   resetNoVideoTrackState();
                   clearUnstableBuffer();
+                  const mediaErr = v.error;
+                  if (
+                    (mediaErr?.code === 3 || mediaErr?.code === 4) &&
+                    tryAutoSwitchToTranscode('当前视频编码浏览器不支持直播，已自动切换兼容模式')
+                  ) {
+                    v.pause();
+                    return;
+                  }
                   if (
                     pendingHandoffSeekRef.current &&
                     pendingHandoffSeekRef.current.metaId === metaId &&
@@ -2176,7 +2276,16 @@ export const PlayerPage: React.FC = () => {
                   const v = e.currentTarget;
                   if (!isCurrentVideoEvent(v)) return;
                   resetNoVideoTrackState();
-                  setDuration(Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0);
+                  const metaDur = isTranscodeMode
+                    ? knownSourceSeconds > 0
+                      ? knownSourceSeconds
+                      : Number.isFinite(v.duration) && v.duration > 0
+                        ? v.duration + transcodeOriginSec
+                        : 0
+                    : Number.isFinite(v.duration) && v.duration > 0
+                      ? v.duration
+                      : 0;
+                  setDuration(metaDur);
                   v.muted = bossMode || muted;
                   v.volume = volume;
                   v.playbackRate = rate;
@@ -2191,13 +2300,19 @@ export const PlayerPage: React.FC = () => {
                     }
                     const session = playbackSessionRef.current;
                     session.metadataReady = true;
-                    session.duration = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+                    session.duration = metaDur;
                     session.hasPlayed = false;
                     session.playingStartedAtPos = null;
                     session.playingStartedAtMs = null;
-                    session.position = 0;
+                    session.position = isTranscodeMode ? transcodeOriginSec : 0;
                     session.ended = false;
                     session.paused = v.paused;
+                  }
+                  if (isTranscodeMode) {
+                    initialSeekConsumedRef.current = true;
+                    liveCurrentTimeRef.current = transcodeOriginSec;
+                    setCurrentTime(transcodeOriginSec);
+                    return;
                   }
                   const handoff = pendingHandoffSeekRef.current;
                   const pending = requestedTargetRef.current;
@@ -2236,19 +2351,20 @@ export const PlayerPage: React.FC = () => {
                   if (session.sourceToken !== activeSourceToken || !session.metadataReady || v.error) return;
                   resetNoVideoTrackState();
                   if (v.seeking || v.readyState < 2 || !hasVideoDimensions(v) || !Number.isFinite(v.currentTime)) return;
+                  const movieTime = v.currentTime + transcodeOffset;
                   markFirstFrameArrived(activeSourceToken);
                   if (v.paused || v.readyState >= 3) {
                     clearUnstableBuffer();
                     setBuffering(false);
                   }
                   if (!session.hasPlayed) {
-                    session.playingStartedAtPos = v.currentTime;
+                    session.playingStartedAtPos = movieTime;
                     session.playingStartedAtMs = v.paused ? null : Date.now();
                   } else {
-                    session.position = v.currentTime;
+                    session.position = movieTime;
                     session.ended = v.ended;
                     clearRequestedTarget();
-                    if (!v.ended) recordConfirmedPosition(activeSourceToken, v.currentTime);
+                    if (!v.ended) recordConfirmedPosition(activeSourceToken, movieTime);
                   }
                 }}
                 onTimeUpdate={(e) => {
@@ -2260,7 +2376,7 @@ export const PlayerPage: React.FC = () => {
                   }
                   // Reuse stable metadata from this playing element only. No seek, probe or frame capture.
                   const ticket = primarySource?.observation_key;
-                  if (ticket && !v.paused && !v.seeking && v.readyState >= 2 && !effectiveRemux &&
+                  if (ticket && !v.paused && !v.seeking && v.readyState >= 2 && !effectiveRemux && !isTranscodeMode &&
                       signedStreamPath === primarySource.play_direct && v.getAttribute('src') === streamUrl &&
                       Number.isFinite(v.duration) && v.duration >= 1 && v.duration <= 604800) {
                     const key = primarySourceId + ':' + ticket;
@@ -2283,12 +2399,13 @@ export const PlayerPage: React.FC = () => {
                   const holdingPendingTarget =
                     Boolean(pendingReq && pendingReq.token === activeSourceToken) &&
                     (!session.metadataReady || v.seeking || v.readyState < 2);
+                  const movieTime = v.currentTime + transcodeOffset;
                   if (!holdingPendingTarget) {
-                    liveCurrentTimeRef.current = v.currentTime;
-                    setCurrentTime(v.currentTime);
+                    liveCurrentTimeRef.current = movieTime;
+                    setCurrentTime(movieTime);
                   }
                   if (session.sourceToken !== activeSourceToken || !session.metadataReady || v.error) return;
-                  const t = v.currentTime;
+                  const t = movieTime;
                   if (!Number.isFinite(t)) return;
                   if (!v.seeking && v.readyState >= 2) {
                     markFirstFrameArrived(activeSourceToken);
@@ -2303,7 +2420,11 @@ export const PlayerPage: React.FC = () => {
                     clearUnstableBuffer();
                     setBuffering(false);
                   }
-                  if (Number.isFinite(v.duration) && v.duration > 0) session.duration = v.duration;
+                  if (!isTranscodeMode && Number.isFinite(v.duration) && v.duration > 0) {
+                    session.duration = v.duration;
+                  } else if (isTranscodeMode && knownSourceSeconds > 0) {
+                    session.duration = knownSourceSeconds;
+                  }
                   session.paused = v.paused;
                   if (!session.hasPlayed) {
                     if (!v.paused && !v.seeking && v.readyState >= 2) {
@@ -2312,7 +2433,7 @@ export const PlayerPage: React.FC = () => {
                         session.playingStartedAtMs = Date.now();
                       } else if (
                         Math.abs(t - session.playingStartedAtPos) >= 0.5 ||
-                        (session.playingStartedAtMs !== null && Date.now() - session.playingStartedAtMs >= 1000 && t > 0)
+                        (session.playingStartedAtMs !== null && Date.now() - session.playingStartedAtMs >= 1000 && v.currentTime > 0)
                       ) {
                         session.hasPlayed = true;
                         initialSeekConsumedRef.current = true;
@@ -2394,9 +2515,10 @@ export const PlayerPage: React.FC = () => {
                   if (session.sourceToken === activeSourceToken && session.metadataReady) {
                     session.paused = true;
                     if (session.hasPlayed && !v.error && !v.seeking && v.readyState >= 2 && hasVideoDimensions(v) && Number.isFinite(v.currentTime)) {
-                      session.position = v.currentTime;
+                      const movieTime = v.currentTime + transcodeOffset;
+                      session.position = movieTime;
                       session.ended = v.ended;
-                      if (!v.ended && v.currentTime >= 1) recordConfirmedPosition(activeSourceToken, v.currentTime);
+                      if (!v.ended && movieTime >= 1) recordConfirmedPosition(activeSourceToken, movieTime);
                     }
                   }
                 }}
@@ -2417,11 +2539,14 @@ export const PlayerPage: React.FC = () => {
                   if (session.sourceToken === activeSourceToken && session.metadataReady && session.hasPlayed) {
                     session.paused = true;
                     session.ended = true;
-                    if (Number.isFinite(v.duration) && v.duration > 0) {
-                      session.duration = v.duration;
-                      session.position = v.duration;
+                    if (isTranscodeMode && knownSourceSeconds > 0) {
+                      session.duration = knownSourceSeconds;
+                      session.position = knownSourceSeconds;
+                    } else if (Number.isFinite(v.duration) && v.duration > 0) {
+                      session.duration = v.duration + transcodeOffset;
+                      session.position = v.duration + transcodeOffset;
                     } else if (Number.isFinite(v.currentTime)) {
-                      session.position = v.currentTime;
+                      session.position = v.currentTime + transcodeOffset;
                     }
                     flushPlaybackSession(session, true);
                   }
@@ -2515,7 +2640,25 @@ export const PlayerPage: React.FC = () => {
                       <GlassCapsule size="sm" onClick={handleRetryPlay}>
                         <RotateCcw className="w-3 h-3" /> 重试
                       </GlassCapsule>
-                      {canSwitchToRemux ? (
+                      {canSwitchToTranscode ? (
+                        <GlassCapsule
+                          size="sm"
+                          onClick={() => {
+                            const resumeSec = Math.max(
+                              0,
+                              Math.floor(
+                                confirmedPlayedRef.current?.pos || liveCurrentTimeRef.current || validStartSec || 0,
+                              ),
+                            );
+                            setTranscodeOriginSec(resumeSec);
+                            setPlayError('');
+                            setBuffering(true);
+                            setRemuxMode('transcode');
+                          }}
+                        >
+                          兼容模式播放
+                        </GlassCapsule>
+                      ) : canSwitchToRemux ? (
                         <GlassCapsule size="sm" onClick={() => { setPlayError(''); setRemuxMode('remux'); }}>
                           切换兼容模式播放
                         </GlassCapsule>

@@ -68,11 +68,13 @@ class Covers:
     def __init__(self, photos):
         self.photos = photos
         self.view = ""
+        self.seed = 0
         self.used = set()
         self.works = Counter()
 
     def select(self, ranked, cid, words, focus="", *, rotate=True):
-        diversify = rotate and len(ranked) >= 12
+        rotate = rotate or bool(self.seed)
+        diversify = rotate and len(ranked) >= (4 if self.seed else 12)
         candidates = []
         for rank, h in enumerate(ranked):
             p = self.photos[h.id]
@@ -84,7 +86,7 @@ class Covers:
             if rotate:
                 risk = ambiguity(words, frozenset().union(*h.tags.bundles()))
             if diversify:
-                tie = hashlib.blake2s((self.view + cid + h.id).encode(), digest_size=4).digest()
+                tie = hashlib.blake2s((self.view + cid + h.id + (str(self.seed) if self.seed else "")).encode(), digest_size=4).digest()
             key = (h.id != focus, identity in self.used, risk, self.works[h.iid],
                    -int(h.quality * 5) if diversify else 0, rank // 8 if diversify else rank, tie, rank)
             candidates.append((key, h, identity))

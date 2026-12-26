@@ -35,6 +35,7 @@ class ProbeResult:
     errno_code: int | None = None
     winerror_code: int | None = None
     detail: str = ""
+    stat: os.stat_result | None = None
 
     @property
     def is_present(self) -> bool:
@@ -77,8 +78,8 @@ def probe_path(path: str | Path) -> ProbeResult:
         )
 
     if stat.S_ISDIR(st.st_mode):
-        return ProbeResult(state=PathState.PRESENT_DIR)
-    return ProbeResult(state=PathState.PRESENT_FILE)
+        return ProbeResult(state=PathState.PRESENT_DIR, stat=st)
+    return ProbeResult(state=PathState.PRESENT_FILE, stat=st)
 
 
 def is_mount_read_only(path: str | Path) -> bool:

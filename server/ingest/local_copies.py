@@ -513,6 +513,9 @@ class LocalCopyService:
         return sql, args, hits
 
     def list(self, user_id: int, item_id: int, *, admin: bool, allowed=None, bucket="recent", offset=0, q="") -> dict:
+        if item_id > 0:
+            from server.ingest.inventory import heal_item_offline_sources
+            heal_item_offline_sources(self.ctx, int(item_id))
         libs = self._libraries()
         targets = self._targets(libs) if admin else {}
         sources = self._sources(item_id, allowed) if item_id else []

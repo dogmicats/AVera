@@ -1834,7 +1834,7 @@ export const RadarPage: React.FC = () => {
     queryKey: ['v1-pool-intake', authKey, transportCfg.serverBase, 0],
     queryFn: ({ signal }) =>
       transport.request<PoolIntakeResponse>('/api/v1/pool/intake?offset=0&limit=20', { signal }),
-    enabled: mode === 'pool' && canOpenShelf && !bossMode,
+    enabled: (mode === 'pool' || mode === 'radar') && canOpenShelf && !bossMode,
     retry: false,
     staleTime: 15_000,
     gcTime: 0,
@@ -1989,14 +1989,15 @@ export const RadarPage: React.FC = () => {
   );
   const prevLocSearchRef = React.useRef(`${location.pathname}${location.search}`);
   const syncPicksUrl = (nextMode: MainMode, nextState: string, nextChannel: string) => {
-    if (!isPicksRoute) return;
     const next = new URLSearchParams();
     if (nextMode === 'radar') {
-      next.set('mode', 'radar');
+      if (isPicksRoute) next.set('mode', 'radar');
+      else next.set('mode', 'radar');
       if (actorId > 0) next.set('actor_id', String(actorId));
     } else if (nextMode === 'tombstones') {
       next.set('mode', 'tombstones');
     } else {
+      if (!isPicksRoute) next.set('mode', 'pool');
       next.set('state', nextState || 'all');
       if (nextChannel) next.set('channel', nextChannel);
       if (gapParam !== null) next.set('gaps', gapParam);
@@ -2007,16 +2008,6 @@ export const RadarPage: React.FC = () => {
     prevLocSearchRef.current = `${location.pathname}${qs ? `?${qs}` : ''}`;
     setSearchParams(next, { replace: true });
   };
-
-  // 旧入口 /radar?mode=pool 直达片库挑选页，保留状态与来源过滤参数。
-  useEffect(() => {
-    if (isPicksRoute || hasActorParam || rawUrlMode !== 'pool') return;
-    const next = new URLSearchParams();
-    const st = parsedUrlState !== undefined ? (parsedUrlState || 'all') : 'review';
-    next.set('state', st);
-    if (urlChannelParam) next.set('channel', urlChannelParam);
-    navigate(`/library/picks?${next.toString()}`, { replace: true });
-  }, [isPicksRoute, hasActorParam, rawUrlMode, parsedUrlState, urlChannelParam, navigate]);
 
   // 当在同一路由下切换查询参数（如从片库点新收录/待挑选/想看或浏览器前进后退）时同步视图。
   useEffect(() => {
@@ -3622,8 +3613,9 @@ export const RadarPage: React.FC = () => {
     }
   };
 
-  const switchTab = (next: MainMode) => {
-    if (mode === next) return;
+  const switchTab = (next: MainMode, nextStateOverride?: string) => {
+    const resolvedState = nextStateOverride !== undefined ? nextStateOverride : stateFilter;
+    if (mode === next && (next !== 'pool' || stateFilter === resolvedState)) return;
     setDrawer(null);
     setMoreOpen(false);
     setRadarMenuOpen(false);
@@ -3631,15 +3623,12 @@ export const RadarPage: React.FC = () => {
     setCreatePoolOpen(false);
     exitBatch();
     setReviewedIds([]);
-    if (!isPicksRoute && next === 'pool') {
-      const nextParams = new URLSearchParams();
-      nextParams.set('state', stateFilter || 'review');
-      if (channel) nextParams.set('channel', channel);
-      navigate(`/library/picks?${nextParams.toString()}`);
-      return;
+    if (next === 'pool' && nextStateOverride !== undefined) {
+      setOffset(0);
+      setStateFilter(resolvedState);
     }
     setMode(next);
-    syncPicksUrl(next, stateFilter, channel);
+    syncPicksUrl(next, resolvedState, channel);
   };
 
   const renderPoolCard = (it: ReviewItem) => {
@@ -4143,7 +4132,7 @@ export const RadarPage: React.FC = () => {
             </GlassCapsule>
           )}
           <h1 className="truncate text-lg font-bold tracking-tight sm:text-xl">
-            {mode === 'pool' ? '片库挑选' : mode === 'tombstones' ? '跳过历史' : '追更雷达'}
+            {isPicksRoute ? '片库挑选' : '订阅雷达'}
           </h1>
           {mode === 'radar' && <ArrivalsEntry variant="radar" />}
           {mode === 'pool' && poolRes && !poolError && (
@@ -4176,9 +4165,6 @@ export const RadarPage: React.FC = () => {
                   </span>
                 </GlassCapsule>
               )}
-              <GlassCapsule size="sm" dim title="追更雷达与来源管理" onClick={() => switchTab('radar')}>
-                <RadarIcon className="size-3.5" /> 来源管理
-              </GlassCapsule>
               <GlassCapsule
                 size="sm"
                 active={moreOpen || Boolean(poolSearch)}
@@ -4196,21 +4182,8 @@ export const RadarPage: React.FC = () => {
                 {Boolean(poolSearch) && <span className="size-1.5 rounded-full bg-[var(--ink)]" aria-hidden="true" />}
               </GlassCapsule>
             </>
-          ) : mode === 'tombstones' ? (
+          ) : mode === 'tombstones' ? null : (
             <>
-              <GlassCapsule size="sm" onClick={() => switchTab('pool')}>返回挑选</GlassCapsule>
-              <GlassCapsule size="sm" dim onClick={() => switchTab('radar')}>
-                <RadarIcon className="size-3.5" /> 来源管理
-              </GlassCapsule>
-            </>
-          ) : (
-            <>
-              <GlassCapsule size="sm" onClick={() => switchTab('pool')}>
-                待挑选
-                {pendingCount != null && pendingCount > 0 && (
-                  <span className="rounded-full bg-[var(--stroke-hi)] px-1.5 text-[11px] tabular-nums">{pendingCount}</span>
-                )}
-              </GlassCapsule>
               <GlassCapsule size="sm" active={drawer === 'subscribe'} aria-expanded={drawer === 'subscribe'} disabled={saving}
                 onClick={() => { setRadarMenuOpen(false); openDrawer('subscribe'); }}>
                 <Plus className="size-3.5" /> 追更
@@ -4302,6 +4275,120 @@ export const RadarPage: React.FC = () => {
           )}
         </div>
       </header>
+
+      {/* 订阅工作台主导航：待挑选新片 / 我的追更 / 想看盯源 + 右侧跳过历史 */}
+      {(() => {
+        const reviewBadge = typeof poolSummary?.review === 'number' ? poolSummary.review : pendingCount;
+        const followBadge = actors.size + workSubscriptions.length + creatorSubscriptions.length;
+        const wantedBadge =
+          typeof poolSummary?.wanted === 'number'
+            ? poolSummary.wanted
+            : typeof poolRes?.counts?.wanted === 'number'
+              ? poolRes.counts.wanted
+              : undefined;
+        const isReviewTabActive = mode === 'pool' && stateFilter !== 'wanted';
+        const isRadarTabActive = mode === 'radar';
+        const isWantedTabActive = mode === 'pool' && stateFilter === 'wanted';
+        const isTombstoneTabActive = mode === 'tombstones';
+        return (
+          <nav
+            aria-label="订阅工作台"
+            className="relative flex flex-wrap items-center justify-between gap-2"
+          >
+            <div
+              role="tablist"
+              aria-label="订阅雷达主分区"
+              className="inline-flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar rounded-full glass-bar edge-light-subtle p-1 text-xs"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={isReviewTabActive}
+                onClick={() =>
+                  switchTab(
+                    'pool',
+                    mode === 'pool' && stateFilter !== 'wanted' ? stateFilter : 'review',
+                  )
+                }
+                className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition-all whitespace-nowrap ${
+                  isReviewTabActive
+                    ? 'bg-[var(--accent)] text-[var(--on-accent)] shadow-sm'
+                    : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06]'
+                }`}
+              >
+                <span>待挑选新片</span>
+                {typeof reviewBadge === 'number' && reviewBadge > 0 ? (
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 text-[11px] tabular-nums ${
+                      isReviewTabActive ? 'bg-black/20 text-white' : 'bg-[var(--soft)] text-[var(--ink)]'
+                    }`}
+                  >
+                    {reviewBadge}
+                  </span>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={isRadarTabActive}
+                onClick={() => switchTab('radar')}
+                className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition-all whitespace-nowrap ${
+                  isRadarTabActive
+                    ? 'bg-[var(--accent)] text-[var(--on-accent)] shadow-sm'
+                    : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06]'
+                }`}
+              >
+                <span>我的追更</span>
+                {followBadge > 0 ? (
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 text-[11px] tabular-nums ${
+                      isRadarTabActive ? 'bg-black/20 text-white' : 'bg-white/10 text-white/80'
+                    }`}
+                  >
+                    {followBadge}
+                  </span>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={isWantedTabActive}
+                onClick={() => switchTab('pool', 'wanted')}
+                className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition-all whitespace-nowrap ${
+                  isWantedTabActive
+                    ? 'bg-[var(--accent)] text-[var(--on-accent)] shadow-sm'
+                    : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06]'
+                }`}
+              >
+                <span>想看盯源</span>
+                {typeof wantedBadge === 'number' && wantedBadge > 0 ? (
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 text-[11px] tabular-nums ${
+                      isWantedTabActive ? 'bg-black/20 text-white' : 'bg-white/10 text-white/80'
+                    }`}
+                  >
+                    {wantedBadge}
+                  </span>
+                ) : null}
+              </button>
+            </div>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={isTombstoneTabActive}
+              onClick={() => switchTab('tombstones')}
+              className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-xs transition-all border whitespace-nowrap ${
+                isTombstoneTabActive
+                  ? 'bg-[var(--soft)] border-[rgba(var(--ink-rgb),0.4)] text-[var(--ink)] font-medium'
+                  : 'bg-white/[0.03] border-white/[0.08] text-[var(--text-dim)] hover:text-white hover:bg-white/[0.07]'
+              }`}
+            >
+              跳过历史
+            </button>
+          </nav>
+        );
+      })()}
 
       {drawer && (
         <form key={drawer} onSubmit={saveEntry}
@@ -4441,6 +4528,139 @@ export const RadarPage: React.FC = () => {
               </div>
             </div>
           </div>
+
+          {/* 一等公民「订阅来源」横向快切条（无需点开筛选即可一眼看清每部新片的订阅来路并 1 键切换） */}
+          {!poolSearch && (() => {
+            const externalFeeds = quickFeeds.filter((f) => f.channel !== 'actor_radar');
+            const actorRadarChannel = poolChannels.find((c) => c.channel === 'actor_radar');
+            const actorRadarCount =
+              poolRes?.source_counts?.actor_radar ??
+              (typeof actorRadarChannel?.pending_count === 'number' ? actorRadarChannel.pending_count : undefined);
+            const fallbackExtraChannels = poolChannels.filter(
+              (c) =>
+                c.channel !== 'actor_radar' &&
+                !externalFeeds.some((f) => f.channel === c.channel || f.key === c.channel) &&
+                (channel === c.channel || (typeof c.pending_count === 'number' && c.pending_count > 0) || (poolRes?.source_counts?.[c.channel] ?? 0) > 0),
+            );
+            const activeFeedObj = externalFeeds.find((f) => f.key === channel) ?? focusedQuickFeed;
+            const canSyncFocused = Boolean(activeFeedObj?.sync?.can_sync);
+            return (
+              <div className="flex items-center gap-2 rounded-2xl border border-white/[0.07] bg-white/[0.025] px-3 py-2 text-xs min-w-0">
+                <span className="shrink-0 text-[11px] font-medium text-[var(--text-faint)]">订阅来源</span>
+                <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+                  <GlassCapsule
+                    size="sm"
+                    active={!channel}
+                    aria-pressed={!channel}
+                    className="shrink-0"
+                    onClick={() => {
+                      setFeedQuery('');
+                      selectChannel('');
+                    }}
+                  >
+                    <span>全部来源</span>
+                    {typeof poolRes?.source_counts?.all === 'number' ? (
+                      <span className="rounded-full bg-white/10 px-1.5 text-[10.5px] tabular-nums">
+                        {poolRes.source_counts.all}
+                      </span>
+                    ) : null}
+                  </GlassCapsule>
+                  <GlassCapsule
+                    size="sm"
+                    active={channel === 'actor_radar'}
+                    aria-pressed={channel === 'actor_radar'}
+                    className="shrink-0"
+                    onClick={() => selectChannel(channel === 'actor_radar' ? '' : 'actor_radar')}
+                  >
+                    <span>演员追更</span>
+                    {typeof actorRadarCount === 'number' && actorRadarCount > 0 ? (
+                      <span className="rounded-full bg-white/10 px-1.5 text-[10.5px] tabular-nums">
+                        {actorRadarCount}
+                      </span>
+                    ) : null}
+                  </GlassCapsule>
+                  {externalFeeds.map((feed) => {
+                    const feedLabel = sanitizeSourceLabel(feed.label) || '订阅来源';
+                    const active = channel === feed.key;
+                    const count = poolRes?.source_counts ? poolRes.source_counts[feed.key] : undefined;
+                    const health = normalizeSourceHealth(feed.sync?.health);
+                    const hasIssue = Boolean(
+                      (health && health.status !== 'ok') ||
+                        (!health && (feed.sync?.last_error || feed.sync?.last_status === 'error' || feed.sync?.last_status === 'failed')),
+                    );
+                    return (
+                      <GlassCapsule
+                        key={`strip-${feed.key}`}
+                        size="sm"
+                        active={active}
+                        aria-pressed={active}
+                        className="shrink-0 max-w-full"
+                        onClick={() => {
+                          if (!active && feed.key && feedLabel) {
+                            setFeedLabels((prev) =>
+                              prev[feed.key] === feedLabel ? prev : { ...prev, [feed.key]: feedLabel },
+                            );
+                          }
+                          selectChannel(active ? '' : feed.key);
+                        }}
+                      >
+                        {hasIssue ? (
+                          <span className="size-1.5 rounded-full bg-[var(--gold)] shrink-0" aria-hidden="true" />
+                        ) : null}
+                        <span className="max-w-40 truncate">{feedLabel}</span>
+                        {typeof count === 'number' && count > 0 ? (
+                          <span className="rounded-full bg-white/10 px-1.5 text-[10.5px] tabular-nums">{count}</span>
+                        ) : null}
+                      </GlassCapsule>
+                    );
+                  })}
+                  {fallbackExtraChannels.map((ch) => {
+                    const count = poolRes?.source_counts?.[ch.channel] ?? ch.pending_count;
+                    return (
+                      <GlassCapsule
+                        key={`strip-ch-${ch.channel}`}
+                        size="sm"
+                        active={channel === ch.channel}
+                        aria-pressed={channel === ch.channel}
+                        className="shrink-0"
+                        onClick={() => selectChannel(channel === ch.channel ? '' : ch.channel)}
+                      >
+                        <span className="max-w-36 truncate">{channelLabel(ch.channel, ch.name)}</span>
+                        {typeof count === 'number' && count > 0 ? (
+                          <span className="rounded-full bg-white/10 px-1.5 text-[10.5px] tabular-nums">{count}</span>
+                        ) : null}
+                      </GlassCapsule>
+                    );
+                  })}
+                </div>
+                {canOpenShelf && !transport.isDemoMode() && !bossMode ? (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {canSyncFocused && activeFeedObj ? (
+                      <GlassCapsule
+                        size="sm"
+                        disabled={Boolean(syncingFeedKey) || checkingFeedStatus}
+                        title={`立即同步「${sanitizeSourceLabel(activeFeedObj.label) || '当前订阅来源'}」`}
+                        onClick={() => void handleSyncIntakeFeed(activeFeedObj)}
+                      >
+                        <RefreshCw className={`size-3 ${syncingFeedKey === activeFeedObj.key ? 'animate-spin' : ''}`} />
+                        <span className="hidden sm:inline">同步来源</span>
+                      </GlassCapsule>
+                    ) : (
+                      <GlassCapsule
+                        size="sm"
+                        disabled={checkingFeedStatus || fetchingPoolIntake}
+                        title="核对全部订阅来源最新状态"
+                        onClick={() => void handleCheckIntakeStatus()}
+                      >
+                        <RefreshCw className={`size-3 ${checkingFeedStatus || fetchingPoolIntake ? 'animate-spin' : ''}`} />
+                        <span className="hidden sm:inline">核对来源</span>
+                      </GlassCapsule>
+                    )}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })()}
 
           {stateFilter === 'wanted' && canDownloadAccess && !transport.isDemoMode() && !bossMode && (() => {
             const readyWantedIds = poolItems.filter((it) => {
@@ -5497,6 +5717,46 @@ export const RadarPage: React.FC = () => {
 
       {mode === 'radar' && (
         <section className="relative space-y-2.5 scroll-mt-24">
+          {/* 订阅源动态 1 行状态横幅：打通追更与待挑选新片 */}
+          {(() => {
+            const activeExtFeeds = quickFeeds.filter((f) => f.channel !== 'actor_radar');
+            const waitingReviewCount =
+              typeof poolSummary?.review === 'number' ? poolSummary.review : (pendingCount ?? 0);
+            if (activeExtFeeds.length === 0 && waitingReviewCount <= 0) return null;
+            const feedNamesPreview = activeExtFeeds
+              .slice(0, 3)
+              .map((f) => sanitizeSourceLabel(f.label))
+              .filter(Boolean)
+              .join(' · ');
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/[0.08] bg-white/[0.03] px-3.5 py-2 text-xs">
+                <div className="flex min-w-0 flex-wrap items-center gap-2 text-[var(--text-dim)]">
+                  <span className="rounded-full bg-[var(--soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink)] shrink-0">
+                    订阅源动态
+                  </span>
+                  {activeExtFeeds.length > 0 ? (
+                    <span className="truncate">
+                      已接入 {activeExtFeeds.length} 个订阅源
+                      {feedNamesPreview ? `（${feedNamesPreview}${activeExtFeeds.length > 3 ? ' 等' : ''}）` : ''}
+                    </span>
+                  ) : null}
+                  {waitingReviewCount > 0 ? (
+                    <span className="text-white/90">
+                      {activeExtFeeds.length > 0 ? '· ' : ''}
+                      已有 <strong className="text-[var(--ink)] tabular-nums">{waitingReviewCount}</strong> 部新片进入待挑选
+                    </span>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => switchTab('pool', 'review')}
+                  className="shrink-0 inline-flex items-center gap-1 rounded-full bg-[var(--soft)] hover:brightness-110 px-3 py-1 text-[11px] font-medium text-[var(--ink)] transition-all cursor-pointer"
+                >
+                  {waitingReviewCount > 0 ? '去挑选 →' : '查看挑选列表 →'}
+                </button>
+              </div>
+            );
+          })()}
           {subscriptionError && <GlassCapsule onClick={() => void reloadSubscriptions()}>订阅读取失败，点击重试</GlassCapsule>}
           {activeJustSaved && (() => {
             const savedModeText = activeJustSaved.kind === 'actor' ? '全部作品' : activeJustSaved.mode === 'full_backfill' ? '补齐历史' : '仅追新作';

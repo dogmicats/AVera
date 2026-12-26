@@ -245,6 +245,7 @@ class PoolBatchDecidePayload(BaseModel):
 
 
 class CreatorSniffPayload(BaseModel):
+    public_sources: list[str] | None = None
     limit: int = Field(default=20, ge=1, le=100)
 
 
@@ -2380,7 +2381,8 @@ def build_m3_router() -> APIRouter:
         result = ctx.sniffer.sniff_creator_resources(
             creator["name"], aliases=creator["aliases"], handles=[handle] if handle else [],
             kind=creator["creator_kind"], limit=payload.limit if payload else limit, plugin_manager=ctx.plugins,
-            user_id=principal.user_id,
+            user_id=principal.user_id, allow_public_fallback=True,
+            public_sources=payload.public_sources if payload else None,
         )
         return ctx.downloads.links.offer_discovery(principal.user_id, {**result, "creator_id": creator_id})
 

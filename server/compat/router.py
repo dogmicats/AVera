@@ -856,6 +856,8 @@ def build_compat_router() -> APIRouter:
             if not row:
                 raise HTTPException(status_code=404, detail="条目不存在")
         assert_item_allowed(ctx, principal, item_id=int(row["id"]))
+        from server.ingest.inventory import heal_item_offline_sources
+        heal_item_offline_sources(ctx, int(row["id"]))
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
         from server.ingest.inventory import source_condition
         owned, _ = source_condition(None)

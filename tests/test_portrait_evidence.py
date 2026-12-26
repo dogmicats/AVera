@@ -145,7 +145,7 @@ def test_shared_feature_score_is_per_actor_and_keeps_original_precision(api,tmp_
         return [feature.copy()]
 
     def compare(refs,candidates,root,*,min_cos):
-        assert min_cos==.28 and np.array_equal(candidates[0],feature)
+        assert min_cos==.25 and np.array_equal(candidates[0],feature)
         counts["compare"]+=1
         candidates[0][:]=0
         score=.5 if refs[0]==1 else .12

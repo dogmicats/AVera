@@ -108,19 +108,44 @@ def related(vision, public_url, allowed, iid, *, index=-1, ref="", include_vecto
     refs = _strings(origin["extrafanart_json"]) if origin else []
     if not ref and 0 <= index < len(refs):
         ref = refs[index]
-    if not ref or ref not in refs or not others:
+    if not ref or ref not in refs:
         return {"groups": []}
     if not valid_ref(ref):
         return {"groups": []}
     ck = origin["canonical_key"]
+    from server.ai.gallery.terms import TERMS, ACTIVE_ONLY, FIXED
+    priority = {name: i for i, name in enumerate(("outfit", "look", "state", "action", "scene", "angle"))}
+    found = set()
+    with vision.db.user_db() as conn:
+        rows = conn.execute("SELECT still_ref,attrs_json FROM still_attrs WHERE canonical_key=?", (ck,)).fetchall()
+    for key, raw in rows:
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict) or still_index.resolve(key, data, {ref}) != ref:
+                continue
+            proof = data.get("gallery_v1", {})
+            if not isinstance(proof, dict) or proof.get("method") != "verified_still":
+                continue
+            labels = proof.get("labels", [])
+            subjects = proof.get("subjects", [])
+            if isinstance(labels, list):
+                found.update(t for t in labels if isinstance(t, str))
+            if isinstance(subjects, list):
+                for subject in subjects:
+                    if isinstance(subject, list):
+                        found.update(t for t in subject if isinstance(t, str))
+        except (ValueError, TypeError):
+            continue
+    picked = sorted((t for t in found if t in TERMS and t not in ACTIVE_ONLY | FIXED | {"portrait", "landscape"}), key=lambda t: (priority.get(TERMS[t].group, 99), t))
+    gallery_terms = [{"id": t, "name": TERMS[t].name, "group": TERMS[t].group} for t in picked[:4]]
     actor, year = _single_actor(origin), _year(origin)
     anchor = next((look for _, _, look in _pictures(vision.db, {ck: {ref}})), Look())
     model, vec = still_index.lookup(vision.db, ck, set(refs), ref) if include_vectors else ("", [])
     if model in (LIGHT, "legacy_vec", "avera-lite-v1") and len(vec) < 4:
         vec = []
     elements = (*anchor.outfits, *anchor.styles, *anchor.colors)
-    if not vec and not elements:
-        return {"origin": public_url(ref), "groups": [], "elements": []}
+    if not others or (not vec and not elements):
+        return {"origin": public_url(ref), "groups": [], "elements": [], "gallery_terms": gallery_terms}
 
     by_ck = {r["canonical_key"]: r for r in others}
     current = {k: {s for s in _strings(r["extrafanart_json"]) if valid_ref(s)} for k, r in by_ck.items()}
@@ -205,4 +230,4 @@ def related(vision, public_url, allowed, iid, *, index=-1, ref="", include_vecto
                 urls[image] = public_url(image)
             group["items"].append({**item, "url": urls[image]})
         result.append(group)
-    return {"origin": public_url(ref), "groups": result, "elements": list(elements)}
+    return {"origin": public_url(ref), "groups": result, "elements": list(elements), "gallery_terms": gallery_terms}

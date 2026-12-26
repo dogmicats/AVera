@@ -317,14 +317,16 @@ export const StatsAndReportView: React.FC<{
                 {labelMode === 'subtle' ? '黄金高光时刻' : '黄金交卷时刻'}
               </div>
               <div className="text-2xl font-extrabold text-[var(--gold)] mt-1 tabular-nums">
-                {heroData.avgMinute > 0
-                  ? `第 ${Math.round(heroData.avgMinute)} 分`
-                  : heroData.peakHour >= 0
-                    ? `${String(heroData.peakHour).padStart(2, '0')}:00`
-                    : '—'}
+                {heroData.avgMinute > 0 ? `第 ${Math.round(heroData.avgMinute)} 分` : '待片内打卡'}
               </div>
               <div className="text-[11px] text-[var(--text-faint)] mt-0.5">
-                {heroData.peakHour >= 0 ? `火力峰值 ${String(heroData.peakHour).padStart(2, '0')}:00 档` : '积累记录后自动揭晓'}
+                {heroData.avgMinute <= 0
+                  ? heroData.peakHour >= 0
+                    ? `常在 ${String(heroData.peakHour).padStart(2, '0')}:00 时段打卡 · 播放时打卡记分钟`
+                    : '播放视频时点打卡可记录片内分钟'
+                  : heroData.peakHour >= 0
+                    ? `常在 ${String(heroData.peakHour).padStart(2, '0')}:00 时段打卡`
+                    : '按播放器内打卡时刻统计'}
               </div>
             </div>
           </div>
@@ -494,10 +496,16 @@ export const StatsAndReportView: React.FC<{
                   <div className="p-4 rounded-2xl bg-white/[0.04] border border-[var(--stroke)]">
                     <div className="text-[11px] text-[var(--text-dim)]">{labelMode === 'subtle' ? '平均高光时刻' : '平均交卷时刻'}</div>
                     <div className="text-2xl font-extrabold text-[var(--gold)] mt-1 tabular-nums">
-                      {Number(d.avg_minute || 0) > 0 ? `第 ${Math.round(Number(d.avg_minute))} 分` : '未记秒数'}
+                      {Number(d.avg_minute || 0) > 0 ? `第 ${Math.round(Number(d.avg_minute))} 分` : '待片内打卡'}
                     </div>
                     <div className="text-[11px] text-[var(--text-faint)] mt-0.5">
-                      {typeof d.peak_hour === 'number' && d.peak_hour >= 0 ? `最高频 ${String(d.peak_hour).padStart(2, '0')}:00 档` : '播放页打卡自动记秒'}
+                      {Number(d.avg_minute || 0) <= 0
+                        ? typeof d.peak_hour === 'number' && d.peak_hour >= 0
+                          ? `常在 ${String(d.peak_hour).padStart(2, '0')}:00 时段打卡 · 播放时打卡记分钟`
+                          : '播放视频时点打卡可记录片内分钟'
+                        : typeof d.peak_hour === 'number' && d.peak_hour >= 0
+                          ? `常在 ${String(d.peak_hour).padStart(2, '0')}:00 时段打卡`
+                          : '按播放器内打卡时刻统计'}
                     </div>
                   </div>
                   <div className="p-4 rounded-2xl bg-white/[0.04] border border-[var(--stroke)]">

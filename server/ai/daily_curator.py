@@ -166,16 +166,16 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
         if len(by_actor) >= 4:
             showcases.append((min(len(by_actor), 12), weights[term], term, list(by_actor.values())[:12]))
     for _, weight, term, rows in showcases:
-        title = f"{TERMS[term].name} · 造型精选"
+        title = f"{TERMS[term].name} · 代表群像"
         if add("style_showcase", title, rows, "dynamic", {"visual_terms": [term], "unwatched": True},
                [TERMS[term].name, "\u7fa4\u50cf", "\u672a\u770b"]):
-            results[-1]["badge"] = "造型精选"
+            results[-1]["badge"] = "一人一作"
             results[-1]["_weight"] = weight
     for i, t in enumerate(terms):
         for u in terms[i+1:]:
             if TERMS[u].group != TERMS[t].group:
                 add("visual_combo", f"{TERMS[t].name} · {TERMS[u].name}", indexed(by_term[t] & by_term[u]), "dynamic", {"visual_terms": [t, u], "unwatched": True}, [TERMS[t].name, TERMS[u].name])
-        add("visual_combo", f"{TERMS[t].name} 精选", indexed(by_term[t]), "dynamic", {"visual_terms": [t], "unwatched": True}, [TERMS[t].name])
+        add("visual_combo", f"{TERMS[t].name} · 未看片单", indexed(by_term[t]), "dynamic", {"visual_terms": [t], "unwatched": True}, [TERMS[t].name])
     liked = set(vis.get("liked_cks") or ()) | {k for k, v in ratings.items() if v == 5}
     reference = set().union(*(ck_terms.get(k, set()) for k in liked)) - reduced if liked else set()
     if reference:
@@ -186,14 +186,14 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
         for p in plots:
             add("visual_plot", f"{TERMS[t].name} · {p}", indexed(by_term[t] & by_plot[p]), "dynamic", {"visual_terms": [t], "plot_tags": [p], "unwatched": True}, [TERMS[t].name, p])
     for p in plots:
-        add("plot_night", f"{p} 精选", [r for r in indexed(by_plot[p]) if chapter_counts.get(ck(r), 0)], "dynamic", {"plot_tags": [p], "has_chapters": True, "unwatched": True}, [p])
+        add("plot_night", f"{p} · 带章节好片", [r for r in indexed(by_plot[p]) if chapter_counts.get(ck(r), 0)], "dynamic", {"plot_tags": [p], "has_chapters": True, "unwatched": True}, [p])
     add("story_cinema", "已成书视觉小说", [r for r in all_rows if ck(r) in stories], "dynamic", {"has_story": True})
     for actor in user_ctx.get("birthday_actors") or []:
         if add("birthday", f"{actor} 生日特辑", by_actor_all[actor], "dynamic", {"actor": actor}): break
     people = set(user_ctx.get("followed_actors") or ()) | set((user_ctx.get("actor_w") or {}).keys())
     add("people_universe", "常看演员共演", [r for r in candidates if len(set(r.get("actors", [])) & people) >= 2])
     for director in directors:
-        add("director_gems", f"{director} 作品精选", indexed(by_director[director]), "dynamic", {"director": director, "unwatched": True}, [director])
+        add("director_gems", f"{director} 导演作品", indexed(by_director[director]), "dynamic", {"director": director, "unwatched": True}, [director])
     later = user_ctx.get("watch_later_dates") or {}
     add("watch_later_ready", "稍后再看 · 高清已就位", [r for r in candidates if ck(r) in later and (ck(r) in subs or ready.intersection(versions.get(ck(r), ())))])
     high = {"破解", "无码", "LTX"}

@@ -765,6 +765,12 @@ class CreatorHubService:
                 card["preview_images"] = [self._pub_url(ref) for ref in card["preview_images"]]
             card["avatar_url"] = self._pub_url(card.pop("_avatar")) or next(iter(card["preview_posters"]), "")
         self._personal_art(result["items"], user_id, allowed_library_keys, owned_only, content_type=content_type)
+        def thumbnail(url):
+            return url + "&w=480" if "/api/v1/media/asset?" in url else url
+        for card in result["items"]:
+            card["avatar_url"] = thumbnail(card.get("avatar_url") or "")
+            if "preview_images" in card:
+                card["preview_images"] = [thumbnail(url) for url in card["preview_images"]]
         return result
 
     def _personal_art(self, cards, user_id, allowed, owned_only, *, content_type="", works=()):

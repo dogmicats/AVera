@@ -32,6 +32,7 @@ from typing import Any
 
 from PIL import Image
 
+from server.cache import TTLCache
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.creators import (
     CreatorHubService,
@@ -364,6 +365,7 @@ class CnInfluencerEngine:
         assets_dir: Path | None = None,
     ) -> None:
         self.db = db
+        self._feed_cache = TTLCache(60, 32)
         self.creators = creators
         self.creator_enrichment = creator_enrichment
         self.llm_core = llm_core
@@ -1090,82 +1092,85 @@ class CnInfluencerEngine:
             where.append("(ci.title LIKE ? OR ci.actors_json LIKE ?)")
             params.extend([f"%{q_clean}%", f"%{q_clean}%"])
 
-        sql = (
-            "SELECT ci.id, ci.canonical_key, ci.title, ci.actors_json, ci.tags_json, "
-            "ci.poster_path, ci.fanart_path, ci.runtime_sec, ci.updated_at, "
-            "MAX(coalesce(cs.duration_sec, 0)) AS src_dur, "
-            "MAX(coalesce(cs.video_height, 0)) AS max_h, "
-            "MAX(coalesce(cs.file_size, 0)) AS max_size, "
-            "MAX(coalesce(cs.created_at, ci.updated_at)) AS arrived_at "
-            "FROM catalog_items ci "
-            "LEFT JOIN catalog_sources cs ON cs.item_id = ci.id "
-            f"WHERE {' AND '.join(where)} GROUP BY ci.id"
-        )
-        with self.db.catalog_db() as cconn:
-            rows = [dict(r) for r in cconn.execute(sql, params).fetchall()]
-            actor_map: dict[int, list[tuple[int, str]]] = defaultdict(list)
-            if rows:
-                ids = [int(r["id"]) for r in rows]
-                for ar in cconn.execute(
-                    "SELECT ia.item_id, a.id AS actor_id, a.canonical_name FROM item_actors ia "
-                    "JOIN actors a ON a.id = ia.actor_id "
-                    "WHERE ia.item_id IN (SELECT value FROM json_each(?))",
-                    (json.dumps(ids),),
-                ).fetchall():
-                    actor_map[int(ar["item_id"])].append((int(ar["actor_id"]), str(ar["canonical_name"])))
+        def load_filtered():
+            sql = (
+                "SELECT ci.id, ci.canonical_key, ci.title, ci.actors_json, ci.tags_json, "
+                "ci.poster_path, ci.fanart_path, ci.runtime_sec, ci.updated_at, "
+                "MAX(coalesce(cs.duration_sec, 0)) AS src_dur, "
+                "MAX(coalesce(cs.video_height, 0)) AS max_h, "
+                "MAX(coalesce(cs.file_size, 0)) AS max_size, "
+                "MAX(coalesce(cs.created_at, ci.updated_at)) AS arrived_at "
+                "FROM catalog_items ci "
+                "LEFT JOIN catalog_sources cs ON cs.item_id = ci.id "
+                f"WHERE {' AND '.join(where)} GROUP BY ci.id"
+            )
+            with self.db.catalog_db() as cconn:
+                rows = [dict(r) for r in cconn.execute(sql, params).fetchall()]
+                actor_map: dict[int, list[tuple[int, str]]] = defaultdict(list)
+                if rows:
+                    ids = [int(r["id"]) for r in rows]
+                    for ar in cconn.execute(
+                        "SELECT ia.item_id, a.id AS actor_id, a.canonical_name FROM item_actors ia "
+                        "JOIN actors a ON a.id = ia.actor_id "
+                        "WHERE ia.item_id IN (SELECT value FROM json_each(?))",
+                        (json.dumps(ids),),
+                    ).fetchall():
+                        actor_map[int(ar["item_id"])].append((int(ar["actor_id"]), str(ar["canonical_name"])))
 
-        from server.domains.library_art import cached_stills
+            from server.domains.library_art import cached_stills
 
-        stills_by_id = cached_stills(self.db, [int(r["id"]) for r in rows]) if rows else {}
-        filtered: list[dict[str, Any]] = []
-        for r in rows:
-            dur = int(r["src_dur"] or 0) or int(r["runtime_sec"] or 0)
-            if length == "long" and dur < 600:
-                continue
-            if length == "short" and not (0 < dur < 600):
-                continue
-            iid = int(r["id"])
-            raw_title = str(r["title"] or r["canonical_key"] or "")
-            cleaned_title = clean_selfie_filename(strip_noise_shells(raw_title)).get("clean_title") or raw_title
-            creators_list = actor_map.get(iid) or []
-            poster = ""
-            if sign_fn and (r["poster_path"] or r["fanart_path"]):
-                signed = sign_fn(iid)
-                poster = signed.get("thumb_sm") or signed.get("poster") or ""
-            elif r["poster_path"] or r["fanart_path"]:
-                poster = self.creators._pub_url(r["poster_path"] or r["fanart_path"])
-            elif iid in stills_by_id:
-                poster = self.creators._pub_url(stills_by_id[iid])
-            h = int(r["max_h"] or 0)
-            res_label = "4K" if h >= 2000 else "1080p" if h >= 1000 else "720p" if h >= 700 else ""
-            filtered.append({
-                "id": iid,
-                "canonical_key": str(r["canonical_key"] or ""),
-                "title": cleaned_title,
-                "raw_title": raw_title,
-                "duration_sec": dur,
-                "file_size": int(r["max_size"] or 0),
-                "resolution": res_label,
-                "poster": poster,
-                "has_poster": bool(poster),
-                "arrived_at": str(r["arrived_at"] or r["updated_at"] or ""),
-                "creators": [{"id": aid, "name": anm} for aid, anm in creators_list],
-                "has_creator": bool(creators_list),
-                "tags": _parse_aliases_json(r["tags_json"])[:6],
-            })
+            stills_by_id = cached_stills(self.db, [int(r["id"]) for r in rows]) if rows else {}
+            filtered: list[dict[str, Any]] = []
+            for r in rows:
+                dur = int(r["src_dur"] or 0) or int(r["runtime_sec"] or 0)
+                if length == "long" and dur < 600:
+                    continue
+                if length == "short" and not (0 < dur < 600):
+                    continue
+                iid = int(r["id"])
+                raw_title = str(r["title"] or r["canonical_key"] or "")
+                cleaned_title = clean_selfie_filename(strip_noise_shells(raw_title)).get("clean_title") or raw_title
+                creators_list = actor_map.get(iid) or []
+                raw_poster = r["poster_path"] or r["fanart_path"] or stills_by_id.get(iid, "")
+                poster = self.creators._pub_url(raw_poster) if raw_poster else ""
+                h = int(r["max_h"] or 0)
+                res_label = "4K" if h >= 2000 else "1080p" if h >= 1000 else "720p" if h >= 700 else ""
+                filtered.append({
+                    "id": iid,
+                    "canonical_key": str(r["canonical_key"] or ""),
+                    "title": cleaned_title,
+                    "raw_title": raw_title,
+                    "duration_sec": dur,
+                    "file_size": int(r["max_size"] or 0),
+                    "resolution": res_label,
+                    "poster": poster,
+                    "_sign_poster": bool(r["poster_path"] or r["fanart_path"]),
+                    "has_poster": bool(poster),
+                    "arrived_at": str(r["arrived_at"] or r["updated_at"] or ""),
+                    "creators": [{"id": aid, "name": anm} for aid, anm in creators_list],
+                    "has_creator": bool(creators_list),
+                    "tags": _parse_aliases_json(r["tags_json"])[:6],
+                })
 
+            return filtered
+
+        key = (tuple(sorted(allowed_library_keys)) if allowed_library_keys is not None else None, scope, length, q_clean)
+        cached = self._feed_cache.get_or_create(key, load_filtered, version=self.db.version("catalog_items", "catalog_sources", "item_actors", "actors"), shared=True)
         if sort == "duration_desc":
-            filtered.sort(key=lambda x: (-x["duration_sec"], -int(x["has_poster"]), -x["id"]))
+            ordered = sorted(cached, key=lambda x: (-x["duration_sec"], -int(x["has_poster"]), -x["id"]))
         elif sort == "random":
-            # Prefer visual items near the top while still genuinely shuffling!
-            with_img = [x for x in filtered if x["has_poster"]]
-            no_img = [x for x in filtered if not x["has_poster"]]
-            random.shuffle(with_img)
-            random.shuffle(no_img)
-            filtered = with_img + no_img
+            ordered = sorted(cached, key=lambda x: (-int(x["has_poster"]), random.random()))
         else:
-            filtered.sort(key=lambda x: (int(x["has_poster"]), x["arrived_at"], x["id"]), reverse=True)
+            ordered = sorted(cached, key=lambda x: (int(x["has_poster"]), x["arrived_at"], x["id"]), reverse=True)
 
-        total = len(filtered)
-        page = filtered[offset : offset + limit]
+        total = len(ordered)
+        page_rows = ordered[offset : offset + limit]
+        page = []
+        for row in page_rows:
+            item = {k: v for k, v in row.items() if k != "_sign_poster"}
+            if sign_fn and row.get("_sign_poster"):
+                signed = sign_fn(row["id"])
+                item["poster"] = signed.get("thumb_sm") or signed.get("poster") or ""
+                item["has_poster"] = bool(item["poster"])
+            page.append(item)
         return {"ok": True, "items": page, "total": total, "offset": offset, "limit": limit}

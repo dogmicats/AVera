@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { ChevronDown, ChevronUp, Compass } from 'lucide-react';
+import { ArrowUpRight, ChevronDown, ChevronUp, Compass } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 
 export interface FromStillItem {
@@ -18,9 +18,16 @@ export interface FromStillGroup {
   items: FromStillItem[];
 }
 
+export interface FromStillGalleryTerm {
+  id: string;
+  name: string;
+  group: string;
+}
+
 export interface FromStillResponse {
   origin?: string;
   elements?: string[];
+  gallery_terms?: FromStillGalleryTerm[];
   groups: FromStillGroup[];
 }
 
@@ -36,6 +43,7 @@ export interface ExploreStillProps {
   originalUrl: string;
   scope: string;
   enabled: boolean;
+  hidden?: boolean;
   expanded: boolean;
   selectedGroupKey: string | null;
   restoreScrollLeft: number | null;
@@ -43,6 +51,7 @@ export interface ExploreStillProps {
   onGroupKeyChange: (groupKey: string) => void;
   onScrollRestored: () => void;
   onSelectItem: (payload: ExploreStillSelectPayload) => void;
+  onNavigateGallery?: (termIds: string[]) => void;
 }
 
 export const ExploreStill: React.FC<ExploreStillProps> = ({
@@ -51,6 +60,7 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
   originalUrl,
   scope,
   enabled,
+  hidden = false,
   expanded,
   selectedGroupKey,
   restoreScrollLeft,
@@ -58,6 +68,7 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
   onGroupKeyChange,
   onScrollRestored,
   onSelectItem,
+  onNavigateGallery,
 }) => {
   const baseId = useId();
   const triggerBtnRef = useRef<HTMLButtonElement>(null);
@@ -91,14 +102,34 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
     refetchOnWindowFocus: false,
   });
 
+  const originMatched = Boolean(
+    canQuery &&
+      !isError &&
+      origin &&
+      data?.origin?.split(/[?&]exp=\d+&sig=/, 1)[0] === origin,
+  );
+
   const groups = useMemo<FromStillGroup[]>(() => {
-    if (!canQuery || isError || !Array.isArray(data?.groups)) return [];
-    // Do not apply a new index entry to an old open picture after a rescrape.
-    if (!origin || data.origin?.split(/[?&]exp=\d+&sig=/, 1)[0] !== origin) return [];
+    if (!originMatched || !Array.isArray(data?.groups)) return [];
     return data.groups.filter(
       (g) => Boolean(g && g.key && g.label && Array.isArray(g.items) && g.items.length > 0),
     );
-  }, [canQuery, isError, data, origin]);
+  }, [originMatched, data]);
+
+  const galleryTerms = useMemo<FromStillGalleryTerm[]>(() => {
+    if (!originMatched || !Array.isArray(data?.gallery_terms)) return [];
+    const seen = new Set<string>();
+    const out: FromStillGalleryTerm[] = [];
+    for (const raw of data.gallery_terms) {
+      const id = String(raw?.id || '').trim();
+      const name = String(raw?.name || '').trim();
+      if (!id || !name || seen.has(id)) continue;
+      seen.add(id);
+      out.push({ id, name, group: String(raw?.group || '').trim() });
+      if (out.length >= 4) break;
+    }
+    return out;
+  }, [originMatched, data]);
 
   const activeIndex = useMemo(() => {
     if (groups.length === 0) return -1;
@@ -155,7 +186,7 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
     onScrollRestored();
   }, [expanded, activeGroup, restoreScrollLeft, selectedGroupKey, onScrollRestored]);
 
-  if (!canQuery || !activeGroup) return null;
+  if (hidden || !canQuery || (!activeGroup && galleryTerms.length === 0)) return null;
   const elements = Array.isArray(data?.elements) ? data.elements.filter(Boolean).slice(0, 4) : [];
 
   const panelId = `${baseId}-panel`;
@@ -190,6 +221,7 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
   };
 
   const handleCardKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    if (!activeGroup) return;
     const count = activeGroup.items.length;
     let nextIdx: number | null = null;
     if (e.key === 'ArrowRight') nextIdx = Math.min(count - 1, idx + 1);
@@ -203,25 +235,65 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
     }
   };
 
-  if (!expanded) {
+  if (!expanded || !activeGroup) {
     return (
       <div
         className="w-full min-w-0 flex justify-center z-30 pt-1"
         onClick={(e) => e.stopPropagation()}
       >
-        <button
-          ref={triggerBtnRef}
-          type="button"
-          aria-expanded={false}
-          aria-controls={panelId}
-          onClick={() => onExpandedChange(true)}
-          className="glass-capsule inline-flex items-center gap-2 max-w-full min-h-9 px-3.5 py-1.5 rounded-full border border-[var(--stroke)] text-xs text-[var(--ink)] hover:border-[var(--ink)] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)]"
-        >
-          <Compass className="w-3.5 h-3.5 shrink-0 text-[var(--ink)]" aria-hidden="true" />
-          <span className="font-medium shrink-0">沿这张找</span>
-          <span className="text-[var(--text-dim)] truncate">{elements.length ? elements.join(' · ') : activeGroup.label}</span>
-          <ChevronUp className="w-3.5 h-3.5 shrink-0 text-[var(--text-dim)]" aria-hidden="true" />
-        </button>
+        <div className="max-w-full inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-white/[0.12] bg-black/55 backdrop-blur-xl overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          {galleryTerms.length > 0 && onNavigateGallery ? (
+            <>
+              {galleryTerms.map((term) => (
+                <button
+                  key={term.id}
+                  type="button"
+                  onClick={() => onNavigateGallery([term.id])}
+                  title={`去视觉画廊找「${term.name}」`}
+                  className="shrink-0 inline-flex items-center px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-white/[0.1] text-xs text-white/90 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {term.name}
+                </button>
+              ))}
+              {galleryTerms.length >= 2 ? (
+                <button
+                  type="button"
+                  onClick={() => onNavigateGallery(galleryTerms.slice(0, 3).map((t) => t.id))}
+                  title={`去视觉画廊组合查找：${galleryTerms.slice(0, 3).map((t) => t.name).join(' 与 ')}`}
+                  className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[rgba(var(--accent-rgb),0.22)] hover:bg-[rgba(var(--accent-rgb),0.34)] border border-[rgba(var(--ink-rgb),0.35)] text-xs font-medium text-[var(--ink)] transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <span>以此组合找</span>
+                  <ArrowUpRight className="w-3 h-3 shrink-0" aria-hidden="true" />
+                </button>
+              ) : null}
+            </>
+          ) : null}
+
+          {activeGroup ? (
+            <>
+              {galleryTerms.length > 0 && onNavigateGallery ? (
+                <span className="h-3.5 w-px bg-white/15 shrink-0 mx-0.5" aria-hidden="true" />
+              ) : null}
+              <button
+                ref={triggerBtnRef}
+                type="button"
+                aria-expanded={false}
+                aria-controls={panelId}
+                onClick={() => onExpandedChange(true)}
+                className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs text-[var(--ink)] hover:bg-white/[0.08] transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)]"
+              >
+                <Compass className="w-3.5 h-3.5 shrink-0 text-[var(--ink)]" aria-hidden="true" />
+                <span className="font-medium shrink-0">沿这张找</span>
+                {galleryTerms.length === 0 ? (
+                  <span className="text-[var(--text-dim)] max-w-[180px] truncate">
+                    {elements.length ? elements.join(' · ') : activeGroup.label}
+                  </span>
+                ) : null}
+                <ChevronUp className="w-3.5 h-3.5 shrink-0 text-[var(--text-dim)]" aria-hidden="true" />
+              </button>
+            </>
+          ) : null}
+        </div>
       </div>
     );
   }

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from typing import Annotated, Literal
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from server.ai.gallery import explorer, library, personal, tagger
@@ -31,6 +31,7 @@ class Browse(BaseModel):
     model_config = ConfigDict(extra="forbid")
     view: Literal["featured", "mine", "scene", "outfit", "look", "state", "action", "angle"] = "featured"
     query: Selection = Field(default_factory=Selection)
+    seed: int = Field(default=0, ge=0, le=999999)
     focus: Picture | None = None
     offset: int = Field(default=0, ge=0, le=10000000)
     limit: int = Field(default=36, ge=1, le=1500)
@@ -145,16 +146,44 @@ def build_gallery_router():
         return result
 
     @router.get("/images/{iid}/{pid}")
-    def image(iid: Annotated[int, Path(gt=0, le=2**53-1)], pid: Picture, v: int = Query(0),
-              user: AuthPrincipal = Depends(_owner), ctx: AppContext = Depends(get_ctx)):
+    def image(iid: Annotated[int, Path(gt=0, le=2**53-1)], pid: Picture, request: Request, v: int = Query(0),
+              w: int = Query(default=0, ge=0, le=1920), user: AuthPrincipal = Depends(_owner), ctx: AppContext = Depends(get_ctx)):
         if v != library.ART_VERSION:
             raise HTTPException(404, "请刷新后重新查看。")
         p = library.allowed_picture(ctx, user, iid, pid)
+        etag = f'"{p.stamp[2]:x}-{p.stamp[3]:x}-w{w}"'
+        headers = {"Cache-Control": "private, no-cache" if w else "private, no-store", "X-Content-Type-Options": "nosniff", "ETag": etag}
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers=headers)
         try:
+            if 0 < w <= 1280:
+                import io, os, tempfile
+                from PIL import Image
+                thumb = ctx.settings.assets_dir / "thumbs" / f"gallery_w{w}" / pid[:2] / f"{pid}_{p.stamp[2]:x}_{p.stamp[3]:x}.webp"
+                if thumb.is_file():
+                    payload = thumb.read_bytes()
+                else:
+                    raw = p.read()
+                    with Image.open(io.BytesIO(raw)) as image:
+                        if image.width > w:
+                            image.thumbnail((w, image.height))
+                        output = io.BytesIO()
+                        image.save(output, format="WEBP", quality=80)
+                    payload = output.getvalue()
+                    thumb.parent.mkdir(parents=True, exist_ok=True)
+                    with tempfile.NamedTemporaryFile(dir=thumb.parent, delete=False) as tmp:
+                        name = tmp.name
+                        tmp.write(payload)
+                    try:
+                        os.replace(name, thumb)
+                    finally:
+                        if os.path.exists(name):
+                            os.unlink(name)
+                return Response(payload, media_type="image/webp", headers=headers)
             payload = p.read()
         except OSError as exc:
             raise HTTPException(404, "图片已变化，请刷新后重新查看。") from exc
         return Response(payload, media_type=media_type_for_path(p.path),
-                        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+                        headers=headers)
 
     return router

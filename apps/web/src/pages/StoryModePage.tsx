@@ -1298,14 +1298,20 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
 
   const estMinutes = Math.max(1, Math.round(totalWords / 480));
   const readPct = pages.length > 0 ? Math.round(((curIdx + 1) / pages.length) * 100) : 0;
+  const isCinemaLayout = isBookMode && readerPrefs.layout === 'cinema';
   const isMagazineLayout = isBookMode && readerPrefs.layout === 'magazine';
-  const colMaxWidth = isMagazineLayout
+  const colMaxWidth = isCinemaLayout
     ? readerPrefs.width === 'wide'
-      ? 'max-w-[1040px]'
-      : 'max-w-[920px]'
-    : readerPrefs.width === 'wide'
-      ? 'max-w-[820px]'
-      : 'max-w-[680px]';
+      ? 'max-w-[1460px]'
+      : 'max-w-[1200px]'
+    : isMagazineLayout
+      ? readerPrefs.width === 'wide'
+        ? 'max-w-[1240px]'
+        : 'max-w-[980px]'
+      : readerPrefs.width === 'wide'
+        ? 'max-w-[1060px]'
+        : 'max-w-[820px]';
+  const headerInnerWidth = isCinemaLayout ? 'max-w-[1460px]' : 'max-w-6xl';
   const proseFontCls = readerPrefs.font === 'serif' ? 'reader-prose-serif' : 'reader-prose-sans';
   const proseIndentCls = readerPrefs.indent ? 'reader-indent' : '';
   const proseStyle: React.CSSProperties = {
@@ -1360,7 +1366,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
           </div>
         ) : null}
 
-        <div className="max-w-5xl mx-auto px-4 sm:px-7 py-2 flex items-center justify-between gap-3">
+        <div className={`${headerInnerWidth} mx-auto px-4 sm:px-7 py-2 flex items-center justify-between gap-3`}>
           {/* 左侧：返回 + 衬线书名 + 章节进度 */}
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -1699,7 +1705,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
           >
             {fallbackImg ? (
               <div
-                className={`relative max-w-[680px] mx-auto aspect-[16/9] rounded-2xl overflow-hidden ${plateShadowCls}`}
+                className={`relative max-w-[880px] mx-auto aspect-[16/9] rounded-2xl overflow-hidden ${plateShadowCls}`}
                 style={{ border: `1px solid ${readerTheme.border}` }}
               >
                 <img
@@ -1804,8 +1810,434 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
             </div>
           </section>
 
-          {/* 完整章节正文流 */}
-          {pages.map((pg, idx) => {
+          {/* 完整章节正文流（剧场对开 OR 杂志环绕/顶图画廊） */}
+          {isCinemaLayout ? (
+            (() => {
+              const stageIdx = Math.min(Math.max(0, curIdx), Math.max(0, pages.length - 1));
+              const stagePage = pages[stageIdx] || pages[0];
+              const stageFrames = stagePage ? pageFrames(stagePage) : [];
+              const stageSubIdx = stagePage
+                ? Math.min(Math.max(0, mobileFrameMap[stagePage.idx] ?? 0), Math.max(0, stageFrames.length - 1))
+                : 0;
+              const stageFrameUrl = stageFrames[stageSubIdx] || stageFrames[0] || '';
+              const stageFrameMs = stagePage
+                ? stageFrameUrl
+                  ? parseFrameMs(stageFrameUrl, stagePage.start_ms)
+                  : stagePage.start_ms
+                : 0;
+              const stageQuote = stagePage && !stagePage.inline_dialogue ? cleanQuote(stagePage.quote) : '';
+              const stageAutoPlay = Boolean(
+                stagePage &&
+                  (readerPrefs.clipMode === 'chapter'
+                    ? Boolean(frameClipOf(stagePage, stageSubIdx))
+                    : readerPrefs.clipMode === 'curated'
+                      ? stageSubIdx === 0 && Boolean(stagePage.clip)
+                      : false),
+              );
+
+              return (
+                <div className="lg:grid lg:grid-cols-12 lg:gap-10 xl:gap-14 lg:items-start">
+                  {/* 左侧粘性视觉剧场（桌面 lg+ 专属） */}
+                  {stagePage ? (
+                    <aside
+                      aria-label="当前章节视觉剧场"
+                      className="hidden lg:block lg:col-span-7 sticky"
+                      style={{ top: readingTop + 20 }}
+                    >
+                      <div className="relative">
+                        {/* 柔和氛围背光 */}
+                        <div
+                          aria-hidden="true"
+                          className="pointer-events-none absolute -inset-4 rounded-3xl blur-3xl opacity-35 transition-opacity duration-500"
+                          style={{
+                            background: readerTheme.isLight
+                              ? `radial-gradient(circle at 50% 40%, ${readerTheme.goldColor}26, transparent 70%)`
+                              : `radial-gradient(circle at 50% 40%, ${readerTheme.accentColor}38, transparent 72%)`,
+                          }}
+                        />
+
+                        <div
+                          className="relative rounded-3xl p-4 xl:p-5 space-y-4 shadow-2xl transition-colors duration-300"
+                          style={{
+                            backgroundColor: readerTheme.surfaceBg,
+                            border: `1px solid ${readerTheme.border}`,
+                          }}
+                        >
+                          {stageFrameUrl ? (
+                            <StoryHeroFrame
+                              frameKey={`cinema-${stagePage.idx}-${stageSubIdx}`}
+                              staticUrl={stageFrameUrl}
+                              clipUrl={frameClipOf(stagePage, stageSubIdx)}
+                              autoPlay={stageAutoPlay}
+                              clipsEnabled={clipsEnabled}
+                              activeMotionKey={activeMotionKey}
+                              onClaimMotion={claimMotion}
+                              onReleaseMotion={releaseMotion}
+                              caption={stageSubIdx === 0 ? stageQuote : ''}
+                              eager
+                              timestampMs={stageFrameMs}
+                              className={`rounded-2xl shadow-2xl ${plateShadowCls}`}
+                              onOpenLightbox={() => openFrameLightbox(stagePage, stageSubIdx)}
+                              onJumpPlay={() =>
+                                navigate(`/play/${metaId}?t=${Math.floor(stageFrameMs / 1000)}`)
+                              }
+                            />
+                          ) : (
+                            <div
+                              className="aspect-video rounded-2xl flex items-center justify-center"
+                              style={{ backgroundColor: readerTheme.surfaceHover, color: readerTheme.faintColor }}
+                            >
+                              <Film className="w-8 h-8" />
+                            </div>
+                          )}
+
+                          {/* 剧场下方典雅铭牌 */}
+                          <div className="space-y-3 px-1">
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="min-w-0 space-y-1">
+                                <div
+                                  className="book-serif text-xs tracking-[0.18em]"
+                                  style={{ color: readerTheme.goldColor }}
+                                >
+                                  第 {toChineseChapterNum(stageIdx + 1)} 章 · 共 {pages.length} 章
+                                </div>
+                                <h3
+                                  className="book-serif text-base xl:text-lg font-semibold leading-snug line-clamp-2"
+                                  style={{ color: readerTheme.titleColor }}
+                                >
+                                  {stagePage.title}
+                                </h3>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  navigate(`/play/${metaId}?t=${Math.floor(stageFrameMs / 1000)}`)
+                                }
+                                className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer transition-all hover:brightness-110 tabular-nums"
+                                style={{
+                                  backgroundColor: readerTheme.isLight
+                                    ? 'rgba(168, 59, 100, 0.12)'
+                                    : 'rgba(217, 83, 130, 0.22)',
+                                  color: readerTheme.accentColor,
+                                  border: `1px solid ${readerTheme.accentColor}44`,
+                                }}
+                              >
+                                <Play className="w-3 h-3 fill-current" />
+                                跳至 {formatMs(stageFrameMs)} 播放
+                              </button>
+                            </div>
+
+                            {stageQuote ? (
+                              <p
+                                className="book-serif italic text-[13.5px] leading-relaxed px-3 py-2 rounded-xl"
+                                style={{
+                                  backgroundColor: readerTheme.quoteBg,
+                                  color: readerTheme.titleColor,
+                                  borderLeft: `2px solid ${readerTheme.goldColor}`,
+                                }}
+                              >
+                                「{stageQuote}」
+                              </p>
+                            ) : null}
+
+                            {/* 3-帧胶片切换条 */}
+                            {stageFrames.length > 1 ? (
+                              <div className="grid grid-cols-3 gap-2.5 pt-0.5">
+                                {stageFrames.slice(0, 3).map((fUrl, fi) => {
+                                  const fMs = parseFrameMs(fUrl, stagePage.start_ms);
+                                  const sel = fi === stageSubIdx;
+                                  return (
+                                    <button
+                                      key={`${stagePage.idx}-cth-${fi}`}
+                                      type="button"
+                                      onClick={() =>
+                                        setMobileFrameMap((prev) => ({ ...prev, [stagePage.idx]: fi }))
+                                      }
+                                      className="relative aspect-[16/10] rounded-xl overflow-hidden cursor-pointer transition-all"
+                                      style={{
+                                        opacity: sel ? 1 : 0.56,
+                                        border: sel
+                                          ? `2px solid ${readerTheme.goldColor}`
+                                          : `1px solid ${readerTheme.border}`,
+                                      }}
+                                    >
+                                      {!failedThumbUrls.has(fUrl) ? (
+                                        <img
+                                          src={transport.resolveMediaUrl(fUrl)}
+                                          alt=""
+                                          loading="lazy"
+                                          decoding="async"
+                                          onLoad={(e) => {
+                                            if (e.currentTarget.naturalWidth === 0) markThumbFailed(fUrl);
+                                          }}
+                                          onError={() => markThumbFailed(fUrl)}
+                                          className="w-full h-full object-cover"
+                                        />
+                                      ) : (
+                                        <div className="w-full h-full bg-white/[0.06] flex items-center justify-center text-white/30">
+                                          <Film className="w-3.5 h-3.5" />
+                                        </div>
+                                      )}
+                                      <span className="absolute bottom-1 left-1.5 px-1.5 py-0.5 rounded bg-black/65 text-[10px] font-mono text-white/90 tabular-nums">
+                                        {formatMs(fMs)}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ) : null}
+
+                            {/* 快捷上下章切镜 */}
+                            <div
+                              className="flex items-center justify-between gap-2 pt-2.5"
+                              style={{ borderTop: `1px solid ${readerTheme.border}` }}
+                            >
+                              <button
+                                type="button"
+                                disabled={stageIdx <= 0}
+                                onClick={() => jumpToChapter(Math.max(0, stageIdx - 1))}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-medium disabled:opacity-35 cursor-pointer transition-colors"
+                                style={{
+                                  backgroundColor: readerTheme.surfaceHover,
+                                  color: readerTheme.titleColor,
+                                }}
+                              >
+                                <ChevronLeft className="w-3.5 h-3.5" /> 上一章
+                              </button>
+                              <span
+                                className="text-[11px] tabular-nums"
+                                style={{ color: readerTheme.faintColor }}
+                              >
+                                {stageIdx + 1} / {pages.length}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={stageIdx >= pages.length - 1}
+                                onClick={() => jumpToChapter(Math.min(pages.length - 1, stageIdx + 1))}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-medium disabled:opacity-35 cursor-pointer transition-colors"
+                                style={{
+                                  backgroundColor: readerTheme.surfaceHover,
+                                  color: readerTheme.titleColor,
+                                }}
+                              >
+                                下一章 <ChevronRight className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </aside>
+                  ) : null}
+
+                  {/* 右侧精排正文流（< lg 自动退化为干净单栏插图 + 正文） */}
+                  <div className="lg:col-span-5 space-y-14">
+                    {pages.map((pg, idx) => {
+                      const frames = pageFrames(pg);
+                      const paras = narrationLines(pg.narration);
+                      const pov = povBadge(pg.pov);
+                      const quote = pg.inline_dialogue ? '' : cleanQuote(pg.quote);
+                      const isActiveChapter = idx === stageIdx;
+                      const autoPlayLead =
+                        readerPrefs.clipMode === 'chapter'
+                          ? Boolean(frameClipOf(pg, 0))
+                          : readerPrefs.clipMode === 'curated'
+                            ? Boolean(pg.clip)
+                            : false;
+                      const activeSubIdx = Math.min(
+                        Math.max(0, mobileFrameMap[pg.idx] ?? 0),
+                        Math.max(0, frames.length - 1),
+                      );
+                      const activeFrameUrl = frames[activeSubIdx] || frames[0] || '';
+                      const activeFrameMs = activeFrameUrl ? parseFrameMs(activeFrameUrl, pg.start_ms) : pg.start_ms;
+
+                      return (
+                        <article
+                          id={`story-ch-${idx}`}
+                          key={pg.idx}
+                          onClick={() => setCurIdx(idx)}
+                          className="space-y-5 rounded-2xl transition-all duration-300 lg:pl-5 lg:border-l-2"
+                          style={{
+                            scrollMarginTop: readingTop,
+                            borderLeftColor: isActiveChapter ? readerTheme.goldColor : readerTheme.border,
+                          }}
+                        >
+                          <header
+                            className="space-y-2 pt-1 pb-3.5 cursor-pointer"
+                            style={{ borderBottom: `1px solid ${readerTheme.border}` }}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+                              <span
+                                className="book-serif text-xs tracking-[0.2em] shrink-0 whitespace-nowrap transition-opacity"
+                                style={{
+                                  color: isActiveChapter ? readerTheme.accentColor : readerTheme.goldColor,
+                                  fontWeight: isActiveChapter ? 600 : 400,
+                                }}
+                              >
+                                第 {toChineseChapterNum(idx + 1)} 章
+                              </span>
+                              <div className="flex items-center gap-3 text-[11.5px]">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    navigate(`/play/${metaId}?t=${Math.floor(pg.start_ms / 1000)}`);
+                                  }}
+                                  title={`从第 ${idx + 1} 章 ${formatMs(pg.start_ms)} 开始播放`}
+                                  className="inline-flex items-center gap-1 tabular-nums cursor-pointer transition-opacity opacity-70 hover:opacity-100 touch-manipulation"
+                                  style={{ color: readerTheme.mutedColor }}
+                                >
+                                  <Play className="w-2.5 h-2.5 fill-current" style={{ color: readerTheme.accentColor }} />
+                                  <span>{formatMs(pg.start_ms)}</span>
+                                </button>
+                                {voicePicker(pg) ?? (pov ? (
+                                  <span className="text-[11px]" style={{ color: readerTheme.faintColor }}>
+                                    {pov.text}
+                                  </span>
+                                ) : null)}
+                                {pg.kind === 'nsfw' && !pg.inline_dialogue ? (
+                                  <span className="text-[11px] font-medium" style={{ color: readerTheme.accentColor }}>
+                                    · 高潮
+                                  </span>
+                                ) : null}
+                              </div>
+                            </div>
+
+                            <h2
+                              className={`${proseFontCls} text-xl sm:text-[23px] font-semibold leading-[1.42] tracking-[0.015em]`}
+                              style={{ color: readerTheme.titleColor }}
+                            >
+                              {pg.title}
+                            </h2>
+                          </header>
+
+                          {/* 移动端与平板（< lg）：精炼单画框 + 胶片切帧条 */}
+                          <div className="lg:hidden space-y-4">
+                            {activeFrameUrl ? (
+                              <figure className="space-y-2">
+                                <StoryHeroFrame
+                                  frameKey={`cm-mb-${pg.idx}-${activeSubIdx}`}
+                                  staticUrl={activeFrameUrl}
+                                  clipUrl={frameClipOf(pg, activeSubIdx)}
+                                  autoPlay={activeSubIdx === 0 && autoPlayLead}
+                                  clipsEnabled={clipsEnabled}
+                                  activeMotionKey={activeMotionKey}
+                                  onClaimMotion={claimMotion}
+                                  onReleaseMotion={releaseMotion}
+                                  caption={activeSubIdx === 0 ? quote : ''}
+                                  compact
+                                  eager={idx === 0 && activeSubIdx === 0}
+                                  timestampMs={activeFrameMs}
+                                  className={`rounded-xl ${plateShadowCls}`}
+                                  onOpenLightbox={() => openFrameLightbox(pg, activeSubIdx)}
+                                  onJumpPlay={() =>
+                                    navigate(`/play/${metaId}?t=${Math.floor(activeFrameMs / 1000)}`)
+                                  }
+                                />
+                                {frames.length > 1 ? (
+                                  <div className="grid grid-cols-3 gap-2">
+                                    {frames.slice(0, 3).map((fUrl, fi) => {
+                                      const fMs = parseFrameMs(fUrl, pg.start_ms);
+                                      const sel = fi === activeSubIdx;
+                                      return (
+                                        <button
+                                          key={`${pg.idx}-cmth-${fi}`}
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setMobileFrameMap((prev) => ({ ...prev, [pg.idx]: fi }));
+                                          }}
+                                          className="relative aspect-[16/10] rounded-lg overflow-hidden cursor-pointer transition-all"
+                                          style={{
+                                            opacity: sel ? 1 : 0.55,
+                                            border: sel
+                                              ? `1.5px solid ${readerTheme.goldColor}`
+                                              : `1px solid ${readerTheme.border}`,
+                                          }}
+                                        >
+                                          {!failedThumbUrls.has(fUrl) ? (
+                                            <img
+                                              src={transport.resolveMediaUrl(fUrl)}
+                                              alt=""
+                                              loading="lazy"
+                                              decoding="async"
+                                              onLoad={(e) => {
+                                                if (e.currentTarget.naturalWidth === 0) markThumbFailed(fUrl);
+                                              }}
+                                              onError={() => markThumbFailed(fUrl)}
+                                              className="w-full h-full object-cover"
+                                            />
+                                          ) : (
+                                            <div className="w-full h-full bg-white/[0.06] flex items-center justify-center text-white/30">
+                                              <Film className="w-3.5 h-3.5" />
+                                            </div>
+                                          )}
+                                          <span className="absolute bottom-1 left-1.5 text-[9.5px] font-mono text-white/90 drop-shadow">
+                                            {formatMs(fMs)}
+                                          </span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                ) : null}
+                              </figure>
+                            ) : null}
+                          </div>
+
+                          {/* 正文段落 */}
+                          <div className="space-y-4">
+                            {paras.map((para, pi) => (
+                              <p
+                                key={pi}
+                                className={`${proseFontCls} ${proseIndentCls} tracking-[0.025em]`}
+                                style={proseStyle}
+                              >
+                                {para}
+                              </p>
+                            ))}
+                          </div>
+
+                          {/* 章末原声摘录 */}
+                          {quote ? (
+                            <blockquote
+                              className="flex items-stretch gap-3.5 px-4 py-3 rounded-xl"
+                              style={{ backgroundColor: readerTheme.quoteBg }}
+                            >
+                              <div
+                                className="w-[2px] rounded-full shrink-0"
+                                style={{
+                                  backgroundColor:
+                                    pg.kind === 'nsfw' ? readerTheme.accentColor : readerTheme.goldColor,
+                                }}
+                              />
+                              <p
+                                className="book-serif italic text-[14.5px] leading-relaxed"
+                                style={{ color: readerTheme.titleColor }}
+                              >
+                                「{quote}」
+                              </p>
+                            </blockquote>
+                          ) : null}
+
+                          {idx < pages.length - 1 ? (
+                            <div
+                              className="flex items-center justify-center gap-4 pt-6 select-none"
+                              style={{ color: readerTheme.faintColor }}
+                            >
+                              <span className="w-10 h-[1px]" style={{ backgroundColor: readerTheme.border }} />
+                              <span className="text-[11px] tracking-[0.4em]">❖</span>
+                              <span className="w-10 h-[1px]" style={{ backgroundColor: readerTheme.border }} />
+                            </div>
+                          ) : null}
+                        </article>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()
+          ) : (
+            pages.map((pg, idx) => {
             const frames = pageFrames(pg);
             const paras = narrationLines(pg.narration);
             const pov = povBadge(pg.pov);
@@ -1965,9 +2397,9 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                 {/* 桌面端方案 B：独立文艺杂志（辅图缩小左右浮排，正文自然环绕，彻底告别论坛一图一段） */}
                 {useMagazineDesktop ? (
                   <div className="hidden md:block flow-root">
-                    {/* 右浮主插画卡（~39% 宽，配暗金细线图注；短章节自动附极简小切帧条防浮排碰撞） */}
+                    {/* 右浮主插画卡（~42% 宽，配暗金细线图注；短章节自动附极简小切帧条防浮排碰撞） */}
                     {activeFrameUrl ? (
-                      <figure className="float-right w-[40%] max-w-[360px] ml-9 mb-5 mt-1 space-y-2.5">
+                      <figure className="float-right w-[42%] max-w-[440px] ml-9 mb-5 mt-1 space-y-2.5">
                         <StoryHeroFrame
                           frameKey={`mg-${pg.idx}-${showFloat1 ? 0 : activeSubIdx}`}
                           staticUrl={showFloat1 ? frames[0] : activeFrameUrl}
@@ -2060,7 +2492,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                           {showFloat1 && pi === float1BeforePara ? (
                             <>
                               <div className="clear-both h-1" />
-                              <figure className="float-left w-[37%] max-w-[330px] mr-9 mt-1 mb-5 space-y-2">
+                              <figure className="float-left w-[40%] max-w-[400px] mr-9 mt-1 mb-5 space-y-2">
                               <StoryHeroFrame
                                 frameKey={`mg-${pg.idx}-1`}
                                 staticUrl={frames[1]}
@@ -2093,7 +2525,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                           {showFloat2 && pi === float2BeforePara ? (
                             <>
                               <div className="clear-both h-1" />
-                              <figure className="float-right w-[36%] max-w-[320px] ml-9 mt-1 mb-5 space-y-2">
+                              <figure className="float-right w-[39%] max-w-[380px] ml-9 mt-1 mb-5 space-y-2">
                               <StoryHeroFrame
                                 frameKey={`mg-${pg.idx}-2`}
                                 staticUrl={frames[2]}
@@ -2233,7 +2665,8 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                 ) : null}
               </article>
             );
-          })}
+          })
+          )}
 
           {/* 书末跋页 / 边写边读续写提示 */}
           {isStreamingDraft ? (

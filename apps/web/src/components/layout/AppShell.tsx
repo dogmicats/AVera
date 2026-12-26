@@ -924,7 +924,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 void desktopBridge.startDragging();
               }
             }}
-            className="sticky top-0 z-40 px-2.5 max-[360px]:px-1 sm:px-4 lg:px-7 py-3 flex items-center justify-between gap-1.5 max-[360px]:gap-1 sm:gap-3 bg-gradient-to-b from-[var(--bg-root)]/92 via-[var(--bg-root)]/65 to-transparent backdrop-blur-md tauri-drag-region"
+            className="sticky top-0 z-40 px-2.5 max-[360px]:px-1 sm:px-4 lg:px-7 py-3 flex items-center justify-between gap-1.5 max-[360px]:gap-1 sm:gap-3 bg-[var(--bg-root)]/88 backdrop-blur-2xl border-b border-white/[0.08] shadow-[0_12px_36px_rgba(0,0,0,0.45)] tauri-drag-region"
           >
             {/* 左侧：全局后退/前进历史导航 + 三维智能搜索入口 */}
             <div className="tauri-no-drag flex items-center gap-1.5 sm:gap-2.5 flex-1 min-w-[82px] max-w-2xl">
@@ -969,7 +969,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                   toggleSearch();
                 }}
                 title="搜索影片、演员、番号" aria-label="全局搜索"
-                className="flex-1 min-w-[84px] overflow-hidden max-w-xl h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-full glass-bar edge-light-subtle edge-light flex items-center justify-between gap-2 sm:gap-3 text-left text-[13px] text-[var(--text-dim)] hover:text-white transition-colors cursor-pointer"
+                className="flex-1 min-w-[84px] overflow-hidden max-w-xl h-9 sm:h-10 px-2.5 sm:px-3.5 rounded-full bg-[var(--bg-root)]/88 backdrop-blur-2xl border border-white/[0.12] shadow-[0_12px_36px_rgba(0,0,0,0.55)] edge-light-subtle flex items-center justify-between gap-2 sm:gap-3 text-left text-[13px] text-[var(--text-dim)] hover:text-white transition-colors cursor-pointer"
               >
                 <span className="inline-flex items-center gap-1.5 sm:gap-2.5 min-w-0">
                   <Search className="w-4 h-4 text-[var(--ink)] shrink-0" />

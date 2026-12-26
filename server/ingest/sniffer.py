@@ -496,7 +496,7 @@ class ResourceSnifferService:
                 config = json.loads(env_raw)
             elif allow_public_fallback:
                 # Explicit user-triggered search on a public creator or short-drama title.
-                config = (["sukebei"] if public_sources is None else
+                config = (["sukebei", "csv_index", "bay_index"] if public_sources is None else
                           list(dict.fromkeys(k for k in public_sources if k in _PUBLIC_INDEXERS)))
             else:
                 config = []

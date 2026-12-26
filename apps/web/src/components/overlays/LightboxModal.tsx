@@ -221,6 +221,17 @@ export const LightboxModal: React.FC = () => {
     ],
   );
 
+  const handleNavigateGallery = useCallback(
+    (termIds: string[]) => {
+      const clean = termIds.map((t) => t.trim()).filter(Boolean);
+      if (clean.length === 0) return;
+      returnSnapRef.current = null;
+      closeLightbox();
+      navigate(`/discover?tab=gallery&gterms=${clean.map((id) => encodeURIComponent(id)).join(',')}`);
+    },
+    [closeLightbox, navigate],
+  );
+
   const replay = useReplayMoment(`${location.key}:${cur?.url ?? ''}:${lightbox?.index ?? ''}`);
   const verification = useRef<AbortController | null>(null);
   useEffect(() => () => verification.current?.abort(), [cur, location.key, canExplore, scope]);
@@ -340,7 +351,7 @@ export const LightboxModal: React.FC = () => {
         />
       </div>
 
-      {/* 底部「沿这张找」轻入口（仅详情剧照且有服务端结果时展示） */}
+      {/* 底部「沿这张找」与视觉元素轻入口（缩放查看时自动隐藏以免遮挡） */}
       {canExplore && stillItemId !== null && stillIndex !== null ? (
         <ExploreStill
           itemId={stillItemId}
@@ -348,6 +359,7 @@ export const LightboxModal: React.FC = () => {
           originalUrl={cur.url}
           scope={scope}
           enabled={canExplore}
+          hidden={zoomed}
           expanded={exploreExpanded}
           selectedGroupKey={selectedGroupKey}
           restoreScrollLeft={restoreScrollLeft}
@@ -355,6 +367,7 @@ export const LightboxModal: React.FC = () => {
           onGroupKeyChange={setSelectedGroupKey}
           onScrollRestored={handleScrollRestored}
           onSelectItem={handleSelectExploreItem}
+          onNavigateGallery={handleNavigateGallery}
         />
       ) : null}
     </div>

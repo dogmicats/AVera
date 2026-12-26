@@ -117,6 +117,7 @@ interface BrowseRunOpts {
   limit: number;
   append: boolean;
   nextMode: 'overview' | 'results';
+  seed?: number;
   allowRevisionReset?: boolean;
   feedbackCompare?: {
     termId: string;
@@ -124,6 +125,30 @@ interface BrowseRunOpts {
     beforeIds: string[];
     message: string;
   };
+}
+
+const GALLERY_GROUP_ORDER = ['outfit', 'look', 'state', 'action', 'scene', 'angle'] as const;
+const GALLERY_GROUP_LABELS: Record<string, string> = {
+  outfit: '穿搭',
+  look: '外观',
+  state: '状态',
+  action: '动作',
+  scene: '场景',
+  angle: '视角',
+};
+
+function galleryGroupLabel(raw: string): string {
+  return GALLERY_GROUP_LABELS[raw] ?? raw;
+}
+
+function galleryThumbUrl(rawUrl: string, w = 480): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  let target = trimmed;
+  if (target.startsWith('/api/v1/gallery/images/') && !/[?&]w=\d+/i.test(target)) {
+    target += `${target.includes('?') ? '&' : '?'}w=${w}`;
+  }
+  return transport.resolveMediaUrl(target);
 }
 
 function photoGridClass(columns: number): string {
@@ -161,6 +186,7 @@ const SafeGalleryImg: React.FC<{
       src={src}
       alt={alt}
       loading={loading}
+      decoding="async"
       onLoad={(e) => {
         if (e.currentTarget.naturalWidth === 0) setBroken(true);
       }}
@@ -250,7 +276,7 @@ const ThemeCardItem: React.FC<ThemeCardItemProps> = ({
               aria-label={`打开${card.name}主图`}
             >
               <SafeGalleryImg
-                src={transport.resolveMediaUrl(photos[0].url)}
+                src={galleryThumbUrl(photos[0].url)}
                 alt={photos[0].title || card.name}
                 loading="lazy"
                 className={fit}
@@ -264,7 +290,7 @@ const ThemeCardItem: React.FC<ThemeCardItemProps> = ({
               aria-label={`打开${card.name}辅图一`}
             >
               <SafeGalleryImg
-                src={transport.resolveMediaUrl(photos[1].url)}
+                src={galleryThumbUrl(photos[1].url)}
                 alt={photos[1].title || card.name}
                 loading="lazy"
                 className={fit}
@@ -278,7 +304,7 @@ const ThemeCardItem: React.FC<ThemeCardItemProps> = ({
               aria-label={`打开${card.name}辅图二`}
             >
               <SafeGalleryImg
-                src={transport.resolveMediaUrl(photos[2].url)}
+                src={galleryThumbUrl(photos[2].url)}
                 alt={photos[2].title || card.name}
                 loading="lazy"
                 className={fit}
@@ -297,7 +323,7 @@ const ThemeCardItem: React.FC<ThemeCardItemProps> = ({
                 aria-label={`打开${card.name}代表图 ${idx + 1}`}
               >
                 <SafeGalleryImg
-                  src={transport.resolveMediaUrl(photo.url)}
+                  src={galleryThumbUrl(photo.url)}
                   alt={photo.title || card.name}
                   loading="lazy"
                   className={fit}
@@ -314,7 +340,7 @@ const ThemeCardItem: React.FC<ThemeCardItemProps> = ({
             aria-label={`打开${card.name}`}
           >
             <SafeGalleryImg
-              src={transport.resolveMediaUrl(photos[0].url)}
+              src={galleryThumbUrl(photos[0].url)}
               alt={photos[0].title || card.name}
               loading="lazy"
               className={fit}
@@ -1020,6 +1046,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
     () => (initialTerms ?? []).map((t) => t.trim()).filter(Boolean),
     [initialTerms],
   );
+  const initialAsOrGroup = initialResultView === 'actors';
 
   const [view, setView] = useState<GalleryView>(
     initialSnapshot?.view ?? (initialView && isGalleryView(initialView) ? initialView : 'featured'),
@@ -1027,7 +1054,10 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   const [query, setQuery] = useState<Selection>(() => {
     if (initialSnapshot) return cloneSelection(initialSnapshot.query);
     if (cleanedInitialTerms.length > 0) {
-      return normalizeSelection({ ...EMPTY_SELECTION, groups: [cleanedInitialTerms] });
+      return normalizeSelection({
+        ...EMPTY_SELECTION,
+        groups: initialAsOrGroup ? [cleanedInitialTerms] : cleanedInitialTerms.map((id) => [id]),
+      });
     }
     return EMPTY_SELECTION;
   });
@@ -1041,7 +1071,6 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   const [resultView, setResultView] = useState<'actors' | 'photos'>(() => {
     if (initialSnapshot?.resultView) return initialSnapshot.resultView;
     if (initialResultView) return initialResultView;
-    if (cleanedInitialTerms.length > 0) return 'actors';
     return 'photos';
   });
   const [actorSort, setActorSort] = useState<GalleryActorSort>(
@@ -1076,7 +1105,11 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   const [missingFocusNotice, setMissingFocusNotice] = useState<string | null>(null);
   const [feedbackDiff, setFeedbackDiff] = useState<FeedbackDiff | null>(null);
 
-  const [topPanel, setTopPanel] = useState<'none' | 'search' | 'create'>('none');
+  const [topPanel, setTopPanel] = useState<'none' | 'combinator' | 'search' | 'create'>(() =>
+    !initialSnapshot && !initialAsOrGroup && cleanedInitialTerms.length >= 2 ? 'combinator' : 'none',
+  );
+  const [featuredSeed, setFeaturedSeed] = useState(0);
+  const [combinatorFilter, setCombinatorFilter] = useState('');
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [orPicker, setOrPicker] = useState<OrPickerState>(null);
@@ -1298,7 +1331,18 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
     async (opts: BrowseRunOpts): Promise<void> => {
       const seq = ++requestSeqRef.current;
       const normalized = normalizeSelection(opts.nextQuery);
-      const scopeKey = JSON.stringify([opts.nextView, opts.nextMode, normalized, opts.nextFocus ?? '', incognito]);
+      const effectiveSeed =
+        opts.nextMode === 'overview' && opts.nextView === 'featured' && (opts.seed ?? 0) > 0
+          ? opts.seed
+          : undefined;
+      const scopeKey = JSON.stringify([
+        opts.nextView,
+        opts.nextMode,
+        normalized,
+        opts.nextFocus ?? '',
+        incognito,
+        effectiveSeed ?? 0,
+      ]);
       if (!opts.append && loadedScopeRef.current !== scopeKey) {
         clearStaleResults(true);
       }
@@ -1318,6 +1362,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
           offset: opts.offset,
           limit: opts.limit,
           incognito,
+          ...(effectiveSeed !== undefined ? { seed: effectiveSeed } : {}),
         });
         if (seq === requestSeqRef.current) {
           loadedScopeRef.current = scopeKey;
@@ -1439,7 +1484,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
     [incognito, rebuildAuthorizedRefThumbs, clearStaleResults, persistSnapshot],
   );
 
-  // Trigger browse whenever view, normalized query, focus, mode, or incognito changes.
+  // Trigger browse whenever view, normalized query, focus, mode, featuredSeed, or incognito changes.
   const normalizedQueryKey = useMemo(() => JSON.stringify(normalizeSelection(query)), [query]);
   useEffect(() => {
     const limit = initialLimitRef.current;
@@ -1452,9 +1497,33 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
       limit,
       append: false,
       nextMode: mode,
+      seed: mode === 'overview' && view === 'featured' && featuredSeed > 0 ? featuredSeed : undefined,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, normalizedQueryKey, focus, mode, incognito]);
+  }, [view, normalizedQueryKey, focus, mode, incognito, featuredSeed]);
+
+  // Apply deep-linked initialTerms if they arrive dynamically while mounted.
+  const appliedInitialTermsRef = useRef<string>(`${initialResultView ?? ''}:${cleanedInitialTerms.join(',')}`);
+  useEffect(() => {
+    const sig = `${initialResultView ?? ''}:${cleanedInitialTerms.join(',')}`;
+    if (!cleanedInitialTerms.length || sig === appliedInitialTermsRef.current) return;
+    appliedInitialTermsRef.current = sig;
+    const asOr = initialResultView === 'actors';
+    setQuery(
+      normalizeSelection({
+        ...EMPTY_SELECTION,
+        groups: asOr ? [cleanedInitialTerms] : cleanedInitialTerms.map((id) => [id]),
+      }),
+    );
+    setFocus(undefined);
+    setMode('results');
+    setResultView(initialResultView ?? 'photos');
+    if (!asOr && cleanedInitialTerms.length >= 2) {
+      setTopPanel('combinator');
+    } else if (asOr) {
+      setTopPanel('none');
+    }
+  }, [cleanedInitialTerms, initialResultView]);
 
   const updateQueryWithHistory = useCallback(
     (updater: (prev: Selection) => Selection, options?: { keepFocus?: boolean; enterResults?: boolean }) => {
@@ -1959,6 +2028,30 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [effectiveResultView, view, normalizedQueryKey, actorSort, incognito]);
 
+  const combinatorMatrix = useMemo(() => {
+    const allTerms = response?.terms ?? [];
+    const selectedIds = new Set(query.groups.flat());
+    const byGroup = new Map<string, Term[]>();
+    for (const t of allTerms) {
+      if (t.id === 'all-stills' || t.id === 'without-theme') continue;
+      if (t.count <= 0 && !selectedIds.has(t.id)) continue;
+      if (combinatorFilter.trim() && !matchesTermSearch(t, combinatorFilter)) continue;
+      const g = (t.group || 'other').trim();
+      const list = byGroup.get(g);
+      if (list) list.push(t);
+      else byGroup.set(g, [t]);
+    }
+    const orderedKeys = [
+      ...GALLERY_GROUP_ORDER.filter((k) => byGroup.has(k)),
+      ...[...byGroup.keys()].filter((k) => !(GALLERY_GROUP_ORDER as readonly string[]).includes(k)),
+    ];
+    return orderedKeys.map((key) => ({
+      key,
+      label: galleryGroupLabel(key),
+      terms: (byGroup.get(key) ?? []).sort((a, b) => b.count - a.count),
+    }));
+  }, [response?.terms, query.groups, combinatorFilter]);
+
   const canShowEmpty = Boolean(response) && !errorMessage;
   const suggestedSaveName =
     (editingChannelId && activeCard?.name) ||
@@ -2047,6 +2140,23 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
               ))}
             </div>
           ) : null}
+
+          <button
+            type="button"
+            aria-label="自由组合多个视觉元素筛选"
+            aria-expanded={topPanel === 'combinator'}
+            onClick={() => setTopPanel((p) => (p === 'combinator' ? 'none' : 'combinator'))}
+            className={`inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-xs border transition-colors cursor-pointer ${
+              topPanel === 'combinator' || query.groups.length >= 2
+                ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-semibold shadow-[0_2px_10px_rgba(var(--accent-rgb),0.16)]'
+                : 'bg-white/[0.05] hover:bg-white/[0.09] border-white/[0.1] text-white/90'
+            }`}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>
+              组合筛选{query.groups.length > 0 ? ` (${query.groups.length})` : ''}
+            </span>
+          </button>
 
           <button
             type="button"
@@ -2140,8 +2250,161 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
         </div>
       </header>
 
+      {/* 自由组合筛选面板（XX 与 XX 与 XX） */}
+      {topPanel === 'combinator' ? (
+        <div className="glass-card edge-light rounded-2xl p-3.5 sm:p-4 space-y-3.5">
+          {/* 顶部实时公式栏 */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-white/[0.08]">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1 text-xs">
+              <span className="text-[11px] font-semibold text-[var(--ink)] shrink-0 mr-1">
+                组合条件
+              </span>
+              {query.groups.length > 0 ? (
+                query.groups.map((grp, grpIdx) => (
+                  <React.Fragment key={`comb-grp-${grpIdx}-${grp.join('|')}`}>
+                    {grpIdx > 0 ? (
+                      <span className="px-1 text-[11px] font-semibold text-[var(--gold)]">与</span>
+                    ) : null}
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[var(--soft)] border border-[var(--stroke-hi)] px-2.5 py-1 text-xs font-medium text-[var(--ink)]">
+                      <span>{grp.map((id) => resolveTermName(termMap, id)).join(' 或 ')}</span>
+                      <button
+                        type="button"
+                        aria-label={`移除条件 ${grp.map((id) => resolveTermName(termMap, id)).join('或')}`}
+                        onClick={() => {
+                          updateQueryWithHistory((prev) => removeGroup(prev, grpIdx), {
+                            enterResults: true,
+                          });
+                        }}
+                        className="p-0.5 rounded-full hover:bg-white/15 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  </React.Fragment>
+                ))
+              ) : (
+                <span className="text-xs text-[var(--text-dim)]">
+                  点选下方任意多个元素，自由叠加「XX 与 XX 与 XX」同时满足的画面
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0 text-xs">
+              {query.groups.length > 0 && response ? (
+                <span className="text-[11px] text-[var(--text-dim)] tabular-nums">
+                  共 <strong className="text-white">{response.total}</strong> 张画面 ·{' '}
+                  <strong className="text-white">{response.works}</strong> 部作品
+                </span>
+              ) : null}
+              {query.groups.length > 0 ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={managing}
+                    onClick={() => setSaveDialog({ open: true, kind: 'channel' })}
+                    className="rounded-full bg-[var(--accent)] text-[var(--on-accent)] px-3 py-1 text-[11px] font-semibold hover:brightness-110 cursor-pointer"
+                  >
+                    存为频道
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      updateQueryWithHistory(() => EMPTY_SELECTION, { enterResults: false });
+                      setActiveCard(null);
+                      setEditingChannelId(null);
+                    }}
+                    className="rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] px-2.5 py-1 text-[11px] text-[var(--text-dim)] hover:text-white cursor-pointer"
+                  >
+                    清空
+                  </button>
+                </>
+              ) : null}
+              <button
+                type="button"
+                aria-label="收起组合筛选"
+                onClick={() => setTopPanel('none')}
+                className="p-1 rounded-full text-[var(--text-dim)] hover:text-white hover:bg-white/[0.08] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* 快捷过滤元素名 */}
+          <div className="flex items-center gap-2">
+            <div className="relative w-full sm:w-64">
+              <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={combinatorFilter}
+                onChange={(e) => setCombinatorFilter(e.target.value)}
+                placeholder="快速过滤元素（如 黑丝、办公室、眼镜…）"
+                className="w-full pl-8 pr-7 py-1.5 rounded-full bg-[var(--bg-root)]/70 border border-white/[0.1] text-xs text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)]"
+              />
+              {combinatorFilter ? (
+                <button
+                  type="button"
+                  aria-label="清除元素过滤"
+                  onClick={() => setCombinatorFilter('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-faint)] hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          {/* 6 维元素矩阵 */}
+          {combinatorMatrix.length > 0 ? (
+            <div className="space-y-2.5 max-h-[42vh] overflow-y-auto pr-1">
+              {combinatorMatrix.map((row) => (
+                <div key={row.key} className="flex flex-col sm:flex-row sm:items-start gap-1.5 sm:gap-3">
+                  <span className="shrink-0 sm:w-12 pt-1 text-[11px] font-semibold text-[var(--text-dim)]">
+                    {row.label}
+                  </span>
+                  <div className="flex flex-wrap gap-1.5 flex-1 min-w-0">
+                    {row.terms.map((term) => {
+                      const active = query.groups.some((g) => g.includes(term.id));
+                      return (
+                        <button
+                          key={term.id}
+                          type="button"
+                          disabled={managing}
+                          aria-pressed={active}
+                          onClick={() => {
+                            setActiveCard(null);
+                            setResultView('photos');
+                            updateQueryWithHistory((prev) => toggleStandaloneTerm(prev, term.id), {
+                              enterResults: true,
+                            });
+                          }}
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs border transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-semibold'
+                              : 'bg-white/[0.04] border-white/[0.08] text-white/85 hover:bg-white/[0.1] hover:text-white'
+                          }`}
+                        >
+                          <span>{term.name}</span>
+                          {term.count > 0 ? (
+                            <span className="text-[10px] opacity-60 tabular-nums">{term.count}</span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="py-4 text-center text-xs text-[var(--text-dim)]">
+              {combinatorFilter.trim() ? '没有找到匹配的元素，试试换个关键词。' : '暂无可组合的视觉元素。'}
+            </div>
+          )}
+        </div>
+      ) : null}
+
       {/* 搜索或＋创建面板 */}
-      {topPanel !== 'none' ? (
+      {topPanel === 'search' || topPanel === 'create' ? (
         <SearchAndCreateBar
           mode={topPanel}
           initialText={query.text}
@@ -2374,50 +2637,65 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
             </div>
           ) : null}
 
-          {visibleSections.length > 0 && view === 'featured' && coverage && coverage.works > 0 && (
+          {visibleSections.length > 0 && view === 'featured' ? (
             <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[var(--text-dim)]">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="tabular-nums">
-                  已收录 <strong className="text-white/90 font-semibold">{coverage.works.toLocaleString()}</strong> 部 ·{' '}
-                  <strong className="text-white/90 font-semibold">{coverage.themed.toLocaleString()}</strong> 部已归类
-                </span>
-                <span className="text-white/20">·</span>
-                <button
-                  type="button"
-                  onClick={() => showCollection('all-stills')}
-                  className="rounded-full bg-white/[0.05] hover:bg-[var(--soft)] border border-white/[0.08] px-2.5 py-0.5 text-[11px] text-[var(--ink)] transition-colors cursor-pointer"
-                >
-                  浏览全部剧照
-                </button>
-                {coverage.unthemed > 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => showCollection('without-theme')}
-                    className="rounded-full bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] px-2.5 py-0.5 text-[11px] text-[var(--text-dim)] hover:text-white tabular-nums transition-colors cursor-pointer"
-                  >
-                    未归类 {coverage.unthemed.toLocaleString()} 张
-                  </button>
+                {coverage && coverage.works > 0 ? (
+                  <>
+                    <span className="tabular-nums">
+                      已收录 <strong className="text-white/90 font-semibold">{coverage.works.toLocaleString()}</strong> 部 ·{' '}
+                      <strong className="text-white/90 font-semibold">{coverage.themed.toLocaleString()}</strong> 部已归类
+                    </span>
+                    <span className="text-white/20">·</span>
+                    <button
+                      type="button"
+                      onClick={() => showCollection('all-stills')}
+                      className="rounded-full bg-white/[0.05] hover:bg-[var(--soft)] border border-white/[0.08] px-2.5 py-0.5 text-[11px] text-[var(--ink)] transition-colors cursor-pointer"
+                    >
+                      浏览全部剧照
+                    </button>
+                    {coverage.unthemed > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => showCollection('without-theme')}
+                        className="rounded-full bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] px-2.5 py-0.5 text-[11px] text-[var(--text-dim)] hover:text-white tabular-nums transition-colors cursor-pointer"
+                      >
+                        未归类 {coverage.unthemed.toLocaleString()} 张
+                      </button>
+                    ) : null}
+                  </>
                 ) : null}
               </div>
-              <div
-                role="group"
-                aria-label="主题卡片大小"
-                className="hidden lg:flex xl:hidden items-center gap-0.5 rounded-full border border-white/[0.08] bg-white/[0.03] p-0.5 text-[11px]"
-              >
-                {([['large', '大图'], ['auto', '自适应'], ['compact', '紧凑']] as const).map(([id, name]) => (
-                  <button
-                    key={id}
-                    type="button"
-                    aria-pressed={density === id}
-                    onClick={() => setDensity(id)}
-                    className="px-2 py-0.5 rounded-full cursor-pointer text-[var(--text-dim)] hover:text-white aria-pressed:bg-[var(--soft)] aria-pressed:text-[var(--ink)]"
-                  >
-                    {name}
-                  </button>
-                ))}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => setFeaturedSeed((s) => s + 1)}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white/[0.06] hover:bg-[var(--soft)] border border-white/[0.1] hover:border-[var(--stroke-hi)] px-3 py-1 text-xs text-white/90 hover:text-[var(--ink)] disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                  <span>换一批</span>
+                </button>
+                <div
+                  role="group"
+                  aria-label="主题卡片大小"
+                  className="hidden lg:flex xl:hidden items-center gap-0.5 rounded-full border border-white/[0.08] bg-white/[0.03] p-0.5 text-[11px]"
+                >
+                  {([['large', '大图'], ['auto', '自适应'], ['compact', '紧凑']] as const).map(([id, name]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      aria-pressed={density === id}
+                      onClick={() => setDensity(id)}
+                      className="px-2 py-0.5 rounded-full cursor-pointer text-[var(--text-dim)] hover:text-white aria-pressed:bg-[var(--soft)] aria-pressed:text-[var(--ink)]"
+                    >
+                      {name}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
-          )}
+          ) : null}
           {loading && visibleSections.length === 0 ? (
             <div className={`grid gap-3 ${themeGrids[density]}`}>
               {[0, 1, 2, 3, 4, 5].map((idx) => (
@@ -2630,21 +2908,21 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                           {covers.length >= 3 ? (
                             <div className="grid grid-cols-3 grid-rows-2 gap-0.5 w-full h-full">
                               <SafeGalleryImg
-                                src={transport.resolveMediaUrl(covers[0])}
+                                src={galleryThumbUrl(covers[0])}
                                 alt={card.name}
                                 loading="lazy"
                                 className="col-span-2 row-span-2 w-full h-full object-cover object-[50%_20%] group-hover:scale-[1.03] transition-transform duration-500"
                                 fallback={<div className="col-span-2 row-span-2 w-full h-full bg-[var(--card)]" />}
                               />
                               <SafeGalleryImg
-                                src={transport.resolveMediaUrl(covers[1])}
+                                src={galleryThumbUrl(covers[1])}
                                 alt=""
                                 loading="lazy"
                                 className="col-span-1 row-span-1 w-full h-full object-cover object-[50%_20%]"
                                 fallback={<div className="col-span-1 row-span-1 w-full h-full bg-[var(--card)]" />}
                               />
                               <SafeGalleryImg
-                                src={transport.resolveMediaUrl(covers[2])}
+                                src={galleryThumbUrl(covers[2])}
                                 alt=""
                                 loading="lazy"
                                 className="col-span-1 row-span-1 w-full h-full object-cover object-[50%_20%]"
@@ -2656,7 +2934,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                               {covers.map((c, idx) => (
                                 <SafeGalleryImg
                                   key={`${c}-${idx}`}
-                                  src={transport.resolveMediaUrl(c)}
+                                  src={galleryThumbUrl(c)}
                                   alt={card.name}
                                   loading="lazy"
                                   className="w-full h-full object-cover object-[50%_20%] group-hover:scale-[1.03] transition-transform duration-500"
@@ -2666,7 +2944,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                             </div>
                           ) : covers.length === 1 ? (
                             <SafeGalleryImg
-                              src={transport.resolveMediaUrl(covers[0])}
+                              src={galleryThumbUrl(covers[0])}
                               alt={card.name}
                               loading="lazy"
                               className="w-full h-full object-cover object-[50%_20%] group-hover:scale-[1.03] transition-transform duration-500"
@@ -2822,7 +3100,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                         aria-label={`查看大图 ${photo.number || photo.title}`}
                       >
                         <SafeGalleryImg
-                          src={transport.resolveMediaUrl(photo.url)}
+                          src={galleryThumbUrl(photo.url)}
                           alt={photo.title || photo.number}
                           loading="lazy"
                           className="w-full h-full object-cover"

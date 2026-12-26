@@ -2287,6 +2287,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         cid, ck = resolve_ck_by_id(ctx, item_id)
         if principal.auth_mode != "signed":
             assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
+        from server.ingest.inventory import heal_item_offline_sources
+        heal_item_offline_sources(ctx, int(cid))
         return ctx.media_exp.list_streams(
             ck, source_label=source, sign_play_fn=_sign_play_fn(ctx),
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),

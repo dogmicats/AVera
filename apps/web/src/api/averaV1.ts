@@ -1291,10 +1291,17 @@ export interface CreatorSniffResponse {
   note?: string;
 }
 
-export async function sniffCreatorResourcesV1(creatorId: number, limit = 20): Promise<CreatorSniffResponse> {
+export async function sniffCreatorResourcesV1(
+  creatorId: number,
+  limit = 20,
+  publicSources?: string[],
+): Promise<CreatorSniffResponse> {
   return transport.request(`/api/v1/creators/${creatorId}/sniff`, {
     method: 'POST',
-    body: JSON.stringify({ limit }),
+    body: JSON.stringify({
+      limit,
+      ...(publicSources ? { public_sources: publicSources } : {}),
+    }),
   });
 }
 
@@ -3306,7 +3313,31 @@ export async function clearCustomCover(canonicalKey: string): Promise<void> {
   await transport.request(`/api/v1/cover/${encodeURIComponent(canonicalKey)}`, { method: 'DELETE' });
 }
 
-export async function fetchItemCatalogDetailV1(canonicalKey: string): Promise<Record<string, unknown>> {
+export interface CatalogSourceV1 {
+  observation_key?: string;
+  id?: number;
+  file_path?: string;
+  desktop_smb_path?: string;
+  play_direct?: string;
+  play_remux?: string;
+  play_transcode?: string;
+  version_tags?: string[];
+  is_online?: number | boolean;
+  duration_sec?: number;
+  is_strm?: boolean | number;
+  is_cloud_mount?: boolean | number;
+  resolution?: string;
+  file_size?: number;
+  source_title?: string;
+  part_number?: number;
+  part_group?: number;
+  part_count?: number;
+  [key: string]: unknown;
+}
+
+export async function fetchItemCatalogDetailV1(
+  canonicalKey: string,
+): Promise<Record<string, unknown> & { sources?: CatalogSourceV1[] }> {
   return transport.request(`/api/v1/catalog/items/${encodeURIComponent(canonicalKey)}`);
 }
 

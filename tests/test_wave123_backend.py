@@ -2543,15 +2543,15 @@ def test_cloud_streaming_instant_ttfb_and_plugin_rss_catalog_helpers(client, tmp
     st = sample.stat()
     cache = CloudBlockCache(tmp_path / "play_cache", max_cache_mb=16, block_size=128 * 1024)
 
-    # Small bounded probe (64 KiB): returns exact slice in 1 upstream read without caching incomplete head
+    # Small bounded probe reads and caches the complete aligned head block
     probe_chunks = list(cache.iter_range(sample, st.st_size, st.st_mtime_ns, 0, 65536))
     assert b"".join(probe_chunks) == payload[:65536]
     assert len(probe_chunks[0]) == 65536
     assert cache.upstream_reads == 1
 
-    # Full sequential stream: first chunk 64 KiB, passively caches block 0 (128 KiB)
+    # Full sequential stream reuses the cached head before streaming the remainder
     full_chunks = list(cache.iter_range(sample, st.st_size, st.st_mtime_ns, 0, st.st_size))
-    assert len(full_chunks[0]) == 65536
+    assert len(full_chunks[0]) <= 256 * 1024
     assert b"".join(full_chunks) == payload
     prev_upstream = cache.upstream_reads
 

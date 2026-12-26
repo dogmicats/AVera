@@ -144,3 +144,13 @@ def test_wardrobe_can_suggest_a_film_without_claiming_its_outfit_is_visible(api)
     for code in ("SUN-731", "SUN-732"):
         annotate(ctx, code, 1, "", key, cues=cues, picture_outfits=list(observed))
     assert groups(c, iid)["outfit0"] == ["SUN-732"]
+
+
+def test_gallery_terms_stay_on_anchor_and_survive_empty_groups(api):
+    c, ctx = api
+    iid = film(ctx, "TERM-101", [], 2020, "")
+    annotate(ctx, "TERM-101", 1, "", gallery_v1={"method": "verified_still", "labels": ["office", "portrait"], "subjects": [["ol", "glasses"]]})
+    result = c.get(f"{ROUTE}/{iid}/1").json()
+    assert result["groups"] == []
+    assert [term["id"] for term in result["gallery_terms"]] == ["glasses", "ol", "office"]
+    assert c.get(f"{ROUTE}/{iid}/0").json()["gallery_terms"] == []

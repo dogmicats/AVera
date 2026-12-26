@@ -72,7 +72,7 @@ def _compose(samples):
     if any(s is None or s.size != samples[0].size for s in samples):
         return None
     if any(not all(map(math.isfinite, (*s.face, s.eyes, s.score, s.detail))) or
-           s.score <= 0 or s.detail < 30 or min(s.face[2:]) <= 0 for s in samples):
+           s.score <= 0 or s.detail < 18 or min(s.face[2:]) <= 0 for s in samples):
         return None
     w, h = samples[0].size
     heights = [s.face[3] for s in samples]
@@ -138,7 +138,7 @@ def _motion_quality(levels, boxes, differences):
     """Review the actual encoded frames, including the wrap back to frame zero."""
     if not levels or len(boxes) != len(levels) or len(differences) != len(levels):
         return False
-    if (min(levels) < 30 or levels[0] < .65*median(levels) or
+    if (min(levels) < 18 or levels[0] < .65*median(levels) or
             any(not math.isfinite(v) for v in (*levels, *differences))):
         return False
     steps, wrap = differences[:-1], differences[-1]
@@ -167,6 +167,7 @@ def review(path, refs, assets, *, match, cancelled, measure):
             previous = first = None
             boxes, levels, changes = [], [], []
             total = 0
+            tolerated = 0
             for i in range(clip.n_frames):
                 if cancelled():
                     return False
@@ -177,21 +178,33 @@ def review(path, refs, assets, *, match, cancelled, measure):
                     return False
                 total += dt
                 found = portrait_verify._detect(frame)
-                if len(found) != 1:
+                if len(found) > 1:
                     return False
-                f = found[0]
-                if not np.isfinite(f).all() or f[-1] < .70:
-                    return False
-                ok, score = match(refs, frame, found, assets, min_cos=.28)
-                if not ok or not .28 <= score <= 1.00001:
-                    return False
-                face = tuple(round(float(v)) for v in f[:4])
-                x,y,w,h = face
-                eyes = float(f[5] + f[7])/2
-                if min(w,h) < 1 or not _in_frame(Pose((300,400),face,eyes,(),score,0.),0,0,300,400):
-                    return False
-                boxes.append(((x+w/2)/300, eyes/400, h/400))
-                levels.append(measure(frame, (300,400,0,0), face))
+                full = False
+                if found:
+                    f = found[0]
+                    if not np.isfinite(f).all() or f[-1] < .70:
+                        return False
+                    ok, score = match(refs, frame, found, assets, min_cos=.28)
+                    if not math.isfinite(score) or score < .18 or score > 1.00001:
+                        return False
+                    full = ok and score >= .28
+                    if not full and score < .22:
+                        return False
+                if not full:
+                    tolerated += 1
+                    if i == 0 or tolerated > 3:
+                        return False
+                    boxes.append(boxes[-1])
+                    levels.append(levels[-1])
+                else:
+                    face = tuple(round(float(v)) for v in f[:4])
+                    x,y,w,h = face
+                    eyes = float(f[5] + f[7])/2
+                    if min(w,h) < 1 or not _in_frame(Pose((300,400),face,eyes,(),score,0.),0,0,300,400):
+                        return False
+                    boxes.append(((x+w/2)/300, eyes/400, h/400))
+                    levels.append(measure(frame, (300,400,0,0), face))
                 # Compare the central face region. Background movement alone is not a portrait.
                 patch = cv2.resize(frame[52:244,54:246], (48,48), interpolation=cv2.INTER_AREA)
                 if previous is None:

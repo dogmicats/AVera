@@ -654,3 +654,31 @@ def test_hot_gallery_reuses_index_and_authorized_picture(api, monkeypatch):
     library.invalidate_cache(ctx)
     get(client, q=has("office"))
     assert calls == {"hits": 2, "load": 2}
+
+
+def test_thumbnail_etag_revalidates_gallery_access(api):
+    import io
+    c, ctx = api
+    sample(ctx, "THUMB-101", ["office"])
+    result = get(c, q=has("office"))
+    photo = result["photos"][0]
+    url = photo["url"] + "&w=120"
+    response = c.get(url)
+    assert response.status_code == 200 and response.headers["content-type"] == "image/webp"
+    assert Image.open(io.BytesIO(response.content)).width == 120
+    again = c.get(url, headers={"If-None-Match": response.headers["etag"]})
+    assert again.status_code == 304 and again.headers["cache-control"] == "private, no-cache"
+
+
+def test_new_like_adds_unindexed_picture_without_reloading_snapshot(api):
+    c, ctx = api
+    sample(ctx, "LIKED-101", ["office"])
+    _, extra = sample(ctx, "LIKED-102", indexed=False, key="LIKED-101")
+    before = get(c, q=has(library.ALL_PICTURES))
+    assert len(before["photos"]) == 1
+    snapshot = ctx.vision._picture_observations[2]
+    with ctx.db.user_db() as db:
+        db.execute("INSERT INTO still_likes(user_id,canonical_key,url,created_at) VALUES(1,?,?,?)", ("LIKED-101", str(extra), utc_now_iso()))
+    after = get(c, q=has(library.ALL_PICTURES))
+    assert len(after["photos"]) == 2 and sum(p["liked"] for p in after["photos"]) == 1
+    assert all(ctx.vision._picture_observations[2].get(pid) is photo for pid, photo in snapshot.items())

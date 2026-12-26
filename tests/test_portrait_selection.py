@@ -62,7 +62,7 @@ def test_two_or_more_faces_only_when_certain_and_no_one_else_in_crop(monkeypatch
     scores = {id(target): .43, id(larger): .12, id(far): -.08}
 
     def match(refs, image, faces, base, min_cos):
-        assert len(faces) == 1 and refs and min_cos == .36
+        assert len(faces) == 1 and refs and min_cos == .30
         score = scores[id(faces[0])]
         return score >= min_cos, score
 
@@ -74,6 +74,8 @@ def test_two_or_more_faces_only_when_certain_and_no_one_else_in_crop(monkeypatch
     assert _select(tmp_path, info) is None
     scores[id(larger)] = .01
     scores[id(target)] = .35
+    assert _select(tmp_path, info)
+    scores[id(target)] = .29
     assert _select(tmp_path, info) is None
     scores[id(target)] = .46
     far[0] = 440

@@ -236,28 +236,31 @@ export const ReaderSettingsPopover: React.FC<{
         </div>
       </div>
 
-      {/* 细节开关（杂志环绕 / 顶图画廊 / 首行缩进 / 三档高清短动图） */}
+      {/* 细节开关（剧场对开 / 杂志环绕 / 顶图画廊 / 首行缩进 / 三档高清短动图） */}
       <div className="pt-2 space-y-2.5" style={{ borderTop: `1px solid ${theme.border}` }}>
         {isBookMode ? (
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <span style={{ color: theme.mutedColor }}>桌面版式</span>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => onChange({ layout: 'magazine' })}
-                className="px-2.5 py-1 rounded-lg text-[11px] border cursor-pointer"
-                style={segBtn(prefs.layout === 'magazine')}
-              >
-                杂志环绕
-              </button>
-              <button
-                type="button"
-                onClick={() => onChange({ layout: 'gallery' })}
-                className="px-2.5 py-1 rounded-lg text-[11px] border cursor-pointer"
-                style={segBtn(prefs.layout === 'gallery')}
-              >
-                顶图画廊
-              </button>
+          <div className="space-y-1.5">
+            <div className="text-[11px]" style={{ color: theme.faintColor }}>
+              桌面版式
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {(
+                [
+                  { id: 'cinema', label: '剧场对开' },
+                  { id: 'magazine', label: '杂志环绕' },
+                  { id: 'gallery', label: '顶图画廊' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onChange({ layout: opt.id })}
+                  className="py-1.5 rounded-lg text-[11px] font-medium border cursor-pointer transition-colors"
+                  style={segBtn(prefs.layout === opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
           </div>
         ) : null}

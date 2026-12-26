@@ -49,7 +49,7 @@ import { SourceCorrectionSheet, type SourceOptionItem } from '@/components/media
 import { CreatorEditor, CreatorMaintenance } from '@/components/media/CreatorMaintenance';
 import { CreatorDownload } from '@/components/downloads/RadarDownload';
 import { CreatorSourceNotice } from '@/components/SiteRepairLink';
-import { SourceReportList } from '@/components/media/DiscoverySources';
+import { PublicSources, SourceReportList } from '@/components/media/DiscoverySources';
 import { useApp } from '@/state/appStore';
 
 type InfluencerTab = 'creators' | 'videos' | 'hot';
@@ -71,7 +71,16 @@ function parseFeedSort(raw: string | null): FeedSort {
   return raw === 'duration_desc' || raw === 'random' ? raw : 'latest';
 }
 
-function collectVisualUrls(creator: CreatorV1): string[] {
+function toThumbAssetUrl(url: string, w = 480): string {
+  const s = String(url || '').trim();
+  if (!s) return '';
+  if (s.includes('/api/v1/media/asset?') && !/[?&]w=\d+/i.test(s)) {
+    return `${s}&w=${w}`;
+  }
+  return s;
+}
+
+function collectVisualUrls(creator: CreatorV1, thumbWidth = 480): string[] {
   const raw = [
     ...(Array.isArray(creator.preview_images) ? creator.preview_images : []),
     ...(Array.isArray(creator.preview_posters) ? creator.preview_posters : []),
@@ -81,7 +90,7 @@ function collectVisualUrls(creator: CreatorV1): string[] {
   for (const item of raw) {
     const s = String(item || '').trim();
     if (!s) continue;
-    const resolved = transport.resolveMediaUrl(s).trim();
+    const resolved = toThumbAssetUrl(transport.resolveMediaUrl(s).trim(), thumbWidth);
     if (resolved && !seen.has(resolved)) {
       seen.add(resolved);
       out.push(resolved);
@@ -111,6 +120,7 @@ const SafeImg: React.FC<{
       src={src}
       alt={alt}
       loading="lazy"
+      decoding="async"
       onLoad={(e) => {
         if (e.currentTarget.naturalWidth === 0) setBroken(true);
       }}
@@ -129,8 +139,8 @@ const InfluencerCard: React.FC<{
   onToggleSub: (id: number, name: string) => void;
   onSniff: (id: number, name: string) => void;
 }> = ({ creator, isSubscribed, busy, isAdmin, onOpen, onToggleSub, onSniff }) => {
-  const previews = useMemo(() => collectVisualUrls(creator), [creator]);
-  const avatarUrl = creator.avatar_url ? transport.resolveMediaUrl(creator.avatar_url) : '';
+  const previews = useMemo(() => collectVisualUrls(creator, 480), [creator]);
+  const avatarUrl = creator.avatar_url ? toThumbAssetUrl(transport.resolveMediaUrl(creator.avatar_url), 240) : '';
   const tags = useMemo(() => {
     const list = [
       ...(Array.isArray(creator.style_tags) ? creator.style_tags : []),
@@ -306,7 +316,9 @@ export const InfluencersPage: React.FC = () => {
     sourceId: number;
     options: SourceOptionItem[];
   } | null>(null);
+  const [sniffSources, setSniffSources] = useState<string[]>(['sukebei', 'csv_index', 'bay_index']);
   const [sniffModal, setSniffModal] = useState<{
+    id: number;
     name: string;
     loading: boolean;
     data: CreatorSniffResponse | null;
@@ -481,7 +493,7 @@ export const InfluencersPage: React.FC = () => {
         owned_only: true,
         q: q.trim() || undefined,
         sort: creatorSort,
-        limit: 48,
+        limit: 24,
         offset: pageParam,
       }),
     getNextPageParam: (last, _, offset) =>
@@ -520,7 +532,7 @@ export const InfluencersPage: React.FC = () => {
         length: feedLength,
         sort: feedSort,
         q: q.trim() || undefined,
-        limit: 48,
+        limit: 24,
         offset: pageParam,
       }),
     getNextPageParam: (last, _, offset) =>
@@ -585,17 +597,24 @@ export const InfluencersPage: React.FC = () => {
     }
   };
 
-  const handleSniff = async (id: number, name: string) => {
+  const handleSniff = async (id: number, name: string, sourcesOverride?: string[]) => {
     if (!isAdmin) return;
+    const sources = sourcesOverride ?? sniffSources;
     const gen = ++sniffGen.current;
-    setSniffModal({ name, loading: true, data: null, error: '' });
+    setSniffModal((prev) => ({
+      id,
+      name,
+      loading: true,
+      data: prev && prev.id === id ? prev.data : null,
+      error: '',
+    }));
     try {
-      const data = await sniffCreatorResourcesV1(id, 20);
+      const data = await sniffCreatorResourcesV1(id, 20, sources);
       if (gen !== sniffGen.current) return;
-      setSniffModal({ name, loading: false, data, error: '' });
+      setSniffModal({ id, name, loading: false, data, error: '' });
     } catch {
       if (gen !== sniffGen.current) return;
-      setSniffModal({ name, loading: false, data: null, error: '暂时未找到可用资源，可稍后重试。' });
+      setSniffModal({ id, name, loading: false, data: null, error: '暂时未找到可用资源，可稍后重试。' });
     }
   };
 
@@ -825,7 +844,7 @@ export const InfluencersPage: React.FC = () => {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
             {detailWorks.map((w) => {
               const rawThumb = w.fanart || w.poster || '';
-              const thumb = rawThumb ? transport.resolveMediaUrl(rawThumb) : '';
+              const thumb = rawThumb ? toThumbAssetUrl(transport.resolveMediaUrl(rawThumb), 480) : '';
               const dur = Number(w.duration || (w.runtime ? w.runtime * 60 : 0) || 0);
               const sizeBytes = Number((w as unknown as { file_size?: number }).file_size || 0);
               return (
@@ -914,6 +933,9 @@ export const InfluencersPage: React.FC = () => {
         {sniffModal ? (
           <SniffModalView
             modal={sniffModal}
+            sources={sniffSources}
+            onSourcesChange={setSniffSources}
+            onResearch={() => void handleSniff(sniffModal.id, sniffModal.name, sniffSources)}
             onClose={() => {
               sniffGen.current += 1;
               setSniffModal(null);
@@ -1014,8 +1036,8 @@ export const InfluencersPage: React.FC = () => {
               <div className="flex items-center gap-3.5 overflow-x-auto pb-2 scrollbar-thin">
                 {storiesList.map((c) => {
                   const av = c.avatar_url
-                    ? transport.resolveMediaUrl(c.avatar_url)
-                    : collectVisualUrls(c)[0] || '';
+                    ? toThumbAssetUrl(transport.resolveMediaUrl(c.avatar_url), 240)
+                    : collectVisualUrls(c, 240)[0] || '';
                   const sub = subscribedIds.has(c.id);
                   return (
                     <button
@@ -1214,7 +1236,7 @@ export const InfluencersPage: React.FC = () => {
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
               {feedItems.map((it) => {
-                const thumb = it.poster ? transport.resolveMediaUrl(it.poster) : '';
+                const thumb = it.poster ? toThumbAssetUrl(transport.resolveMediaUrl(it.poster), 480) : '';
                 return (
                   <article
                     key={it.id}
@@ -1441,6 +1463,9 @@ export const InfluencersPage: React.FC = () => {
       {sniffModal ? (
         <SniffModalView
           modal={sniffModal}
+          sources={sniffSources}
+          onSourcesChange={setSniffSources}
+          onResearch={() => void handleSniff(sniffModal.id, sniffModal.name, sniffSources)}
           onClose={() => {
             sniffGen.current += 1;
             setSniffModal(null);
@@ -1465,10 +1490,13 @@ export const InfluencersPage: React.FC = () => {
 };
 
 const SniffModalView: React.FC<{
-  modal: { name: string; loading: boolean; data: CreatorSniffResponse | null; error: string };
+  modal: { id: number; name: string; loading: boolean; data: CreatorSniffResponse | null; error: string };
+  sources: string[];
+  onSourcesChange: (ids: string[]) => void;
+  onResearch: () => void;
   onClose: () => void;
   onCopy: (uri: string) => void;
-}> = ({ modal, onClose, onCopy }) => {
+}> = ({ modal, sources, onSourcesChange, onResearch, onClose, onCopy }) => {
   const items = modal.data?.items ?? [];
   return (
     <div
@@ -1489,6 +1517,16 @@ const SniffModalView: React.FC<{
           <button type="button" onClick={onClose} className="p-1.5 rounded-full hover:bg-white/10 text-white/60 cursor-pointer">
             <X className="w-4 h-4" />
           </button>
+        </div>
+
+        <div className="flex flex-wrap items-start justify-between gap-2 rounded-xl bg-white/[0.03] border border-white/[0.08] px-3 py-2">
+          <div className="min-w-0 flex-1">
+            <PublicSources value={sources} onChange={onSourcesChange} />
+          </div>
+          <GlassCapsule size="sm" disabled={modal.loading} onClick={onResearch}>
+            <RefreshCw className={`w-3 h-3 ${modal.loading ? 'animate-spin' : ''}`} />
+            {modal.loading ? '搜索中…' : '重新搜索'}
+          </GlassCapsule>
         </div>
 
         <div className="overflow-y-auto space-y-2 pr-1">

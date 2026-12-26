@@ -35,7 +35,7 @@ from .terms import ALL_PICTURES
 ART_VERSION = 1
 WALL = re.compile(r"^/api/v1/gallery/images/([1-9]\d{0,15})/([0-9a-f]{32})\?v=1$")
 _MEMBERSHIP = ("catalog_items", "catalog_sources", "libraries", "personal_works")
-_ALBUM = _MEMBERSHIP + ("gallery_links", "users", "still_attrs", "still_embeddings", "still_likes")
+_ALBUM = _MEMBERSHIP + ("gallery_links", "users", "still_attrs", "still_embeddings")
 _LOCK = threading.RLock()
 _INODE_CHANGE_TIME = os.name == "posix"
 _EXT = {".png", ".jpg", ".jpeg", ".webp", ".avif"}
@@ -466,9 +466,42 @@ def visible(ctx, user, *, membership=None):
             if not index or index[0] != key or time.monotonic() >= index[1]:
                 photos = _load(ctx, scope)
                 check_access(ctx, user, (scope, version))
-                index = (key, time.monotonic()+300, photos)
+                index = (key, time.monotonic()+1800, photos)
                 ctx.vision._picture_observations = index
-    return index[2]
+    # Likes can introduce an unindexed picture into an otherwise indexed album.
+    # Refresh just those works instead of invalidating the entire observation cache.
+    like_key = (key, ctx.db.version("still_likes"), id(index[2]))
+    overlay = getattr(ctx.vision, "_picture_likes_overlay", None)
+    if not overlay or overlay[0] != like_key:
+        with _LOCK:
+            overlay = getattr(ctx.vision, "_picture_likes_overlay", None)
+            if not overlay or overlay[0] != like_key:
+                with ctx.db.user_db() as conn:
+                    likes = {(k, u) for k, u in conn.execute(
+                        "SELECT canonical_key,url FROM still_likes WHERE user_id=?", (user.user_id,))}
+                known = {(p.key, p.original) for p in index[2].values()}
+                missing = likes - known
+                photos = index[2]
+                if missing:
+                    with ctx.db.catalog_for_user(user.user_id) as conn:
+                        keys = list({k for k, _ in missing})
+                        rows = conn.execute("SELECT id FROM catalog_items WHERE canonical_key IN (SELECT value FROM json_each(?))", (json.dumps(keys),)).fetchall()
+                    extra = {}
+                    for row in rows:
+                        for pid, picture in _load(ctx, scope, int(row["id"])).items():
+                            if ((picture.key, picture.original) in missing
+                                    and _dimensions(picture.path, picture.stamp)):
+                                extra[pid] = picture
+                    if extra:
+                        check_access(ctx, user, (scope, version))
+                        photos = {**photos, **extra}
+                        if ctx.vision._picture_observations is index:
+                            index = (*index[:2], photos)
+                            ctx.vision._picture_observations = index
+                            like_key = (key, like_key[1], id(photos))
+                overlay = (like_key, photos)
+                ctx.vision._picture_likes_overlay = overlay
+    return overlay[1]
 
 
 def invalidate_cache(ctx):

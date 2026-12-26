@@ -35,7 +35,7 @@ from server.media.cloud_guard import (
     looks_like_cloud_mount,
 )
 from server.media.image_proxy import _url_matches_origin_base
-from server.media.streaming import direct_play_response, web_remux_response
+from server.media.streaming import direct_play_response, web_remux_response, web_transcode_response
 from server.media.thumbs import THUMB_ASSET_VERSION
 from server.providers.base import canonical_source_path, compute_marks, source_filename
 from server.providers.install_paths import folder_path, unavailable_message, windows_volume_choices
@@ -104,7 +104,7 @@ def _viewer_source(source: dict[str, Any]) -> dict[str, Any]:
         "id", "item_id", "library_key", "library_name", "provider", "is_online", "is_strm",
         "is_cloud_mount", "file_size", "disc_part", "version_tags", "play_direct", "play_remux",
     )}
-    for field in ("part_group", "part_number", "part_count", "source_title", "file_fact"):
+    for field in ("part_group", "part_number", "part_count", "source_title", "file_fact", "play_transcode"):
         if field in source:
             safe[field] = source[field]
     safe["duration_sec"] = source["file_fact"]["seconds"] or 0
@@ -1935,6 +1935,8 @@ def build_v1_router() -> APIRouter:
             r = cconn.execute("SELECT * FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
             if not r:
                 raise HTTPException(status_code=404, detail="Item not found")
+            from server.ingest.inventory import heal_item_offline_sources
+            heal_item_offline_sources(ctx, int(r["id"]))
             srcs = [
                 dict(s)
                 for s in cconn.execute(
@@ -1996,6 +1998,7 @@ def build_v1_router() -> APIRouter:
                 s["desktop_smb_path"] = ctx.path_mapper.to_desktop_smb(s["file_path"])
             s["play_direct"] = ctx.signer.signed_stream_url(f"/api/v1/media/play/{s['id']}?mode=direct")
             s["play_remux"] = ctx.signer.signed_stream_url(f"/api/v1/media/play/{s['id']}?mode=remux")
+            s["play_transcode"] = ctx.signer.signed_stream_url(f"/api/v1/media/play/{s['id']}?mode=transcode")
             if s["is_strm"]:
                 # The upstream URL is needed only by the actual playback response.
                 s["stream_ref"] = s["play_direct"] if s["stream_ref"] else ""
@@ -2394,6 +2397,13 @@ def build_v1_router() -> APIRouter:
             src = cconn.execute("SELECT * FROM catalog_sources WHERE id = ?", (source_id,)).fetchone()
         if not src:
             raise HTTPException(status_code=404, detail="Media source not found")
+        if not src["is_online"] and not src["is_strm"]:
+            from server.ingest.inventory import heal_item_offline_sources
+            heal_item_offline_sources(ctx, int(src["item_id"]))
+            with ctx.db.catalog_db() as cconn:
+                src = cconn.execute("SELECT * FROM catalog_sources WHERE id = ?", (source_id,)).fetchone()
+            if not src:
+                raise HTTPException(status_code=404, detail="Media source not found")
         if not src["is_online"] and (not src["is_strm"] or src["provider"] in ("emby", "jellyfin")):
             raise HTTPException(status_code=404, detail="Media source is currently offline (cold drive unmounted)")
         file_path = ctx.resolve_local_media_path(src["file_path"]) if str(src["file_path"] or "").strip() else Path("")
@@ -2406,6 +2416,8 @@ def build_v1_router() -> APIRouter:
             return remote
         is_cloud = is_library_cloud_mount(ctx.db, str(src["library_key"] or ""))
         cloud_cache = ctx.play_cache if is_cloud else None
+        if mode == "transcode" and not (download or dl):
+            return web_transcode_response(file_path, request, start_sec=start, source_id=source_id, is_cloud_mount=is_cloud)
         if mode == "remux" and not (download or dl):
             return web_remux_response(
                 file_path,
@@ -2479,6 +2491,7 @@ def build_v1_router() -> APIRouter:
         request: Request,
         p: str = Query(..., description="Base64url-encoded managed local image path"),
         v: int = Query(default=THUMB_ASSET_VERSION),
+        w: int = Query(default=0, ge=0, le=1920),
         exp: int = Query(default=0),
         sig: str = Query(default=""),
         ct: str = Query(default=""),
@@ -2504,6 +2517,35 @@ def build_v1_router() -> APIRouter:
             raise HTTPException(status_code=404, detail="Asset file not found")
         st = img_path.stat()
         etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        _, cloud_roots = get_cloud_mount_scope(ctx.db)
+        if 0 < w <= 1280 and img_path.suffix.lower() != ".gif" and not is_path_on_cloud_mount(img_path, cloud_roots):
+            try:
+                import io
+                from PIL import Image
+                digest = hashlib.sha1(f"{img_path}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()[:24]
+                thumb = ctx.settings.assets_dir / "thumbs" / f"asset_w{w}" / digest[:2] / f"{digest}.webp"
+                if not thumb.is_file():
+                    with Image.open(img_path) as image:
+                        if image.width > w:
+                            image.thumbnail((w, image.height))
+                        output = io.BytesIO()
+                        image.save(output, format="WEBP", quality=80)
+                    thumb.parent.mkdir(parents=True, exist_ok=True)
+                    import tempfile, os
+                    with tempfile.NamedTemporaryFile(dir=thumb.parent, delete=False) as tmp:
+                        temp_name = tmp.name
+                        tmp.write(output.getvalue())
+                    try:
+                        os.replace(temp_name, thumb)
+                    finally:
+                        if os.path.exists(temp_name):
+                            os.unlink(temp_name)
+                etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}-w{w}"'
+                if request.headers.get("if-none-match") == etag:
+                    return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=86400"})
+                return FileResponse(thumb, media_type="image/webp", headers={"ETag": etag, "Cache-Control": "private, max-age=86400"})
+            except Exception:
+                pass
         if request.headers.get("if-none-match") == etag:
             return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=86400"})
         return FileResponse(
@@ -2698,6 +2740,7 @@ def build_v1_router() -> APIRouter:
         ttl = max(60, min(payload.ttl_sec, 86400))
         direct_url = ctx.signer.signed_stream_url(f"/api/v1/media/play/{src['id']}?mode=direct", ttl_sec=ttl)
         remux_url = ctx.signer.signed_stream_url(f"/api/v1/media/play/{src['id']}?mode=remux", ttl_sec=ttl)
+        transcode_url = ctx.signer.signed_stream_url(f"/api/v1/media/play/{src['id']}?mode=transcode", ttl_sec=ttl)
         token = secrets.token_hex(16)
         now_dt = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
         exp_iso = (now_dt + dt.timedelta(seconds=ttl)).isoformat().replace("+00:00", "Z")
@@ -2706,7 +2749,7 @@ def build_v1_router() -> APIRouter:
                 "INSERT INTO cast_tokens(token, user_id, canonical_key, created_at, expires_at) VALUES(?,?,?,?,?)",
                 (token, principal.user_id, payload.canonical_key, now_dt.isoformat().replace("+00:00", "Z"), exp_iso),
             )
-        return {"ok": True, "cast_token": token, "expires_at": exp_iso, "direct_url": direct_url, "remux_url": remux_url}
+        return {"ok": True, "cast_token": token, "expires_at": exp_iso, "direct_url": direct_url, "remux_url": remux_url, "transcode_url": transcode_url}
 
     # --- Lossless Legacy Amane Migration Wizard API (Admin) ---
 

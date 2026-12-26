@@ -9,7 +9,7 @@ export type ReaderFontId = 'serif' | 'sans';
 export type ReaderFontSize = 15 | 17 | 19 | 21;
 export type ReaderLineHeight = 'compact' | 'normal' | 'relaxed';
 export type ReaderWidth = 'focused' | 'wide';
-export type ReaderLayout = 'magazine' | 'gallery';
+export type ReaderLayout = 'cinema' | 'magazine' | 'gallery';
 export type ReaderClipMode = 'off' | 'curated' | 'chapter';
 
 export interface ReaderPrefs {
@@ -28,8 +28,8 @@ export const DEFAULT_READER_PREFS: ReaderPrefs = {
   font: 'serif',
   fontSize: 17,
   lineHeight: 'normal',
-  width: 'focused',
-  layout: 'magazine',
+  width: 'wide',
+  layout: 'cinema',
   clipMode: 'curated',
   indent: true,
 };
@@ -146,12 +146,15 @@ export const LINE_HEIGHT_VALUES: Record<ReaderLineHeight, number> = {
   relaxed: 2.18,
 };
 
-const STORAGE_KEY = 'avera.story.reader_prefs.v1';
+const STORAGE_KEY_V1 = 'avera.story.reader_prefs.v1';
+const STORAGE_KEY = 'avera.story.reader_prefs.v2';
 
 export function loadReaderPrefs(): ReaderPrefs {
   if (typeof window === 'undefined') return DEFAULT_READER_PREFS;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const rawV2 = window.localStorage.getItem(STORAGE_KEY);
+    const rawV1 = rawV2 ? null : window.localStorage.getItem(STORAGE_KEY_V1);
+    const raw = rawV2 ?? rawV1;
     if (!raw) return DEFAULT_READER_PREFS;
     const obj = JSON.parse(raw) as Partial<ReaderPrefs>;
     const theme: ReaderThemeId =
@@ -162,8 +165,17 @@ export function loadReaderPrefs(): ReaderPrefs {
       : DEFAULT_READER_PREFS.fontSize;
     const lineHeight: ReaderLineHeight =
       obj.lineHeight === 'compact' || obj.lineHeight === 'relaxed' ? obj.lineHeight : 'normal';
-    const width: ReaderWidth = obj.width === 'wide' ? 'wide' : 'focused';
-    const layout: ReaderLayout = obj.layout === 'gallery' ? 'gallery' : 'magazine';
+    // When migrating from v1 -> v2, upgrade width and layout to the new wider cinema defaults.
+    const width: ReaderWidth = rawV2
+      ? obj.width === 'focused'
+        ? 'focused'
+        : 'wide'
+      : DEFAULT_READER_PREFS.width;
+    const layout: ReaderLayout = rawV2
+      ? obj.layout === 'magazine' || obj.layout === 'gallery' || obj.layout === 'cinema'
+        ? obj.layout
+        : DEFAULT_READER_PREFS.layout
+      : DEFAULT_READER_PREFS.layout;
     const clipMode: ReaderClipMode =
       obj.clipMode === 'off' || obj.clipMode === 'chapter' ? obj.clipMode : 'curated';
     const indent = typeof obj.indent === 'boolean' ? obj.indent : DEFAULT_READER_PREFS.indent;

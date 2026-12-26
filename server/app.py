@@ -168,6 +168,20 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                 except asyncio.TimeoutError:
                     continue
 
+        if not os.getenv("PYTEST_CURRENT_TEST"):
+            def _prewarm():
+                try:
+                    from server.ingest.inventory import heal_false_offline_sources
+                    heal_false_offline_sources(ctx)
+                except Exception:
+                    logging.getLogger("avera.startup").exception("Offline source healing failed")
+                try:
+                    from server.ai.gallery import library
+                    from server.auth import AuthPrincipal
+                    library.visible(ctx, AuthPrincipal(user_id=1, username="admin", role="admin", auth_mode="cookie"))
+                except Exception:
+                    logging.getLogger("avera.startup").exception("Gallery prewarm failed")
+            threading.Thread(target=_prewarm, name="avera-prewarm", daemon=True).start()
         ctx.subtitles.resume_auto_tasks()
         ctx.creator_enrichment.resume_sweeps()
         ctx.local_copies.start()

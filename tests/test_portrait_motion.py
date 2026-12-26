@@ -117,7 +117,7 @@ def test_nearby_refinement_is_bounded_and_shares_observations(monkeypatch, tmp_p
 
     monkeypatch.setattr(live, "inspect_portrait_bytes", inspect)
     monkeypatch.setattr(live, "_evaluate",
-                        lambda jpg, refs, assets, *, info=None: None)
+                        lambda jpg, refs, assets, *, info=None, solo_credit=False: None)
 
     analysis = Counter()
     result = live.generate_actor_live_portrait(
@@ -379,7 +379,7 @@ def _patch_generate_env(monkeypatch, tmp_path, moment, *, duration=120):
                         lambda store, assets, source, duration, points, **kw: points)
     monkeypatch.setattr(live, "_moment", moment)
 
-    def evaluate(jpg, refs, assets_dir, *, info=None):
+    def evaluate(jpg, refs, assets_dir, *, info=None, solo_credit=False):
         if not info or info.get("fail"):
             return None
         return .9, "crop=300:400:0:0"
@@ -508,3 +508,17 @@ def test_generate_review_gates_publication(monkeypatch, tmp_path):
     assert encode_cmds and encode_cmds[0][-1] == str(seen[0])
     assert published == []
     assert "publish" not in events
+
+
+def test_review_allows_brief_missing_detection_but_rejects_four(monkeypatch, tmp_path):
+    path = _save_clip(tmp_path / "blink.webp", _natural_frames())
+    calls = {"n": 0}
+    def detect(_frame):
+        calls["n"] += 1
+        return [] if 10 <= calls["n"] <= 12 else [_review_face()]
+    assert _run_review(path, tmp_path, monkeypatch, detect=detect)
+    calls["n"] = 0
+    def too_many(_frame):
+        calls["n"] += 1
+        return [] if 10 <= calls["n"] <= 13 else [_review_face()]
+    assert not _run_review(path, tmp_path, monkeypatch, detect=too_many)

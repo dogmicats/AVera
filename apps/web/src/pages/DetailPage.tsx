@@ -3253,13 +3253,11 @@ export const DetailPage: React.FC = () => {
           <div id="item-files" />
           <SectionHeader
             title={
-              findSource
+              findSource && playableStreams.length === 0
                 ? '查找片源'
                 : hasSegmentedParts
                   ? '分段与片源'
-                  : playableStreams.length > onlineVersionCount
-                    ? '文件与版本'
-                    : '可播版本'
+                  : '文件与版本'
             }
             badge={
               !findSource && !hasSegmentedParts && playableStreams.length > onlineVersionCount
@@ -3275,14 +3273,6 @@ export const DetailPage: React.FC = () => {
               ) : undefined
             }
           />
-          <WorkIntent placement="files" itemId={detail.id} onOpenVersion={(sourceId) => {
-            const next = new URLSearchParams(params);
-            next.set('tab', 'files');
-            next.set('via', 'wish');
-            next.set('arrival', String(sourceId));
-            setParams(next);
-          }} />
-          {findSource || playableStreams.length === 0 ? <SourceFinder item={detail} /> : null}
           {canManageLocalCopies && copyTargets.length === 0 && needsCopyTarget ? (
             <div className="p-3 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="text-[var(--text-dim)] leading-relaxed">
@@ -3726,7 +3716,20 @@ export const DetailPage: React.FC = () => {
               );
             })}
           </div>
-          {!findSource && playableStreams.length > 0 ? <SourceFinder item={detail} compact /> : null}
+          <div className="pt-2 space-y-3 border-t border-white/[0.06]">
+            <WorkIntent
+              placement="files"
+              itemId={detail.id}
+              onOpenVersion={(sourceId) => {
+                const next = new URLSearchParams(params);
+                next.set('tab', 'files');
+                next.set('via', 'wish');
+                next.set('arrival', String(sourceId));
+                setParams(next);
+              }}
+            />
+            <SourceFinder item={detail} compact={playableStreams.length > 0 && !findSource} />
+          </div>
           {unmatchedCopyJobs.length > 0 ? (
             <div className="pt-2 border-t border-[var(--stroke)] space-y-2">
               <div className="text-xs font-semibold text-white">手动入库任务</div>

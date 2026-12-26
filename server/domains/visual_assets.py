@@ -1,5 +1,7 @@
 """Read-time artwork for already scoped works. Never associate a person by title."""
 from collections import defaultdict
+from functools import lru_cache
+import time
 import json
 from pathlib import Path
 
@@ -47,6 +49,11 @@ def creator_art(db, conn, user_id, libraries, page):
 
 
 def usable(ref, roots):
+    return _usable(ref, tuple(map(str, roots)), int(time.monotonic() // 30))
+
+
+@lru_cache(maxsize=16384)
+def _usable(ref, roots, bucket):
     if not ref or ref.startswith(("//", chr(92), "http:", "https:")) or not valid_ref(ref):
         return False
     try:

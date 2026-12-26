@@ -37,6 +37,9 @@ _LIVE_QUERIES: tuple[tuple[str, str, str], ...] = (
     ("糖心", "cn_selfie", "糖心Vlog"),
     ("福利姬", "cn_selfie", "福利姬"),
     ("JVID", "cn_selfie", "JVID"),
+    ("SWAG", "cn_selfie", "SWAG"),
+    ("Fansone", "onlyfans", "FansOne"),
+    ("Cosplay", "cn_selfie", "Cosplay"),
     ("网黄", "cn_selfie", "国产自拍"),
 )
 

@@ -155,6 +155,19 @@ class CloudBlockCache:
         fkey = self._file_key(file_path, file_size, mtime_ns)
         end_excl = min(file_size, start + length)
         pos = start
+        last_blk = max(0, (file_size - 1) // self.block_size)
+        if end_excl - start <= 2 * self.block_size or start // self.block_size >= max(0, last_blk - 2):
+            while pos < end_excl:
+                blk_idx = pos // self.block_size
+                data = self.read_block(file_path, file_size, mtime_ns, blk_idx)
+                offset = pos % self.block_size
+                take = min(len(data) - offset, end_excl - pos)
+                if take <= 0:
+                    break
+                for sub in range(offset, offset + take, CHUNK_SIZE):
+                    yield data[sub:min(offset + take, sub + CHUNK_SIZE)]
+                pos += take
+            return
 
         # Fast path: serve any already-cached leading blocks from local SSD
         while pos < end_excl:
@@ -186,9 +199,7 @@ class CloudBlockCache:
         head_cap = min(self.block_size, file_size)
         tee_head = bytearray() if pos == 0 else None
         last_blk = max(0, (file_size - 1) // self.block_size)
-        tail_offset = last_blk * self.block_size
-        tail_cap = max(0, file_size - tail_offset)
-        tee_tail = bytearray() if (pos == tail_offset and last_blk > 0 and tail_cap > 0) else None
+        tails = {}
 
         first_chunk = True
         with file_path.open("rb") as fh:
@@ -206,12 +217,16 @@ class CloudBlockCache:
                     if len(tee_head) == head_cap:
                         self._persist_block(self._block_path(fkey, 0), bytes(tee_head))
                         tee_head = None
-                if tee_tail is not None and len(tee_tail) < tail_cap:
-                    need = tail_cap - len(tee_tail)
-                    tee_tail.extend(chunk[:need])
-                    if len(tee_tail) == tail_cap:
-                        self._persist_block(self._block_path(fkey, last_blk), bytes(tee_tail))
-                        tee_tail = None
+                chunk_end = pos + len(chunk)
+                for b in range(max(1, last_blk - 2), last_blk + 1):
+                    begin = b * self.block_size
+                    finish = min(file_size, begin + self.block_size)
+                    if pos <= begin < chunk_end:
+                        tails[b] = bytearray()
+                    if b in tails:
+                        tails[b].extend(chunk[max(0, begin-pos):min(len(chunk), finish-pos)])
+                        if len(tails[b]) == finish - begin:
+                            self._persist_block(self._block_path(fkey, b), bytes(tails.pop(b)))
                 pos += len(chunk)
                 yield chunk
 
@@ -380,6 +395,47 @@ def build_remux_command(file_path: Path, start_sec: float = 0.0, *, is_cloud_mou
         "pipe:1",
     ])
     return cmd
+
+
+def build_transcode_command(file_path: Path, start_sec: float = 0.0, *, is_cloud_mount: bool = False) -> list[str]:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise HTTPException(status_code=503, detail="ffmpeg not installed")
+    cmd = [ffmpeg, "-threads", "4", "-hide_banner", "-loglevel", "error"]
+    if is_cloud_mount:
+        cmd += ["-analyzeduration", "2000000", "-probesize", "4000000"]
+    if start_sec > 0:
+        cmd += ["-ss", f"{start_sec:.3f}"]
+    return cmd + ["-i", str(file_path), "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-vf", "scale='min(1920,iw)':-2", "-c:a", "aac", "-b:a", "192k", "-movflags", "frag_keyframe+empty_moov+faststart", "-f", "mp4", "pipe:1"]
+
+
+def web_transcode_response(file_path: Path, request: Request, start_sec: float = 0.0, *, source_id: int = 0, is_cloud_mount: bool = False) -> Response:
+    _ensure_playable_file(file_path)
+    cmd = build_transcode_command(file_path, start_sec, is_cloud_mount=is_cloud_mount)
+    headers = {"X-AVera-Play-Mode": "web-h264-transcode", "Cache-Control": "no-store"}
+    if is_cloud_mount:
+        headers["X-AVera-Cloud-Guard"] = "single-stream-capped-probe"
+    if request.method.upper() == "HEAD":
+        return Response(status_code=200, media_type="video/mp4", headers=headers)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if is_cloud_mount and source_id > 0:
+        with _ACTIVE_CLOUD_REMUX_LOCK:
+            old = _ACTIVE_CLOUD_REMUX.get(source_id)
+            _ACTIVE_CLOUD_REMUX[source_id] = proc
+        if old is not None and old is not proc:
+            _terminate_proc(old)
+    def stream():
+        try:
+            assert proc.stdout is not None
+            while chunk := proc.stdout.read(CHUNK_SIZE):
+                yield chunk
+        finally:
+            if is_cloud_mount and source_id > 0:
+                with _ACTIVE_CLOUD_REMUX_LOCK:
+                    if _ACTIVE_CLOUD_REMUX.get(source_id) is proc:
+                        _ACTIVE_CLOUD_REMUX.pop(source_id, None)
+            _terminate_proc(proc)
+    return StreamingResponse(stream(), media_type="video/mp4", headers=headers)
 
 
 def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:

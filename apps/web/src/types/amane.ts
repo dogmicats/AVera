@@ -122,6 +122,7 @@ export interface MediaSourceItem {
   version_tags?: string[];
   play_direct?: string;
   play_remux?: string;
+  play_transcode?: string;
   source_title?: string;
   part_number?: number;
   part_group?: number;
