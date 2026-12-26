@@ -86,6 +86,21 @@ def _journal_diff(before, after):
             for table in _JOURNAL_TABLES}
 
 
+def _undo_rows(conn, table, changes):
+    """Re-pair both sides of a rowid journal by the table's actual primary key."""
+    columns = [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")') if r[5]]
+    if not columns:
+        raise ValueError("无法核实撤销记录的主键。")
+    where = " AND ".join(f'"{col}"=?' for col in columns)
+    pairs = {}
+    for change in changes.values():
+        for side, row in enumerate(change):
+            if row is not None:
+                key = tuple(row[col] for col in columns)
+                pairs.setdefault(key, [None, None])[side] = row
+    return [(where, key, before, after) for key, (before, after) in pairs.items() if before != after]
+
+
 def _has_references(conn, table: str, row: dict) -> bool:
     # A later-added child must prevent a cascading delete of its parent.
     for other in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
@@ -1159,28 +1174,32 @@ class BackupManager:
             changes = json.loads(row[0])
             restored = skipped = 0
 
-            def current(table, key):
-                value = conn.execute(f'SELECT * FROM "{table}" WHERE rowid=?', (int(key),)).fetchone()
+            # A replace may reuse rowids in another order. Materialize one plan
+            # before removing any children, including for pre-existing journals.
+            plan = {t: _undo_rows(conn, t, changes[t]) for t in _JOURNAL_TABLES if changes.get(t)}
+
+            def current(table, where, key):
+                value = conn.execute(f'SELECT * FROM "{table}" WHERE {where}', key).fetchone()
                 return dict(value) if value is not None else None
 
             # Undo inserts first, child before parent. Never cascade over later edits.
             for table in reversed(_JOURNAL_TABLES):
-                for key, (before, after) in changes.get(table, {}).items():
+                for where, key, before, after in plan.get(table, ()):
                     if before is not None or after is None:
                         continue
-                    if current(table, key) != after or _has_references(conn, table, after):
+                    if current(table, where, key) != after or _has_references(conn, table, after):
                         skipped += 1
                         continue
-                    conn.execute(f'DELETE FROM "{table}" WHERE rowid=?', (int(key),))
+                    conn.execute(f'DELETE FROM "{table}" WHERE {where}', key)
                     restored += 1
 
             # Restore removed rows and updates, parents before children. Changes
             # made since import are left untouched; uniqueness conflicts are skipped.
             for table in _JOURNAL_TABLES:
-                for key, (before, after) in changes.get(table, {}).items():
+                for where, key, before, after in plan.get(table, ()):
                     if before is None:
                         continue
-                    if current(table, key) != after:
+                    if current(table, where, key) != after:
                         skipped += 1
                         continue
                     columns = list(before)
@@ -1189,12 +1208,12 @@ class BackupManager:
                     try:
                         if after is None:
                             placeholders = ','.join('?' for _ in columns)
-                            conn.execute(f'INSERT INTO "{table}" (rowid,{names}) VALUES (?,{placeholders})',
-                                         (int(key), *(before[c] for c in columns)))
+                            conn.execute(f'INSERT INTO "{table}" ({names}) VALUES ({placeholders})',
+                                         tuple(before[c] for c in columns))
                         else:
                             assigns = ','.join('"' + c.replace('"', '""') + '"=?' for c in columns)
-                            conn.execute(f'UPDATE "{table}" SET {assigns} WHERE rowid=?',
-                                         (*(before[c] for c in columns), int(key)))
+                            conn.execute(f'UPDATE "{table}" SET {assigns} WHERE {where}',
+                                         (*(before[c] for c in columns), *key))
                         conn.execute("RELEASE undo_row")
                         restored += 1
                     except sqlite3.IntegrityError:

@@ -82,3 +82,66 @@ def test_journal_rotation_is_scoped_and_unusable_snapshots_are_hidden(api):
     (bm.backups_dir / latest["file"]).write_text("{")
     assert not bm.latest_rollback_info()["available"]
     assert bm.latest_rollback_info(2)["available"]
+
+
+def test_replace_ratings_undo_tracks_titles_across_rowid_reuse(api):
+    c, ctx = api
+    a, b = "DEMO-101", "DEMO-102"
+    for key in (a, b):
+        _source(ctx, _catalog(ctx, key), key)
+
+    def rate(key, score):
+        assert c.put("/api/v1/user/ratings/" + key, json={"score": score}).is_success
+
+    for changed in (False, True):
+        with ctx.db.user_db() as db:
+            db.execute("DELETE FROM user_ratings WHERE user_id=1")
+        rate(b, 1)
+        rate(a, 2)
+        export = c.get(BASE + "/export").json()
+        rate(b, 4)
+        rate(a, 5)
+        assert c.post(BASE + "/import", json=dict(export, mode="replace", tables=["ratings"])).is_success
+        if changed:
+            rate(a, 3)
+        undo = c.post(BASE + "/rollback").json()
+        assert (undo["ok"], undo["restored"], undo["skipped"]) == (not changed, 2 - changed, int(changed))
+        with ctx.db.user_db() as db:
+            assert dict(db.execute("SELECT canonical_key,score FROM user_ratings WHERE user_id=1")) == {
+                a: 3 if changed else 5, b: 4}
+        assert not c.get(BASE + "/rollback-info").json()["available"]
+
+
+def test_replace_collection_undo_restores_relationship_and_preserves_new_members(api):
+    c, ctx = api
+    a, b, later = "DEMO-101", "DEMO-102", "DEMO-103"
+    for key in (a, b, later):
+        _source(ctx, _catalog(ctx, key), key)
+    url = "/api/v1/collections"
+    original = c.post(url, json={"name": "List1"}).json()["id"]
+
+    def assign(key, *ids):
+        assert c.put(url + "/of/" + key, json={"ids": list(ids)}).is_success
+
+    def ids(key):
+        return c.get(url + "/of/" + key).json()["ids"]
+
+    assign(a, original)
+    export = c.get(BASE + "/export").json()
+    assign(a)
+    assign(b, original)
+    for edited in (False, True):
+        assert c.post(BASE + "/import", json=dict(export, mode="replace", tables=["collections"])).is_success
+        imported, = ids(a)
+        assert not ids(b)
+        if edited:
+            assign(later, imported)
+        undo = c.post(BASE + "/rollback").json()
+        if edited:
+            assert ids(later) == [imported]
+        else:
+            assert undo["ok"] and undo["skipped"] == 0, undo
+            assert ids(b) == [original]
+        assert not ids(a)
+        with ctx.db.user_db() as db:
+            assert not db.execute("PRAGMA foreign_key_check(collection_items)").fetchall()
