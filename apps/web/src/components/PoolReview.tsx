@@ -34,6 +34,7 @@ export interface PoolWorkStatus {
   noise_reason?: string;
   stage?: string;
   first_seen?: string | null;
+  jobs?: { state: string }[];
   revision: string;
 }
 

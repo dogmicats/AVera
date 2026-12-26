@@ -4420,6 +4420,10 @@ export const RadarPage: React.FC = () => {
           {stateFilter === 'wanted' && canDownloadAccess && !transport.isDemoMode() && !bossMode && (() => {
             const readyWantedIds = poolItems.filter((it) => {
               if (it.delivery && it.delivery.state !== 'failed') return false;
+              if (it.target_met) return false;
+              if ((it.work?.jobs?.length ?? 0) > 0) return false;
+              if (it.work?.stage === 'queued' || it.work?.stage === 'verify') return false;
+              if (it.work?.resource_state && it.work.resource_state !== 'ready') return false;
               const links = resolveCardResources(it);
               return links.length > 0 || (it.work?.resource_count ?? 0) > 0;
             }).map((it) => it.id);
