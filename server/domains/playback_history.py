@@ -118,22 +118,26 @@ def record_clear(conn, uid, ck=""):
                  (_clear_key(uid, ck), str(time.time()), utc_now_iso()))
 
 
-def _previous_fast_receipt(conn, uid, reported, payload, received_at) -> float | None:
+def _fast_receipt_state(conn, uid, reported, payload, received_at, previous) -> tuple[float | None, bool]:
+    """Return the first receipt of a replay, or whether a normal clock can take over."""
     # Only fast clocks need a replay hint. Keep a bounded per-account list of
     # fingerprints and first receipt times, with no recoverable playback fields.
     key = f"history_fast:{uid}"
     row = conn.execute("SELECT value_json FROM app_settings WHERE key=?", (key,)).fetchone()
     recent = json.loads(row[0]) if row else {}
     if not recent and reported <= received_at:
-        return None
+        return None, False
     fingerprint = hashlib.sha256(json.dumps((reported, *payload)).encode()).hexdigest()
     if fingerprint in recent:
-        return recent[fingerprint]
+        return recent[fingerprint], False
     if reported > received_at:
         recent[fingerprint] = received_at
         conn.execute("INSERT OR REPLACE INTO app_settings(key,value_json,is_secret,updated_at) VALUES(?,?,1,?)",
                      (key, json.dumps(dict(list(recent.items())[-128:])), utc_now_iso()))
-    return None
+        return None, False
+    # Only a known fast receipt gets subsecond leeway. Rounding to a whole
+    # second here would also admit genuinely late reports across a boundary.
+    return None, 0 < previous - reported < 1 and previous in recent.values()
 
 
 def save_progress(db, uid, ck, position, duration, finished, client_ts, client_ts_ms, file_key, allowed,
@@ -149,11 +153,8 @@ def save_progress(db, uid, ck, position, duration, finished, client_ts, client_t
     if not finished and pos < 5:
         return {"ok": True, "skipped": True}
     received_at = time.time()
-    # Leave one second of resolution for a normal second-only device even
-    # when the fast device's request crosses a whole-second boundary.
     reported = ts
-    event_time = min(ts, received_at) if ts > 0 else received_at
-    ts = math.floor(received_at) - 1 if ts > received_at + 2 else event_time
+    ts = min(ts, received_at) if ts > 0 else received_at
     key, stamp = check_source(db, ck, file_key, allowed)
     now = utc_now_iso()
     with db.user_db() as conn:
@@ -162,24 +163,22 @@ def save_progress(db, uid, ck, position, duration, finished, client_ts, client_t
             "SELECT max(CAST(value_json AS REAL)) FROM app_settings WHERE key IN (?,?)",
             (_clear_key(uid), _clear_key(uid, ck)),
         ).fetchone()[0]
-        # An identical retry can arrive even after the server clock catches up.
-        first = None
-        if reported > 0:
-            first = _previous_fast_receipt(conn, uid, reported, (ck, key, pos, dur, bool(finished)), received_at)
-            if first is not None:
-                event_time = min(event_time, first)
-        if cutoff is not None and event_time <= cutoff:
-            return {"ok": True, "skipped": True, "stale_ignored": True}
         old = conn.execute(
             "SELECT * FROM history WHERE user_id=? AND canonical_key=?", (uid, ck),
         ).fetchone()
+        previous = float(old["client_ts"]) if old else 0
+        # An identical retry can arrive even after the server clock catches up.
+        first, takeover = None, False
+        if reported > 0:
+            first, takeover = _fast_receipt_state(
+                conn, uid, reported, (ck, key, pos, dur, bool(finished)), received_at, previous,
+            )
         replay = first is not None
+        if cutoff is not None and (ts <= cutoff or (replay and first <= cutoff)):
+            return {"ok": True, "skipped": True, "stale_ignored": True}
         if replay and not old:
             return {"ok": True, "skipped": True, "stale_ignored": True}
-        if old and reported > received_at + 2:
-            # Backdating a skewed report must not reject a genuine new seek.
-            ts = max(ts, min(float(old["client_ts"]), received_at))
-        stale = replay or (old is not None and float(old["client_ts"]) > ts)
+        stale = replay or (ts < previous and not takeover)
         if not stale:
             if old and not old["file_key"] and key:
                 # A legacy position with no source evidence must remain recoverable.
@@ -199,23 +198,26 @@ def save_progress(db, uid, ck, position, duration, finished, client_ts, client_t
         if key and not replay:
             # A delayed report from A may advance A, never the newer resume point for B.
             save_version(conn, uid, ck, dict(file_key=key, source_stamp=stamp, position=pos, duration=dur,
-                                             played_at=now, client_ts=ts, finished=int(finished)))
+                                             played_at=now, client_ts=ts, finished=int(finished)),
+                         replaces_ts=previous if takeover and key == old["file_key"] else None)
         row = conn.execute(
             "SELECT position,duration,finished,plays,client_ts FROM history WHERE user_id=? AND canonical_key=?", (uid, ck)
         ).fetchone()
         return {"ok": True, **dict(row), "finished": bool(row["finished"]), **({"stale_ignored": True} if stale else {})}
 
 
-def save_version(conn, uid: int, ck: str, item: dict, *, imported: bool = False):
+def save_version(conn, uid: int, ck: str, item: dict, *, imported: bool = False, replaces_ts: float | None = None):
+    # A handoff may replace only the matching edition at the same fast timestamp.
     conn.execute(
         "INSERT INTO history_versions(user_id,canonical_key,file_key,source_stamp,position,duration,played_at,client_ts,finished) "
         "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,canonical_key,file_key) DO UPDATE SET "
         "position=excluded.position,duration=excluded.duration,source_stamp=excluded.source_stamp,"
         "played_at=excluded.played_at,client_ts=excluded.client_ts,finished=excluded.finished "
-        "WHERE ? OR excluded.client_ts>history_versions.client_ts OR (excluded.client_ts=history_versions.client_ts "
+        "WHERE ? OR history_versions.client_ts=? OR excluded.client_ts>history_versions.client_ts OR "
+        "(excluded.client_ts=history_versions.client_ts "
         "AND excluded.played_at>=history_versions.played_at)",
         (uid, ck, item["file_key"], item["source_stamp"], item["position"], item["duration"],
-         item["played_at"], item["client_ts"], item["finished"], imported),
+         item["played_at"], item["client_ts"], item["finished"], imported, replaces_ts),
     )
 
 

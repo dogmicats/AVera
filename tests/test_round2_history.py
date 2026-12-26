@@ -120,3 +120,26 @@ def test_fast_retry_after_clock_catches_up_keeps_active_progress(api, monkeypatc
     with ctx.db.user_db() as db:
         for table in ("history", "history_versions"):
             assert tuple(db.execute(f"SELECT position,client_ts FROM {table} WHERE user_id=1").fetchone()) == (214, 1000.939)
+
+
+def test_fast_handoff_requires_a_gap_strictly_under_one_second(api, monkeypatch):
+    from types import SimpleNamespace
+    from server.domains import playback_history
+
+    _, ctx = api
+    key = "HIST-117"
+    fk = f"f{_source(ctx, _catalog(ctx, key), 'first')}"
+    monkeypatch.setattr(playback_history, "time", SimpleNamespace(time=lambda: 1001.750))
+
+    def report(pos, stamp):
+        return save_progress(ctx.db, 1, key, pos, 300, False, 0, stamp, fk, None)
+
+    assert report(122, 1051750)["client_ts"] == 1001.750
+    assert report(80, 1000750)["stale_ignored"]
+    assert report(214, 1000751)["position"] == 214
+    assert report(99, 1000750)["stale_ignored"]
+    assert report(122, 1051750)["stale_ignored"]
+    with ctx.db.user_db() as db:
+        for table in ("history", "history_versions"):
+            row = db.execute(f"SELECT position,client_ts FROM {table} WHERE user_id=1").fetchone()
+            assert tuple(row) == (214, 1000.751)
