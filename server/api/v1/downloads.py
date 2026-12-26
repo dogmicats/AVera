@@ -365,7 +365,7 @@ def build_downloads_router():
         return ctx.downloads.planning.assign(me.user_id, task_id, data.revision, data.folder_id, me.session_id)
 
     @router.post("/review/batch")
-    @router.post("/review-batch")
+    @router.post("/review-batch", operation_id="review_batch_downloads_legacy")
     def review_batch(data: ReviewBatch, me=Depends(_writer), ctx=Depends(get_ctx)):
         return ctx.downloads.review_batch(me.user_id, data.action)
 
