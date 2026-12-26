@@ -70,7 +70,7 @@ interface VisionEngineResp {
 }
 
 interface SubAutoWarmResp {
-  ok: boolean;
+  ok?: boolean;
   enabled?: boolean;
   mode_linked?: boolean;
   running?: boolean;
@@ -80,6 +80,9 @@ interface SubAutoWarmResp {
   current_number?: string;
   last_note?: string;
   javzimu_need_captcha?: boolean;
+  actionable_missing?: number;
+  schedule_mode?: string;
+  last_summary?: string;
 }
 
 interface SettingsAiParams {
@@ -133,6 +136,8 @@ struct SettingsAiPage {
   @State subWarmCurNum: string = '';
   @State subWarmNote: string = '';
   @State subWarmBusy: boolean = false;
+  @State subWarmSchedule: string = '';
+  @State subWarmLoadFailed: boolean = false;
   @State bfRunning: boolean = false;
   @State bfStatus: string = 'idle';
   @State bfTotal: number = 0;
@@ -195,7 +200,6 @@ struct SettingsAiPage {
     }
     this.loadAll();
     this.loadVisionEngine();
-    this.loadSubAutoWarm();
   }
 
   onPageHide(): void {
@@ -213,49 +217,75 @@ struct SettingsAiPage {
     }
   }
 
+  private applySubAutoWarm(d: SubAutoWarmResp): boolean {
+    if (this.isV1 ? typeof d.enabled !== 'boolean' : d.ok !== true) {
+      return false;
+    }
+    this.subWarmEnabled = d.enabled === true;
+    this.subWarmLinked = this.isV1 ? false : d.mode_linked === true;
+    this.subWarmRunning = d.running === true;
+    this.subWarmPending = Number((this.isV1 ? d.actionable_missing : d.pending_count) || 0);
+    this.subWarmDoneToday = this.isV1 ? 0 : Number(d.done_today || 0);
+    this.subWarmCurNum = this.isV1 ? '' : (d.current_number || '');
+    this.subWarmSchedule = this.isV1 ? (d.schedule_mode || '') : '';
+    this.subWarmNote = (this.isV1 ? d.last_summary : d.last_note) || '';
+    this.subWarmLoadFailed = false;
+    return true;
+  }
+
+  private subWarmDesc(): string {
+    if (this.subWarmLoadFailed) {
+      return '状态读取失败，暂无法确认当前开关状态';
+    }
+    if (this.isV1) {
+      const mode: string = this.subWarmSchedule === 'auto' ? '自动巡检'
+        : (this.subWarmSchedule === 'manual' ? '手动巡检'
+          : (this.subWarmSchedule === 'night_only' ? '夜间巡检' : '后台巡检'));
+      const ro: string = Store.I.isAdmin() ? '' : ' · 仅管理员可修改';
+      if (this.subWarmEnabled) {
+        const prefix: string = this.subWarmRunning ? '巡检运行中' : '已开启';
+        const note: string = this.subWarmNote ? ` · ${this.subWarmNote}` : '';
+        return `${prefix} · ${mode} · 可补 ${this.subWarmPending} 部${note}${ro}`;
+      }
+      return `已关闭 · 当前可补 ${this.subWarmPending} 部 · 策略：${mode}${ro}`;
+    }
+    return this.subWarmEnabled
+      ? `已与回填解耦 · 待补 ${this.subWarmPending} 部 · 今日已入库 ${this.subWarmDoneToday} 部${this.subWarmLinked ? '（随预热联动）' : ''}`
+      : `已关闭 · 剩余待补约 ${this.subWarmPending} 部；开启预热或此开关后自动全库补齐并含外语中译`;
+  }
+
   private async loadSubAutoWarm(): Promise<void> {
     try {
-      const raw: string = await httpGet(`${Store.I.user}/api/user/subtitles/auto-warm`, Store.I.token);
-      const d = JSON.parse(raw) as SubAutoWarmResp;
-      if (d.ok) {
-        this.subWarmEnabled = d.enabled === true;
-        this.subWarmLinked = d.mode_linked === true;
-        this.subWarmRunning = d.running === true;
-        this.subWarmPending = Number(d.pending_count || 0);
-        this.subWarmDoneToday = Number(d.done_today || 0);
-        this.subWarmCurNum = d.current_number || '';
-        this.subWarmNote = d.last_note || '';
+      const url: string = `${Store.I.user}${this.isV1 ? '/api/v1/subtitles/autopilot' : '/api/user/subtitles/auto-warm'}`;
+      const raw: string = await httpGet(url, Store.I.token);
+      if (!this.applySubAutoWarm(JSON.parse(raw) as SubAutoWarmResp)) {
+        this.subWarmLoadFailed = true;
       }
     } catch (_e) {
-      // ignore
+      this.subWarmLoadFailed = true;
     }
   }
 
   private async toggleSubAutoWarm(enable: boolean): Promise<void> {
-    if (this.subWarmBusy) {
+    if (this.subWarmBusy || this.subWarmLoadFailed || (this.isV1 && !Store.I.isAdmin())) {
       return;
     }
+    const prev: boolean = this.subWarmEnabled;
     this.subWarmBusy = true;
     this.subWarmEnabled = enable;
     try {
-      const raw: string = await httpPost(
-        `${Store.I.user}/api/user/subtitles/auto-warm`,
-        Store.I.token,
-        JSON.stringify({ enabled: enable }),
-        10000
-      );
-      const d = JSON.parse(raw) as SubAutoWarmResp;
-      if (d.ok) {
-        this.subWarmEnabled = d.enabled === true;
-        this.subWarmLinked = d.mode_linked === true;
-        this.subWarmRunning = d.running === true;
-        this.subWarmPending = Number(d.pending_count || 0);
-        this.subWarmDoneToday = Number(d.done_today || 0);
-        this.subWarmCurNum = d.current_number || '';
-        this.subWarmNote = d.last_note || '';
-        this.flash(this.subWarmEnabled ? '已开启全库字幕独立自动补齐' : '已关闭全库字幕自动补齐');
+      const url: string = `${Store.I.user}${this.isV1 ? '/api/v1/subtitles/autopilot' : '/api/user/subtitles/auto-warm'}`;
+      const raw: string = await httpPost(url, Store.I.token, JSON.stringify({ enabled: enable }), 10000);
+      if (this.applySubAutoWarm(JSON.parse(raw) as SubAutoWarmResp)) {
+        this.flash(this.subWarmEnabled
+          ? (this.isV1 ? '已开启全库字幕自动补齐' : '已开启全库字幕独立自动补齐')
+          : '已关闭全库字幕自动补齐');
+      } else {
+        this.subWarmEnabled = prev;
+        this.flash('切换字幕自动补齐失败');
       }
     } catch (_e) {
+      this.subWarmEnabled = prev;
       this.flash('切换字幕自动补齐失败');
     } finally {
       this.subWarmBusy = false;
@@ -837,6 +867,7 @@ struct SettingsAiPage {
     try {
       const cfg: AiConfigData = await fetchAiConfig();
       this.applyConfigToForm(cfg);
+      this.loadSubAutoWarm();
       try {
         this.applyUsage(await fetchLlmUsage());
         this.syncBackfillPolling();
@@ -1726,9 +1757,7 @@ struct SettingsAiPage {
                           .borderRadius(6)
                       }
                     }
-                    Text(this.subWarmEnabled
-                      ? `已与回填解耦 · 待补 ${this.subWarmPending} 部 · 今日已入库 ${this.subWarmDoneToday} 部${this.subWarmLinked ? '（随预热联动）' : ''}`
-                      : `已关闭 · 剩余待补约 ${this.subWarmPending} 部；开启预热或此开关后自动全库补齐并含外语中译`)
+                    Text(this.subWarmDesc())
                       .fontSize(10)
                       .fontColor(Theme.TEXT_DIM)
                       .lineHeight(14)
@@ -1738,7 +1767,7 @@ struct SettingsAiPage {
 
                   Toggle({ type: ToggleType.Switch, isOn: this.subWarmEnabled })
                     .selectedColor(Theme.ACCENT)
-                    .enabled(!this.subWarmBusy)
+                    .enabled(!this.subWarmBusy && !this.subWarmLoadFailed && (!this.isV1 || Store.I.isAdmin()))
                     .onChange((isOn: boolean) => {
                       if (isOn !== this.subWarmEnabled) {
                         this.toggleSubAutoWarm(isOn);
