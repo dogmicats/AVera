@@ -81,8 +81,8 @@ export const LightboxModal: React.FC = () => {
       ? cur.stillIndex
       : null;
   const currentStillKey =
-    canExplore && stillItemId !== null && stillIndex !== null
-      ? `${scope}:${stillItemId}:${stillIndex}`
+    canExplore && stillItemId !== null
+      ? `${scope}:${stillItemId}:${stillIndex ?? -1}`
       : null;
 
   useEffect(() => {
@@ -351,15 +351,16 @@ export const LightboxModal: React.FC = () => {
         />
       </div>
 
-      {/* 底部「沿这张找」与视觉元素轻入口（缩放查看时自动隐藏以免遮挡） */}
-      {canExplore && stillItemId !== null && stillIndex !== null ? (
+      {/* 底部「画面元素」与「沿这张找」轻入口（有预置标签即刻 0ms 展示；缩放查看时自动隐藏以免遮挡） */}
+      {canExplore && ((cur.galleryTerms && cur.galleryTerms.length > 0) || stillItemId !== null) ? (
         <ExploreStill
-          itemId={stillItemId}
-          stillIndex={stillIndex}
+          itemId={stillItemId ?? 0}
+          stillIndex={stillIndex ?? -1}
           originalUrl={cur.url}
           scope={scope}
           enabled={canExplore}
           hidden={zoomed}
+          initialGalleryTerms={cur.galleryTerms}
           expanded={exploreExpanded}
           selectedGroupKey={selectedGroupKey}
           restoreScrollLeft={restoreScrollLeft}

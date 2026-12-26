@@ -88,6 +88,35 @@ function fmtHours(sec: number): string {
   return `${Math.max(1, Math.round(sec / 60))} 分钟`;
 }
 
+function formatPeakHourSlot(peakHour: number): { main: string; compactMain: string; sub: string } {
+  if (Number.isFinite(peakHour) && peakHour >= 0 && peakHour <= 23) {
+    const hr = Math.floor(peakHour);
+    const next = (hr + 1) % 24;
+    const hh = String(hr).padStart(2, '0');
+    const nhh = String(next).padStart(2, '0');
+    const sub =
+      hr <= 4
+        ? '深夜修仙档 · 夜深人静最投入'
+        : hr <= 8
+          ? '清晨早起档 · 精神饱满开场'
+          : hr <= 16
+            ? '白日闲暇档 · 偷得浮生半日闲'
+            : hr <= 20
+              ? '傍晚放松档 · 卸下一天疲惫'
+              : '黄金夜猫档 · 最熟悉的私享时刻';
+    return {
+      main: `${hh}:00 – ${nhh}:00`,
+      compactMain: `${hh}:00 时段`,
+      sub,
+    };
+  }
+  return {
+    main: '全天候随心',
+    compactMain: '全天候随心',
+    sub: '观看或打卡后自动生成时段画像',
+  };
+}
+
 export const StatsAndReportView: React.FC<{
   calendar: Array<{ date?: string; d?: string; count?: number; f?: number; seconds?: number; s?: number }>;
 }> = ({ calendar }) => {
@@ -312,23 +341,18 @@ export const StatsAndReportView: React.FC<{
               <div className="text-2xl font-extrabold text-white mt-1 tabular-nums">{heroData.activeDays} 天</div>
               <div className="text-[11px] text-[var(--text-faint)] mt-0.5">最长连续 {heroData.maxStreak} 天</div>
             </div>
-            <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10">
-              <div className="text-[11px] text-[var(--text-dim)]">
-                {labelMode === 'subtle' ? '黄金高光时刻' : '黄金交卷时刻'}
-              </div>
-              <div className="text-2xl font-extrabold text-[var(--gold)] mt-1 tabular-nums">
-                {heroData.avgMinute > 0 ? `第 ${Math.round(heroData.avgMinute)} 分` : '待片内打卡'}
-              </div>
-              <div className="text-[11px] text-[var(--text-faint)] mt-0.5">
-                {heroData.avgMinute <= 0
-                  ? heroData.peakHour >= 0
-                    ? `常在 ${String(heroData.peakHour).padStart(2, '0')}:00 时段打卡 · 播放时打卡记分钟`
-                    : '播放视频时点打卡可记录片内分钟'
-                  : heroData.peakHour >= 0
-                    ? `常在 ${String(heroData.peakHour).padStart(2, '0')}:00 时段打卡`
-                    : '按播放器内打卡时刻统计'}
-              </div>
-            </div>
+            {(() => {
+              const slot = formatPeakHourSlot(heroData.peakHour);
+              return (
+                <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10">
+                  <div className="text-[11px] text-[var(--text-dim)]">常看黄金时段</div>
+                  <div className="text-xl sm:text-2xl font-extrabold text-[var(--gold)] mt-1 tabular-nums">
+                    {slot.main}
+                  </div>
+                  <div className="text-[11px] text-[var(--text-faint)] mt-0.5">{slot.sub}</div>
+                </div>
+              );
+            })()}
           </div>
         </div>
       ) : null}
@@ -470,8 +494,7 @@ export const StatsAndReportView: React.FC<{
               : [];
             const hours = Array.isArray(d.hours) ? (d.hours as number[]) : Array(24).fill(0);
             const maxHr = Math.max(1, ...hours);
-            const posBuckets = Array.isArray(d.position_buckets) ? (d.position_buckets as number[]) : Array(10).fill(0);
-            const maxPos = Math.max(1, ...posBuckets);
+            const satSlot = formatPeakHourSlot(typeof d.peak_hour === 'number' ? d.peak_hour : -1);
             const paradox = (d.paradox || {}) as {
               honest_body?: Array<{ id: number; number: string; title: string; count: number; user_rating: number }>;
               paper_five_star?: Array<{ id: number; number: string; title: string; user_rating: number }>;
@@ -494,19 +517,11 @@ export const StatsAndReportView: React.FC<{
                     <div className="text-[11px] text-[var(--text-faint)] mt-0.5">最长连续 {Number(d.longest_streak || 0)} 天</div>
                   </div>
                   <div className="p-4 rounded-2xl bg-white/[0.04] border border-[var(--stroke)]">
-                    <div className="text-[11px] text-[var(--text-dim)]">{labelMode === 'subtle' ? '平均高光时刻' : '平均交卷时刻'}</div>
-                    <div className="text-2xl font-extrabold text-[var(--gold)] mt-1 tabular-nums">
-                      {Number(d.avg_minute || 0) > 0 ? `第 ${Math.round(Number(d.avg_minute))} 分` : '待片内打卡'}
+                    <div className="text-[11px] text-[var(--text-dim)]">最常活跃时段</div>
+                    <div className="text-xl sm:text-2xl font-extrabold text-[var(--gold)] mt-1 tabular-nums">
+                      {satSlot.main}
                     </div>
-                    <div className="text-[11px] text-[var(--text-faint)] mt-0.5">
-                      {Number(d.avg_minute || 0) <= 0
-                        ? typeof d.peak_hour === 'number' && d.peak_hour >= 0
-                          ? `常在 ${String(d.peak_hour).padStart(2, '0')}:00 时段打卡 · 播放时打卡记分钟`
-                          : '播放视频时点打卡可记录片内分钟'
-                        : typeof d.peak_hour === 'number' && d.peak_hour >= 0
-                          ? `常在 ${String(d.peak_hour).padStart(2, '0')}:00 时段打卡`
-                          : '按播放器内打卡时刻统计'}
-                    </div>
+                    <div className="text-[11px] text-[var(--text-faint)] mt-0.5">{satSlot.sub}</div>
                   </div>
                   <div className="p-4 rounded-2xl bg-white/[0.04] border border-[var(--stroke)]">
                     <div className="text-[11px] text-[var(--text-dim)]">火力最强单日</div>
@@ -589,44 +604,33 @@ export const StatsAndReportView: React.FC<{
                   </div>
                 </div>
 
-                {/* 24小时作息 + 10段片长进度热区 */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-3">
+                {/* 24 小时火力分布（全宽清晰刻度） */}
+                <div className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-3">
+                  <div className="flex items-center justify-between gap-2">
                     <div className="text-xs font-semibold text-white flex items-center gap-1.5">
                       <Clock className="w-3.5 h-3.5 text-[var(--ink)]" /> 24 小时火力分布
                     </div>
-                    <div className="grid grid-cols-24 gap-1 items-end h-20">
-                      {hours.map((v, hr) => (
-                        <div key={hr} className="flex flex-col items-center gap-1 h-full justify-end" title={`${hr}:00 · ${v} 次`}>
-                          <div
-                            className="w-full rounded-t-sm"
-                            style={{
-                              height: `${v > 0 ? Math.max(12, Math.round((v / maxHr) * 100)) : 5}%`,
-                              background: v > 0 ? 'linear-gradient(180deg, #fb7185, #8b5cf6)' : 'rgba(255,255,255,0.08)',
-                            }}
-                          />
-                        </div>
-                      ))}
-                    </div>
+                    <span className="text-[11px] text-[var(--text-faint)]">{satSlot.sub}</span>
                   </div>
-                  <div className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-3">
-                    <div className="text-xs font-semibold text-white flex items-center gap-1.5">
-                      <TrendingUp className="w-3.5 h-3.5 text-[var(--gold)]" /> {labelMode === 'subtle' ? '片内高光进度热区（0%–100%）' : '片内交卷进度热区（0%–100%）'}
-                    </div>
-                    <div className="grid grid-cols-10 gap-1.5 items-end h-20">
-                      {posBuckets.map((v, idx) => (
-                        <div key={idx} className="flex flex-col items-center gap-1 h-full justify-end" title={`${idx * 10}%–${(idx + 1) * 10}% · ${v} 次`}>
-                          <div
-                            className="w-full rounded-t-md"
-                            style={{
-                              height: `${v > 0 ? Math.max(14, Math.round((v / maxPos) * 100)) : 6}%`,
-                              background: v > 0 ? 'linear-gradient(180deg, var(--gold), var(--accent))' : 'rgba(255,255,255,0.08)',
-                            }}
-                          />
-                          <span className="text-[9px] text-[var(--text-faint)] tabular-nums">{idx * 10}%</span>
-                        </div>
-                      ))}
-                    </div>
+                  <div className="grid grid-cols-24 gap-1 items-end h-24">
+                    {hours.map((v, hr) => (
+                      <div key={hr} className="flex flex-col items-center gap-1 h-full justify-end" title={`${String(hr).padStart(2, '0')}:00 · ${v} 次`}>
+                        <div
+                          className="w-full rounded-t-sm transition-all"
+                          style={{
+                            height: `${v > 0 ? Math.max(12, Math.round((v / maxHr) * 100)) : 5}%`,
+                            background: v > 0 ? 'linear-gradient(180deg, #fb7185, #8b5cf6)' : 'rgba(255,255,255,0.08)',
+                          }}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] text-[var(--text-faint)] tabular-nums px-0.5">
+                    <span>00:00</span>
+                    <span>06:00</span>
+                    <span>12:00</span>
+                    <span>18:00</span>
+                    <span>23:00</span>
                   </div>
                 </div>
 

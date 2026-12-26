@@ -141,6 +141,44 @@ function galleryGroupLabel(raw: string): string {
   return GALLERY_GROUP_LABELS[raw] ?? raw;
 }
 
+const LOW_SIGNAL_STILL_TERMS = new Set([
+  'landscape',
+  'portrait',
+  'pair',
+  'alone',
+  'crowd',
+  'standing',
+  'seated',
+  'clothed',
+  'close',
+  'half-body',
+  'full-body',
+  'wide',
+  'all-stills',
+  'without-theme',
+]);
+
+function resolveExpressivePhotoTerms(
+  tags: readonly string[],
+  termMap: ReadonlyMap<string, Term>,
+): Array<{ id: string; name: string; group?: string }> {
+  const cleanIds: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of tags || []) {
+    const id = String(raw || '').trim();
+    if (!id || id === 'all-stills' || id === 'without-theme' || seen.has(id)) continue;
+    seen.add(id);
+    cleanIds.push(id);
+  }
+  const expressive = cleanIds.filter((id) => !LOW_SIGNAL_STILL_TERMS.has(id));
+  const picked = (expressive.length > 0 ? expressive : cleanIds).slice(0, 4);
+  return picked.map((id) => ({
+    id,
+    name: resolveTermName(termMap, id),
+    group: termMap.get(id)?.group || '',
+  }));
+}
+
 function galleryThumbUrl(rawUrl: string, w = 480): string {
   const trimmed = String(rawUrl || '').trim();
   if (!trimmed) return '';
@@ -1875,9 +1913,13 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   const handleOpenViewer = useCallback(
     (index: number) => {
       persistSnapshot();
-      onViewer(photos, index);
+      const enriched = photos.map((p) => ({
+        ...p,
+        resolved_terms: resolveExpressivePhotoTerms(p.tags, termMap),
+      }));
+      onViewer(enriched, index);
     },
-    [photos, persistSnapshot, onViewer],
+    [photos, termMap, persistSnapshot, onViewer],
   );
 
   const handleOpenDetail = useCallback(

@@ -2734,7 +2734,7 @@ export const RadarPage: React.FC = () => {
           await refreshPoolAndRadar();
         } else {
           await postPoolDecisionV1(item.id, 'want', item.work?.revision, true);
-          pushToast(`${label} 已全网嗅探，暂未发现可用源，已加入盯源（有源后自动进下载）`, 'info');
+          pushToast(`${label} 已全网搜索，暂未发现可用片源，已加入想看清单（有源后自动找源）`, 'info');
           await refreshPoolAndRadar();
         }
         return;
@@ -3932,13 +3932,13 @@ export const RadarPage: React.FC = () => {
             ) : cardResInfo.state === 'edition_missing' ? (
               <>♡ 等{editionTag || '破解源'}</>
             ) : cardResInfo.state === 'upcoming' ? (
-              <>♡ {targetEdition ? `发售后盯${editionTag}` : '发售后盯源'}</>
+              <>♡ {targetEdition ? `发售后等${editionTag}` : '发售后提醒'}</>
             ) : cardResInfo.state === 'searched_empty' ? (
-              <>♡ {targetEdition ? `盯${editionTag}` : '持续盯源'}</>
+              <>♡ {targetEdition ? `等${editionTag}` : '等待片源'}</>
             ) : cardResInfo.state === 'unsearched' ? (
               quickDownloadActive
                 ? <><Search className="size-3.5" /> {targetEdition ? `搜源并要${editionTag}` : '搜源并下载'}</>
-                : <>♡ {targetEdition ? `盯${editionTag}` : '想看'}</>
+                : <>♡ {targetEdition ? `等${editionTag}` : '想看'}</>
             ) : willAutoDownload ? (
               <><Download className="size-3.5" /> {targetEdition ? `要 · 下${editionTag}` : '要 · 下载'}</>
             ) : (
@@ -3947,11 +3947,11 @@ export const RadarPage: React.FC = () => {
             const wantCtaTitle = cardResInfo.state === 'edition_missing'
               ? `当前仅有普通源，暂无${editionTag}；点击后只加入「等${editionTag}」跟踪，不会误下普通版`
               : cardResInfo.state === 'upcoming'
-                ? '作品尚未发售，先加入盯源，发售后可自动复查'
+                ? '作品尚未发售，先加入想看清单，发售后可自动复查'
                 : cardResInfo.state === 'searched_empty'
-                  ? '已全网嗅探暂未发现可用源，点击后加入盯源列表，后续可一键复查'
+                  ? '已全网搜索暂未发现可用片源，点击后加入想看清单，后续可一键复查'
                   : cardResInfo.state === 'unsearched' && quickDownloadActive
-                    ? `尚未搜过资源：点击后将先现场全网搜源，有${targetEdition ? editionTag : '源'}即下，无匹配源则自动转入盯源`
+                    ? `尚未搜过资源：点击后将先现场全网搜源，有${targetEdition ? editionTag : '源'}即下，无匹配源则自动转入想看清单`
                     : willAutoDownload
                       ? `一键想要并按默认去向加入下载中心（${defaultRouteSummary.summary}，1 分钟内可撤回）`
                       : '加入想看列表';
@@ -4276,7 +4276,7 @@ export const RadarPage: React.FC = () => {
         </div>
       </header>
 
-      {/* 订阅工作台主导航：待挑选新片 / 我的追更 / 想看盯源 + 右侧跳过历史 */}
+      {/* 订阅工作台主导航：新片动态 / 我的订阅 / 想看清单 + 右侧跳过历史 */}
       {(() => {
         const reviewBadge = typeof poolSummary?.review === 'number' ? poolSummary.review : pendingCount;
         const followBadge = actors.size + workSubscriptions.length + creatorSubscriptions.length;
@@ -4316,7 +4316,7 @@ export const RadarPage: React.FC = () => {
                     : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06]'
                 }`}
               >
-                <span>待挑选新片</span>
+                <span>新片动态</span>
                 {typeof reviewBadge === 'number' && reviewBadge > 0 ? (
                   <span
                     className={`rounded-full px-1.5 py-0.2 text-[11px] tabular-nums ${
@@ -4338,7 +4338,7 @@ export const RadarPage: React.FC = () => {
                     : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06]'
                 }`}
               >
-                <span>我的追更</span>
+                <span>我的订阅</span>
                 {followBadge > 0 ? (
                   <span
                     className={`rounded-full px-1.5 py-0.2 text-[11px] tabular-nums ${
@@ -4360,7 +4360,7 @@ export const RadarPage: React.FC = () => {
                     : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06]'
                 }`}
               >
-                <span>想看盯源</span>
+                <span>想看清单</span>
                 {typeof wantedBadge === 'number' && wantedBadge > 0 ? (
                   <span
                     className={`rounded-full px-1.5 py-0.2 text-[11px] tabular-nums ${
@@ -5630,9 +5630,9 @@ export const RadarPage: React.FC = () => {
             const previewWantLabel = previewInfo.state === 'edition_missing'
               ? `♡ 等${previewEditionTag || '破解源'}`
               : previewInfo.state === 'upcoming'
-                ? (previewEdition ? `♡ 发售后盯${previewEditionTag}` : '♡ 发售后盯源')
+                ? (previewEdition ? `♡ 发售后等${previewEditionTag}` : '♡ 发售后提醒')
                 : previewInfo.state === 'searched_empty'
-                  ? (previewEdition ? `♡ 盯${previewEditionTag}` : '♡ 持续盯源')
+                  ? (previewEdition ? `♡ 等${previewEditionTag}` : '♡ 等待片源')
                   : previewInfo.state === 'unsearched'
                     ? (quickDownloadActive ? (previewEdition ? `搜源并要${previewEditionTag}` : '搜源并下载') : '♡ 想看')
                     : quickDownloadActive
@@ -5717,7 +5717,7 @@ export const RadarPage: React.FC = () => {
 
       {mode === 'radar' && (
         <section className="relative space-y-2.5 scroll-mt-24">
-          {/* 订阅源动态 1 行状态横幅：打通追更与待挑选新片 */}
+          {/* 订阅源动态 1 行状态横幅：打通我的订阅与新片动态 */}
           {(() => {
             const activeExtFeeds = quickFeeds.filter((f) => f.channel !== 'actor_radar');
             const waitingReviewCount =

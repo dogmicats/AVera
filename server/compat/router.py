@@ -948,6 +948,8 @@ def build_compat_router() -> APIRouter:
         raw_stills = [str(u) for u in json.loads(row["extrafanart_json"] or "[]") if u][:12]
         stills = [ctx.public_image_url(u) for u in raw_stills]
         data["stills"] = stills
+        from server.domains.still_exploration import item_still_gallery_terms
+        data["still_terms"] = item_still_gallery_terms(ctx.db, ck, raw_stills, vision=ctx.vision)
         if awaiting_stills:
             data["stills_pending"] = True
         data["still_ratios"] = [0.0] * len(stills)

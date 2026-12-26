@@ -1376,11 +1376,11 @@ export const HomePage: React.FC = () => {
                 <GlassCapsule
                   size="sm"
                   disabled={shufflingDaily}
-                  title="换一批新的排列组合片单与单部精选（不刷新整页）"
+                  title="换一组新的推荐主题与精选好片"
                   onClick={() => void handleShuffleDaily()}
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${shufflingDaily ? 'animate-spin' : ''}`} />
-                  {shufflingDaily ? '切换中…' : '换一批组合'}
+                  {shufflingDaily ? '切换中…' : '换一组灵感'}
                 </GlassCapsule>
               ) : null}
             </div>

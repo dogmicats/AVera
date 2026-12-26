@@ -154,3 +154,19 @@ def test_gallery_terms_stay_on_anchor_and_survive_empty_groups(api):
     assert result["groups"] == []
     assert [term["id"] for term in result["gallery_terms"]] == ["glasses", "ol", "office"]
     assert c.get(f"{ROUTE}/{iid}/0").json()["gallery_terms"] == []
+
+
+def test_offline_origin_url_and_detail_expressive_terms(api):
+    c, ctx = api
+    iid = film(ctx, "TERM-102", [], 2020, "")
+    annotate(ctx, "TERM-102", 1, "", gallery_v1={"method": "verified_still", "labels": ["office", "pair", "half-body"], "subjects": [["ol"]]})
+    with ctx.db.catalog_db() as conn:
+        conn.execute("UPDATE catalog_sources SET is_online=0 WHERE item_id=?", (iid,))
+    detail = c.get(f"/api/user/item/{iid}")
+    assert detail.status_code == 200
+    body = detail.json()
+    assert [t["id"] for t in body["still_terms"][1]] == ["ol", "office"]
+    res = c.get(f"{ROUTE}/{iid}/-1", params={"u": body["stills"][1]})
+    assert res.status_code == 200
+    assert [t["id"] for t in res.json()["gallery_terms"]] == ["ol", "office"]
+    assert c.get(f"{ROUTE}/{iid}/-1", params={"u": "/not-a-still.jpg"}).json() == {"groups": []}

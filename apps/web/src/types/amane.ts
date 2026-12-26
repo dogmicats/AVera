@@ -312,6 +312,7 @@ export interface ItemDetail extends MediaItem {
   sources?: MediaSourceItem[];
   marks: string[];
   stills: string[];
+  still_terms?: Array<Array<{ id: string; name: string; group?: string }>>;
   stills_pending?: boolean;
   still_ratios?: number[];
   still_likes?: string[];
@@ -1282,6 +1283,7 @@ export interface LightboxImage {
   metadataId?: number;
   timestampSec?: number;
   liked?: boolean;
+  galleryTerms?: Array<{ id: string; name: string; group?: string }>;
 }
 
 export interface MiniPlayerState {

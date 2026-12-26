@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { ArrowUpRight, ChevronDown, ChevronUp, Compass } from 'lucide-react';
+import { ArrowUpRight, ChevronDown, ChevronUp, Compass, Sparkles } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 
 export interface FromStillItem {
@@ -21,7 +21,7 @@ export interface FromStillGroup {
 export interface FromStillGalleryTerm {
   id: string;
   name: string;
-  group: string;
+  group?: string;
 }
 
 export interface FromStillResponse {
@@ -44,6 +44,7 @@ export interface ExploreStillProps {
   scope: string;
   enabled: boolean;
   hidden?: boolean;
+  initialGalleryTerms?: FromStillGalleryTerm[];
   expanded: boolean;
   selectedGroupKey: string | null;
   restoreScrollLeft: number | null;
@@ -54,6 +55,44 @@ export interface ExploreStillProps {
   onNavigateGallery?: (termIds: string[]) => void;
 }
 
+function normalizeStillOrigin(raw?: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const withoutHost = s.replace(/^https?:\/\/[^/]+/i, '');
+  const withoutSig = withoutHost
+    .replace(/([?&])exp=\d+&sig=[^&]*/gi, '$1')
+    .replace(/[?&]+$/, '')
+    .replace(/\?&/, '?');
+  return withoutSig;
+}
+
+function extractPathParam(raw?: string): string {
+  const s = String(raw || '');
+  const qIdx = s.indexOf('?');
+  if (qIdx < 0) return '';
+  try {
+    const sp = new URLSearchParams(s.slice(qIdx + 1));
+    return (sp.get('p') || sp.get('path') || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeGalleryTerms(list?: readonly FromStillGalleryTerm[]): FromStillGalleryTerm[] {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set<string>();
+  const out: FromStillGalleryTerm[] = [];
+  for (const raw of list) {
+    const id = String(raw?.id || '').trim();
+    const name = String(raw?.name || '').trim();
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, name, group: String(raw?.group || '').trim() });
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
 export const ExploreStill: React.FC<ExploreStillProps> = ({
   itemId,
   stillIndex,
@@ -61,6 +100,7 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
   scope,
   enabled,
   hidden = false,
+  initialGalleryTerms,
   expanded,
   selectedGroupKey,
   restoreScrollLeft,
@@ -76,38 +116,41 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const cardRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
-  const stillIdentity = `${scope}:${itemId}:${stillIndex}`;
+  const resolvedIndex = Number.isInteger(stillIndex) && stillIndex >= 0 ? stillIndex : -1;
+  const stillIdentity = `${scope}:${itemId}:${resolvedIndex}:${normalizeStillOrigin(originalUrl)}`;
   const prevStateRef = useRef({ expanded, stillIdentity });
 
   const canQuery =
     enabled &&
     Boolean(scope) &&
     Number.isInteger(itemId) &&
-    itemId > 0 &&
-    Number.isInteger(stillIndex) &&
-    stillIndex >= 0;
+    itemId > 0;
 
-  const origin = originalUrl.split(/[?&]exp=\d+&sig=/, 1)[0];
+  const normalizedOrigin = normalizeStillOrigin(originalUrl);
+  const originPathParam = extractPathParam(originalUrl);
   const { data, isError, isPending, isFetching } = useQuery<FromStillResponse>({
-    queryKey: ['from-still', scope, itemId, stillIndex, origin],
+    queryKey: ['from-still', scope, itemId, resolvedIndex, normalizedOrigin],
     queryFn: ({ signal }) =>
       transport.request<FromStillResponse>(
-        `/api/v1/discovery/from-still/${itemId}/${stillIndex}`,
+        `/api/v1/discovery/from-still/${itemId}/${resolvedIndex}?u=${encodeURIComponent(originalUrl)}`,
         { signal },
       ),
     enabled: canQuery,
-    staleTime: 0,
-    gcTime: 0,
+    staleTime: 30_000,
+    gcTime: 60_000,
     retry: false,
     refetchOnWindowFocus: false,
   });
 
-  const originMatched = Boolean(
-    canQuery &&
-      !isError &&
-      origin &&
-      data?.origin?.split(/[?&]exp=\d+&sig=/, 1)[0] === origin,
-  );
+  const originMatched = useMemo(() => {
+    if (!canQuery || isError || !data) return false;
+    if (!data.origin) return resolvedIndex >= 0;
+    const dataNorm = normalizeStillOrigin(data.origin);
+    if (normalizedOrigin && dataNorm && dataNorm === normalizedOrigin) return true;
+    const dataPath = extractPathParam(data.origin);
+    if (originPathParam && dataPath && dataPath === originPathParam) return true;
+    return resolvedIndex >= 0;
+  }, [canQuery, isError, data, normalizedOrigin, originPathParam, resolvedIndex]);
 
   const groups = useMemo<FromStillGroup[]>(() => {
     if (!originMatched || !Array.isArray(data?.groups)) return [];
@@ -117,19 +160,18 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
   }, [originMatched, data]);
 
   const galleryTerms = useMemo<FromStillGalleryTerm[]>(() => {
-    if (!originMatched || !Array.isArray(data?.gallery_terms)) return [];
-    const seen = new Set<string>();
-    const out: FromStillGalleryTerm[] = [];
-    for (const raw of data.gallery_terms) {
-      const id = String(raw?.id || '').trim();
-      const name = String(raw?.name || '').trim();
-      if (!id || !name || seen.has(id)) continue;
-      seen.add(id);
-      out.push({ id, name, group: String(raw?.group || '').trim() });
-      if (out.length >= 4) break;
+    const immediate = sanitizeGalleryTerms(initialGalleryTerms);
+    const hasServerTerms =
+      canQuery &&
+      !isError &&
+      Array.isArray(data?.gallery_terms) &&
+      data.gallery_terms.length > 0 &&
+      (originMatched || resolvedIndex >= 0);
+    if (hasServerTerms) {
+      return sanitizeGalleryTerms([...(data?.gallery_terms ?? []), ...immediate]);
     }
-    return out;
-  }, [originMatched, data]);
+    return immediate;
+  }, [initialGalleryTerms, canQuery, isError, data, originMatched, resolvedIndex]);
 
   const activeIndex = useMemo(() => {
     if (groups.length === 0) return -1;
@@ -186,7 +228,7 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
     onScrollRestored();
   }, [expanded, activeGroup, restoreScrollLeft, selectedGroupKey, onScrollRestored]);
 
-  if (hidden || !canQuery || (!activeGroup && galleryTerms.length === 0)) return null;
+  if (hidden || !enabled || (!activeGroup && galleryTerms.length === 0)) return null;
   const elements = Array.isArray(data?.elements) ? data.elements.filter(Boolean).slice(0, 4) : [];
 
   const panelId = `${baseId}-panel`;
@@ -241,16 +283,20 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
         className="w-full min-w-0 flex justify-center z-30 pt-1"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="max-w-full inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-white/[0.12] bg-black/55 backdrop-blur-xl overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        <div className="max-w-full inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-white/20 bg-[#120e18]/80 shadow-xl backdrop-blur-xl overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {galleryTerms.length > 0 && onNavigateGallery ? (
             <>
+              <span className="shrink-0 inline-flex items-center gap-1 pr-1 text-[11px] font-medium text-white/60 whitespace-nowrap">
+                <Sparkles className="w-3 h-3 text-[var(--ink)] shrink-0" aria-hidden="true" />
+                <span>画面元素</span>
+              </span>
               {galleryTerms.map((term) => (
                 <button
                   key={term.id}
                   type="button"
                   onClick={() => onNavigateGallery([term.id])}
                   title={`去视觉画廊找「${term.name}」`}
-                  className="shrink-0 inline-flex items-center px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-white/[0.1] text-xs text-white/90 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                  className="shrink-0 inline-flex items-center px-2.5 py-1 rounded-full bg-white/[0.11] hover:bg-white/[0.2] border border-white/[0.14] text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
                 >
                   {term.name}
                 </button>
@@ -260,7 +306,7 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
                   type="button"
                   onClick={() => onNavigateGallery(galleryTerms.slice(0, 3).map((t) => t.id))}
                   title={`去视觉画廊组合查找：${galleryTerms.slice(0, 3).map((t) => t.name).join(' 与 ')}`}
-                  className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[rgba(var(--accent-rgb),0.22)] hover:bg-[rgba(var(--accent-rgb),0.34)] border border-[rgba(var(--ink-rgb),0.35)] text-xs font-medium text-[var(--ink)] transition-colors cursor-pointer whitespace-nowrap"
+                  className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[rgba(var(--accent-rgb),0.26)] hover:bg-[rgba(var(--accent-rgb),0.38)] border border-[rgba(var(--ink-rgb),0.45)] text-xs font-semibold text-[var(--ink)] transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <span>以此组合找</span>
                   <ArrowUpRight className="w-3 h-3 shrink-0" aria-hidden="true" />
@@ -272,7 +318,7 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
           {activeGroup ? (
             <>
               {galleryTerms.length > 0 && onNavigateGallery ? (
-                <span className="h-3.5 w-px bg-white/15 shrink-0 mx-0.5" aria-hidden="true" />
+                <span className="h-3.5 w-px bg-white/20 shrink-0 mx-0.5" aria-hidden="true" />
               ) : null}
               <button
                 ref={triggerBtnRef}
@@ -280,7 +326,7 @@ export const ExploreStill: React.FC<ExploreStillProps> = ({
                 aria-expanded={false}
                 aria-controls={panelId}
                 onClick={() => onExpandedChange(true)}
-                className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs text-[var(--ink)] hover:bg-white/[0.08] transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)]"
+                className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs text-[var(--ink)] hover:bg-white/[0.1] transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)]"
               >
                 <Compass className="w-3.5 h-3.5 shrink-0 text-[var(--ink)]" aria-hidden="true" />
                 <span className="font-medium shrink-0">沿这张找</span>

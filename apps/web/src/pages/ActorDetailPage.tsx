@@ -231,6 +231,9 @@ function OutfitAlbum({ outfit, actor, dimension, onClose }: {
                         title: `${s.number || outfit.name} · ${outfit.name}`,
                         subtitle: s.title || '',
                         metadataId: s.metadata_id > 0 ? s.metadata_id : undefined,
+                        galleryTerms: outfit.term_id
+                          ? [{ id: outfit.term_id, name: outfit.name, group: outfit.group }]
+                          : undefined,
                       })),
                       i,
                     )

@@ -106,10 +106,10 @@ def build_personal_updates_router():
     router = APIRouter(prefix="/api/v1/discovery", tags=["Discovery"])
 
     @router.get("/from-still/{item_id}/{still_index}")
-    def from_still(item_id: Annotated[int, Path(gt=0, le=2**53 - 1)], still_index: Annotated[int, Path(ge=0)],
-                   user: AuthPrincipal = Depends(_private_view), ctx: AppContext = Depends(get_ctx)):
+    def from_still(item_id: Annotated[int, Path(gt=0, le=2**53 - 1)], still_index: Annotated[int, Path(ge=-1)],
+                   u: str = "", user: AuthPrincipal = Depends(_private_view), ctx: AppContext = Depends(get_ctx)):
         from server.domains.still_exploration import from_still as related
-        return related(ctx, resolve_allowed_library_keys(ctx, user), item_id, still_index)
+        return related(ctx, resolve_allowed_library_keys(ctx, user), item_id, still_index, ref_url=u)
 
     @router.get("/updates")
     def changes(period: Literal["unread", "today"] = "unread", offset_min: int = Query(0, ge=-840, le=840),

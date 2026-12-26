@@ -41,6 +41,7 @@ export interface Photo {
   number: string;
   title: string;
   tags: string[];
+  resolved_terms?: Array<{ id: string; name: string; group?: string }>;
   marks?: PhotoMark[];
   liked: boolean;
   solo_actor?: string;

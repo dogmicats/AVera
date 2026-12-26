@@ -19,10 +19,33 @@ export interface ShareReportPayload {
   topTags: string[];
 }
 
-function formatPeakHour(hr: number): string {
-  if (hr < 0 || hr > 23) return '深夜时段';
-  const next = (hr + 1) % 24;
-  return `${String(hr).padStart(2, '0')}:00 – ${String(next).padStart(2, '0')}:00`;
+function formatPeakHourSlot(peakHour: number): { main: string; compactMain: string; sub: string } {
+  if (Number.isFinite(peakHour) && peakHour >= 0 && peakHour <= 23) {
+    const hr = Math.floor(peakHour);
+    const next = (hr + 1) % 24;
+    const hh = String(hr).padStart(2, '0');
+    const nhh = String(next).padStart(2, '0');
+    const sub =
+      hr <= 4
+        ? '深夜修仙档 · 夜深人静最投入'
+        : hr <= 8
+          ? '清晨早起档 · 精神饱满开场'
+          : hr <= 16
+            ? '白日闲暇档 · 偷得浮生半日闲'
+            : hr <= 20
+              ? '傍晚放松档 · 卸下一天疲惫'
+              : '黄金夜猫档 · 最熟悉的私享时刻';
+    return {
+      main: `${hh}:00 – ${nhh}:00`,
+      compactMain: `${hh}:00 时段`,
+      sub,
+    };
+  }
+  return {
+    main: '全天候随心',
+    compactMain: '全天候随心',
+    sub: '观看或打卡后自动生成时段画像',
+  };
 }
 
 function drawRoundedRect(
@@ -75,7 +98,7 @@ function renderReportPng(data: ShareReportPayload, mode: SatisfactionLabelMode):
   const isDirect = mode === 'direct';
   const titleText = isDirect ? `${data.year} 年度社保战报` : `${data.year} 年度心动高光报告`;
   const satMetricLabel = isDirect ? '累计社保打卡' : '累计心动高光';
-  const peakMinuteLabel = isDirect ? '平均交卷时刻' : '平均高光时刻';
+  const peakSlot = formatPeakHourSlot(data.peakHour);
 
   // Header badge
   ctx.fillStyle = 'rgba(255,255,255,0.08)';
@@ -120,16 +143,9 @@ function renderReportPng(data: ShareReportPayload, mode: SatisfactionLabelMode):
     { label: satMetricLabel, val: `${data.satCount} 次`, sub: `分布于 ${data.satUniqueFilms} 部私藏` },
     { label: '活跃天数 / 最长连看', val: `${data.activeDays} 天`, sub: `最长连续 ${data.maxStreak} 天打卡` },
     {
-      label: peakMinuteLabel,
-      val: data.avgMinute > 0 ? `第 ${Math.round(data.avgMinute)} 分` : '待片内打卡',
-      sub:
-        data.avgMinute <= 0
-          ? data.peakHour >= 0
-            ? `常在 ${String(data.peakHour).padStart(2, '0')}:00 时段打卡 · 播放时打卡记分钟`
-            : '播放视频时点打卡可记录片内分钟'
-          : data.peakHour >= 0
-            ? `常在 ${String(data.peakHour).padStart(2, '0')}:00 时段打卡`
-            : '按播放器内打卡时刻统计',
+      label: '常看黄金时段',
+      val: peakSlot.main,
+      sub: peakSlot.sub,
     },
   ];
   const cardW = (W - 144 - 28) / 2;
@@ -337,23 +353,18 @@ export const ShareableReportCardModal: React.FC<{
               <div className="text-lg font-extrabold text-white mt-0.5 tabular-nums">{data.activeDays} 天</div>
               <div className="text-[10px] text-[var(--text-faint)]">最长连续 {data.maxStreak} 天</div>
             </div>
-            <div className="p-3 rounded-2xl bg-white/[0.05] border border-white/10">
-              <div className="text-[10px] text-[var(--text-dim)]">
-                {cardMode === 'direct' ? '平均交卷时刻' : '平均高光时刻'}
-              </div>
-              <div className="text-lg font-extrabold text-white mt-0.5 tabular-nums">
-                {data.avgMinute > 0 ? `第 ${Math.round(data.avgMinute)} 分` : '待片内打卡'}
-              </div>
-              <div className="text-[10px] text-[var(--text-faint)]">
-                {data.avgMinute <= 0
-                  ? data.peakHour >= 0
-                    ? `常在 ${String(data.peakHour).padStart(2, '0')}:00 时段打卡 · 播放时打卡记分钟`
-                    : '播放视频时点打卡可记录片内分钟'
-                  : data.peakHour >= 0
-                    ? `常在 ${String(data.peakHour).padStart(2, '0')}:00 时段打卡`
-                    : '按播放器内打卡时刻统计'}
-              </div>
-            </div>
+            {(() => {
+              const slot = formatPeakHourSlot(data.peakHour);
+              return (
+                <div className="p-3 rounded-2xl bg-white/[0.05] border border-white/10">
+                  <div className="text-[10px] text-[var(--text-dim)]">常看黄金时段</div>
+                  <div className="text-base sm:text-lg font-extrabold text-white mt-0.5 tabular-nums">
+                    {slot.main}
+                  </div>
+                  <div className="text-[10px] text-[var(--text-faint)]">{slot.sub}</div>
+                </div>
+              );
+            })()}
           </div>
 
           {/* Mini 24h wave */}

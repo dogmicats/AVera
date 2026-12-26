@@ -22,14 +22,23 @@ interface DailyCuratedDecksProps {
 }
 
 const BADGE_TONE: Record<string, string> = {
+  recent_echo: 'bg-rose-500/25 border-rose-300/40 text-rose-100',
   visual_combo: 'bg-fuchsia-500/25 border-fuchsia-300/35 text-fuchsia-100',
   visual_twin: 'bg-violet-500/25 border-violet-300/35 text-violet-100',
   visual_plot: 'bg-rose-500/25 border-rose-300/35 text-rose-100',
   plot_night: 'bg-amber-500/25 border-amber-300/35 text-amber-100',
   story_cinema: 'bg-sky-500/25 border-sky-300/35 text-sky-100',
+  people_universe: 'bg-pink-500/25 border-pink-300/40 text-pink-100',
+  actor_spotlight: 'bg-fuchsia-500/25 border-fuchsia-300/40 text-fuchsia-100',
+  style_showcase: 'bg-purple-500/25 border-purple-300/35 text-purple-100',
+  explore_gem: 'bg-teal-500/25 border-teal-300/35 text-teal-100',
+  cloud_gems: 'bg-indigo-500/25 border-indigo-300/35 text-indigo-100',
   birthday: 'bg-pink-500/25 border-pink-300/35 text-pink-100',
   watch_later_ready: 'bg-emerald-500/25 border-emerald-300/35 text-emerald-100',
   high_spec: 'bg-cyan-500/25 border-cyan-300/35 text-cyan-100',
+  rewatch: 'bg-amber-500/25 border-amber-300/40 text-amber-100',
+  director_gems: 'bg-orange-500/25 border-orange-300/35 text-orange-100',
+  era_capsule: 'bg-yellow-500/25 border-yellow-300/35 text-yellow-100',
 };
 
 function resolveDeckCovers(deck: DailyDeck): string[] {
@@ -196,27 +205,34 @@ export const DailyCuratedDecks: React.FC<DailyCuratedDecksProps> = ({ decks, onS
                   </div>
 
                   <div className="absolute bottom-2.5 left-3 right-3">
-                    <div className="text-sm font-bold text-white leading-snug line-clamp-1 drop-shadow">
+                    <div className="text-[14.5px] font-bold text-white leading-snug line-clamp-2 drop-shadow">
                       {deck.title}
                     </div>
                   </div>
                 </div>
 
-                {/* Formula strip */}
-                <div className="px-3 py-2 flex items-center justify-between gap-2 bg-black/25 border-t border-white/[0.06] text-[11px]">
-                  <div className="flex flex-wrap items-center gap-1 min-w-0">
-                    {tags.map((tag) => (
-                      <span
-                        key={tag}
-                        className="px-1.5 py-0.5 rounded-md bg-white/[0.06] text-[var(--text-dim)] truncate max-w-[110px]"
-                      >
-                        {tag}
-                      </span>
-                    ))}
+                {/* Editorial rationale + compact footer */}
+                <div className="px-3.5 py-2.5 flex-1 flex flex-col justify-between gap-2 bg-black/25 border-t border-white/[0.06]">
+                  {deck.subtitle ? (
+                    <p className="text-xs text-white/75 line-clamp-2 leading-relaxed">
+                      {deck.subtitle}
+                    </p>
+                  ) : null}
+                  <div className="flex items-center justify-between gap-2 text-[11px] pt-0.5">
+                    <div className="flex flex-wrap items-center gap-1 min-w-0">
+                      {tags.map((tag) => (
+                        <span
+                          key={tag}
+                          className="px-1.5 py-0.5 rounded-md bg-white/[0.05] text-[10.5px] text-[var(--text-dim)] truncate max-w-[100px]"
+                        >
+                          {tag}
+                        </span>
+                      ))}
+                    </div>
+                    <span className="shrink-0 text-[11px] font-medium text-[var(--ink)] group-hover:translate-x-0.5 transition-transform">
+                      展开片单 ›
+                    </span>
                   </div>
-                  <span className="shrink-0 text-[10px] text-[var(--ink)] group-hover:translate-x-0.5 transition-transform">
-                    展开 ›
-                  </span>
                 </div>
               </button>
             );
@@ -254,7 +270,7 @@ export const DailyCuratedDecks: React.FC<DailyCuratedDecksProps> = ({ decks, onS
                   {activeDeck.title}
                 </h3>
                 {activeDeck.subtitle ? (
-                  <p className="text-xs text-[var(--text-dim)]">{activeDeck.subtitle}</p>
+                  <p className="text-xs sm:text-[13px] text-white/80 leading-relaxed">{activeDeck.subtitle}</p>
                 ) : null}
                 {!!activeDeck.formula_tags?.length && (
                   <div className="flex flex-wrap gap-1.5 pt-1">

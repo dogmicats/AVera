@@ -1372,6 +1372,7 @@ export const DiscoverPage: React.FC = () => {
                       title: p.number,
                       subtitle: p.title,
                       metadataId: p.metadata_id,
+                      galleryTerms: p.resolved_terms,
                     })),
                     index,
                   )

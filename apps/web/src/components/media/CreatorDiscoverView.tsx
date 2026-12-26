@@ -122,10 +122,61 @@ function normalizeCompare(text: string): string {
     .toLowerCase();
 }
 
+const PLATFORM_DISPLAY_MAP: Record<string, string> = {
+  onlyfans: 'OnlyFans',
+  fansly: 'Fansly',
+  fantia: 'Fantia',
+  twitter: 'Twitter',
+  fansone: 'FansOne',
+  swag: 'SWAG',
+  jvid: 'JVID',
+  myfans: 'myfans',
+  candfans: 'CandFans',
+  patreon: 'Patreon',
+  pornhub: 'Pornhub',
+  x: 'X',
+};
+
+function normalizePlatformName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const hit = PLATFORM_DISPLAY_MAP[trimmed.toLowerCase()];
+  return hit ?? trimmed;
+}
+
+function cleanReleaseSnippet(raw: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  return s
+    .replace(/\*[^*]{1,28}\*/g, ' ')
+    .replace(/\[(?:fantia|onlyfans|fansly|fansone|twitter|swag|jvid|ltx[^\]]*|new|nowatermark|watermark|hd|4k|1080p|720p)[^\]]*\]/gi, ' ')
+    .replace(/【[^】]{1,24}】/g, ' ')
+    .replace(/\((?:1080p|720p|4k|2160p|60fps|hd|mp4|mkv|uncensored|no\s*watermark)\)/gi, ' ')
+    .replace(/\b(?:1080p|720p|2160p|4k|60fps|hevc|x264|x265|h264|h265|web-dl|webrip)\b/gi, ' ')
+    .replace(/\.(?:mp4|mkv|avi|wmv|mov|ts|zip|rar)\b/gi, ' ')
+    .replace(/^\s*\d{3,6}\s*[-_.\s]+/, '')
+    .replace(/\b(?:https?:\/\/)?(?:www\.)?[a-z0-9-]+\.(?:com|net|org|tv|cc|me|xyz|top|vip|club|io)\b/gi, ' ')
+    .replace(/^[\s\-_|/:·]+|[\s\-_|/:·]+$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function parseTrendBadge(raw?: string): { rank: number | null; metricLine: string } {
+  const s = String(raw || '').trim();
+  if (!s) return { rank: null, metricLine: '' };
+  const rankMatch = s.match(/#\s*(\d+)/);
+  const rank = rankMatch ? Number(rankMatch[1]) : null;
+  const cleaned = s
+    .replace(/^热榜\s*#\s*\d+\s*[·•|/-]*\s*/i, '')
+    .replace(/新发布/g, '新作')
+    .trim();
+  return { rank: Number.isFinite(rank) && rank && rank > 0 ? rank : null, metricLine: cleaned };
+}
+
 function resolveCleanPlatform(c: DiscoverProfileCompat): string {
   const raw = (c.display_platform || c.platform || '').trim();
   if (!raw || LEGACY_CURATED_LABELS.has(raw)) return '';
-  return raw;
+  return normalizePlatformName(raw);
 }
 
 function resolveCategoryShortLabel(key: string, fallback: string): string {
@@ -234,6 +285,7 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [activeProfile, setActiveProfile] = useState<DiscoverProfileCompat | null>(null);
   const [failedUrls, setFailedUrls] = useState<ReadonlySet<string>>(() => new Set());
+  const [cardPreviewIdx, setCardPreviewIdx] = useState<Record<string, number>>({});
 
   // Inline live sniff state inside profile sheet
   const [profileSniff, setProfileSniff] = useState<{
@@ -1031,18 +1083,35 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
               const isLive = c.source_kind === 'live_trend' || c.source === 'live_trend' || c.source === 'plugin';
               const avatarUrl = resolveAvatarUrl(c);
               const previews = resolveWorkPreviews(c, avatarUrl);
+              const activePreviewIdx = previews.length > 0 ? (cardPreviewIdx[cardKey] ?? 0) % previews.length : 0;
+              const activePreviewUrl = previews[activePreviewIdx] || '';
               const displayName = (c.display_name || c.canonical_name || '').trim() || '未命名网黄';
               const platformText = resolveCleanPlatform(c);
               const primaryHandle = (c.handles?.[0] || '').trim();
               const subBusy = busyKeys.has(`sub-${cardKey}`);
               const dismissBusy = busyKeys.has(`dismiss-${cardKey}`);
               const showDismiss = isAdmin && !isOwned;
-              const visibleTags = (c.style_tags || []).slice(0, 3);
+              const normPlatform = normalizeCompare(platformText);
+              const visibleTags = (() => {
+                const seen = new Set<string>();
+                const out: string[] = [];
+                for (const rawTag of c.style_tags || []) {
+                  const tg = String(rawTag || '').trim();
+                  if (!tg) continue;
+                  const normTg = normalizeCompare(tg);
+                  if (!normTg || (normPlatform && normTg === normPlatform) || seen.has(normTg)) continue;
+                  seen.add(normTg);
+                  out.push(tg);
+                  if (out.length >= 3) break;
+                }
+                return out;
+              })();
               const readyCount = Number(c.ready_release_count || 0);
-              const highlightLine =
-                (c.trend_badge || '').trim() ||
+              const trend = parseTrendBadge(c.trend_badge);
+              const rawBioOrReason =
                 (c.match_reason && !c.match_reason.startsWith('风格参考') ? c.match_reason : '') ||
-                (c.display_bio || c.bio || '').trim();
+                cleanReleaseSnippet(c.display_bio || c.bio || '');
+              const highlightLine = trend.metricLine || rawBioOrReason;
               const monogram = displayName.replace(/^[@#\s]+/, '').slice(0, 2);
 
               return (
@@ -1055,90 +1124,116 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
                       : 'border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.5)]',
                   ].join(' ')}
                 >
-                  {/* 统一 16:10 视觉头图区（作品预览优先，不将独立头像混充作品图） */}
+                  {/* 杂志级 16:10 单张全出血头图（告别碎裂邮票格；无作品图时启用柔焦人像画报或典雅排印卡面） */}
                   <div
                     onClick={() => openProfile(c)}
                     className="relative aspect-[16/10] w-full overflow-hidden bg-[#15111D] cursor-pointer"
                   >
-                    {previews.length >= 3 ? (
-                      <div className="grid grid-cols-3 gap-0.5 w-full h-full">
-                        <div className="col-span-2 h-full overflow-hidden">
-                          <img
-                            src={previews[0]}
-                            alt=""
-                            loading="lazy"
-                            onError={() => markImageFailed(previews[0])}
-                            className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
-                          />
-                        </div>
-                        <div className="grid grid-rows-2 gap-0.5 h-full">
-                          {previews.slice(1, 3).map((u, idx) => (
-                            <div key={`${u}-${idx}`} className="overflow-hidden">
-                              <img
-                                src={u}
-                                alt=""
-                                loading="lazy"
-                                onError={() => markImageFailed(u)}
-                                className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
-                              />
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    ) : previews.length === 2 ? (
-                      <div className="grid grid-cols-2 gap-0.5 w-full h-full">
-                        {previews.map((u) => (
-                          <div key={u} className="overflow-hidden h-full">
-                            <img
-                              src={u}
-                              alt=""
-                              loading="lazy"
-                              onError={() => markImageFailed(u)}
-                              className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
-                            />
+                    {activePreviewUrl ? (
+                      <>
+                        <img
+                          key={activePreviewUrl}
+                          src={activePreviewUrl}
+                          alt={displayName}
+                          loading="lazy"
+                          decoding="async"
+                          onError={() => markImageFailed(activePreviewUrl)}
+                          className="w-full h-full object-cover object-[50%_18%] group-hover:scale-[1.04] transition-transform duration-500"
+                        />
+                        {previews.length > 1 ? (
+                          <div
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setCardPreviewIdx((prev) => ({
+                                ...prev,
+                                [cardKey]: ((prev[cardKey] ?? 0) + 1) % previews.length,
+                              }));
+                            }}
+                            title="切换下一张预览图"
+                            className="absolute bottom-2 right-2.5 z-10 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-black/65 hover:bg-black/85 backdrop-blur-md border border-white/15 text-[10px] text-white/90 tabular-nums cursor-pointer transition-colors"
+                          >
+                            <span className="inline-flex items-center gap-1">
+                              {previews.map((_, idx) => (
+                                <span
+                                  key={idx}
+                                  className={`w-1.5 h-1.5 rounded-full transition-all ${
+                                    idx === activePreviewIdx ? 'bg-white scale-110' : 'bg-white/35'
+                                  }`}
+                                />
+                              ))}
+                            </span>
+                            <span>
+                              {activePreviewIdx + 1}/{previews.length}
+                            </span>
                           </div>
-                        ))}
-                      </div>
-                    ) : previews.length === 1 ? (
-                      <img
-                        src={previews[0]}
-                        alt={displayName}
-                        loading="lazy"
-                        onError={() => markImageFailed(previews[0])}
-                        className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
-                      />
-                    ) : (
-                      /* 无图时的高质感杂志渐层卡面（与有图卡片完全等高） */
-                      <div
-                        className={`w-full h-full bg-gradient-to-br ${pickGradient(cardKey)} p-4 flex flex-col justify-between`}
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="w-11 h-11 rounded-2xl bg-white/[0.08] border border-white/[0.12] flex items-center justify-center text-base font-bold text-white/90 tracking-tight">
-                            {monogram}
-                          </span>
+                        ) : null}
+                      </>
+                    ) : avatarUrl ? (
+                      /* 有头像无作品预览图：编辑部人像画报（柔焦氛围底 + 居中锐利肖像） */
+                      <div className="relative w-full h-full flex items-center justify-center overflow-hidden">
+                        <img
+                          src={avatarUrl}
+                          alt=""
+                          loading="lazy"
+                          decoding="async"
+                          onError={() => markImageFailed(avatarUrl)}
+                          className="absolute inset-0 w-full h-full object-cover scale-125 blur-xl opacity-45"
+                        />
+                        <div className="absolute inset-0 bg-gradient-to-b from-black/25 via-black/35 to-[#120E1A]/90" />
+                        <div className="relative z-[1] flex flex-col items-center gap-2">
+                          <img
+                            src={avatarUrl}
+                            alt={displayName}
+                            loading="lazy"
+                            decoding="async"
+                            onError={() => markImageFailed(avatarUrl)}
+                            className="w-20 h-20 rounded-full object-cover object-top ring-2 ring-white/25 shadow-2xl group-hover:scale-105 transition-transform duration-500"
+                          />
                           {platformText ? (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] bg-black/35 text-white/75 border border-white/10">
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-black/50 text-white/85 border border-white/15 backdrop-blur-md">
                               {platformText}
                             </span>
                           ) : null}
                         </div>
-                        {c.signature_works?.length ? (
-                          <p className="text-[11px] text-white/65 line-clamp-2 leading-relaxed">
-                            {c.signature_works[0]}
+                      </div>
+                    ) : (
+                      /* 无图时的典雅杂志排印卡面（绝不倾倒原始磁力/种子标题垃圾） */
+                      <div
+                        className={`w-full h-full bg-gradient-to-br ${pickGradient(cardKey)} p-4 flex flex-col items-center justify-center text-center gap-2.5`}
+                      >
+                        <span className="w-12 h-12 rounded-2xl bg-white/[0.09] border border-white/[0.14] flex items-center justify-center text-base font-bold text-white/90 tracking-tight shadow-lg">
+                          {monogram}
+                        </span>
+                        <div className="space-y-1 max-w-[90%]">
+                          {platformText ? (
+                            <span className="inline-block px-2.5 py-0.5 rounded-full text-[10px] font-medium bg-black/35 text-white/80 border border-white/10">
+                              {platformText}
+                            </span>
+                          ) : null}
+                          <p className="text-[11px] text-white/60">
+                            {isLive ? '近期热推 · 点击查看可用片源' : '点击查看档案与可用片源'}
                           </p>
-                        ) : (
-                          <p className="text-[11px] text-white/45">点击查看档案与可用片源</p>
-                        )}
+                        </div>
                       </div>
                     )}
 
-                    <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-black/15" />
+                    <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/65 via-transparent to-black/15" />
 
-                    {/* 左上状态角标：已入库 或 实时飙升 */}
+                    {/* 左上角标：已入库 / Top 排名 / 实时热榜 */}
                     <div className="absolute top-2.5 left-2.5 z-10 flex items-center gap-1.5">
                       {isOwned ? (
                         <span className="px-2 py-0.5 rounded-full text-[10.5px] font-bold bg-emerald-500/90 text-slate-950 shadow inline-flex items-center gap-1 tabular-nums">
                           <CheckCircle2 className="w-3 h-3 shrink-0" /> 已入库 · {c.owned_count} 部
+                        </span>
+                      ) : trend.rank !== null ? (
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10.5px] shadow inline-flex items-center gap-1 tabular-nums ${
+                            trend.rank <= 3
+                              ? 'bg-gradient-to-r from-amber-300 via-rose-300 to-pink-400 text-slate-950 font-extrabold'
+                              : 'bg-black/70 text-white/95 border border-white/15 backdrop-blur-md font-semibold'
+                          }`}
+                        >
+                          <Flame className="w-3 h-3 shrink-0" /> #{trend.rank}
                         </span>
                       ) : isLive ? (
                         <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-gradient-to-r from-rose-500/90 to-amber-500/90 text-white shadow inline-flex items-center gap-1">

@@ -2037,6 +2037,8 @@ def build_v1_router() -> APIRouter:
         })})
         raw_stills = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
         signed_stills = [ctx.public_image_url(u) for u in raw_stills]
+        from server.domains.still_exploration import item_still_gallery_terms
+        still_terms = item_still_gallery_terms(ctx.db, canonical_key, raw_stills, vision=ctx.vision)
         signed_poster = ctx.public_image_url(r["poster_path"] or r["fanart_path"] or "")
         signed_fanart = ctx.public_image_url(r["fanart_path"] or "")
         raw_trailers = [str(u) for u in json.loads(r["trailer_urls_json"] or "[]") if u]
@@ -2064,6 +2066,7 @@ def build_v1_router() -> APIRouter:
             "scores": json.loads(r["scores_json"] or "{}"),
             "extrafanart": signed_stills,
             "stills": signed_stills,
+            "still_terms": still_terms,
             "poster": signed_poster,
             "fanart": signed_fanart,
             "poster_path": signed_poster,

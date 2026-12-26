@@ -1849,6 +1849,7 @@ export const DetailPage: React.FC = () => {
     title: `${detail.number} · 剧照 #${i + 1}`,
     subtitle: detail.title,
     metadataId: detail.id,
+    galleryTerms: detail.still_terms?.[i],
   }));
 
   return (

@@ -39,6 +39,10 @@ _LIVE_QUERIES: tuple[tuple[str, str, str], ...] = (
     ("JVID", "cn_selfie", "JVID"),
     ("SWAG", "cn_selfie", "SWAG"),
     ("Fansone", "onlyfans", "FansOne"),
+    ("Fantia", "cn_selfie", "Fantia"),
+    ("ManyVids", "onlyfans", "ManyVids"),
+    ("CandFans", "onlyfans", "CandFans"),
+    ("ED Mosaic", "cn_selfie", "ED Mosaic"),
     ("Cosplay", "cn_selfie", "Cosplay"),
     ("网黄", "cn_selfie", "国产自拍"),
 )
@@ -61,6 +65,7 @@ _CN_BRACKET_RE = re.compile(r"[【\[『「]\s*([^】\]』」]{2,18}?)\s*[】\]�
 _HANDLE_RE = re.compile(r"(?<![A-Za-z0-9.])@([A-Za-z][A-Za-z0-9_]{2,28})")
 
 _BAD_TREND_NAMES: frozenset[str] = _CLUSTER_STOPWORDS | {
+    "fantia", "fansone", "candfans", "myclub", "gumroad", "booth", "dlsite", "cosplaybunker", "swag", "中文字幕", "中字", "国语", "粤语", "无码", "有码", "字幕组", "高清中字", "官方", "开票", "开幕", "开篇", "大秀", "精选集",
     "onlyfans", "fansly", "pornhub", "twitter", "x", "telegram", "tg", "patreon", "manyvids",
     "chaturbate", "myfreecams", "camsoda", "stripchat", "bongacams", "adult", "asian", "chinese",
     "japanese", "korean", "amateur", "leaked", "leak", "pack", "mega", "bundle", "archive",
@@ -75,7 +80,7 @@ _BAD_TREND_NAMES: frozenset[str] = _CLUSTER_STOPWORDS | {
 }
 
 _TREND_NOISE_RE = re.compile(
-    r"(?:^ai\s*(?:增强|高清|修复|换脸|短剧)|^\d{1,2}月份?$|^20\d{2}年?|"
+    r"(?:^swag(?:开票|开幕|开篇|大秀|企划|系列|合集|直播|女神|精选)|开票大秀|开幕大秀|中文字幕|国语对白|^ai\s*(?:增强|高清|修复|换脸|短剧)|^\d{1,2}月份?$|^20\d{2}年?|"
     r"全球首发|精品自拍|新人首作|福利私拍|免费国产|无水印|原版|完整版|高清版|增强版|"
     r"系列|国产篇|福利合集|合拍|大乱斗|约啪|爆操|内射|自慰|喷水|羡慕死|高潮|双洞|母狗|骚货|炮王|猎手|探花|"
     r"[，。！？!?~～]|"
@@ -134,6 +139,11 @@ def _clean_candidate_name(raw: str) -> str:
     return s
 
 
+def _normalize_platform(value: str) -> str:
+    names = {"onlyfans": "OnlyFans", "fansly": "Fansly", "fansone": "FansOne", "candfans": "CandFans", "manyvids": "ManyVids", "fantia": "Fantia", "twitter": "Twitter", "swag": "SWAG", "jvid": "JVID", "糖心": "糖心Vlog", "糖心vlog": "糖心Vlog"}
+    return names.get((value or "").strip().casefold(), value or "")
+
+
 def _extract_creator_from_release(
     title: str,
     default_kind: str,
@@ -142,6 +152,16 @@ def _extract_creator_from_release(
 ) -> tuple[str, list[str], str, str]:
     """Extract (creator_name, aliases, kind, platform) from a public release title."""
     cleaned = strip_noise_shells(strip_ad_domains(title or ""))
+    structured = re.match(r"^\s*(?:[\[【]\s*(Fantia|OnlyFans|Fansly|FansOne|CandFans|Patreon|SWAG|JVID|糖心|中文字幕)\s*[\]】]\s*(?:[\[【]([^\]】]+)[\]】]|[-–—:：]\s*([^\[【]+))|(Fantia|OnlyFans|Fansly|FansOne|CandFans|Patreon|SWAG|JVID|糖心)\s*[-–—:：]\s*([^\[【]+))", title or "", re.I)
+    if structured:
+        platform = _normalize_platform(structured.group(1) or structured.group(4))
+        raw = (structured.group(2) or structured.group(3) or structured.group(5)).strip()
+        match = re.match(r"^(.+?)\s*[(（]([^()（）]+)[)）]$", raw)
+        name = _clean_candidate_name(match.group(1) if match else raw)
+        alias = _clean_candidate_name(match.group(2)) if match else ""
+        if name:
+            kind = "onlyfans" if platform in {"OnlyFans", "Fansly", "FansOne", "CandFans"} else default_kind
+            return name, [alias] if alias else [], kind, platform if platform != "中文字幕" else _normalize_platform(default_platform)
 
     # 1. Unified offline influencer signal extractor (handles known dictionary, real @handles, role anchors, clean brackets)
     sig = extract_influencer_signal(cleaned, known_dict=known_dict or {})
@@ -174,7 +194,7 @@ def _extract_creator_from_release(
     name = _clean_candidate_name(name)
     if name:
         kind = "onlyfans" if plat in ("onlyfans", "fansly") else default_kind
-        return name, [a for a in aliases if _clean_candidate_name(a)], kind, (plat or default_platform)
+        return name, [a for a in aliases if _clean_candidate_name(a)], kind, _normalize_platform(plat or default_platform)
 
     # 3. OnlyFans / Fansly structured title patterns
     for rx in _OF_NAME_PATTERNS:
@@ -458,17 +478,26 @@ def purge_invalid_live_trends(db: Any) -> int:
     """Remove historical `live_trend` entries whose names fail the clean-influencer gatekeeper."""
     if db is None:
         return 0
-    from server.domains.creator_visuals import CreatorVisualsService
+    from server.domains.cn_discovery import uid
     removed = 0
     with db.user_db() as conn:
         rows = conn.execute(
             "SELECT canonical_key, canonical_name, avatar_url, updated_at FROM creator_discover_entries "
             "WHERE source_kind='live_trend' AND dismissed=0"
         ).fetchall()
+        pins = set()
+        for (raw,) in conn.execute("SELECT value_json FROM app_settings WHERE key LIKE 'cn_discovery_pins_v1_%'"):
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    pins.update(data)
+            except (ValueError, TypeError):
+                # A malformed pin store must not cause an irreversible purge.
+                return 0
         bad_keys = [
             (r["canonical_key"], r["avatar_url"], r["updated_at"])
             for r in rows
-            if not CreatorVisualsService._locked(r) and not _clean_candidate_name(r["canonical_name"])
+            if uid("person", r["canonical_key"]) not in pins and not _clean_candidate_name(r["canonical_name"])
         ]
         if bad_keys:
             conn.execute("BEGIN IMMEDIATE")
@@ -516,6 +545,23 @@ def _bilingual_dedup_key(name: str) -> str:
     if len(tokens) >= 2:
         return "|".join(sorted(tokens))
     return low
+
+
+
+def _creator_dedup_tokens(name, aliases=(), handles=()):
+    stop = {"onlyfans", "fansly", "fantia", "twitter", "cosplay", "chinese", "asian", "model", "video", "studio", "fansone", "candfans", "manyvids"}
+    result = set()
+    for value in (name, *aliases, *handles):
+        value = to_simplified_zh(str(value or "")).casefold().lstrip("@")
+        compact = re.sub(r"[\s·•\-_]+", "", value)
+        if compact:
+            result.add("full:" + compact)
+        bilingual = _bilingual_dedup_key(value)
+        if bilingual:
+            result.add("full:" + bilingual)
+        tokens = (token.strip("_") for token in re.findall(r"[a-z0-9_]{5,}", value))
+        result.update("handle:" + token for token in tokens if len(token) >= 5 and token not in stop)
+    return result
 
 
 def _credited_work(title, name, kind):
@@ -625,16 +671,8 @@ def fetch_live_creator_trends(
             if not name:
                 continue
             raw_key = to_simplified_zh(name).casefold()
-            bi_key = (kind, _bilingual_dedup_key(name))
-            # Merge bilingual order variants ('Tokar 浵卡' == '浵卡Tokar') or handle+alias ('yuumeilyn 虞梅' -> 'yuumeilyn')
-            key = bilingual_to_key.get(bi_key, (kind, raw_key))
-            if key not in agg:
-                parts = re.findall(r"[a-z0-9_]{4,}", raw_key)
-                for p_tok in parts:
-                    if (kind, p_tok) in agg:
-                        key = (kind, p_tok)
-                        aliases = [*aliases, name]
-                        break
+            tokens = _creator_dedup_tokens(name, aliases)
+            key = next((k for k, existing in agg.items() if tokens & _creator_dedup_tokens(existing["canonical_name"], existing["aliases"], existing["handles"])), (kind, raw_key))
             ent = agg.get(key)
             if ent is None:
                 ent = {
@@ -651,7 +689,6 @@ def fetch_live_creator_trends(
                     "view_urls": [],
                 }
                 agg[key] = ent
-                bilingual_to_key[bi_key] = key
             elif name.casefold() != ent["canonical_name"].casefold():
                 ent["aliases"].add(name)
             ent["aliases"].update(aliases)

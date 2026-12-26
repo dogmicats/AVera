@@ -39,6 +39,37 @@ _JUNK = ("pinterest.com", "pinimg.com", "shutterstock.com", "istockphoto.com",
 _HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"}
 
 
+def _is_or_crop_contact_sheet(rgb: Image.Image) -> tuple[bool, Image.Image]:
+    """Recognize strong grid dividers; leave ambiguous pictures untouched."""
+    if rgb.width < 800 or rgb.height < 450:
+        return False, rgb
+    sample = rgb.resize((240, 240), Image.Resampling.BILINEAR)
+
+    def divider(axis: int, fraction: float) -> bool:
+        center = round(240 * fraction)
+        for at in range(max(0, center - 2), min(240, center + 3)):
+            line = [sample.getpixel((at, j) if axis == 0 else (j, at)) for j in range(5, 235, 3)]
+            means = [sum(pixel[c] for pixel in line) / len(line) for c in range(3)]
+            adjacent = [sample.getpixel((at + 5, j) if axis == 0 else (j, at + 5)) for j in range(5, 235, 3)]
+            contrast = sum(sum((a[c] - b[c]) ** 2 for c in range(3)) for a, b in zip(line, adjacent)) / len(line)
+            if contrast > 300 and sum(sum((pixel[c] - means[c]) ** 2 for c in range(3)) for pixel in line) / len(line) < 180:
+                return True
+        return False
+
+    for columns, rows in ((4, 4), (3, 4), (4, 3)):
+        if all(divider(0, i / columns) for i in range(1, columns)) and all(
+            divider(1, i / rows) for i in range(1, rows)
+        ):
+            x, y = columns // 2, rows // 2
+            margin = 3
+            tile = rgb.crop((rgb.width * x // columns + margin, rgb.height * y // rows + margin,
+                             rgb.width * (x + 1) // columns - margin, rgb.height * (y + 1) // rows - margin))
+            if tile.width < 360:
+                tile = tile.resize((360, max(1, round(tile.height * 360 / tile.width))), Image.Resampling.LANCZOS)
+            return True, tile
+    return False, rgb
+
+
 def is_asset_url(url: str) -> bool:
     return url.startswith(ASSET_PREFIX) and bool(_FILENAME.fullmatch(url[len(ASSET_PREFIX):]))
 
@@ -222,16 +253,23 @@ class CreatorVisualsService:
                 w, h = image.size
                 if min(w, h) < 140 or max(w, h) > min(w, h) * 3.5 or w * h > 24_000_000:
                     return None
+                rgb = ImageOps.exif_transpose(image).convert("RGB")
+                cropped, rgb = _is_or_crop_contact_sheet(rgb)
+                if cropped:
+                    buf = io.BytesIO()
+                    rgb.save(buf, "JPEG", quality=90)
+                    raw = buf.getvalue()
                 score = 0.0
                 if require_face:
                     _, score, features = vision._detect_person_and_garment(raw)
                     # The fallback skin/edge heuristic can also score above threshold.
                     if score < 0.42 or not features.get("face_detected"):
                         return None
-                image.thumbnail((720, 720), Image.Resampling.LANCZOS)
-                rgb = ImageOps.exif_transpose(image).convert("RGB")
+                rgb.thumbnail((720, 720), Image.Resampling.LANCZOS)
                 if owner and require_face and not _single_face(rgb):
                     return None
+                if cropped:
+                    score -= 2.0
                 digest = _dhash(rgb)
                 if any((digest ^ prev).bit_count() <= 2 for prev in hashes):
                     return None
@@ -475,7 +513,7 @@ class CreatorVisualsService:
             # release still to the profile or reuse it as a face candidate.
             from server.ingest.cn_identity import _rev
             collect(plugin_previews or [], need_face=False)
-            previews = list(found)
+            previews = sorted(found, key=lambda url: found[url] < 0)
             if not previews or self._stop.is_set():
                 return {"ok": False, "avatar_url": "", "preview_images": []}
             key = row["canonical_key"]
@@ -498,7 +536,7 @@ class CreatorVisualsService:
             return {"ok": False, "avatar_url": "", "preview_images": []}
         if not avatar and row["avatar_url"] in found:
             avatar = row["avatar_url"]
-        previews = list(found)[:3]
+        previews = sorted(found, key=lambda url: found[url] < 0)[:3]
         now = utc_now_iso()
         with self.db.user_db() as conn:
             saved = conn.execute(

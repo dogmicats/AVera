@@ -2699,7 +2699,8 @@ def discover_popular_creators(
     from server.ingest.discovery_search import allowed_listing
     profiles = [p for p in profiles if allowed_listing(dict(title=p["canonical_name"], category=p["style_tags"],
                 tags=p["recent_highlights"], description=p["bio"]))]
-    profiles = [p for p in profiles if p["source_kind"] != "live_trend" or not creator_review.uncertain(p["canonical_name"])]
+    from server.domains.creator_trends_live import _clean_candidate_name, _creator_dedup_tokens, _normalize_platform
+    profiles = [p for p in profiles if p["source_kind"] != "live_trend" or _clean_candidate_name(p["canonical_name"])]
     if category == "people" or category in creator_review.KINDS:
         from server.ingest.cn_directory import eligible
         profiles = [p for p in profiles if p["kind"] in creator_review.KINDS and eligible(p["canonical_name"])]
@@ -2737,8 +2738,6 @@ def discover_popular_creators(
             considered += 1
             count = len(works)
             owned += bool(count)
-            if (scope == "unowned" and count) or (scope == "owned" and not count):
-                continue
             hits = [s for s in top if s in p["style_tags"]]
             familiar = any(performers[k] for k in _identity_keys(p))
             live_boost = 18 if p["source_kind"] in ("live_trend", "plugin") else 0
@@ -2762,6 +2761,41 @@ def discover_popular_creators(
                 "subscribed": bool(subscribed & ids), "match_score": min(100, round(score)),
                 "match_reason": reason, "_rank": score,
             })
+        merged = []
+        for item in items:
+            tokens = _creator_dedup_tokens(item["canonical_name"], item.get("aliases", ()), item.get("handles", ()))
+            match = next((other for other in merged if (item["creator_id"] is not None and item["creator_id"] == other["creator_id"]) or tokens & _creator_dedup_tokens(other["canonical_name"], other.get("aliases", ()), other.get("handles", ()))), None)
+            if match is None:
+                item["platform"] = _normalize_platform(item.get("platform", ""))
+                merged.append(item)
+                continue
+            def quality(row):
+                return (bool(row.get("preview_images") or row.get("avatar_url")), row["source_kind"] == "live_trend", row.get("trend_score") or 0, row["owned_count"])
+            if quality(item) > quality(match):
+                index = merged.index(match)
+                merged[index], item, match = item, match, item
+            match["_merged_keys"] = list(dict.fromkeys([
+                *match.get("_merged_keys", [match["canonical_key"]]),
+                *item.get("_merged_keys", [item["canonical_key"]]),
+            ]))
+            for field in ("aliases", "handles", "style_tags", "preview_images"):
+                match[field] = list(dict.fromkeys([*(match.get(field) or []), *(item.get(field) or [])]))[:3 if field == "preview_images" else None]
+            match["avatar_url"] = match.get("avatar_url") or item.get("avatar_url") or ""
+            match["_works"] = set(match["_works"]) | set(item["_works"])
+            match["owned_count"] = len(match["_works"])
+            match["trend_score"] = max(match.get("trend_score") or 0, item.get("trend_score") or 0)
+            match["_rank"] = max(match["_rank"], item["_rank"])
+            match["creator_id"] = match["creator_id"] or item["creator_id"]
+            match["_avatar"] = match["_avatar"] or item["_avatar"]
+            match["subscribed"] = match["subscribed"] or item["subscribed"]
+            match["platform"] = _normalize_platform(match.get("platform") or item.get("platform") or "")
+        items = merged
+        considered = len(items)
+        owned = sum(bool(x["owned_count"]) for x in items)
+        if scope == "unowned":
+            items = [x for x in items if not x["owned_count"]]
+        elif scope == "owned":
+            items = [x for x in items if x["owned_count"]]
         if mode == "hot":
             items.sort(key=lambda x: (
                 0 if x["source_kind"] in ("live_trend", "plugin") else 1,
@@ -2795,15 +2829,17 @@ def discover_popular_creators(
             recent_public = [r for r in creator_public.recent(user_conn) if allowed_listing(r)]
 
         for item in page:
+            owners = item.pop("_merged_keys", [item["canonical_key"]])
+            item["_owners"] = owners
+            cached_any = lambda u: any(cached(u, k) for k in owners)
             item.pop("_rank")
             item["pin_key"] = uid("person", item["canonical_key"])
             item["pinned"] = item["pin_key"] in pinned
             local_avatar = item.pop("_avatar")
-            art = item["avatar_url"] if cached(item["avatar_url"], item["canonical_key"]) else ""
-            item["avatar_url"] = art if art.startswith(ASSET_PREFIX + "c5") else local_avatar or art or archive.get(item["canonical_key"], "")
-            key = item["canonical_key"]
-            previews = dict.fromkeys([*item["preview_images"], *work_previews.get(key, [])])
-            item["preview_images"] = [u for u in previews if cached(u, key)][:3]
+            art = item["avatar_url"] if cached_any(item["avatar_url"]) else ""
+            item["avatar_url"] = art if art.startswith(ASSET_PREFIX + "c5") else local_avatar or art or next((archive[k] for k in owners if archive.get(k)), "")
+            previews = dict.fromkeys([*item["preview_images"], *(u for k in owners for u in work_previews.get(k, []))])
+            item["preview_images"] = [u for u in previews if cached_any(u)][:3]
             # Attach instant cached public releases so users can download right from the profile sheet
             terms = [t for t in dict.fromkeys([item["canonical_name"], *(item.get("aliases") or [])[:3],
                                                *(h.lstrip("@") for h in (item.get("handles") or [])[:2])]) if len(t.strip()) >= 2]
@@ -2830,8 +2866,8 @@ def discover_popular_creators(
             for item in page:
                 item.pop("_works", None)
     for item in page:
-        fallback = secondary.get(item["canonical_key"])
-        if fallback:
+        owners = item.pop("_owners")
+        for fallback in (secondary[k] for k in owners if secondary.get(k)):
             kind, image = fallback
             if kind == "avatar" and not item["avatar_url"]:
                 item["avatar_url"] = image

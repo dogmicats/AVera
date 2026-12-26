@@ -232,6 +232,10 @@ def test_deck_types_filters_and_deterministic_modes(tmp_path):
         assert out == decks(mode)
     kinds = {d["kind"] for d in decks("all")}
     assert {"visual_combo", "visual_plot", "plot_night", "story_cinema", "birthday", "watch_later_ready", "high_spec", "rewatch", "explore_gem"} <= kinds
+    first = build_daily_decks(ctx.db, rows, rows, context, "all", "2026-12-24", 1, 0)
+    families = {"visual_combo": "visual", "visual_twin": "visual", "visual_plot": "plot", "plot_night": "plot", "story_cinema": "plot", "birthday": "people", "people_universe": "people", "explore_gem": "explore", "cloud_gems": "explore", "style_showcase": "showcase"}
+    assert len({families.get(d["kind"], "spec") for d in first}) == len(first)
+    assert all(d["subtitle"] and all(item["deck_reason"] != d["title"] for item in d["items"]) for d in first)
     assert decks("all", 0) != decks("all", 1)
     context["ratings"]["K00"] = 1
     assert all(item["canonical_key"] != "K00" for d in decks("all") for item in d["items"])
@@ -246,7 +250,8 @@ def test_style_showcase_uses_distinct_actresses_and_honors_reduced(tmp_path):
     signals = {'ck_terms': {r['canonical_key']: {'ol'} for r in rows}, 'user_term_weights': Counter({'ol': 5}), 'reduced_terms': set()}
     decks = build_daily_decks(ctx.db, rows, rows, {'visual_signals': signals}, 'visual', '2026-12-24', 1, 0, limit_decks=20)
     deck = next(d for d in decks if d['kind'] == 'style_showcase')
-    assert deck['badge'] == '一人一作' and deck['subtitle'] == '' and deck['save_mode'] == 'dynamic'
+    assert deck['badge'] == '一人一作' and deck['subtitle'] and deck['save_mode'] == 'dynamic'
+    assert all(item['deck_reason'] and item['deck_reason'] != deck['title'] for item in deck['items'])
     assert len(deck['items']) == 6
     by_key = {r['canonical_key']: r['actors'][0] for r in rows}
     assert len({by_key[x['canonical_key']] for x in deck['items']}) == 6

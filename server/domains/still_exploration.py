@@ -80,6 +80,47 @@ def _pictures(db, refs):
                 yield ck, actual, look
 
 
+_LOW_SIGNAL_TERMS = frozenset({"pair", "alone", "crowd", "standing", "seated", "clothed", "close", "half-body", "full-body", "wide"})
+
+
+def item_still_gallery_terms(db, canonical_key: str, raw_stills: list[str], *, vision=None) -> list[list[dict[str, str]]]:
+    """Read verified labels for the exact current stills, without starting media work."""
+    from server.ai.gallery.terms import TERMS, ACTIVE_ONLY, FIXED
+    priority = {name: i for i, name in enumerate(("outfit", "look", "state", "action", "scene", "angle"))}
+    refs = set(raw_stills)
+    found = {ref: set() for ref in raw_stills}
+    with db.user_db() as conn:
+        rows = conn.execute("SELECT still_ref,attrs_json FROM still_attrs WHERE canonical_key=?", (canonical_key,)).fetchall()
+    for key, raw in rows:
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                continue
+            ref = still_index.resolve(key, data, refs)
+            proof = data.get("gallery_v1", {})
+            if not ref or not isinstance(proof, dict) or proof.get("method") != "verified_still":
+                continue
+            labels = proof.get("labels", [])
+            subjects = proof.get("subjects", [])
+            values = list(labels) if isinstance(labels, list) else []
+            if isinstance(subjects, list):
+                for subject in subjects:
+                    if isinstance(subject, list):
+                        values.extend(subject)
+            found[ref].update(t for t in values if isinstance(t, str) and t in TERMS and t not in ACTIVE_ONLY | FIXED | {"portrait", "landscape"})
+        except (ValueError, TypeError):
+            continue
+    output = []
+    for ref in raw_stills:
+        values = found[ref]
+        expressive = values - _LOW_SIGNAL_TERMS
+        picked = sorted(expressive or values, key=lambda t: (t in _LOW_SIGNAL_TERMS, priority.get(TERMS[t].group, 99), t))
+        if not expressive:
+            picked = picked[:1]
+        output.append([{"id": t, "name": TERMS[t].name, "group": TERMS[t].group} for t in picked[:4]])
+    return output
+
+
 def _works(db, allowed, iid):
     condition, args = source_condition(allowed)
     sql = (
@@ -88,56 +129,36 @@ def _works(db, allowed, iid):
         "(SELECT json_group_array(a.canonical_name) FROM item_actors ia JOIN actors a ON a.id=ia.actor_id "
         "WHERE ia.item_id=ci.id) AS linked FROM catalog_items ci "
         "WHERE ci.extrafanart_json NOT IN ('','[]') AND EXISTS (SELECT 1 FROM catalog_sources cs "
-        f"WHERE cs.item_id=ci.id AND cs.is_online=1 AND {condition})"
+        f"WHERE cs.item_id=ci.id AND {condition})"
     )
     with db.catalog_db() as conn:
         origin = conn.execute(sql + " AND ci.id=?", (*args, iid)).fetchone()
         if not origin:
             return None, []
-        others = conn.execute(sql + " AND ci.id!=? ORDER BY ci.updated_at DESC,ci.id", (*args, iid)).fetchall()
+        others = conn.execute(sql + " AND ci.id!=? AND EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id AND cs.is_online=1 AND " + condition + ") ORDER BY ci.updated_at DESC,ci.id", (*args, iid, *args)).fetchall()
     return origin, others
 
 
-def from_still(ctx, allowed, iid, index):
+def from_still(ctx, allowed, iid, index, ref_url: str = ""):
     """No face inference, no position in a video, no changes to favorites or taste."""
-    return related(ctx.vision, ctx.public_image_url, allowed, iid, index=index)
+    return related(ctx.vision, ctx.public_image_url, allowed, iid, index=index, ref_url=ref_url)
 
 
-def related(vision, public_url, allowed, iid, *, index=-1, ref="", include_vectors=True):
+def related(vision, public_url, allowed, iid, *, index=-1, ref="", ref_url="", include_vectors=True):
     origin, others = _works(vision.db, allowed, iid)
     refs = _strings(origin["extrafanart_json"]) if origin else []
     if not ref and 0 <= index < len(refs):
         ref = refs[index]
+    if not ref and ref_url:
+        from server.domains.media_experience import still_url_identity
+        identity = still_url_identity(ref_url)
+        ref = next ( (r for r in refs if r == ref_url or still_url_identity(public_url(r)) == identity), "")
     if not ref or ref not in refs:
         return {"groups": []}
     if not valid_ref(ref):
         return {"groups": []}
     ck = origin["canonical_key"]
-    from server.ai.gallery.terms import TERMS, ACTIVE_ONLY, FIXED
-    priority = {name: i for i, name in enumerate(("outfit", "look", "state", "action", "scene", "angle"))}
-    found = set()
-    with vision.db.user_db() as conn:
-        rows = conn.execute("SELECT still_ref,attrs_json FROM still_attrs WHERE canonical_key=?", (ck,)).fetchall()
-    for key, raw in rows:
-        try:
-            data = json.loads(raw)
-            if not isinstance(data, dict) or still_index.resolve(key, data, {ref}) != ref:
-                continue
-            proof = data.get("gallery_v1", {})
-            if not isinstance(proof, dict) or proof.get("method") != "verified_still":
-                continue
-            labels = proof.get("labels", [])
-            subjects = proof.get("subjects", [])
-            if isinstance(labels, list):
-                found.update(t for t in labels if isinstance(t, str))
-            if isinstance(subjects, list):
-                for subject in subjects:
-                    if isinstance(subject, list):
-                        found.update(t for t in subject if isinstance(t, str))
-        except (ValueError, TypeError):
-            continue
-    picked = sorted((t for t in found if t in TERMS and t not in ACTIVE_ONLY | FIXED | {"portrait", "landscape"}), key=lambda t: (priority.get(TERMS[t].group, 99), t))
-    gallery_terms = [{"id": t, "name": TERMS[t].name, "group": TERMS[t].group} for t in picked[:4]]
+    gallery_terms = item_still_gallery_terms(vision.db, ck, [ref])[0]
     actor, year = _single_actor(origin), _year(origin)
     anchor = next((look for _, _, look in _pictures(vision.db, {ck: {ref}})), Look())
     model, vec = still_index.lookup(vision.db, ck, set(refs), ref) if include_vectors else ("", [])
@@ -173,7 +194,7 @@ def related(vision, public_url, allowed, iid, *, index=-1, ref="", include_vecto
         def read_looks():
             result = []
             for entry in _pictures(vision.db, current):
-                if len(result) >= 40000:
+                if len(result) >= 200000:
                     return None
                 result.append(entry)
             return result
