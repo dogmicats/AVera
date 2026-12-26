@@ -2049,17 +2049,13 @@ def build_m3_router() -> APIRouter:
         wanted_res = ctx.pool.list_pool(state="wanted", limit=100, user_id=principal.user_id)
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat()
         candidates = []
-        ready_ids = []
         skipped_cooldown = 0
         for it in wanted_res.get("items") or []:
             work = it.get("work") or {}
             if it.get("target_met"):
                 continue
             rstate = work.get("resource_state") or ""
-            if rstate == "ready":
-                ready_ids.append(it["id"])
-                continue
-            if rstate == "upcoming":
+            if rstate in ("ready", "upcoming"):
                 continue
             sniffed_at = work.get("sniffed_at") or ""
             if sniffed_at and sniffed_at > cutoff:
@@ -2070,7 +2066,6 @@ def build_m3_router() -> APIRouter:
                 break
         checked_items = []
         newly_matched = 0
-        newly_matched_ids = []
         for it in candidates:
             ck = it["canonical_key"]
             rel = str(it.get("release_date") or "")
@@ -2083,7 +2078,6 @@ def build_m3_router() -> APIRouter:
             match_cnt = sum(1 for r in ranked if link_matches_wait_target(r.get("marks") or [], wait_target))
             if match_cnt > 0:
                 newly_matched += 1
-                newly_matched_ids.append(it["id"])
             checked_items.append({
                 "id": it["id"],
                 "canonical_key": ck,
@@ -2091,16 +2085,18 @@ def build_m3_router() -> APIRouter:
                 "matching_resource_count": match_cnt,
             })
         auto_dispatched = 0
-        if newly_matched_ids or ready_ids:
-            try:
-                assert_can_download(principal)
-                from server.ingest.pool import dispatch_ready_wanted_items
-                auto_dispatched = dispatch_ready_wanted_items(
-                    ctx, principal.user_id, item_ids=newly_matched_ids + ready_ids, only_auto_download=True, limit=eff_limit
-                )["dispatched"]
-            except Exception:
-                # Resource discovery remains useful even when downloading is unavailable.
-                pass
+        if principal.effective_can_download:
+            from server.ingest.pool import dispatch_ready_wanted_items
+            from server.ingest.work_cards import index
+
+            # The sniffing page only limits new searches. Reconsider all current
+            # wanted leads (including newly matched ones), never historical picks.
+            with ctx.db.user_db() as conn:
+                wanted = index(ctx.pool, conn, principal.user_id).view(state="wanted")
+                ids = [group.lead for group in wanted if not group.history]
+            auto_dispatched = dispatch_ready_wanted_items(
+                ctx, principal.user_id, item_ids=ids, only_auto_download=True, limit=eff_limit,
+            )["dispatched"]
         return {
             "ok": True,
             "checked": len(checked_items),

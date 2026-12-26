@@ -183,6 +183,14 @@ def update(c, task, label, **changes):
                        (*delta.values(), task["task_id"], task["user_id"], task["revision"]))
     if not result.rowcount:
         raise ValueError("任务已有变化，请先刷新核对。")
+    if (changes.get("state") == "cancelled" and task["origin"] == "pool"
+            and task["source_ref"].startswith("pool:")):
+        # Cancel the grant that produced this order in the same transaction.
+        # Keep the wish, its target and other sources intact for manual selection.
+        c.execute("UPDATE subscription_pool_items SET meta_json=json_remove(meta_json,'$.auto_download') "
+                  "WHERE id=? AND user_id=? AND canonical_key=? AND decision='wanted' "
+                  "AND json_valid(meta_json) AND json_type(meta_json,'$.auto_download')='true'",
+                  (task["source_ref"][5:], task["user_id"], task["canonical_key"]))
     fresh = {**task, **delta}
     event(c, fresh, label)
     return fresh
