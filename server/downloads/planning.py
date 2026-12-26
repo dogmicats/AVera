@@ -286,12 +286,17 @@ class Planning:
                 raise ValueError("原作品有变化。")
             chosen_resource(c, uid, res.key, json.loads(row[0] or "{}"), uri=res.uri)
         existing = False
+        last_cancelled = 0
         if res.key:
             for old in c.execute(
-                "SELECT * FROM download_tasks WHERE user_id=? AND state!='cancelled' AND "
+                "SELECT id,state,item_id,work_key,resource_id,source_ref,migration_hold FROM download_tasks "
+                "WHERE user_id=? AND "
                 "(work_key=? OR resource_id=? OR (origin=? AND source_ref=?))",
                 (uid, q.work_key(res.key), rk, "pool" if pool_order else "saved", ref),
             ):
+                if old["state"] == "cancelled":
+                    last_cancelled = max(last_cancelled, old["id"])
+                    continue
                 if (not history and old["state"] == "completed" and seen.item_id and old["item_id"] == seen.item_id and
                         old["work_key"] == q.work_key(res.key) and old["resource_id"] != rk and
                         old["source_ref"] != ref and not old["migration_hold"]):
@@ -363,6 +368,10 @@ class Planning:
         result["revision"] = digest(uid, res.key, res.item_id, link_id, res.catalog_id, ref,
                                     hashlib.sha256(res.uri.encode()).hexdigest(), proof, slot, use_route,
                                     selection_revision, seen.item_id, result, backup)
+        # A delayed confirmation from before withdrawal cannot recreate that order.
+        # A fresh preview remains eligible, including another choice in the same second.
+        if last_cancelled:
+            result["revision"] = digest(result["revision"], last_cancelled)
         if review:
             result["revision"] = digest(result["revision"], evidence, session)
         return Choice(res, provider, entry["plugin_id"], slot, proof, seen.item_id, result,
