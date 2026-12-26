@@ -193,9 +193,9 @@ class AppContext:
         from server.domains.writing_activity import WritingActivity
         self.writing_activity = WritingActivity(self.db)
         self.subtitles.story_jobs.receipts = self.writing_activity
-        self.drama_tracker = DramaTracker(self.db, self.proxy_router, assets_dir=settings.assets_dir)
+        self.drama_tracker = DramaTracker(self.db, self.proxy_router, assets_dir=settings.assets_dir, discovery_enabled=settings.discovery_enabled)
         self.feed_repair = FeedRepair()
-        self.creator_visuals = CreatorVisualsService(self.db, settings.assets_dir, proxy_router=self.proxy_router)
+        self.creator_visuals = CreatorVisualsService(self.db, settings.assets_dir, proxy_router=self.proxy_router, discovery_enabled=settings.discovery_enabled)
         self.plugins = PluginManager(
             self.db,
             settings.plugins_dir,

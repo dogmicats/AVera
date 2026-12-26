@@ -73,6 +73,7 @@ const StoryHeroFrame: React.FC<StoryHeroFrameProps> = ({
   onJumpPlay,
 }) => {
   const boxRef = useRef<HTMLDivElement | null>(null);
+  const [staticFailed, setStaticFailed] = useState(false);
   const [inView, setInView] = useState(false);
   const [clipLoaded, setClipLoaded] = useState(false);
   const [clipFailed, setClipFailed] = useState(false);
@@ -81,6 +82,10 @@ const StoryHeroFrame: React.FC<StoryHeroFrameProps> = ({
   const [settled, setSettled] = useState(false);
   const [woken, setWoken] = useState(false);
   const [playNonce, setPlayNonce] = useState(0);
+
+  useEffect(() => {
+    setStaticFailed(false);
+  }, [staticUrl, frameKey]);
 
   useEffect(() => {
     setClipLoaded(false);
@@ -177,16 +182,26 @@ const StoryHeroFrame: React.FC<StoryHeroFrameProps> = ({
   return (
     <div
       ref={boxRef}
-      onClick={onOpenLightbox}
-      className={`relative aspect-video overflow-hidden bg-white/10 cursor-zoom-in group ${className}`}
+      onClick={staticFailed ? undefined : onOpenLightbox}
+      className={`relative aspect-video overflow-hidden bg-white/10 ${staticFailed ? 'cursor-default' : 'cursor-zoom-in'} group ${className}`}
     >
-      <img
-        src={transport.resolveMediaUrl(staticUrl)}
-        alt=""
-        loading={eager ? 'eager' : 'lazy'}
-        decoding="async"
-        className="w-full h-full object-cover"
-      />
+      {staticUrl && !staticFailed ? (
+        <img
+          src={transport.resolveMediaUrl(staticUrl)}
+          alt=""
+          loading={eager ? 'eager' : 'lazy'}
+          decoding="async"
+          onLoad={(e) => {
+            if (e.currentTarget.naturalWidth === 0) setStaticFailed(true);
+          }}
+          onError={() => setStaticFailed(true)}
+          className="w-full h-full object-cover"
+        />
+      ) : (
+        <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-white/[0.07] via-white/[0.03] to-transparent text-white/30">
+          <Film className="w-6 h-6" />
+        </div>
+      )}
       {shouldMountClip && clipUrl ? (
         useWebpFallback ? (
           <img
@@ -194,7 +209,14 @@ const StoryHeroFrame: React.FC<StoryHeroFrameProps> = ({
             src={transport.resolveMediaUrl(clipUrl)}
             alt=""
             decoding="async"
-            onLoad={() => setClipLoaded(true)}
+            onLoad={(e) => {
+              if (e.currentTarget.naturalWidth === 0) {
+                setClipFailed(true);
+                onReleaseMotion(frameKey);
+              } else {
+                setClipLoaded(true);
+              }
+            }}
             onError={() => {
               setClipFailed(true);
               onReleaseMotion(frameKey);
@@ -435,8 +457,27 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   const navigate = useNavigate();
   const location = useLocation();
   const navType = useNavigationType();
-  const { openLightbox, closeLightbox, pushToast, authUser } = useApp();
+  const {
+    openLightbox,
+    closeLightbox,
+    pushToast,
+    authUser,
+    bossMode,
+    lightbox,
+    quickLookItem,
+    tagModalItem,
+    shortcutsOpen,
+    connectModalOpen,
+  } = useApp();
   const account = getArtworkAccountScope(authUser);
+  const [failedThumbUrls, setFailedThumbUrls] = useState<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    setFailedThumbUrls(new Set());
+  }, [metaId]);
+  const markThumbFailed = useCallback((url: string) => {
+    if (!url) return;
+    setFailedThumbUrls((prev) => (prev.has(url) ? prev : new Set(prev).add(url)));
+  }, []);
   const [previous, setPrevious] = useState(false);
   const [confirmSwap, setConfirmSwap] = useState(false);
   const [progress, setProgress] = useState('');
@@ -496,7 +537,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
       return next;
     });
   }, []);
-  const clipsEnabled = readerPrefs.clipMode !== 'off';
+  const clipsEnabled = readerPrefs.clipMode !== 'off' && !bossMode;
   const readerTheme = READER_THEMES[readerPrefs.theme];
   const [aaOpen, setAaOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -504,6 +545,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   const [tocOpen, setTocOpen] = useState(false);
   const [confirmRegen, setConfirmRegen] = useState(false);
 
+  const regenAbortRef = useRef<AbortController | null>(null);
   const aaMenuRef = useRef<HTMLDivElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [headerEl, readingHeader] = useState<HTMLElement | null>(null);
@@ -541,7 +583,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   const { data: detail, error: detailError } = useQuery({
     queryKey: ['item', account, metaId],
     queryFn: () => fetchItemDetail(metaId),
-    enabled: metaId > 0 && (isDemo || capVerified),
+    enabled: metaId > 0 && (isDemo || capVerified) && !bossMode,
     retry: (n, e) => !deniedCode(e) && n < 1,
   });
 
@@ -581,7 +623,7 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
         if (!signal?.aborted && activeScopeRef.current === capturedScope) clearLiveProgress();
       });
     },
-    enabled: canFetchStory && !deniedCode(detailError),
+    enabled: canFetchStory && !deniedCode(detailError) && !bossMode,
     retry: false,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
@@ -642,11 +684,16 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   const regenerate = useMutation({
     mutationFn: ({ id, style: st }: { id: number; style: string }) => {
       const capturedScope = activeScope;
+      regenAbortRef.current?.abort();
+      const controller = new AbortController();
+      regenAbortRef.current = controller;
       return fetchStoryScript(id, st, true, false, {
         revision: story?.active_revision,
-        onProgress: makeProgressHandler(capturedScope),
+        signal: controller.signal,
+        onProgress: makeProgressHandler(capturedScope, controller.signal),
       }).finally(() => {
-        if (activeScopeRef.current === capturedScope) clearLiveProgress();
+        if (regenAbortRef.current === controller) regenAbortRef.current = null;
+        if (!controller.signal.aborted && activeScopeRef.current === capturedScope) clearLiveProgress();
       });
     },
     retry: false,
@@ -663,11 +710,13 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
       queryClient.setQueryData([...scope, args.style, true, false], data);
       if (!data.rewrite_failed && data.novelized) pushToast('新稿已保存，可以对照上一稿', 'accent');
     },
-    onError: () =>
+    onError: (err) => {
+      if (err instanceof Error && err.name === 'AbortError') return;
       pushToast(
         expCap.can_configure ? '重新生成失败，请检查模型配置后重试' : '重新生成失败，请稍后重试',
         'danger',
-      ),
+      );
+    },
   });
   const isStreamingDraft = Boolean(
     liveDraft && liveDraft.pages.length > 0 && ((!story?.pages?.length) || (regenerate.isPending && previewNewDraft)),
@@ -681,8 +730,37 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     return () => {
       activeSwitch.current?.abort();
       activeSwitch.current = null;
+      regenAbortRef.current?.abort();
+      regenAbortRef.current = null;
     };
   }, [account, metaId]);
+
+  useEffect(() => {
+    if (!bossMode) return;
+    setTocOpen(false);
+    setAaOpen(false);
+    setMoreOpen(false);
+    setActiveMotionKey(null);
+    activeSwitch.current?.abort();
+    activeSwitch.current = null;
+    regenAbortRef.current?.abort();
+    regenAbortRef.current = null;
+    void queryClient.cancelQueries({ queryKey: ['story', account, metaId] });
+  }, [bossMode, queryClient, account, metaId]);
+
+  useEffect(() => {
+    if (!(tocOpen || aaOpen || moreOpen) || bossMode || Boolean(lightbox)) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      setTocOpen(false);
+      setAaOpen(false);
+      setMoreOpen(false);
+    };
+    window.addEventListener('keydown', onEsc, true);
+    return () => window.removeEventListener('keydown', onEsc, true);
+  }, [tocOpen, aaOpen, moreOpen, bossMode, lightbox]);
   const isFetching = loadingStory || regenerate.isPending || swap.isPending || switching > 0;
   const changeVoice = async (page: StoryPage, target: VoiceChoice, write: boolean) => {
     if (activeSwitch.current || isFetching || !story?.voice_revision || !page.voice || previous) return;
@@ -868,7 +946,30 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
   useEffect(() => {
     if (isBookMode || pages.length <= 1) return;
     const onKey = (e: KeyboardEvent) => {
+      if (
+        bossMode ||
+        tocOpen ||
+        aaOpen ||
+        moreOpen ||
+        Boolean(lightbox) ||
+        Boolean(quickLookItem) ||
+        Boolean(tagModalItem) ||
+        shortcutsOpen ||
+        connectModalOpen
+      ) {
+        return;
+      }
       if (document.querySelector('dialog[open]')) return;
+      const target = e.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
       if (e.key === 'ArrowRight') {
         e.preventDefault();
         setCurIdx((i) => Math.min(pages.length - 1, i + 1));
@@ -879,7 +980,19 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isBookMode, pages.length]);
+  }, [
+    isBookMode,
+    pages.length,
+    bossMode,
+    tocOpen,
+    aaOpen,
+    moreOpen,
+    lightbox,
+    quickLookItem,
+    tagModalItem,
+    shortcutsOpen,
+    connectModalOpen,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -1591,6 +1704,11 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
               >
                 <img
                   src={transport.resolveMediaUrl(fallbackImg)}
+                  onLoad={(e) => {
+                    if (e.currentTarget.naturalWidth === 0) {
+                      setFailedHeroSrcs((prev) => (prev.has(fallbackImg) ? prev : new Set(prev).add(fallbackImg)));
+                    }
+                  }}
                   onError={() =>
                     setFailedHeroSrcs((prev) => (prev.has(fallbackImg) ? prev : new Set(prev).add(fallbackImg)))
                   }
@@ -1724,9 +1842,9 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                   className="space-y-2.5 pt-2 pb-4"
                   style={{ borderBottom: `1px solid ${readerTheme.border}` }}
                 >
-                  <div className="flex items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
                     <span
-                      className="book-serif text-xs tracking-[0.2em]"
+                      className="book-serif text-xs tracking-[0.2em] shrink-0 whitespace-nowrap"
                       style={{ color: readerTheme.goldColor }}
                     >
                       第 {toChineseChapterNum(idx + 1)} 章
@@ -1804,12 +1922,22 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                                     : `1px solid ${readerTheme.border}`,
                                 }}
                               >
-                                <img
-                                  src={transport.resolveMediaUrl(fUrl)}
-                                  alt=""
-                                  loading="lazy"
-                                  className="w-full h-full object-cover"
-                                />
+                                {!failedThumbUrls.has(fUrl) ? (
+                                  <img
+                                    src={transport.resolveMediaUrl(fUrl)}
+                                    alt=""
+                                    loading="lazy"
+                                    onLoad={(e) => {
+                                      if (e.currentTarget.naturalWidth === 0) markThumbFailed(fUrl);
+                                    }}
+                                    onError={() => markThumbFailed(fUrl)}
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <div className="w-full h-full bg-white/[0.06] flex items-center justify-center text-white/30">
+                                    <Film className="w-3.5 h-3.5" />
+                                  </div>
+                                )}
                                 <span className="absolute bottom-1 left-1.5 text-[9.5px] font-mono text-white/90 drop-shadow">
                                   {formatMs(fMs)}
                                 </span>
@@ -1899,12 +2027,22 @@ const StoryReader: React.FC<{ticket: string}> = ({ticket}) => {
                                       : `1px solid ${readerTheme.border}`,
                                   }}
                                 >
-                                  <img
-                                    src={transport.resolveMediaUrl(fUrl)}
-                                    alt=""
-                                    loading="lazy"
-                                    className="w-full h-full object-cover"
-                                  />
+                                  {!failedThumbUrls.has(fUrl) ? (
+                                    <img
+                                      src={transport.resolveMediaUrl(fUrl)}
+                                      alt=""
+                                      loading="lazy"
+                                      onLoad={(e) => {
+                                        if (e.currentTarget.naturalWidth === 0) markThumbFailed(fUrl);
+                                      }}
+                                      onError={() => markThumbFailed(fUrl)}
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    <div className="w-full h-full bg-white/[0.06] flex items-center justify-center text-white/30">
+                                      <Film className="w-3 h-3" />
+                                    </div>
+                                  )}
                                 </button>
                               );
                             })}

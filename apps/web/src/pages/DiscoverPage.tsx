@@ -142,7 +142,7 @@ export const DiscoverPage: React.FC = () => {
   const jumpChapter = useChapterJump("discovery");
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { pushToast, openLightbox, cloudPrefs, authUser, connected, bossMode } = useApp();
+  const { pushToast, openLightbox, cloudPrefs, authUser, connected, bossMode, lightbox } = useApp();
   const isAdmin = authUser?.role === 'admin';
   const [likedStillsMap, setLikedStillsMap] = useState<Record<string, boolean>>({});
   const { data: expCap, hasLoaded: expCapLoaded } = useExperienceCapabilities();
@@ -176,7 +176,7 @@ export const DiscoverPage: React.FC = () => {
   const { data: smartGroups = [] } = useQuery({
     queryKey: ['smart-groups'],
     queryFn: fetchSmartGroupsV1,
-    enabled: Boolean(groupKey) && !transport.isDemoMode(),
+    enabled: Boolean(groupKey) && !transport.isDemoMode() && !bossMode,
   });
   const activeGroup = smartGroups.find((g) => g.group_key === groupKey);
   const clearGroupScope = () => {
@@ -185,7 +185,7 @@ export const DiscoverPage: React.FC = () => {
     setSearchParams(next, { replace: true });
   };
   const [plotHeroOrigin, setPlotHeroOrigin] = useState<PlotHeroOrigin | null>(null);
-  const setActivePlotTagId = (id: number, pinMid = 0, pinChapter = 0) => {
+  const setActivePlotTagId = (id: number, pinMid = 0, pinChapter = 0, replace = false) => {
     const next = new URLSearchParams(searchParams);
     if (id > 0) {
       next.set('tag', String(id));
@@ -202,7 +202,7 @@ export const DiscoverPage: React.FC = () => {
       setPlotHeroOrigin(null);
     }
     if (next.get('tab') !== 'plot' && id > 0) next.set('tab', 'plot');
-    setSearchParams(next);
+    setSearchParams(next, replace ? { replace: true } : undefined);
   };
   const setActivePlotActor = (actorName: string) => {
     const next = new URLSearchParams(searchParams);
@@ -343,6 +343,30 @@ export const DiscoverPage: React.FC = () => {
   const [chColor, setChColor] = useState('#D95382');
 
   useEffect(() => {
+    if (!bossMode) return;
+    setNewChannelOpen(false);
+    trail.current = [];
+    setSimilarModal(null);
+  }, [bossMode]);
+
+  useEffect(() => {
+    if ((!newChannelOpen && !similarModal) || bossMode || Boolean(lightbox)) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (newChannelOpen) setNewChannelOpen(false);
+      if (similarModal) {
+        trail.current = [];
+        setSimilarModal(null);
+        qc.removeQueries({ queryKey: ['similar-results', session, entry], exact: true });
+      }
+    };
+    window.addEventListener('keydown', onEsc, true);
+    return () => window.removeEventListener('keydown', onEsc, true);
+  }, [newChannelOpen, similarModal, bossMode, lightbox, qc, session, entry]);
+
+  useEffect(() => {
     const next = resolveView(searchParams.get('tab') || searchParams.get('view'));
     if (next !== view) setView(next);
   }, [searchParams, view]);
@@ -351,9 +375,9 @@ export const DiscoverPage: React.FC = () => {
     setBrowseDrama(next === 'dramas');
     setView(next);
     if (next === 'hub') {
-      setSearchParams({});
+      setSearchParams({}, { replace: true });
     } else {
-      setSearchParams({ tab: next, ...(extraParams || {}) });
+      setSearchParams({ tab: next, ...(extraParams || {}) }, { replace: true });
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -372,7 +396,7 @@ export const DiscoverPage: React.FC = () => {
   const { data: gachaPool = [], isFetching: gachaLoading, isError: gachaError, refetch: drawStills } = useQuery({
     queryKey: ['stills-gacha', authUser?.id],
     queryFn: () => fetchStillsGacha(36),
-    enabled: isDiscoverWall,
+    enabled: isDiscoverWall && !bossMode,
   });
 
   const shouldProbeGallery =
@@ -380,7 +404,7 @@ export const DiscoverPage: React.FC = () => {
   const galleryStatus = useQuery({
     queryKey: ['gallery-status', gallerySession],
     queryFn: () => transport.request<{ available?: boolean }>('/api/v1/gallery/status'),
-    enabled: shouldProbeGallery,
+    enabled: shouldProbeGallery && !bossMode,
     retry: false,
     staleTime: 60_000,
   });
@@ -391,13 +415,13 @@ export const DiscoverPage: React.FC = () => {
   const { data: channelsRes } = useQuery({
     queryKey: ['visual-channels', authUser?.id ?? authUser?.user_id, groupKey],
     queryFn: () => fetchVisualChannels(groupKey || undefined),
-    enabled: useClassicGallery,
+    enabled: useClassicGallery && !bossMode,
   });
 
   const { data: channelPool = [], isError: channelError, isFetching: channelLoading, refetch: reloadChannel } = useQuery({
     queryKey: ['visual-channel-stills', authUser?.id ?? authUser?.user_id, activeChannelId, groupKey],
     queryFn: () => fetchVisualChannelStills(activeChannelId, groupKey || undefined),
-    enabled: useClassicGallery && activeChannelId > 0,
+    enabled: useClassicGallery && activeChannelId > 0 && !bossMode,
   });
 
   const viewer = authUser?.id ?? authUser?.user_id;
@@ -415,7 +439,7 @@ export const DiscoverPage: React.FC = () => {
       }),
     getNextPageParam: p => p.has_more && p.items.length ? p.offset + p.items.length : undefined,
     placeholderData: (prev) => prev,
-    enabled: view === 'plot',
+    enabled: view === 'plot' && !bossMode,
   });
   const plotTags = useMemo(() => tagsQuery.data?.pages.flatMap(p => p.items) ?? [], [tagsQuery.data]);
   const filmsQuery = useInfiniteQuery({
@@ -430,7 +454,7 @@ export const DiscoverPage: React.FC = () => {
         actor: activePlotActor || undefined,
       }),
     getNextPageParam: (p, pages) => p.items.length && pages.length * 40 < p.total ? pages.length + 1 : undefined,
-    enabled: view === 'plot' && (activePlotTagId > 0 || Boolean(activePlotTagName)),
+    enabled: view === 'plot' && (activePlotTagId > 0 || Boolean(activePlotTagName)) && !bossMode,
   });
   const routePlotHero = (loc.state as { plotHero?: PlotHeroOrigin } | null)?.plotHero ?? null;
   const activeHeroOrigin = useMemo<PlotHeroOrigin | null>(() => {
@@ -441,10 +465,10 @@ export const DiscoverPage: React.FC = () => {
   const closePlotTag = () => {
     if (activeHeroOrigin?.fromPath) {
       setPlotHeroOrigin(null);
-      navigate(activeHeroOrigin.fromPath);
+      navigate(activeHeroOrigin.fromPath, { replace: true });
       return;
     }
-    setActivePlotTagId(0);
+    setActivePlotTagId(0, 0, 0, true);
   };
   const plotReturn = useRef('');
   React.useLayoutEffect(() => {
@@ -472,13 +496,13 @@ export const DiscoverPage: React.FC = () => {
   const { data: clipPicks = [], isLoading: picksLoading, isError: picksError, refetch: reloadPicks } = useQuery({
     queryKey: ['highlight-picks', authUser?.id ?? authUser?.user_id],
     queryFn: fetchHighlightPicks,
-    enabled: view === 'clips',
+    enabled: view === 'clips' && !bossMode,
   });
 
   const { data: storyBooksRes } = useQuery({
     queryKey: ['discover-story-bookshelf', authUser?.id ?? authUser?.user_id],
     queryFn: () => fetchAnalyzedFilmsV1({ story_only: true, limit: 24, include_counts: true }),
-    enabled: (view === 'plot' || view === 'analyzed') && !transport.isDemoMode(),
+    enabled: (view === 'plot' || view === 'analyzed') && !transport.isDemoMode() && !bossMode,
     staleTime: 60_000,
   });
 
@@ -530,7 +554,7 @@ export const DiscoverPage: React.FC = () => {
   }, [wallLoadingMore, gachaLoading]);
 
   useEffect(() => {
-    if (!isDiscoverWall || gachaStills.length === 0) return;
+    if (!isDiscoverWall || gachaStills.length === 0 || bossMode) return;
     const el = wallSentinelRef.current;
     if (!el) return;
     const io = new IntersectionObserver(
@@ -543,7 +567,7 @@ export const DiscoverPage: React.FC = () => {
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [isDiscoverWall, gachaStills.length, appendMoreStills]);
+  }, [isDiscoverWall, gachaStills.length, appendMoreStills, bossMode]);
 
   const channels = channelsRes?.items ?? [];
   const isCompat = (ch: typeof channels[number]) => Boolean((ch as typeof ch & { compatibility_only?: boolean }).compatibility_only) && ch.is_builtin !== 0;
@@ -885,13 +909,13 @@ export const DiscoverPage: React.FC = () => {
                 role="tab"
                 aria-selected={view === 'plot'}
                 onClick={() => switchView('plot')}
-                className={`relative z-10 flex items-center justify-between gap-2.5 px-4 py-3 rounded-xl text-left transition-colors duration-200 cursor-pointer ${
+                className={`relative z-10 flex items-center justify-between px-2.5 py-2.5 gap-2 sm:px-4 sm:py-3.5 sm:gap-3 rounded-xl text-left transition-colors duration-200 cursor-pointer min-w-0 ${
                   view === 'plot' ? 'text-white' : 'text-[var(--text-dim)] hover:text-white/90'
                 }`}
               >
-                <div className="flex items-center gap-3 min-w-0">
+                <div className="flex items-center gap-2 sm:gap-3 min-w-0">
                   <span
-                    className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 transition-all duration-300 ${
+                    className={`w-8 h-8 sm:w-9 sm:h-9 rounded-xl flex items-center justify-center shrink-0 transition-all duration-300 ${
                       view === 'plot'
                         ? 'bg-[rgba(var(--accent-rgb),0.28)] text-[var(--ink)] scale-105'
                         : 'bg-white/[0.05] text-[var(--text-dim)]'
@@ -900,15 +924,15 @@ export const DiscoverPage: React.FC = () => {
                     <Sparkles className="w-4 h-4" />
                   </span>
                   <div className="min-w-0">
-                    <div className="text-sm font-bold tracking-tight flex items-center gap-2">
-                      <span>剧情桥段</span>
+                    <div className="text-[13px] sm:text-sm font-bold tracking-tight flex items-center gap-1.5 sm:gap-2 min-w-0">
+                      <span className="truncate">剧情桥段</span>
                       {tagsQuery.data?.pages[0]?.total ? (
-                        <span className="rounded-full bg-black/30 px-2 py-0.5 text-[10px] font-semibold tabular-nums text-[var(--ink)]">
+                        <span className="rounded-full bg-black/30 px-1.5 sm:px-2 py-0.5 text-[10px] font-semibold tabular-nums text-[var(--ink)] shrink-0">
                           {tagsQuery.data.pages[0].total}
                         </span>
                       ) : null}
                     </div>
-                    <div className="text-[11px] text-[var(--text-dim)] truncate">
+                    <div className="hidden sm:block text-[11px] text-[var(--text-dim)] truncate">
                       按剧情标签筛选，直达对应高能片段
                     </div>
                   </div>
@@ -925,13 +949,13 @@ export const DiscoverPage: React.FC = () => {
                 role="tab"
                 aria-selected={view === 'analyzed'}
                 onClick={() => switchView('analyzed')}
-                className={`relative z-10 flex items-center justify-between gap-2.5 px-4 py-3 rounded-xl text-left transition-colors duration-200 cursor-pointer ${
+                className={`relative z-10 flex items-center justify-between px-2.5 py-2.5 gap-2 sm:px-4 sm:py-3.5 sm:gap-3 rounded-xl text-left transition-colors duration-200 cursor-pointer min-w-0 ${
                   view === 'analyzed' ? 'text-white' : 'text-[var(--text-dim)] hover:text-white/90'
                 }`}
               >
-                <div className="flex items-center gap-3 min-w-0">
+                <div className="flex items-center gap-2 sm:gap-3 min-w-0">
                   <span
-                    className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 transition-all duration-300 ${
+                    className={`w-8 h-8 sm:w-9 sm:h-9 rounded-xl flex items-center justify-center shrink-0 transition-all duration-300 ${
                       view === 'analyzed'
                         ? 'bg-[rgba(245,196,105,0.22)] text-[var(--gold)] scale-105'
                         : 'bg-white/[0.05] text-[var(--text-dim)]'
@@ -940,15 +964,15 @@ export const DiscoverPage: React.FC = () => {
                     <BookOpen className="w-4 h-4" />
                   </span>
                   <div className="min-w-0">
-                    <div className="text-sm font-bold tracking-tight flex items-center gap-2">
-                      <span>视觉小说书架</span>
+                    <div className="text-[13px] sm:text-sm font-bold tracking-tight flex items-center gap-1.5 sm:gap-2 min-w-0">
+                      <span className="truncate">视觉小说书架</span>
                       {storyTotal > 0 ? (
-                        <span className="rounded-full bg-black/30 px-2 py-0.5 text-[10px] font-semibold tabular-nums text-[var(--gold)]">
+                        <span className="rounded-full bg-black/30 px-1.5 sm:px-2 py-0.5 text-[10px] font-semibold tabular-nums text-[var(--gold)] shrink-0">
                           {storyTotal} 本
                         </span>
                       ) : null}
                     </div>
-                    <div className="text-[11px] text-[var(--text-dim)] truncate">
+                    <div className="hidden sm:block text-[11px] text-[var(--text-dim)] truncate">
                       完整改编成册的图文轻小说，沉浸翻阅
                     </div>
                   </div>
@@ -1123,11 +1147,15 @@ export const DiscoverPage: React.FC = () => {
                                             : 'ring-white/15 group-hover:ring-white/35'
                                         }`}
                                       >
-                                        {act.avatar ? (
+                                        {firstArt(act.avatar) ? (
                                           <img
-                                            src={transport.resolveMediaUrl(act.avatar)}
+                                            src={transport.resolveMediaUrl(act.avatar!)}
                                             alt={act.name}
                                             loading="lazy"
+                                            onLoad={(e) => {
+                                              if (e.currentTarget.naturalWidth === 0) rejectArt(act.avatar);
+                                            }}
+                                            onError={() => rejectArt(act.avatar)}
                                             className="w-full h-full object-cover object-top"
                                           />
                                         ) : (
@@ -1415,6 +1443,9 @@ export const DiscoverPage: React.FC = () => {
                               <img
                                 key={idx}
                                 src={transport.resolveMediaUrl(c)}
+                                onLoad={(e) => {
+                                  if (e.currentTarget.naturalWidth === 0) rejectArt(c);
+                                }}
                                 onError={() => rejectArt(c)}
                                 alt={ch.name}
                                 className={`w-full h-full min-h-0 object-cover group-hover:scale-105 transition-transform duration-500 ${arts.length === 1 ? 'col-span-2' : ''}`}
@@ -1489,6 +1520,9 @@ export const DiscoverPage: React.FC = () => {
                     >
                       <img
                         src={transport.resolveMediaUrl(s.url)}
+                        onLoad={(e) => {
+                          if (e.currentTarget.naturalWidth === 0) rejectArt(s.url);
+                        }}
                         onError={() => rejectArt(s.url)}
                         alt={s.number || ''}
                         onClick={() =>
@@ -1558,6 +1592,9 @@ export const DiscoverPage: React.FC = () => {
                       {firstArt(p.url) ? (
                         <img
                           src={transport.resolveMediaUrl(p.url)}
+                          onLoad={(e) => {
+                            if (e.currentTarget.naturalWidth === 0) rejectArt(p.url);
+                          }}
                           onError={() => rejectArt(p.url)}
                           alt={p.number || ''}
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
@@ -1568,6 +1605,9 @@ export const DiscoverPage: React.FC = () => {
                       {p.live_clip && !failedArt.has(p.live_clip) ? (
                         <img
                           src={transport.resolveMediaUrl(p.live_clip)}
+                          onLoad={(e) => {
+                            if (e.currentTarget.naturalWidth === 0) rejectArt(p.live_clip);
+                          }}
                           onError={() => rejectArt(p.live_clip)}
                           alt=""
                           loading="lazy"
@@ -1693,8 +1733,15 @@ export const DiscoverPage: React.FC = () => {
             <div className="px-5 py-4 border-b border-[var(--stroke)] flex items-center justify-between">
               <div className="flex items-center gap-3">
                 {firstArt(similarModal.source.url) ? (
-                  <img src={transport.resolveMediaUrl(similarModal.source.url)} alt="" className="w-12 h-8 rounded object-cover"
-                    onError={() => rejectArt(similarModal.source.url)} />
+                  <img
+                    src={transport.resolveMediaUrl(similarModal.source.url)}
+                    alt=""
+                    className="w-12 h-8 rounded object-cover"
+                    onLoad={(e) => {
+                      if (e.currentTarget.naturalWidth === 0) rejectArt(similarModal.source.url);
+                    }}
+                    onError={() => rejectArt(similarModal.source.url)}
+                  />
                 ) : null}
                 <div>
                   <div className="text-sm font-bold text-white">跨片相似画面</div>
@@ -1730,8 +1777,15 @@ export const DiscoverPage: React.FC = () => {
                       className="glass-card overflow-hidden cursor-pointer"
                     >
                       {firstArt(it.url) ? (
-                        <img src={transport.resolveMediaUrl(it.url)} alt="" className="w-full aspect-video object-cover"
-                          onError={() => rejectArt(it.url)} />
+                        <img
+                          src={transport.resolveMediaUrl(it.url)}
+                          alt=""
+                          className="w-full aspect-video object-cover"
+                          onLoad={(e) => {
+                            if (e.currentTarget.naturalWidth === 0) rejectArt(it.url);
+                          }}
+                          onError={() => rejectArt(it.url)}
+                        />
                       ) : (
                         <SceneArt variant="scene" label={it.number} className="w-full aspect-video" />
                       )}

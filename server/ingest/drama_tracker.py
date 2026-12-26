@@ -127,8 +127,9 @@ def _consistent(fn):
 class DramaTracker:
     """A single server owns the shared board cache. Reading it never starts a network request."""
 
-    def __init__(self, db, proxy_router, *, assets_dir=None):
+    def __init__(self, db, proxy_router, *, assets_dir=None, discovery_enabled=True):
         self.db = db
+        self.discovery_enabled = discovery_enabled
         self.router = proxy_router
         self.art = DramaArt(assets_dir, proxy_router) if assets_dir is not None else None
         self._art_checked = set()
@@ -180,7 +181,7 @@ class DramaTracker:
 
     def _enqueue(self, key, fetch, store, *, repair=False, ticket=None, source=None):
         """Caller owns the lock. A revoked job's result must not update any timestamp."""
-        if self._closed or key in self._jobs or len(self._jobs) >= MAX_JOBS:
+        if not self.discovery_enabled or self._closed or key in self._jobs or len(self._jobs) >= MAX_JOBS:
             return False
         ticket = self._jobs[key] = ticket or object()
         self._sources = {k: v for k, v in self._sources.items() if k in self._jobs or k in self._repairs}

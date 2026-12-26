@@ -85,7 +85,7 @@ export const PrefixDictPanel: React.FC = () => {
                 value={prefixQ}
                 onChange={(e) => setPrefixQ(e.target.value)}
                 placeholder="搜或直达前缀（如 SSIS）"
-                className="pl-8 pr-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-48"
+                className="pl-8 pr-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-36 sm:w-48"
               />
             </div>
             {prefixQ.trim() ? (
@@ -203,19 +203,24 @@ export const SeriesByTagsPanel: React.FC = () => {
 export const SwipeDiscoveryPanel: React.FC = () => {
   const tonight = useTonight();
   const navigate = useNavigate();
-  const { pushToast } = useApp();
+  const { pushToast, bossMode } = useApp();
   const [kind, setKind] = useState<'media' | 'actor'>('media');
   const [idx, setIdx] = useState(0);
+  const [failedImgs, setFailedImgs] = useState<ReadonlySet<string>>(new Set());
+  const markImgFailed = (url?: string | null) => {
+    if (!url) return;
+    setFailedImgs((prev) => (prev.has(url) ? prev : new Set(prev).add(url)));
+  };
 
   const { data: mediaRes } = useQuery({
     queryKey: ['swipe-media'],
     queryFn: () => fetchBrowse({ sort: 'random', limit: 40, onlineOnly: true }),
-    enabled: kind === 'media',
+    enabled: kind === 'media' && !bossMode,
   });
   const { data: actorRes } = useQuery({
     queryKey: ['swipe-actors'],
     queryFn: () => fetchActors({ sort: 'count', limit: 40 }),
-    enabled: kind === 'actor',
+    enabled: kind === 'actor' && !bossMode,
   });
 
   const mediaList = mediaRes?.items ?? [];
@@ -226,6 +231,7 @@ export const SwipeDiscoveryPanel: React.FC = () => {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (bossMode) return;
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (tonight.drawerOpen) return;
       if (kind === 'media' && curMedia) {
@@ -263,7 +269,7 @@ export const SwipeDiscoveryPanel: React.FC = () => {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [kind, curMedia, curActor, navigate, pushToast, tonight.add, tonight.drawerOpen]);
+  }, [kind, curMedia, curActor, navigate, pushToast, tonight.add, tonight.drawerOpen, bossMode]);
 
   return (
     <div className="space-y-6">
@@ -286,13 +292,20 @@ export const SwipeDiscoveryPanel: React.FC = () => {
           {/* 立体叠卡背影（下一部预告轮廓） */}
           {nextMedia && nextMedia.id !== curMedia.id ? (
             <div className="absolute inset-x-6 top-0 bottom-7 rounded-3xl overflow-hidden border border-white/10 bg-[#15121B] scale-[0.95] opacity-55 pointer-events-none">
-              {(nextMedia.fanart || nextMedia.poster) ? (
-                <img
-                  src={transport.resolveMediaUrl(nextMedia.fanart || nextMedia.poster)}
-                  alt=""
-                  className="w-full h-full object-cover blur-[2px] opacity-40"
-                />
-              ) : null}
+              {(() => {
+                const nextArt = nextMedia.fanart || nextMedia.poster;
+                return nextArt && !failedImgs.has(nextArt) ? (
+                  <img
+                    src={transport.resolveMediaUrl(nextArt)}
+                    alt=""
+                    onLoad={(e) => {
+                      if (e.currentTarget.naturalWidth === 0) markImgFailed(nextArt);
+                    }}
+                    onError={() => markImgFailed(nextArt)}
+                    className="w-full h-full object-cover blur-[2px] opacity-40"
+                  />
+                ) : null;
+              })()}
             </div>
           ) : null}
 
@@ -301,17 +314,24 @@ export const SwipeDiscoveryPanel: React.FC = () => {
               onClick={() => navigate(`/item/${curMedia.id}`)}
               className="relative aspect-[16/10] rounded-2xl overflow-hidden bg-black/50 cursor-pointer group"
             >
-              {(curMedia.fanart || curMedia.poster) ? (
-                <img
-                  src={transport.resolveMediaUrl(curMedia.fanart || curMedia.poster)}
-                  alt={curMedia.title}
-                  className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-500"
-                />
-              ) : (
-                <div className="w-full h-full flex items-center justify-center text-2xl font-bold text-white/25 font-mono">
-                  {curMedia.number}
-                </div>
-              )}
+              {(() => {
+                const curArt = curMedia.fanart || curMedia.poster;
+                return curArt && !failedImgs.has(curArt) ? (
+                  <img
+                    src={transport.resolveMediaUrl(curArt)}
+                    alt={curMedia.title}
+                    onLoad={(e) => {
+                      if (e.currentTarget.naturalWidth === 0) markImgFailed(curArt);
+                    }}
+                    onError={() => markImgFailed(curArt)}
+                    className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-500"
+                  />
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center text-2xl font-bold text-white/25 font-mono">
+                    {curMedia.number}
+                  </div>
+                );
+              })()}
               <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" />
               <div className="absolute top-3 left-3">
                 <MarkBadges marks={curMedia.marks} hasChapters={curMedia.has_chapters} size="sm" />
@@ -369,13 +389,24 @@ export const SwipeDiscoveryPanel: React.FC = () => {
             onClick={() => navigate(`/actors/${curActor.id}`)}
             className="w-44 h-44 mx-auto rounded-full overflow-hidden border-2 border-[var(--accent-2)] bg-black/40 cursor-pointer shadow-xl"
           >
-            {curActor.image || curActor.avatar ? (
-              <img src={transport.resolveMediaUrl(curActor.image || curActor.avatar)} alt={curActor.name} className="w-full h-full object-cover" />
-            ) : (
-              <div className="w-full h-full flex items-center justify-center text-3xl font-bold text-white/30">
-                {curActor.name.slice(0, 1)}
-              </div>
-            )}
+            {(() => {
+              const actorArt = curActor.image || curActor.avatar;
+              return actorArt && !failedImgs.has(actorArt) ? (
+                <img
+                  src={transport.resolveMediaUrl(actorArt)}
+                  alt={curActor.name}
+                  onLoad={(e) => {
+                    if (e.currentTarget.naturalWidth === 0) markImgFailed(actorArt);
+                  }}
+                  onError={() => markImgFailed(actorArt)}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <div className="w-full h-full flex items-center justify-center text-3xl font-bold text-white/30">
+                  {curActor.name.slice(0, 1)}
+                </div>
+              );
+            })()}
           </div>
           <div>
             <div className="text-lg font-bold text-white">{curActor.name}</div>

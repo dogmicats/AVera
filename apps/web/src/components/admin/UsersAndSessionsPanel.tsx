@@ -641,25 +641,27 @@ export const UsersAndSessionsPanel: React.FC = () => {
                     key={refKey}
                     className="px-3.5 py-2.5 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between gap-2 text-xs"
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="font-semibold text-white truncate flex items-center gap-1.5">
                         <Monitor className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
                         <span>{s.display_name || s.username}</span>
                         <span className="text-[11px] text-[var(--text-dim)] font-normal truncate">· {s.device_name}</span>
                       </div>
-                      <div className="text-[10px] text-[var(--text-faint)] font-mono mt-0.5">
+                      <div className="text-[10px] text-[var(--text-faint)] font-mono mt-0.5 truncate">
                         {s.ip} · 最近活跃 {String(s.last_seen_at || s.created_at || '').slice(0, 16).replace('T', ' ')}
                       </div>
                     </div>
-                    <KickSessionButton
-                      label={`${s.display_name || s.username} (${s.device_name})`}
-                      onConfirm={async () => {
-                        if (!refKey) return;
-                        await revokeAuthSession(refKey);
-                        pushToast(`已踢下线：${s.display_name || s.username} (${s.device_name})`, 'accent');
-                        await Promise.all([refetchSessions(), refetchUsers()]);
-                      }}
-                    />
+                    <div className="shrink-0 whitespace-nowrap">
+                      <KickSessionButton
+                        label={`${s.display_name || s.username} (${s.device_name})`}
+                        onConfirm={async () => {
+                          if (!refKey) return;
+                          await revokeAuthSession(refKey);
+                          pushToast(`已踢下线：${s.display_name || s.username} (${s.device_name})`, 'accent');
+                          await Promise.all([refetchSessions(), refetchUsers()]);
+                        }}
+                      />
+                    </div>
                   </div>
                 );
               })}
@@ -741,6 +743,7 @@ const KickSessionButton: React.FC<{ label: string; onConfirm: () => Promise<void
       size="sm"
       active={armed}
       disabled={busy}
+      className="shrink-0 whitespace-nowrap"
       title={armed ? `再次点击确认将 ${label} 踢下线` : `将 ${label} 踢下线`}
       onClick={async () => {
         if (!armed) {

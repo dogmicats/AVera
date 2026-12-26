@@ -991,7 +991,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/facets/series/by-tags")
     def compat_series_by_tags(tags: str = "", limit: int = 40, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.series_by_tags(tags, limit=limit, sign_fn=_sign_fn(ctx), user_id=_user.user_id)
+        return ctx.discovery.series_by_tags(tags, limit=limit, sign_fn=_sign_fn(ctx), user_id=_user.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, _user))
 
     @router.get("/facets/studio/{fid}/logo")
     def compat_studio_logo_meta(fid: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1057,7 +1057,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     async def compat_facet_fav(kind: str, fid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
         fav = str(body.get("favorite", True)).lower() not in ("0", "false", "no")
-        return ctx.discovery.set_facet_favorite(kind, fid, fav, name=str(body.get("name") or ""), user_id=principal.user_id)
+        allowed = resolve_allowed_library_keys(ctx, principal)
+        name = ctx.discovery.resolve_facet_name(kind, fid, user_id=principal.user_id, allowed_library_keys=allowed)
+        if not name:
+            name = ctx.discovery.resolve_facet_name(kind, fid, explicit_name=str(body.get("name") or ""), user_id=principal.user_id, allowed_library_keys=allowed)
+        if not name:
+            raise HTTPException(status_code=404, detail="分类不存在")
+        return ctx.discovery.set_facet_favorite(kind, fid, fav, name=name, user_id=principal.user_id)
 
     @router.post("/facets/{kind}/{fid}/rating")
     async def compat_facet_rating(kind: str, fid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1075,13 +1081,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/virtual_facets")
     def compat_vf_list(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return {"ok": True, "data": ctx.discovery.list_virtual_facets(user_id=principal.user_id, sign_fn=_sign_fn(ctx))}
+        return {"ok": True, "data": ctx.discovery.list_virtual_facets(user_id=principal.user_id, sign_fn=_sign_fn(ctx), allowed_library_keys=resolve_allowed_library_keys(ctx, principal))}
 
     @router.post("/virtual_facets/create")
     async def compat_vf_create(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
         try:
-            return {"ok": True, "data": ctx.discovery.create_virtual_facet(str(body.get("kind") or ""), str(body.get("name") or ""), user_id=principal.user_id)}
+            return {"ok": True, "data": ctx.discovery.create_virtual_facet(str(body.get("kind") or ""), str(body.get("name") or ""), user_id=principal.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, principal))}
         except FileExistsError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
@@ -1860,7 +1866,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/collections")
     def compat_colls(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.list_collections(user_id=principal.user_id)
+        return ctx.discovery.list_collections(user_id=principal.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, principal))
 
     @router.post("/collections")
     async def compat_coll_create(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -2239,7 +2245,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         except Exception:
             body = {}
         try:
-            data = ctx.media_exp.build_facet_cover_gif(kind, unquote(key), count=int(body.get("count") or 6), duration=int(body.get("duration") or 900), width=int(body.get("width") or 320), user_id=_admin.user_id)
+            data = ctx.media_exp.build_facet_cover_gif(kind, unquote(key), count=int(body.get("count") or 6), duration=int(body.get("duration") or 900), width=int(body.get("width") or 320), user_id=_admin.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, _admin))
             if hasattr(ctx, "_home_snapshot_cache") and isinstance(ctx._home_snapshot_cache, dict):
                 ctx._home_snapshot_cache.clear()
             return {"ok": True, "data": data}
@@ -2724,7 +2730,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/stats")
     def compat_stats(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.search_stats_tier.summary_stats(user_id=principal.user_id)
+        return ctx.search_stats_tier.summary_stats(user_id=principal.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, principal))
 
     @router.post("/stats/sample")
     async def compat_stats_sample(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -3027,12 +3033,15 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         if not ctx.settings.trailers_enabled:
             return {"ok": True, "enabled": False, "items": []}
         import json as _json
+        allowed = resolve_allowed_library_keys(ctx, _u)
+        hidden = ctx.smart_groups.get_hidden_item_ids(scope="catalog", user_id=_u.user_id)
         with ctx.db.catalog_db() as cconn:
             rows = cconn.execute(
                 "SELECT id, canonical_key, number, title, actors_json, poster_path, trailer_urls_json "
                 "FROM catalog_items WHERE trailer_urls_json != '[]' AND trailer_urls_json != '' "
-                "ORDER BY RANDOM() LIMIT ?",
-                (limit,),
+                + ("AND EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id=catalog_items.id AND cs.library_key IN (SELECT value FROM json_each(?))) " if allowed is not None else "")
+                + "AND id NOT IN (SELECT value FROM json_each(?)) ORDER BY RANDOM() LIMIT ?",
+                ((_json.dumps(sorted(allowed)),) if allowed is not None else ()) + (_json.dumps(sorted(hidden)), limit),
             ).fetchall()
         items = []
         for r in rows:

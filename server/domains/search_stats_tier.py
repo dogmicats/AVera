@@ -799,7 +799,17 @@ class SearchStatsTierService:
     # 2. Complete Watch Stats Engine (`STATS_VERSION = 2`, 14+ Reports)
     # ==================================================================
 
-    def summary_stats(self, *, user_id: int = 1) -> dict[str, Any]:
+    def summary_stats(self, *, user_id: int = 1, allowed_library_keys: set[str] | None = None) -> dict[str, Any]:
+        if allowed_library_keys is not None:
+            with self.db.catalog_for_user(user_id) as conn:
+                visible = "SELECT i.canonical_key FROM catalog_items i WHERE EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id=i.id AND cs.library_key IN (SELECT value FROM json_each(?)))"
+                keys = json.dumps(sorted(allowed_library_keys))
+                args = (user_id, keys)
+                favs = conn.execute("SELECT COUNT(*) FROM personal.favorites WHERE user_id=? AND canonical_key IN (" + visible + ")", args).fetchone()[0]
+                hist = conn.execute("SELECT COUNT(*) FROM personal.history WHERE user_id=? AND canonical_key IN (" + visible + ")", args).fetchone()[0]
+                fin = conn.execute("SELECT COUNT(*) FROM personal.history WHERE user_id=? AND finished=1 AND canonical_key IN (" + visible + ")", args).fetchone()[0]
+                lib_n = conn.execute("SELECT COUNT(*) FROM (" + visible + ")", (keys,)).fetchone()[0]
+            return {"favorites": int(favs), "history": int(hist), "finished": int(fin), "library_items": int(lib_n)}
         with self.db.user_db() as uconn:
             favs = int(uconn.execute("SELECT COUNT(*) FROM favorites WHERE user_id = ?", (user_id,)).fetchone()[0])
             hist = int(uconn.execute("SELECT COUNT(*) FROM history WHERE user_id = ?", (user_id,)).fetchone()[0])

@@ -150,8 +150,9 @@ def _dhash(image: Image.Image) -> int:
 
 class CreatorVisualsService:
     def __init__(self, db: DatabaseManager, assets_dir: Path, *, proxy_router: ProxyRouter | None = None,
-                 transport: httpx.BaseTransport | None = None):
+                 transport: httpx.BaseTransport | None = None, discovery_enabled: bool = True):
         self.db = db
+        self.discovery_enabled = discovery_enabled
         self.cache_dir = Path(assets_dir) / "creator_discover"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.proxy_router = proxy_router
@@ -540,6 +541,8 @@ class CreatorVisualsService:
                     self._retry_after.pop(key, None)
 
     def schedule_warmup(self, canonical_keys: list[str], *, limit: int = 12) -> int:
+        if not self.discovery_enabled:
+            return 0
         if hasattr(self._batch, "keys"):
             self._batch.keys.extend(canonical_keys)
             return 0
@@ -617,6 +620,8 @@ class CreatorVisualsService:
         return bool(self._discovery_job and not self._discovery_job.done())
 
     def schedule_discovery(self):
+        if not self.discovery_enabled:
+            return False
         with self._lock:
             if self._stop.is_set() or self.discovery_running():
                 return False

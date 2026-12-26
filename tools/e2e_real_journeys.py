@@ -878,6 +878,41 @@ def run_all_journeys() -> dict[str, str]:
                 assert dl_overflow <= 0, f"Mobile 390px downloads links overflow: {dl_overflow}px"
                 results["J12_radar_and_downloads_regressions"] = "PASS"
 
+                # --- J13: Peripheral Pages (Admin 390px overflow, Revoked-Library RBAC, Viewer Creator Follow, Facets Filter Back) ---
+                with _db.catalog_db() as _cc:
+                    _pub_row = _cc.execute("SELECT id, canonical_key FROM catalog_items WHERE canonical_key='E2E-001'").fetchone()
+                    _priv_row = _cc.execute("SELECT id, canonical_key FROM catalog_items WHERE canonical_key='SECRET-999'").fetchone()
+                    _pub_id, _pub_ck = int(_pub_row[0]), str(_pub_row[1])
+                    _priv_id, _priv_ck = int(_priv_row[0]), str(_priv_row[1])
+                    _cc.execute("UPDATE catalog_items SET series='公开系列J13', tags_json='[\"剧情\"]' WHERE id=?", (_pub_id,))
+                    _cc.execute("UPDATE catalog_items SET series='私密系列J13', tags_json='[\"剧情\"]' WHERE id=?", (_priv_id,))
+                    _cc.execute("UPDATE actors SET creator_kind='cn_selfie' WHERE id=?", (actor_pub_id,))
+                with _db.user_db() as _uc:
+                    _vid = int(_uc.execute("SELECT id FROM users WHERE username='viewer1'").fetchone()[0])
+                    for _ck in (_pub_ck, _priv_ck):
+                        _uc.execute("INSERT OR REPLACE INTO favorites(user_id, canonical_key, created_at) VALUES (?, ?, ?)", (_vid, _ck, _ts))
+
+                assert httpx.get(f"{base}/api/user/favorites", headers=v_hdr, timeout=5.0).json().get("total") == 1
+                assert _priv_ck not in (httpx.get(f"{base}/api/user/favorites/ids", headers=v_hdr, timeout=5.0).json().get("canonical_keys") or [])
+                _sbt_names = [x.get("name") for x in (httpx.get(f"{base}/api/v1/facets/series/by-tags", params={"tags": "剧情"}, headers=v_hdr, timeout=5.0).json().get("items") or [])]
+                assert "公开系列J13" in _sbt_names and "私密系列J13" not in _sbt_names
+                assert httpx.post(f"{base}/api/v1/creators/{actor_pub_id}/subscribe", headers=v_hdr, json={"subscribed": True}, timeout=5.0).status_code == 200
+                assert httpx.post(f"{base}/api/v1/creators/{actor_priv_id}/subscribe", headers=v_hdr, json={"subscribed": True}, timeout=5.0).status_code == 404
+
+                page.set_viewport_size({"width": 390, "height": 844})
+                page.goto(f"{base}/#/admin?tab=storage", wait_until="networkidle")
+                page.wait_for_timeout(350)
+                st_overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
+                assert st_overflow <= 0, f"Mobile 390px admin storage overflow: {st_overflow}px"
+
+                page.set_viewport_size({"width": 1280, "height": 800})
+                page.goto(f"{base}/#/facets?kind=series", wait_until="networkidle")
+                page.wait_for_timeout(300)
+                page.locator("input[placeholder*='搜索']").first.fill("公开系列J13")
+                page.wait_for_timeout(350)
+                assert "q=" in page.url
+                results["J13_peripheral_pages_regressions"] = "PASS"
+
                 browser.close()
 
             assert not page_errors, f"Uncaught browser page errors: {page_errors}"

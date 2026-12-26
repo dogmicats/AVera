@@ -146,6 +146,30 @@ const preserveFrame = new Set([
   'close', 'wide', 'half-body', 'full-body', 'portrait', 'landscape',
 ]);
 
+const SafeGalleryImg: React.FC<{
+  src: string;
+  alt: string;
+  className?: string;
+  loading?: 'lazy' | 'eager';
+  fallback?: React.ReactNode;
+}> = ({ src, alt, className = '', loading = 'lazy', fallback = null }) => {
+  const [broken, setBroken] = useState(false);
+  useEffect(() => setBroken(false), [src]);
+  if (!src || broken) return <>{fallback}</>;
+  return (
+    <img
+      src={src}
+      alt={alt}
+      loading={loading}
+      onLoad={(e) => {
+        if (e.currentTarget.naturalWidth === 0) setBroken(true);
+      }}
+      onError={() => setBroken(true)}
+      className={className}
+    />
+  );
+};
+
 interface ThemeCardItemProps {
   card: Card;
   busy: boolean;
@@ -225,11 +249,12 @@ const ThemeCardItem: React.FC<ThemeCardItemProps> = ({
               className="col-span-2 row-span-2 relative overflow-hidden bg-[var(--card)] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)]"
               aria-label={`打开${card.name}主图`}
             >
-              <img
+              <SafeGalleryImg
                 src={transport.resolveMediaUrl(photos[0].url)}
                 alt={photos[0].title || card.name}
                 loading="lazy"
                 className={fit}
+                fallback={<div className="w-full h-full bg-[var(--card)]" />}
               />
             </button>
             <button
@@ -238,11 +263,12 @@ const ThemeCardItem: React.FC<ThemeCardItemProps> = ({
               className="col-span-1 row-span-1 relative overflow-hidden bg-[var(--card)] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)]"
               aria-label={`打开${card.name}辅图一`}
             >
-              <img
+              <SafeGalleryImg
                 src={transport.resolveMediaUrl(photos[1].url)}
                 alt={photos[1].title || card.name}
                 loading="lazy"
                 className={fit}
+                fallback={<div className="w-full h-full bg-[var(--card)]" />}
               />
             </button>
             <button
@@ -251,11 +277,12 @@ const ThemeCardItem: React.FC<ThemeCardItemProps> = ({
               className="col-span-1 row-span-1 relative overflow-hidden bg-[var(--card)] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)]"
               aria-label={`打开${card.name}辅图二`}
             >
-              <img
+              <SafeGalleryImg
                 src={transport.resolveMediaUrl(photos[2].url)}
                 alt={photos[2].title || card.name}
                 loading="lazy"
                 className={fit}
+                fallback={<div className="w-full h-full bg-[var(--card)]" />}
               />
             </button>
           </div>
@@ -269,11 +296,12 @@ const ThemeCardItem: React.FC<ThemeCardItemProps> = ({
                 className="relative overflow-hidden bg-[var(--card)] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)]"
                 aria-label={`打开${card.name}代表图 ${idx + 1}`}
               >
-                <img
+                <SafeGalleryImg
                   src={transport.resolveMediaUrl(photo.url)}
                   alt={photo.title || card.name}
                   loading="lazy"
                   className={fit}
+                  fallback={<div className="w-full h-full bg-[var(--card)]" />}
                 />
               </button>
             ))}
@@ -285,11 +313,12 @@ const ThemeCardItem: React.FC<ThemeCardItemProps> = ({
             className="w-full h-full relative overflow-hidden bg-[var(--card)] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)]"
             aria-label={`打开${card.name}`}
           >
-            <img
+            <SafeGalleryImg
               src={transport.resolveMediaUrl(photos[0].url)}
               alt={photos[0].title || card.name}
               loading="lazy"
               className={fit}
+              fallback={<div className="w-full h-full bg-[var(--card)]" />}
             />
           </button>
         ) : (
@@ -635,10 +664,15 @@ const PhotoActionModal: React.FC<PhotoActionModalProps> = ({
     >
       <div className="w-full max-w-md max-h-[88vh] overflow-y-auto rounded-2xl bg-[var(--bg-raised)] border border-[var(--stroke-hi)] edge-light p-4 space-y-3.5 shadow-2xl text-xs">
         <div className="flex items-center gap-3">
-          <img
+          <SafeGalleryImg
             src={transport.resolveMediaUrl(photo.url)}
             alt={photo.title || photo.number}
             className="w-16 h-11 rounded-lg object-cover bg-[var(--bg-root)] shrink-0"
+            fallback={
+              <div className="w-16 h-11 rounded-lg bg-[var(--bg-root)] border border-[var(--stroke)] shrink-0 flex items-center justify-center text-[var(--text-faint)]">
+                <Image className="w-4 h-4" />
+              </div>
+            }
           />
           <div className="min-w-0 flex-1">
             <div className="text-xs font-bold text-[var(--ink)] tabular-nums truncate">
@@ -2595,43 +2629,52 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                         >
                           {covers.length >= 3 ? (
                             <div className="grid grid-cols-3 grid-rows-2 gap-0.5 w-full h-full">
-                              <img
+                              <SafeGalleryImg
                                 src={transport.resolveMediaUrl(covers[0])}
                                 alt={card.name}
                                 loading="lazy"
                                 className="col-span-2 row-span-2 w-full h-full object-cover object-[50%_20%] group-hover:scale-[1.03] transition-transform duration-500"
+                                fallback={<div className="col-span-2 row-span-2 w-full h-full bg-[var(--card)]" />}
                               />
-                              <img
+                              <SafeGalleryImg
                                 src={transport.resolveMediaUrl(covers[1])}
                                 alt=""
                                 loading="lazy"
                                 className="col-span-1 row-span-1 w-full h-full object-cover object-[50%_20%]"
+                                fallback={<div className="col-span-1 row-span-1 w-full h-full bg-[var(--card)]" />}
                               />
-                              <img
+                              <SafeGalleryImg
                                 src={transport.resolveMediaUrl(covers[2])}
                                 alt=""
                                 loading="lazy"
                                 className="col-span-1 row-span-1 w-full h-full object-cover object-[50%_20%]"
+                                fallback={<div className="col-span-1 row-span-1 w-full h-full bg-[var(--card)]" />}
                               />
                             </div>
                           ) : covers.length === 2 ? (
                             <div className="grid grid-cols-2 gap-0.5 w-full h-full">
                               {covers.map((c, idx) => (
-                                <img
+                                <SafeGalleryImg
                                   key={`${c}-${idx}`}
                                   src={transport.resolveMediaUrl(c)}
                                   alt={card.name}
                                   loading="lazy"
                                   className="w-full h-full object-cover object-[50%_20%] group-hover:scale-[1.03] transition-transform duration-500"
+                                  fallback={<div className="w-full h-full bg-[var(--card)]" />}
                                 />
                               ))}
                             </div>
                           ) : covers.length === 1 ? (
-                            <img
+                            <SafeGalleryImg
                               src={transport.resolveMediaUrl(covers[0])}
                               alt={card.name}
                               loading="lazy"
                               className="w-full h-full object-cover object-[50%_20%] group-hover:scale-[1.03] transition-transform duration-500"
+                              fallback={
+                                <div className="w-full h-full flex items-center justify-center bg-[var(--card)] text-[var(--text-dim)] text-xs">
+                                  暂无造型图
+                                </div>
+                              }
                             />
                           ) : (
                             <div className="w-full h-full flex items-center justify-center bg-[var(--card)] text-[var(--text-dim)] text-xs">
@@ -2657,11 +2700,16 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                             className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
                           >
                             {card.avatar ? (
-                              <img
+                              <SafeGalleryImg
                                 src={transport.resolveMediaUrl(card.avatar)}
                                 alt={card.name}
                                 loading="lazy"
                                 className="w-7 h-7 rounded-full object-cover object-top border border-white/15 shrink-0"
+                                fallback={
+                                  <span className="w-7 h-7 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-[11px] font-bold text-white/75 shrink-0">
+                                    {card.name.slice(0, 1)}
+                                  </span>
+                                }
                               />
                             ) : (
                               <span className="w-7 h-7 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-[11px] font-bold text-white/75 shrink-0">
@@ -2773,11 +2821,16 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                         className="relative aspect-[4/3] w-full overflow-hidden bg-[var(--bg-root)] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ink)]"
                         aria-label={`查看大图 ${photo.number || photo.title}`}
                       >
-                        <img
+                        <SafeGalleryImg
                           src={transport.resolveMediaUrl(photo.url)}
                           alt={photo.title || photo.number}
                           loading="lazy"
                           className="w-full h-full object-cover"
+                          fallback={
+                            <div className="w-full h-full flex items-center justify-center bg-[var(--card)] text-[var(--text-faint)]">
+                              <Image className="w-5 h-5" />
+                            </div>
+                          }
                         />
                         {isFocused ? (
                           <span className="absolute top-1.5 left-1.5 rounded-full bg-[var(--accent)] text-[var(--on-accent)] px-2 py-0.5 text-[10px] font-bold">

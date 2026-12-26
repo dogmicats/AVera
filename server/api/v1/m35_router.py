@@ -185,7 +185,7 @@ def build_m35_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.discovery.series_by_tags(tags, limit=limit, sign_fn=_sign_fn(ctx), user_id=_user.user_id)
+        return ctx.discovery.series_by_tags(tags, limit=limit, sign_fn=_sign_fn(ctx), user_id=_user.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, _user))
 
     @router.get("/facets/{kind}")
     def v1_list_facets(
@@ -273,7 +273,13 @@ def build_m35_router() -> APIRouter:
     ) -> dict[str, Any]:
         body = await request.json()
         fav = str(body.get("favorite", True)).lower() not in ("0", "false", "no")
-        return ctx.discovery.set_facet_favorite(kind, facet_id, fav, name=str(body.get("name") or ""), user_id=principal.user_id)
+        allowed = resolve_allowed_library_keys(ctx, principal)
+        name = ctx.discovery.resolve_facet_name(kind, facet_id, user_id=principal.user_id, allowed_library_keys=allowed)
+        if not name:
+            name = ctx.discovery.resolve_facet_name(kind, facet_id, explicit_name=str(body.get("name") or ""), user_id=principal.user_id, allowed_library_keys=allowed)
+        if not name:
+            raise HTTPException(status_code=404, detail="分类不存在")
+        return ctx.discovery.set_facet_favorite(kind, facet_id, fav, name=name, user_id=principal.user_id)
 
     @router.post("/facets/{kind}/{facet_id}/rating")
     async def v1_facet_rating(
@@ -303,13 +309,13 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/virtual-facets")
     def v1_virtual_facets(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return {"ok": True, "data": ctx.discovery.list_virtual_facets(user_id=principal.user_id, sign_fn=_sign_fn(ctx))}
+        return {"ok": True, "data": ctx.discovery.list_virtual_facets(user_id=principal.user_id, sign_fn=_sign_fn(ctx), allowed_library_keys=resolve_allowed_library_keys(ctx, principal))}
 
     @router.post("/virtual-facets/create")
     async def v1_virtual_facet_create(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
         try:
-            return {"ok": True, "data": ctx.discovery.create_virtual_facet(str(body.get("kind") or ""), str(body.get("name") or ""), user_id=principal.user_id)}
+            return {"ok": True, "data": ctx.discovery.create_virtual_facet(str(body.get("kind") or ""), str(body.get("name") or ""), user_id=principal.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, principal))}
         except FileExistsError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
@@ -815,6 +821,7 @@ def build_m35_router() -> APIRouter:
                 ck = str(r["canonical_key"]) if r else ""
         if not ck:
             raise HTTPException(status_code=400, detail="canonical_key 或 id/metadata_id 必填")
+        assert_item_allowed(ctx, principal, canonical_key=ck)
         liked = _parse_liked_flag(body)
         try:
             return ctx.media_exp.set_still_like(ck, str(body.get("url") or ""), ratio=float(body.get("ratio") or 0), liked=liked, user_id=principal.user_id)
@@ -950,6 +957,7 @@ def build_m35_router() -> APIRouter:
 
     @router.post("/subtitles/save")
     async def v1_sub_save(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(_user)
         body = await request.json()
         ck = str(body.get("canonical_key") or "")
         if ck:
@@ -1105,8 +1113,12 @@ def build_m35_router() -> APIRouter:
 
     @router.post("/subtitles/queue/add")
     async def v1_sub_queue_add(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(_user)
         body = await request.json()
-        return ctx.subtitles.queue_add(list(body.get("canonical_keys") or []), lang=str(body.get("lang") or "chs"))
+        keys = list(body.get("canonical_keys") or [])
+        for ck in keys:
+            assert_item_allowed(ctx, _user, canonical_key=ck)
+        return ctx.subtitles.queue_add(keys, lang=str(body.get("lang") or "chs"))
 
     @router.get("/subtitles/javzimu/status")
     def v1_javzimu_status(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

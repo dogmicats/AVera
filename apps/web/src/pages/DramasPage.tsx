@@ -199,6 +199,7 @@ export const DramasPage: React.FC = () => {
   // Rename state for local series detail
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState('');
+  const [heroBgBroken, setHeroBgBroken] = useState(false);
 
   // Source correction sheet from episode card
   const [correctionTarget, setCorrectionTarget] = useState<{
@@ -259,6 +260,10 @@ export const DramasPage: React.FC = () => {
       ) || null
     );
   }, [selectedSeriesKey, libraryItems]);
+
+  useEffect(() => {
+    setHeroBgBroken(false);
+  }, [selectedLocalDrama?.poster_url]);
 
   useEffect(() => {
     if (selectedSeriesKey.startsWith('item-') && selectedLocalDrama) {
@@ -463,11 +468,15 @@ export const DramasPage: React.FC = () => {
           <>
             {/* 剧集头图 */}
             <section className="relative rounded-3xl overflow-hidden border border-white/[0.1] bg-[#14101D] p-5 sm:p-6">
-              {drama.poster_url ? (
+              {drama.poster_url && !heroBgBroken ? (
                 <div className="pointer-events-none absolute inset-0 opacity-20 blur-2xl scale-110">
                   <img
                     src={transport.resolveMediaUrl(drama.poster_url)}
                     alt=""
+                    onLoad={(e) => {
+                      if (e.currentTarget.naturalWidth === 0) setHeroBgBroken(true);
+                    }}
+                    onError={() => setHeroBgBroken(true)}
                     className="w-full h-full object-cover"
                   />
                 </div>

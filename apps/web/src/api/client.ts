@@ -1619,11 +1619,16 @@ export async function fetchFacets(
   return page.items;
 }
 
-export async function toggleFacetFavorite(kind: string, facetId: number, favorite: boolean): Promise<void> {
+export async function toggleFacetFavorite(
+  kind: string,
+  facetId: number,
+  favorite: boolean,
+  name?: string,
+): Promise<void> {
   if (demo()) return;
   await transport.request(`/api/v1/facets/${encodeURIComponent(kind)}/${facetId}/favorite`, {
     method: 'POST',
-    body: JSON.stringify({ favorite }),
+    body: JSON.stringify({ favorite, ...(name ? { name } : {}) }),
   });
 }
 

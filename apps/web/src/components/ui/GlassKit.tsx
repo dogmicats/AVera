@@ -157,10 +157,10 @@ export const SectionHeader: React.FC<{
   badge?: string;
   action?: React.ReactNode;
 }> = ({ title, subtitle, badge, action }) => (
-  <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5 mb-4">
-    <div className="min-w-0">
+  <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5 mb-4 min-w-0 max-w-full">
+    <div className="min-w-0 flex-1">
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-        <h2 className="text-lg font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0">
+        <h2 className="text-lg font-bold tracking-tight text-[var(--text-primary)] break-words sm:whitespace-nowrap">
           {title}
         </h2>
         {badge ? (
@@ -170,7 +170,7 @@ export const SectionHeader: React.FC<{
         ) : null}
       </div>
       {subtitle ? (
-        <p className="text-xs text-[var(--text-dim)] mt-0.5 truncate">{subtitle}</p>
+        <p className="text-xs text-[var(--text-dim)] mt-0.5 leading-relaxed break-words">{subtitle}</p>
       ) : null}
     </div>
     {action ? <div className="shrink-0 flex flex-wrap items-center gap-2 max-w-full">{action}</div> : null}

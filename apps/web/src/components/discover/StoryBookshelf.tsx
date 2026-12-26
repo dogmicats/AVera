@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowRight,
@@ -145,6 +145,9 @@ export const ObiBookCard: React.FC<{
         {cover ? (
           <img
             src={transport.resolveMediaUrl(cover)}
+            onLoad={(e) => {
+              if (e.currentTarget.naturalWidth === 0) onCoverError(cover);
+            }}
             onError={() => onCoverError(cover)}
             alt={book.bookTitle}
             loading="lazy"
@@ -253,15 +256,34 @@ export const ObiBookCard: React.FC<{
 /* =========================================================================
  * 完整故事书架次级页（方案 B 暗金腰封画廊 + 方案 A 案头继续阅读条 + 选稿台未成书）
  * ========================================================================= */
+const VALID_BOOKSHELF_SORTS = new Set<BookshelfSort>(['recent_read', 'newest', 'progress', 'chapters', 'random']);
+
+function parseBookshelfTab(raw: string | null, defaultStoryOnly: boolean): 'written' | 'unwritten' {
+  if (raw === 'written' || raw === 'unwritten') return raw;
+  return defaultStoryOnly ? 'written' : 'unwritten';
+}
+
+function parseBookshelfSort(raw: string | null): BookshelfSort {
+  return raw && VALID_BOOKSHELF_SORTS.has(raw as BookshelfSort) ? (raw as BookshelfSort) : 'recent_read';
+}
+
+function parseBookshelfPage(raw: string | null): number {
+  const n = Number(raw || 0);
+  return Number.isInteger(n) && n >= 0 ? n : 0;
+}
+
 export const StoryBookshelfPanel: React.FC<{ defaultStoryOnly?: boolean }> = ({
   defaultStoryOnly = true,
 }) => {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const qc = useQueryClient();
-  const { authUser, pushToast } = useApp();
+  const { authUser, pushToast, bossMode } = useApp();
   const account = getArtworkAccountScope(authUser);
 
-  const [tab, setTab] = useState<'written' | 'unwritten'>(defaultStoryOnly ? 'written' : 'unwritten');
+  const [tab, setTab] = useState<'written' | 'unwritten'>(() =>
+    parseBookshelfTab(searchParams.get('bs_tab'), defaultStoryOnly),
+  );
   const [writingState, setWritingState] = useState<
     Record<number, { status: 'starting' | 'writing' | 'ready'; jobId?: string }>
   >({});
@@ -305,17 +327,71 @@ export const StoryBookshelfPanel: React.FC<{ defaultStoryOnly?: boolean }> = ({
       pushToast('启动后台写作失败，请检查网络连接或 AI 模型配置', 'danger');
     }
   };
-  const [sort, setSort] = useState<BookshelfSort>('recent_read');
+  const [sort, setSort] = useState<BookshelfSort>(() => parseBookshelfSort(searchParams.get('bs_sort')));
   const [sortOpen, setSortOpen] = useState(false);
   const [shuffleSeed, setShuffleSeed] = useState<number>(() => Math.floor(Date.now() / 1000) % 99991 + 1);
   const [spotlightSeed, setSpotlightSeed] = useState<number>(() => Math.floor(Date.now() / 1000) % 88883 + 7);
   const [draftMood, setDraftMood] = useState<DraftMood>('');
   const [draftRandom, setDraftRandom] = useState(false);
   const [draftSeed, setDraftSeed] = useState<number>(() => Math.floor(Date.now() / 1000) % 77773 + 13);
-  const [q, setQ] = useState('');
-  const [contentType, setContentType] = useState('');
-  const [page, setPage] = useState(0);
+  const [q, setQ] = useState(() => searchParams.get('bs_q') || '');
+  const [contentType, setContentType] = useState(() => searchParams.get('bs_ct') || '');
+  const [page, setPage] = useState(() => parseBookshelfPage(searchParams.get('bs_page')));
   const [failedCovers, setFailedCovers] = useState<ReadonlySet<string>>(new Set());
+
+  const defaultTab: 'written' | 'unwritten' = defaultStoryOnly ? 'written' : 'unwritten';
+  const serializeShelfState = (
+    t: 'written' | 'unwritten',
+    s: BookshelfSort,
+    queryText: string,
+    ct: string,
+    pg: number,
+  ) => JSON.stringify([t, s, queryText, ct, pg]);
+
+  const lastSyncedShelfRef = useRef<string>(
+    serializeShelfState(tab, sort, q, contentType, page),
+  );
+
+  // Sync URL -> state on external navigation (e.g. popstate while mounted)
+  useEffect(() => {
+    const urlTab = parseBookshelfTab(searchParams.get('bs_tab'), defaultStoryOnly);
+    const urlSort = parseBookshelfSort(searchParams.get('bs_sort'));
+    const urlQ = searchParams.get('bs_q') || '';
+    const urlCt = searchParams.get('bs_ct') || '';
+    const urlPage = parseBookshelfPage(searchParams.get('bs_page'));
+    const urlKey = serializeShelfState(urlTab, urlSort, urlQ, urlCt, urlPage);
+    if (urlKey === lastSyncedShelfRef.current) return;
+    lastSyncedShelfRef.current = urlKey;
+    setTab(urlTab);
+    setSort(urlSort);
+    setQ(urlQ);
+    setContentType(urlCt);
+    setPage(urlPage);
+  }, [searchParams, defaultStoryOnly]);
+
+  // Sync state -> URL (preserving unrelated params like tab=analyzed)
+  useEffect(() => {
+    const stateKey = serializeShelfState(tab, sort, q, contentType, page);
+    if (stateKey === lastSyncedShelfRef.current) return;
+    lastSyncedShelfRef.current = stateKey;
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (tab !== defaultTab) next.set('bs_tab', tab);
+        else next.delete('bs_tab');
+        if (sort !== 'recent_read') next.set('bs_sort', sort);
+        else next.delete('bs_sort');
+        if (q) next.set('bs_q', q);
+        else next.delete('bs_q');
+        if (contentType) next.set('bs_ct', contentType);
+        else next.delete('bs_ct');
+        if (page > 0) next.set('bs_page', String(page));
+        else next.delete('bs_page');
+        return next;
+      },
+      { replace: true },
+    );
+  }, [tab, sort, q, contentType, page, defaultTab, setSearchParams]);
 
   const markCoverFailed = (url: string) => {
     setFailedCovers((prev) => (prev.has(url) ? prev : new Set(prev).add(url)));
@@ -375,7 +451,7 @@ export const StoryBookshelfPanel: React.FC<{ defaultStoryOnly?: boolean }> = ({
         include_counts: true,
       }),
     placeholderData: (previous) => previous,
-    enabled: !transport.isDemoMode(),
+    enabled: !transport.isDemoMode() && !bossMode,
   });
 
   // Curated "今日选稿推荐" spotlight (shown below the written gallery)
@@ -394,7 +470,7 @@ export const StoryBookshelfPanel: React.FC<{ defaultStoryOnly?: boolean }> = ({
         seed: spotlightSeed,
         include_counts: true,
       }),
-    enabled: tab === 'written' && !q.trim() && !transport.isDemoMode(),
+    enabled: tab === 'written' && !q.trim() && !transport.isDemoMode() && !bossMode,
     staleTime: 60_000,
     placeholderData: (prev) => prev,
   });
@@ -690,6 +766,9 @@ export const StoryBookshelfPanel: React.FC<{ defaultStoryOnly?: boolean }> = ({
                   {continueBanner.cover && !failedCovers.has(continueBanner.cover) ? (
                     <img
                       src={transport.resolveMediaUrl(continueBanner.cover)}
+                      onLoad={(e) => {
+                        if (e.currentTarget.naturalWidth === 0) markCoverFailed(continueBanner.cover);
+                      }}
                       onError={() => markCoverFailed(continueBanner.cover)}
                       alt=""
                       className="w-full h-full object-cover object-[50%_18%]"
@@ -841,6 +920,11 @@ export const StoryBookshelfPanel: React.FC<{ defaultStoryOnly?: boolean }> = ({
                           !failedCovers.has(spotlightDraft.poster || spotlightDraft.fanart) ? (
                             <img
                               src={transport.resolveMediaUrl(spotlightDraft.poster || spotlightDraft.fanart)}
+                              onLoad={(e) => {
+                                if (e.currentTarget.naturalWidth === 0) {
+                                  markCoverFailed(spotlightDraft.poster || spotlightDraft.fanart);
+                                }
+                              }}
                               onError={() => markCoverFailed(spotlightDraft.poster || spotlightDraft.fanart)}
                               alt=""
                               className="w-full h-full object-cover object-[50%_20%] opacity-60 group-hover:opacity-80 transition-opacity"
@@ -1097,6 +1181,9 @@ export const StoryBookshelfPanel: React.FC<{ defaultStoryOnly?: boolean }> = ({
                       {art ? (
                         <img
                           src={transport.resolveMediaUrl(art)}
+                          onLoad={(e) => {
+                            if (e.currentTarget.naturalWidth === 0) markCoverFailed(art);
+                          }}
                           onError={() => markCoverFailed(art)}
                           alt=""
                           loading="lazy"

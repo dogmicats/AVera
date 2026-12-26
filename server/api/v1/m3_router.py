@@ -2388,9 +2388,11 @@ def build_m3_router() -> APIRouter:
     def subscribe_creator(
         creator_id: int,
         payload: CreatorSubscribePayload | None = None,
-        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        if principal.auth_mode == "cast" or (principal.auth_mode == "scoped_token" and getattr(principal, "token_scope", "") not in ("curate", "admin")):
+            raise HTTPException(status_code=403, detail="当前令牌无权修改创作者订阅")
         creator = _creator_profile(ctx, principal, creator_id)
         return _set_creator_subscription(ctx, creator_id, creator["name"],
                                          payload.subscribed if payload else None, principal.user_id)

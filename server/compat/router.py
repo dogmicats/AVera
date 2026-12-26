@@ -1026,8 +1026,8 @@ def build_compat_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        if visible:
-            allowed = resolve_allowed_library_keys(ctx, principal)
+        allowed = resolve_allowed_library_keys(ctx, principal)
+        if visible or allowed is not None:
             with ctx.db.catalog_for_user(principal.user_id) as conn:
                 total, rows = _visible_personal_page(conn, principal.user_id, allowed, limit=limit, offset=offset)
                 keys = [row["canonical_key"] for row in rows]
@@ -1057,15 +1057,23 @@ def build_compat_router() -> APIRouter:
         with ctx.db.user_db() as uconn:
             cks = [r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (principal.user_id,))]
         ids: list[int] = []
+        allowed = resolve_allowed_library_keys(ctx, principal)
+        visible_cks: set[str] = set()
         if cks:
             with ctx.db.catalog_for_user(principal.user_id) as cconn:
                 for i in range(0, len(cks), _SQLITE_IN_BATCH):
                     chunk = cks[i : i + _SQLITE_IN_BATCH]
                     ph = ",".join("?" * len(chunk))
-                    ids.extend(
-                        int(r["id"])
-                        for r in cconn.execute(f"SELECT id FROM catalog_items WHERE canonical_key IN ({ph})", tuple(chunk))
-                    )
+                    sql = f"SELECT id, canonical_key FROM catalog_items WHERE canonical_key IN ({ph})"
+                    args = list(chunk)
+                    if allowed is not None:
+                        sql += " AND EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id = catalog_items.id AND cs.library_key IN (SELECT value FROM json_each(?)))"
+                        args.append(json.dumps(sorted(allowed)))
+                    for r in cconn.execute(sql, args):
+                        ids.append(int(r["id"]))
+                        visible_cks.add(r["canonical_key"])
+        if allowed is not None:
+            cks = [ck for ck in cks if ck in visible_cks]
         return {"ids": ids, "canonical_keys": cks}
 
     @router.put("/favorites/{item_id}")
@@ -1279,6 +1287,15 @@ def build_compat_router() -> APIRouter:
                 "SELECT canonical_key, position, duration, finished, plays, played_at FROM history WHERE user_id = ?",
                 (principal.user_id,),
             ).fetchall()
+        allowed = resolve_allowed_library_keys(ctx, principal)
+        if allowed is not None:
+            with ctx.db.catalog_for_user(principal.user_id) as cconn:
+                visible = {r[0] for r in cconn.execute(
+                    "SELECT canonical_key FROM catalog_items WHERE EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id = catalog_items.id AND cs.library_key IN (SELECT value FROM json_each(?)))",
+                    (json.dumps(sorted(allowed)),))}
+            fav_cks = [ck for ck in fav_cks if ck in visible]
+            rated_rows = [r for r in rated_rows if r["canonical_key"] in visible]
+            history = [r for r in history if r["canonical_key"] in visible]
         today = dt.date.today()
         implicit = {r["canonical_key"]: watch_weight(r, today) for r in history}
         disliked = {r["canonical_key"] for r in rated_rows if r["score"] <= 2}

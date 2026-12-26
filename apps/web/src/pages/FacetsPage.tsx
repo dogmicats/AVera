@@ -43,6 +43,24 @@ function posterUrlsOf(f: FacetItem): string[] {
     .filter(Boolean);
 }
 
+function facetItemKey(f: FacetItem): string {
+  const vf = f as FacetItem & { isVirtual?: boolean; is_virtual?: boolean };
+  const isVirtual = Boolean(vf.isVirtual || vf.is_virtual || f.id === 0);
+  return `${isVirtual ? 'v' : 'n'}-${f.id}-${f.name}`;
+}
+
+const VALID_FACET_SORTS = new Set(['count', 'name', 'recent_update', 'recent_release', 'random', 'my_rating']);
+
+function parseFacetSort(raw: string | null, kind: FacetKind): string {
+  const allowed = (kind === 'tag' || kind === 'series' ? SORT_OPTIONS.time : SORT_OPTIONS.basic).map((o) => o.key);
+  if (raw && VALID_FACET_SORTS.has(raw) && allowed.includes(raw)) return raw;
+  return 'count';
+}
+
+function parseFacetOrder(raw: string | null): 'asc' | 'desc' {
+  return raw === 'asc' ? 'asc' : 'desc';
+}
+
 /**
  * 独立分类页（1:1 对齐旧版鸿蒙 FacetsTab.ets）：
  * - 标签 / 系列 / 我的标签：3 张海报无缝横向拼贴铺满卡片 + 底部暗渐变压字 + 右上角收藏心
@@ -53,7 +71,7 @@ export const FacetsPage: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { pushToast } = useApp();
+  const { pushToast, bossMode } = useApp();
   const memoryAccess = useMemoryAccess();
 
   const requestedKind = searchParams.get('kind');
@@ -67,7 +85,7 @@ export const FacetsPage: React.FC = () => {
   const { data: smartGroups = [] } = useQuery({
     queryKey: ['smart-groups'],
     queryFn: fetchSmartGroupsV1,
-    enabled: Boolean(groupKey) && !transport.isDemoMode(),
+    enabled: Boolean(groupKey) && !transport.isDemoMode() && !bossMode,
   });
   const activeGroup = smartGroups.find((g) => g.group_key === groupKey);
   const clearGroupScope = () => {
@@ -75,11 +93,58 @@ export const FacetsPage: React.FC = () => {
     next.delete('group');
     setSearchParams(next, { replace: true });
   };
-  const [q, setQ] = useState('');
-  const [sortBy, setSortBy] = useState('count');
-  const [order, setOrder] = useState<'asc' | 'desc'>('desc');
-  const [onlyFav, setOnlyFav] = useState(false);
-  const [logoFailed, setLogoFailed] = useState<Record<number, boolean>>({});
+  const [q, setQ] = useState(() => searchParams.get('q') || '');
+  const [sortBy, setSortBy] = useState(() => parseFacetSort(searchParams.get('sort'), kind));
+  const [order, setOrder] = useState<'asc' | 'desc'>(() => parseFacetOrder(searchParams.get('order')));
+  const [onlyFav, setOnlyFav] = useState(() => searchParams.get('fav') === '1');
+  const [logoFailed, setLogoFailed] = useState<Record<string, boolean>>({});
+  const [failedImgs, setFailedImgs] = useState<ReadonlySet<string>>(new Set());
+  const markImgFailed = (url?: string | null) => {
+    if (!url) return;
+    setFailedImgs((prev) => (prev.has(url) ? prev : new Set(prev).add(url)));
+  };
+
+  const serializeFacetFilter = (queryText: string, s: string, ord: 'asc' | 'desc', fav: boolean) =>
+    JSON.stringify([queryText, s, ord, fav]);
+  const lastSyncedFacetRef = useRef<string>(serializeFacetFilter(q, sortBy, order, onlyFav));
+
+  // Sync URL -> state (e.g. browser back/forward while mounted)
+  useEffect(() => {
+    const urlQ = searchParams.get('q') || '';
+    const urlSort = parseFacetSort(searchParams.get('sort'), kind);
+    const urlOrder = parseFacetOrder(searchParams.get('order'));
+    const urlFav = searchParams.get('fav') === '1';
+    const urlKey = serializeFacetFilter(urlQ, urlSort, urlOrder, urlFav);
+    if (urlKey === lastSyncedFacetRef.current) return;
+    lastSyncedFacetRef.current = urlKey;
+    setQ(urlQ);
+    setSortBy(urlSort);
+    setOrder(urlOrder);
+    setOnlyFav(urlFav);
+  }, [searchParams, kind]);
+
+  // Sync state -> URL (preserving kind & group)
+  useEffect(() => {
+    const stateKey = serializeFacetFilter(q, sortBy, order, onlyFav);
+    if (stateKey === lastSyncedFacetRef.current) return;
+    lastSyncedFacetRef.current = stateKey;
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (!next.get('kind') && kind !== 'tag') next.set('kind', kind);
+        if (q) next.set('q', q);
+        else next.delete('q');
+        if (sortBy && sortBy !== 'count') next.set('sort', sortBy);
+        else next.delete('sort');
+        if (order !== 'desc') next.set('order', order);
+        else next.delete('order');
+        if (onlyFav && kind !== 'user_tag') next.set('fav', '1');
+        else next.delete('fav');
+        return next;
+      },
+      { replace: true },
+    );
+  }, [q, sortBy, order, onlyFav, kind, setSearchParams]);
 
   const isLane = kind === 'director' || kind === 'studio';
   const isUserTag = kind === 'user_tag';
@@ -114,7 +179,7 @@ export const FacetsPage: React.FC = () => {
     queryFn: ({ pageParam }) =>
       fetchFacetsPage(kind, q, { sort: sortBy, order, favorite: effectiveOnlyFav, groupKey: groupKey || undefined, limit: PAGE_SIZE, offset: pageParam }),
     getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.offset + lastPage.limit : undefined),
-    enabled: !isUserTag || memoryAccess.enabled,
+    enabled: (!isUserTag || memoryAccess.enabled) && !bossMode,
   });
 
   const facets = useMemo(() => {
@@ -122,7 +187,7 @@ export const FacetsPage: React.FC = () => {
     const out: FacetItem[] = [];
     for (const pg of facetsPages?.pages ?? []) {
       for (const it of pg.items) {
-        const k = `${it.id}:${it.name}`;
+        const k = facetItemKey(it);
         if (!seen.has(k)) {
           seen.add(k);
           out.push(it);
@@ -158,19 +223,23 @@ export const FacetsPage: React.FC = () => {
   }, [fetchNextFacets, hasMore, loadingMore]);
 
   const switchKind = (next: FacetKind) => {
+    const nextFav = next === 'user_tag' ? false : onlyFav;
+    lastSyncedFacetRef.current = serializeFacetFilter('', 'count', 'desc', nextFav);
     setQ('');
     setSortBy('count');
     setOrder('desc');
+    if (next === 'user_tag') setOnlyFav(false);
     const sp: Record<string, string> = { kind: next };
     if (groupKey) sp.group = groupKey;
-    setSearchParams(sp);
+    if (nextFav) sp.fav = '1';
+    setSearchParams(sp, { replace: true });
   };
 
   const handleToggleFav = async (e: React.MouseEvent, f: FacetItem) => {
     e.stopPropagation();
     const cur = Boolean(f.is_favorite ?? f.favorite);
     try {
-      await toggleFacetFavorite(kind, f.id, !cur);
+      await toggleFacetFavorite(kind, f.id, !cur, f.name);
       pushToast(!cur ? `已收藏「${f.name}」` : `已取消收藏「${f.name}」`, 'accent');
       void qc.invalidateQueries({ queryKey: ['facets-page', kind] });
     } catch {
@@ -320,29 +389,39 @@ export const FacetsPage: React.FC = () => {
         /* 导演 / 制片商：长条海报拼贴卡（1:1 对齐 FacetsTab.ets LaneCell） */
         <div className="space-y-3">
           {facets.map((f) => {
-            const posters = posterUrlsOf(f);
+            const fKey = facetItemKey(f);
+            const coverUrl = f.cover && !failedImgs.has(f.cover) ? f.cover : '';
+            const posters = posterUrlsOf(f).filter((p) => !failedImgs.has(p));
             const isFav = Boolean(f.is_favorite ?? f.favorite);
             const subParts = [`${f.count} 部`];
             if (Array.isArray(f.prefixes) && f.prefixes.length > 0) subParts.push(f.prefixes.join('/'));
             if (f.last_release) subParts.push(`最近 ${f.last_release}`);
+            const returnQs = searchParams.toString();
 
             return (
               <div
-                key={f.id}
+                key={fKey}
                 onClick={() =>
                   navigate(`/library?facetKind=${kind}&facetName=${encodeURIComponent(f.name)}`, {
-                    state: { returnTo: `/facets?kind=${kind}`, returnLabel: `返回${KIND_TABS.find((t) => t.key === kind)?.label || '分类'}` },
+                    state: {
+                      returnTo: returnQs ? `/facets?${returnQs}` : `/facets?kind=${kind}`,
+                      returnLabel: `返回${KIND_TABS.find((t) => t.key === kind)?.label || '分类'}`,
+                    },
                   })
                 }
                 className="group relative h-[112px] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] bg-[var(--card-hi)] cursor-pointer transition-all"
               >
                 {/* 铺满整条的海报墙（优先自定义封面，否则均分展示海报） */}
-                <div className="absolute inset-0 flex">
-                  {f.cover ? (
+                <div className="absolute inset-0 flex bg-gradient-to-r from-[#1c1526] via-[#15121d] to-[#120f17]">
+                  {coverUrl ? (
                     <img
-                      src={transport.resolveMediaUrl(f.cover)}
+                      src={transport.resolveMediaUrl(coverUrl)}
                       alt={f.name}
                       loading="lazy"
+                      onLoad={(e) => {
+                        if (e.currentTarget.naturalWidth === 0) markImgFailed(coverUrl);
+                      }}
+                      onError={() => markImgFailed(coverUrl)}
                       className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-500"
                     />
                   ) : posters.length === 0 ? (
@@ -352,10 +431,14 @@ export const FacetsPage: React.FC = () => {
                   ) : (
                     posters.slice(0, 8).map((p, idx) => (
                       <img
-                        key={`${f.id}-lp-${idx}`}
+                        key={`${fKey}-lp-${idx}`}
                         src={transport.resolveMediaUrl(p)}
                         alt=""
                         loading="lazy"
+                        onLoad={(e) => {
+                          if (e.currentTarget.naturalWidth === 0) markImgFailed(p);
+                        }}
+                        onError={() => markImgFailed(p)}
                         style={{ width: `${100 / Math.min(8, posters.length)}%` }}
                         className="h-full object-cover object-[50%_18%] shrink-0"
                       />
@@ -375,11 +458,16 @@ export const FacetsPage: React.FC = () => {
                 <div className="relative z-10 h-full px-4 py-3 flex items-end gap-3 max-w-[65%]">
                   {kind === 'studio' ? (
                     <div className="w-11 h-11 rounded-full overflow-hidden bg-[var(--card-hi)] border border-white/20 shrink-0 flex items-center justify-center shadow-lg">
-                      {f.logo && !logoFailed[f.id] ? (
+                      {f.logo && !logoFailed[fKey] ? (
                         <img
                           src={transport.resolveMediaUrl(f.logo)}
                           alt={f.name}
-                          onError={() => setLogoFailed((prev) => ({ ...prev, [f.id]: true }))}
+                          onLoad={(e) => {
+                            if (e.currentTarget.naturalWidth === 0) {
+                              setLogoFailed((prev) => ({ ...prev, [fKey]: true }));
+                            }
+                          }}
+                          onError={() => setLogoFailed((prev) => ({ ...prev, [fKey]: true }))}
                           className="w-full h-full object-contain bg-white/90 p-0.5"
                         />
                       ) : (
@@ -414,34 +502,47 @@ export const FacetsPage: React.FC = () => {
         /* 标签 / 系列 / 我的标签：3 海报并排封面卡（1:1 对齐 FacetsTab.ets Cell） */
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5">
           {facets.map((f) => {
-            const posters = posterUrlsOf(f);
+            const fKey = facetItemKey(f);
+            const coverUrl = f.cover && !failedImgs.has(f.cover) ? f.cover : '';
+            const posters = posterUrlsOf(f).filter((p) => !failedImgs.has(p));
             const isFav = Boolean(f.is_favorite ?? f.favorite);
+            const returnQs = searchParams.toString();
             return (
               <div
-                key={f.id}
+                key={fKey}
                 onClick={() => {
                   if (isUserTag) {
                     const tagId = Number(f.id);
                     if (!Number.isSafeInteger(tagId) || tagId <= 0) return;
                     if (memoryAccess.enabled) rememberPersonalTagName(memoryAccess.scope, tagId, f.name);
                     navigate(`/library?facetKind=user_tag_id&facetName=${tagId}`, {
-                      state: { returnTo: '/facets?kind=user_tag', returnLabel: '返回我的标签' },
+                      state: {
+                        returnTo: returnQs ? `/facets?${returnQs}` : '/facets?kind=user_tag',
+                        returnLabel: '返回我的标签',
+                      },
                     });
                     return;
                   }
                   navigate(`/library?facetKind=${kind}&facetName=${encodeURIComponent(f.name)}`, {
-                    state: { returnTo: `/facets?kind=${kind}`, returnLabel: `返回${KIND_TABS.find((t) => t.key === kind)?.label || '分类'}` },
+                    state: {
+                      returnTo: returnQs ? `/facets?${returnQs}` : `/facets?kind=${kind}`,
+                      returnLabel: `返回${KIND_TABS.find((t) => t.key === kind)?.label || '分类'}`,
+                    },
                   });
                 }}
                 className="group relative h-[118px] rounded-xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] bg-[var(--card-hi)] cursor-pointer transition-all"
               >
                 {/* 最多 3 张海报无缝并排铺满卡片 */}
-                <div className="absolute inset-0 flex gap-[1px] bg-black/40">
-                  {f.cover ? (
+                <div className="absolute inset-0 flex gap-[1px] bg-gradient-to-br from-[#22172c] via-[#171220] to-[#110e17]">
+                  {coverUrl ? (
                     <img
-                      src={transport.resolveMediaUrl(f.cover)}
+                      src={transport.resolveMediaUrl(coverUrl)}
                       alt={f.name}
                       loading="lazy"
+                      onLoad={(e) => {
+                        if (e.currentTarget.naturalWidth === 0) markImgFailed(coverUrl);
+                      }}
+                      onError={() => markImgFailed(coverUrl)}
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
                     />
                   ) : posters.length === 0 ? (
@@ -451,10 +552,14 @@ export const FacetsPage: React.FC = () => {
                   ) : (
                     posters.slice(0, 3).map((p, idx) => (
                       <img
-                        key={`${f.id}-fp-${idx}`}
+                        key={`${fKey}-fp-${idx}`}
                         src={transport.resolveMediaUrl(p)}
                         alt=""
                         loading="lazy"
+                        onLoad={(e) => {
+                          if (e.currentTarget.naturalWidth === 0) markImgFailed(p);
+                        }}
+                        onError={() => markImgFailed(p)}
                         style={{ width: `${100 / Math.min(3, posters.length)}%` }}
                         className="h-full object-cover group-hover:scale-105 transition-transform duration-500"
                       />

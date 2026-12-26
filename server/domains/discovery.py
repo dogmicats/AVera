@@ -646,12 +646,18 @@ class DiscoveryDomainService:
                     slot["lastIngest"] = upd
         return buckets
 
-    def resolve_facet_name(self, kind: str, facet_id: int, explicit_name: str = "", *, user_id: int = 1) -> str:
+    def resolve_facet_name(self, kind: str, facet_id: int, explicit_name: str = "", *, user_id: int = 1, allowed_library_keys: set[str] | None = None) -> str:
+        buckets = self._collect_native_facets(kind, user_id=user_id, allowed_library_keys=allowed_library_keys)
+        names = set(buckets)
+        if kind in ("series", "tag"):
+            names.update(v["name"] for v in self.list_virtual_facets(user_id=user_id, allowed_library_keys=allowed_library_keys)["items"] if v["kind"] == kind and (v["films"] or v["owned"]))
         if explicit_name.strip():
-            return explicit_name.strip()
-        buckets = self._collect_native_facets(kind, user_id=user_id)
+            return explicit_name.strip() if explicit_name.strip() in names else ""
         for nm, b in buckets.items():
             if int(b["id"]) == int(facet_id):
+                return nm
+        for nm in names:
+            if stable_facet_id(kind, nm) == int(facet_id):
                 return nm
         return ""
 
@@ -783,19 +789,26 @@ class DiscoveryDomainService:
 
         # Inject virtual facets on offset == 0 for series/tag (max 20)
         if off == 0 and kind in ("series", "tag"):
-            vf = self.list_virtual_facets(user_id=user_id, sign_fn=sign_fn)["items"]
+            vf = self.list_virtual_facets(user_id=user_id, sign_fn=sign_fn, allowed_library_keys=allowed_library_keys)["items"]
             native_names = set(buckets.keys())
             injected: list[dict[str, Any]] = []
             for v in vf:
                 if v["kind"] != kind or v["name"] in native_names:
                     continue
+                if allowed_library_keys is not None and not v["films"] and not v["owned"]:
+                    continue
+                is_fav = v["name"] in fav_keys
+                if favorite is not None and favorite != is_fav:
+                    continue
                 if q_low and q_low not in norm_query(v["name"]).lower() and q_low not in v["name"].lower():
                     continue
                 injected.append({
-                    "id": 0,
+                    "id": stable_facet_id(kind, v["name"]),
                     "name": v["name"],
                     "count": v["films"],
-                    "isFavorite": False,
+                    "isFavorite": is_fav,
+                    "favorite": is_fav,
+                    "is_favorite": is_fav,
                     "myRating": 0,
                     "posters": v["posters"],
                     "posterItems": [],
@@ -839,8 +852,8 @@ class DiscoveryDomainService:
         allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         p = dict(params or {})
-        resolved_name = self.resolve_facet_name(kind, facet_id, explicit_name=name, user_id=user_id)
-        is_virtual = facet_id == 0
+        resolved_name = self.resolve_facet_name(kind, facet_id, explicit_name=name, user_id=user_id, allowed_library_keys=allowed_library_keys)
+        is_virtual = bool(resolved_name and resolved_name not in self._collect_native_facets(kind, user_id=user_id, allowed_library_keys=allowed_library_keys))
         if not resolved_name:
             return {
                 "kind": kind,
@@ -925,7 +938,7 @@ class DiscoveryDomainService:
         user_id: int = 1,
         allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
-        resolved = self.resolve_facet_name(kind, facet_id, explicit_name=name, user_id=user_id)
+        resolved = self.resolve_facet_name(kind, facet_id, explicit_name=name, user_id=user_id, allowed_library_keys=allowed_library_keys)
         lim = max(1, min(int(limit or 16), 64))
         with self.db.user_db() as uconn:
             tagged = {r[0] for r in uconn.execute(
@@ -975,6 +988,7 @@ class DiscoveryDomainService:
         user_id: int | None = None,
         limit: int = 40,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         lim = max(1, min(int(limit or 40), 80))
         tokens = _parse_str_csv(tags_raw, max_items=8)
@@ -982,7 +996,7 @@ class DiscoveryDomainService:
             return {"items": [], "total": 0, "tags": []}
 
         # Resolve tag IDs or direct tag names
-        tag_buckets = self._collect_native_facets("tag", user_id=user_id)
+        tag_buckets = self._collect_native_facets("tag", user_id=user_id, allowed_library_keys=allowed_library_keys)
         id_to_tag = {int(b["id"]): nm for nm, b in tag_buckets.items()}
         wanted_names: list[str] = []
         parsed_ids: list[int] = []
@@ -1002,10 +1016,16 @@ class DiscoveryDomainService:
         series_tags: dict[str, set[str]] = {}
         series_counts: Counter[str] = Counter()
         series_sample: dict[str, int] = {}
+        sg = getattr(self, "smart_groups", None) or getattr(getattr(self, "qb", None), "smart_groups", None)
+        hidden = sg.get_hidden_item_ids(scope="catalog", user_id=user_id) if sg is not None and user_id is not None else set()
         with self.db.catalog_for_user(user_id) as cconn:
             for r in cconn.execute(
-                "SELECT id, series, tags_json, poster_path FROM catalog_items WHERE series != '' ORDER BY id ASC"
+                "SELECT id, series, tags_json, poster_path FROM catalog_items WHERE series != '' "
+                + ("AND EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id=catalog_items.id AND cs.library_key IN (SELECT value FROM json_each(?))) " if allowed_library_keys is not None else "")
+                + "ORDER BY id ASC", (json.dumps(sorted(allowed_library_keys)),) if allowed_library_keys is not None else ()
             ):
+                if int(r["id"]) in hidden:
+                    continue
                 sname = str(r["series"]).strip()
                 if not sname:
                     continue
@@ -1095,14 +1115,18 @@ class DiscoveryDomainService:
         *,
         user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
-        native_series = set(self._collect_native_facets("series", user_id=user_id).keys())
-        native_tags = set(self._collect_native_facets("tag", user_id=user_id).keys())
+        native_series = set(self._collect_native_facets("series", user_id=user_id, allowed_library_keys=allowed_library_keys).keys())
+        native_tags = set(self._collect_native_facets("tag", user_id=user_id, allowed_library_keys=allowed_library_keys).keys())
 
         vf_cks: dict[tuple[str, str], set[str]] = {}
+        owned: set[tuple[str, str]] = set()
         with self.db.user_db() as uconn:
             for r in uconn.execute("SELECT kind, name FROM self_facets WHERE user_id = ?", (user_id,)):
-                vf_cks.setdefault((str(r["kind"]), str(r["name"])), set())
+                key = (str(r["kind"]), str(r["name"]))
+                owned.add(key)
+                vf_cks.setdefault(key, set())
             for r in uconn.execute("SELECT canonical_key, fields_json FROM meta_override WHERE user_id = ?", (user_id,)):
                 try:
                     f = json.loads(r["fields_json"] or "{}")
@@ -1124,6 +1148,11 @@ class DiscoveryDomainService:
             }
 
         all_cks = sorted({ck for s in vf_cks.values() for ck in s})
+        if allowed_library_keys is not None and all_cks:
+            with self.db.catalog_for_user(user_id) as cconn:
+                visible = {r[0] for r in cconn.execute("SELECT canonical_key FROM catalog_items WHERE EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id=catalog_items.id AND cs.library_key IN (SELECT value FROM json_each(?)))", (json.dumps(sorted(allowed_library_keys)),))}
+            vf_cks = {key: cks & visible for key, cks in vf_cks.items()}
+            all_cks = sorted({ck for cks in vf_cks.values() for ck in cks})
         ck_poster: dict[str, str] = {}
         if all_cks and sign_fn:
             with self.db.catalog_for_user(user_id) as cconn:
@@ -1139,23 +1168,26 @@ class DiscoveryDomainService:
 
         items = []
         for (kind, name), cks in sorted(vf_cks.items(), key=lambda kv: (-len(kv[1]), kv[0][1])):
+            if allowed_library_keys is not None and not cks and (kind, name) not in owned:
+                continue
             posters = [ck_poster[ck] for ck in sorted(cks) if ck in ck_poster][:4]
             items.append({
                 "kind": kind,
                 "name": name,
+                "owned": (kind, name) in owned,
                 "films": len(cks),
                 "cover": cover_map.get((kind, name), ""),
                 "posters": posters,
             })
         return {"items": items, "total": len(items)}
 
-    def create_virtual_facet(self, kind: str, name: str, *, user_id: int = 1) -> dict[str, Any]:
+    def create_virtual_facet(self, kind: str, name: str, *, user_id: int = 1, allowed_library_keys: set[str] | None = None) -> dict[str, Any]:
         if kind not in ("series", "tag"):
             raise ValueError("仅支持自建 series 或 tag 分类")
         nm = name.strip()
         if not nm or len(nm) > 60:
             raise ValueError("名称需为 1–60 个字符")
-        if nm in self._collect_native_facets(kind, user_id=user_id):
+        if nm in self._collect_native_facets(kind, user_id=user_id, allowed_library_keys=allowed_library_keys):
             raise FileExistsError(f"片库中已存在同名 {kind}：{nm}")
         with self.db.user_db() as uconn:
             uconn.execute(
@@ -1851,6 +1883,8 @@ class DiscoveryDomainService:
                         return by_name
             except (OSError, ValueError, AttributeError):
                 pass
+        if not self.discovery_enabled:
+            return gf["by_name"]
         if "PYTEST_CURRENT_TEST" in os.environ and self.vision._transport is None:
             return gf["by_name"]
         if not blocking and time.time() < gf["retry"]:
@@ -1913,6 +1947,10 @@ class DiscoveryDomainService:
 
 
     def _probe_gf_urls_worker(self, urls: list[str]) -> None:
+        if not self.discovery_enabled:
+            for url in urls:
+                self._gf_probe_inflight.discard(url)
+            return
         from concurrent.futures import ThreadPoolExecutor
         now = time.time()
 
@@ -1941,6 +1979,8 @@ class DiscoveryDomainService:
         默认 non-blocking（演员详情页 0ms 返回不卡 2.5~5s，未缓存链接交给后台并发 HEAD 验活与指纹采集）。
         """
         if not urls:
+            return []
+        if not self.discovery_enabled:
             return []
         import threading
         now = time.time()
@@ -3613,7 +3653,18 @@ class DiscoveryDomainService:
     # 4. Curation: Static Collections, Watch Later, Ratings, History Delete
     # ------------------------------------------------------------------
 
-    def list_collections(self, *, user_id: int = 1) -> dict[str, Any]:
+    def list_collections(self, *, user_id: int = 1, allowed_library_keys: set[str] | None = None) -> dict[str, Any]:
+        if allowed_library_keys is not None:
+            with self.db.catalog_for_user(user_id) as conn:
+                args = (json.dumps(sorted(allowed_library_keys)), user_id)
+                visible = "SELECT i.canonical_key FROM catalog_items i WHERE EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id=i.id AND cs.library_key IN (SELECT value FROM json_each(?)))"
+                rows = conn.execute(
+                    "SELECT c.id, c.name, c.created_at, COUNT(ci.canonical_key) AS n FROM personal.collections c "
+                    "LEFT JOIN personal.collection_items ci ON ci.collection_id=c.id AND ci.canonical_key IN (" + visible + ") "
+                    "WHERE c.user_id=? AND c.kind='static' GROUP BY c.id ORDER BY c.id", args).fetchall()
+                placed = conn.execute("SELECT COUNT(DISTINCT canonical_key) FROM personal.collection_items WHERE canonical_key IN (" + visible + ") AND user_id=?", args).fetchone()[0]
+                favs = conn.execute("SELECT COUNT(*) FROM personal.favorites WHERE canonical_key IN (" + visible + ") AND user_id=?", args).fetchone()[0]
+            return {"items": [{"id": int(r["id"]), "name": str(r["name"]), "created_at": str(r["created_at"]), "n": int(r["n"])} for r in rows], "placed": int(placed), "favorites": int(favs)}
         with self.db.user_db() as uconn:
             rows = uconn.execute(
                 "SELECT c.id, c.name, c.created_at, COUNT(ci.canonical_key) AS n "

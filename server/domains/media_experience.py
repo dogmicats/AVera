@@ -2082,6 +2082,7 @@ class MediaExperienceDomainService:
         duration: int = 900,
         width: int = 320,
         user_id: int = 1,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         if kind not in COVER_KINDS:
             raise ValueError(f"不支持的封面类别：{kind}")
@@ -2094,6 +2095,8 @@ class MediaExperienceDomainService:
                     lr = cconn.execute("SELECT library_key FROM libraries WHERE id = ?", (int(key[4:]),)).fetchone()
                     if lr:
                         lib_key = str(lr["library_key"])
+                if allowed_library_keys is not None and lib_key not in allowed_library_keys:
+                    raise ValueError("当前账号未被授权访问该媒体库")
                 for r in cconn.execute(
                     "SELECT DISTINCT ci.poster_path FROM catalog_items ci "
                     "JOIN catalog_sources cs ON cs.item_id = ci.id "
@@ -2104,7 +2107,9 @@ class MediaExperienceDomainService:
                     cands.append(str(r["poster_path"]))
             else:
                 for r in cconn.execute(
-                    "SELECT poster_path, actors_json, tags_json, series, studio FROM catalog_items ORDER BY release_date DESC, id DESC"
+                    "SELECT poster_path, actors_json, tags_json, series, studio FROM catalog_items "
+                    + ("WHERE EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id=catalog_items.id AND cs.library_key IN (SELECT value FROM json_each(?))) " if allowed_library_keys is not None else "")
+                    + "ORDER BY release_date DESC, id DESC", (json.dumps(sorted(allowed_library_keys)),) if allowed_library_keys is not None else ()
                 ):
                     hit = (
                         (kind == "series" and str(r["series"] or "") == key)

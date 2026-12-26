@@ -200,7 +200,7 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
 }) => {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { pushToast, authUser, openLightbox } = useApp();
+  const { pushToast, authUser, openLightbox, bossMode, lightbox } = useApp();
 
   const authKey = authUser ? `${authUser.id ?? 'user'}:${authUser.role ?? ''}` : 'guest';
   const actionGenRef = useRef(0);
@@ -327,6 +327,25 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
     };
   }, [authKey]);
 
+  useEffect(() => {
+    if (!bossMode) return;
+    job.current += 1;
+    setSniffModal(null);
+  }, [bossMode]);
+
+  useEffect(() => {
+    if (!sniffModal || bossMode || Boolean(lightbox)) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      job.current += 1;
+      setSniffModal(null);
+    };
+    window.addEventListener('keydown', onEsc, true);
+    return () => window.removeEventListener('keydown', onEsc, true);
+  }, [sniffModal, bossMode, lightbox]);
+
   const [publicSources, setPublicSources] = useState(['sukebei']);
 
   const handleAdHocSniff = async (c: Pick<CreatorDiscoverProfile, 'canonical_name'> & Partial<CreatorDiscoverProfile>) => {
@@ -431,7 +450,7 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
       limit,
       group,
     ],
-    enabled: canFetchMode,
+    enabled: canFetchMode && !bossMode,
     queryFn: () =>
       fetchDiscover
         ? fetchDiscover({
@@ -471,16 +490,17 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
   const { data: sourcesInfo, refetch: refetchSources } = useQuery({
     queryKey: ['v1-creator-discover-sources', authKey],
     queryFn: fetchCreatorDiscoverSourcesV1,
+    enabled: !bossMode,
     staleTime: 60_000,
   });
 
   useEffect(() => {
-    if (!data?.visuals_warming || !canFetchMode) return;
+    if (!data?.visuals_warming || !canFetchMode || bossMode) return;
     const tid = window.setTimeout(() => {
       void refetch();
     }, 3500);
     return () => window.clearTimeout(tid);
-  }, [data?.visuals_warming, dataUpdatedAt, refetch, canFetchMode]);
+  }, [data?.visuals_warming, dataUpdatedAt, refetch, canFetchMode, bossMode]);
 
   const items: DiscoverProfileCompat[] = (data?.items ?? []) as DiscoverProfileCompat[];
   const categories = data?.categories ?? [
@@ -1702,6 +1722,14 @@ function CoverPicker({ owner, afterSave }: { owner: string; afterSave?: () => vo
   const [open, setOpen] = useState(!!afterSave);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+  const [failedCandidates, setFailedCandidates] = useState<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    setFailedCandidates(new Set());
+  }, [owner, open]);
+  const markCandidateFailed = (url: string) => {
+    if (!url) return;
+    setFailedCandidates((prev) => (prev.has(url) ? prev : new Set(prev).add(url)));
+  };
   const { captureSession, authUser } = useApp();
   const endpoint = '/api/v1/creators/discover/picture';
   const pictures = useQuery({
@@ -1785,22 +1813,28 @@ function CoverPicker({ owner, afterSave }: { owner: string; afterSave?: () => vo
               <>
                 <p className="text-[var(--text-dim)]">确认是本人后点击设为榜单封面。</p>
                 <div className="flex gap-2 flex-wrap">
-                  {pictures.data.candidates.map((url, i) => (
-                    <button
-                      key={url}
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void save(url)}
-                      aria-label={`使用第${i + 1}张作为榜单封面`}
-                      className="cursor-pointer"
-                    >
-                      <img
-                        src={transport.resolveMediaUrl(url)}
-                        className="rounded-lg w-20 h-24 object-cover"
-                        alt="待确认"
-                      />
-                    </button>
-                  ))}
+                  {pictures.data.candidates
+                    .filter((url) => !failedCandidates.has(url))
+                    .map((url, i) => (
+                      <button
+                        key={url}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void save(url)}
+                        aria-label={`使用第${i + 1}张作为榜单封面`}
+                        className="cursor-pointer"
+                      >
+                        <img
+                          src={transport.resolveMediaUrl(url)}
+                          onLoad={(e) => {
+                            if (e.currentTarget.naturalWidth === 0) markCandidateFailed(url);
+                          }}
+                          onError={() => markCandidateFailed(url)}
+                          className="rounded-lg w-20 h-24 object-cover"
+                          alt="待确认"
+                        />
+                      </button>
+                    ))}
                 </div>
               </>
             )}

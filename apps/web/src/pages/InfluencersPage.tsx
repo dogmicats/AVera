@@ -58,6 +58,19 @@ type FeedScope = 'all' | 'unassigned';
 type FeedLength = 'all' | 'long' | 'short';
 type FeedSort = 'latest' | 'duration_desc' | 'random';
 
+function parseCreatorSort(raw: string | null): CreatorSort {
+  return raw === 'latest_source' || raw === 'random' ? raw : 'count_desc';
+}
+function parseFeedScope(raw: string | null): FeedScope {
+  return raw === 'unassigned' ? 'unassigned' : 'all';
+}
+function parseFeedLength(raw: string | null): FeedLength {
+  return raw === 'long' || raw === 'short' ? raw : 'all';
+}
+function parseFeedSort(raw: string | null): FeedSort {
+  return raw === 'duration_desc' || raw === 'random' ? raw : 'latest';
+}
+
 function collectVisualUrls(creator: CreatorV1): string[] {
   const raw = [
     ...(Array.isArray(creator.preview_images) ? creator.preview_images : []),
@@ -262,7 +275,7 @@ const InfluencerCard: React.FC<{
 export const InfluencersPage: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { authUser, pushToast } = useApp();
+  const { authUser, pushToast, bossMode, lightbox } = useApp();
   const isAdmin = authUser?.role === 'admin';
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -274,11 +287,11 @@ export const InfluencersPage: React.FC = () => {
   }, [searchParams]);
 
   const [q, setQ] = useState(() => searchParams.get('q') || '');
-  const [creatorSort, setCreatorSort] = useState<CreatorSort>('count_desc');
+  const [creatorSort, setCreatorSort] = useState<CreatorSort>(() => parseCreatorSort(searchParams.get('csort')));
   const [shuffleSeed, setShuffleSeed] = useState(0);
-  const [feedScope, setFeedScope] = useState<FeedScope>('all');
-  const [feedLength, setFeedLength] = useState<FeedLength>('all');
-  const [feedSort, setFeedSort] = useState<FeedSort>('latest');
+  const [feedScope, setFeedScope] = useState<FeedScope>(() => parseFeedScope(searchParams.get('fscope')));
+  const [feedLength, setFeedLength] = useState<FeedLength>(() => parseFeedLength(searchParams.get('flen')));
+  const [feedSort, setFeedSort] = useState<FeedSort>(() => parseFeedSort(searchParams.get('fsort')));
   const [feedShuffleSeed, setFeedShuffleSeed] = useState(0);
   const [detailOrder, setDetailOrder] = useState<CreatorDetailOrder>('default');
   const [detailSortByDuration, setDetailSortByDuration] = useState(true);
@@ -300,6 +313,85 @@ export const InfluencersPage: React.FC = () => {
     error: string;
   } | null>(null);
   const sniffGen = useRef(0);
+
+  const serializeInfluencerFilters = (
+    queryText: string,
+    cSort: CreatorSort,
+    fScope: FeedScope,
+    fLen: FeedLength,
+    fSort: FeedSort,
+  ) => JSON.stringify([queryText, cSort, fScope, fLen, fSort]);
+  const lastSyncedFilterRef = useRef<string>(
+    serializeInfluencerFilters(q, creatorSort, feedScope, feedLength, feedSort),
+  );
+
+  // Sync URL -> state on external navigation
+  useEffect(() => {
+    const urlQ = searchParams.get('q') || '';
+    const urlCSort = parseCreatorSort(searchParams.get('csort'));
+    const urlFScope = parseFeedScope(searchParams.get('fscope'));
+    const urlFLen = parseFeedLength(searchParams.get('flen'));
+    const urlFSort = parseFeedSort(searchParams.get('fsort'));
+    const urlKey = serializeInfluencerFilters(urlQ, urlCSort, urlFScope, urlFLen, urlFSort);
+    if (urlKey === lastSyncedFilterRef.current) return;
+    lastSyncedFilterRef.current = urlKey;
+    setQ(urlQ);
+    setCreatorSort(urlCSort);
+    setFeedScope(urlFScope);
+    setFeedLength(urlFLen);
+    setFeedSort(urlFSort);
+  }, [searchParams]);
+
+  // Sync state -> URL (preserving tab, creator, and other params)
+  useEffect(() => {
+    const stateKey = serializeInfluencerFilters(q, creatorSort, feedScope, feedLength, feedSort);
+    if (stateKey === lastSyncedFilterRef.current) return;
+    lastSyncedFilterRef.current = stateKey;
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (q) next.set('q', q);
+        else next.delete('q');
+        if (creatorSort !== 'count_desc') next.set('csort', creatorSort);
+        else next.delete('csort');
+        if (feedScope !== 'all') next.set('fscope', feedScope);
+        else next.delete('fscope');
+        if (feedLength !== 'all') next.set('flen', feedLength);
+        else next.delete('flen');
+        if (feedSort !== 'latest') next.set('fsort', feedSort);
+        else next.delete('fsort');
+        return next;
+      },
+      { replace: true },
+    );
+  }, [q, creatorSort, feedScope, feedLength, feedSort, setSearchParams]);
+
+  useEffect(() => {
+    if (!bossMode) return;
+    sniffGen.current += 1;
+    setShowManageDrawer(false);
+    setAssignModalItem(null);
+    setSniffModal(null);
+  }, [bossMode]);
+
+  useEffect(() => {
+    if (!(showManageDrawer || assignModalItem || sniffModal) || bossMode || Boolean(lightbox)) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (sniffModal) {
+        sniffGen.current += 1;
+        setSniffModal(null);
+      } else if (assignModalItem) {
+        setAssignModalItem(null);
+      } else if (showManageDrawer) {
+        setShowManageDrawer(false);
+      }
+    };
+    window.addEventListener('keydown', onEsc, true);
+    return () => window.removeEventListener('keydown', onEsc, true);
+  }, [showManageDrawer, assignModalItem, sniffModal, bossMode, lightbox]);
 
   const setTab = (tab: InfluencerTab) => {
     const next = new URLSearchParams(searchParams);
@@ -351,6 +443,7 @@ export const InfluencersPage: React.FC = () => {
   const { data: subsData } = useQuery({
     queryKey: ['v1-creator-subs', authUser?.id],
     queryFn: () => fetchCreatorSubscriptionsV1(),
+    enabled: !bossMode,
     staleTime: 60_000,
   });
   const subscribedIds = useMemo(
@@ -362,7 +455,7 @@ export const InfluencersPage: React.FC = () => {
   const { data: storiesData } = useQuery({
     queryKey: ['v1-cn-stories', authUser?.id],
     queryFn: () => fetchCreatorsV1({ creator_kind: 'cn_selfie', owned_only: true, sort: 'latest_source', limit: 16 }),
-    enabled: activeTab === 'creators' && selectedCreatorId === null && !q.trim(),
+    enabled: activeTab === 'creators' && selectedCreatorId === null && !q.trim() && !bossMode,
     staleTime: 120_000,
   });
   const storiesList = useMemo(() => {
@@ -393,7 +486,7 @@ export const InfluencersPage: React.FC = () => {
       }),
     getNextPageParam: (last, _, offset) =>
       last.items.length && offset + last.items.length < last.total ? offset + last.items.length : undefined,
-    enabled: activeTab === 'creators' && selectedCreatorId === null,
+    enabled: activeTab === 'creators' && selectedCreatorId === null && !bossMode,
   });
   const creators = useMemo(
     () => [...new Map((creatorsPages?.pages ?? []).flatMap((p) => p.items.map((c) => [c.id, c] as const))).values()],
@@ -405,7 +498,7 @@ export const InfluencersPage: React.FC = () => {
   const { data: quickCreators } = useQuery({
     queryKey: ['v1-influencers-assign-list', authUser?.id],
     queryFn: () => fetchCreatorsV1({ creator_kind: 'cn_selfie', owned_only: true, sort: 'count_desc', limit: 120 }),
-    enabled: Boolean(assignModalItem),
+    enabled: Boolean(assignModalItem) && !bossMode,
     staleTime: 60_000,
   });
 
@@ -432,7 +525,7 @@ export const InfluencersPage: React.FC = () => {
       }),
     getNextPageParam: (last, _, offset) =>
       last.items.length && offset + last.items.length < last.total ? offset + last.items.length : undefined,
-    enabled: activeTab === 'videos' && selectedCreatorId === null,
+    enabled: activeTab === 'videos' && selectedCreatorId === null && !bossMode,
   });
   const feedItems = useMemo(
     () => [...new Map((feedPages?.pages ?? []).flatMap((p) => p.items.map((it) => [it.id, it] as const))).values()],
@@ -458,7 +551,7 @@ export const InfluencersPage: React.FC = () => {
       last.works.length && (last.has_more || offset + last.works.length < (last.total ?? 0))
         ? offset + last.works.length
         : undefined,
-    enabled: selectedCreatorId !== null,
+    enabled: selectedCreatorId !== null && !bossMode,
   });
   const detailCreator = detailPages?.pages[0]?.creator ?? null;
   const detailWorks = useMemo(() => {
@@ -584,10 +677,11 @@ export const InfluencersPage: React.FC = () => {
         {/* Hero Profile Banner */}
         <section className="relative rounded-3xl overflow-hidden border border-white/[0.1] bg-[#161120]">
           {heroBg ? (
-            <img
+            <SafeImg
               src={heroBg}
               alt=""
               className="pointer-events-none absolute inset-0 w-full h-full object-cover scale-110 blur-2xl opacity-30"
+              fallback={null}
             />
           ) : null}
           <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#120F1A]/95 via-[#120F1A]/80 to-[#120F1A]/55" />

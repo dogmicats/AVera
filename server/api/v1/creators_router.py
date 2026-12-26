@@ -16,7 +16,7 @@ from server.api.v1.router import (
     require_user,
 )
 from server.context import AppContext
-from server.rbac import resolve_allowed_library_keys
+from server.rbac import assert_item_allowed, resolve_allowed_library_keys
 
 
 def require_shared_profile_write(principal: AuthPrincipal = Depends(require_admin_or_curate)) -> AuthPrincipal:
@@ -319,6 +319,8 @@ def build_creators_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_shared_profile_write),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        for item_id in payload.item_ids:
+            assert_item_allowed(ctx, principal, item_id=item_id)
         try:
             res = ctx.creators.create_or_update_creator(
                 name=payload.name,
@@ -419,6 +421,7 @@ def build_creators_router() -> APIRouter:
         item_id = int(payload.get("item_id") or 0)
         if item_id <= 0:
             raise HTTPException(status_code=400, detail="缺少有效 item_id")
+        assert_item_allowed(ctx, _admin, item_id=item_id)
         try:
             return ctx.creators.claim_item_to_creator(creator_id, item_id)
         except FileNotFoundError as exc:
