@@ -10,7 +10,6 @@ import threading
 import time
 from contextlib import nullcontext
 
-from server.db.connection import utc_now_iso
 
 from server.downloads import rotation, editions, inboxes, observation as obs, order_routes, queue as q, remote_cancel
 from server.downloads.providers import BOUND, ReceiptCalls, Unavailable, account, call, task_destination
@@ -254,17 +253,23 @@ class Dispatch:
         stale_cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=120)).isoformat().replace("+00:00", "Z")
         with self.db.user_db() as c:
             stuck = c.execute(
-                "SELECT user_id, provider, task_id FROM download_tasks "
+                "SELECT user_id, provider, task_id, revision FROM download_tasks "
                 "WHERE state='sending' AND updated_at < ?",
                 (stale_cutoff,),
             ).fetchall()
             for row in stuck:
-                if (int(row["user_id"]), str(row["provider"])) not in active_keys:
-                    c.execute(
-                        "UPDATE download_tasks SET state='needs_review', issue='send_interrupted', updated_at=? "
-                        "WHERE user_id=? AND task_id=? AND state='sending'",
-                        (utc_now_iso(), int(row["user_id"]), str(row["task_id"])),
-                    )
+                if (row["user_id"], row["provider"]) in active_keys:
+                    continue
+                # Another worker may have received a reply or already recovered it.
+                if not c.in_transaction:
+                    c.execute("BEGIN IMMEDIATE")
+                current = c.execute(
+                    "SELECT * FROM download_tasks WHERE user_id=? AND task_id=? AND revision=? "
+                    "AND state='sending' AND updated_at < ?",
+                    (row["user_id"], row["task_id"], row["revision"], stale_cutoff),
+                ).fetchone()
+                if current:
+                    q.update(c, dict(current), "interrupted", state="needs_review", issue="send_interrupted")
         # Fair across accounts: at most one unsent send per service per cycle
         # (with blocked wait-issues deprioritized behind ready tasks), and up to
         # four least-recently-checked tracked queries per service so large
