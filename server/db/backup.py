@@ -651,6 +651,7 @@ class BackupManager:
                 )
                 snap_name = self._save_pre_import_snapshot(user_id=user_id)
                 journal_before = _journal_state(uconn, user_id)
+            collection_ids = {}
             if mode == "replace":
                 # Strictly clear ONLY the kinds selected by the user (never wipe unchecked tables!)
                 kind_table_map = [
@@ -688,6 +689,12 @@ class BackupManager:
                         count = uconn.execute(f"SELECT COUNT(*) FROM {tbl} WHERE user_id=?", (user_id,)).fetchone()[0]
                         deleted[kname] = deleted.get(kname, 0) + count
                         if not dry_run:
+                            if tbl == "collections":
+                                # Reuse only a local ID with the exact exported definition.
+                                # Later member edits then refer to the same parent during undo.
+                                collection_ids = {tuple(row[1:]): row[0] for row in uconn.execute(
+                                    "SELECT id,name,kind,rule_json,created_at FROM collections WHERE user_id=?",
+                                    (user_id,))}
                             uconn.execute(f"DELETE FROM {tbl} WHERE user_id=?", (user_id,))
 
             if on("personal_tags"):
@@ -729,9 +736,12 @@ class BackupManager:
                     kind = str(folder.get("kind") or "static")
                     if not name or kind not in {"static", "smart", "moment"}:
                         continue
+                    definition = (name, kind, str(folder.get("rule_json") or "{}"), str(folder.get("created_at") or now))
+                    existing_id = collection_ids.get(definition) if all(folder.get(field) for field in (
+                        "kind", "rule_json", "created_at")) else None
                     uconn.execute(
-                        "INSERT OR IGNORE INTO collections(user_id,name,kind,rule_json,created_at) VALUES(?,?,?,?,?)",
-                        (user_id, name, kind, str(folder.get("rule_json") or "{}"), str(folder.get("created_at") or now)),
+                        "INSERT OR IGNORE INTO collections(id,user_id,name,kind,rule_json,created_at) VALUES(?,?,?,?,?,?)",
+                        (existing_id, user_id, *definition),
                     )
 
             for it in items:

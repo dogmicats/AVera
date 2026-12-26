@@ -139,9 +139,24 @@ def test_replace_collection_undo_restores_relationship_and_preserves_new_members
         undo = c.post(BASE + "/rollback").json()
         if edited:
             assert ids(later) == [imported]
-        else:
-            assert undo["ok"] and undo["skipped"] == 0, undo
-            assert ids(b) == [original]
+        assert undo["ok"] and undo["skipped"] == 0, undo
+        assert ids(b) == [original]
         assert not ids(a)
         with ctx.db.user_db() as db:
             assert not db.execute("PRAGMA foreign_key_check(collection_items)").fetchall()
+
+    # A name match alone cannot prove an older backup contains this same list.
+    assign(later)
+    export["collection_definitions"][0]["created_at"] = "2001-01-01T00:00:00Z"
+    for edited in (False, True):
+        assert c.post(BASE + "/import", json=dict(export, mode="replace", tables=["collections"])).is_success
+        different, = ids(a)
+        assert different != original
+        if edited:
+            assign(later, different)
+        result = c.post(BASE + "/rollback").json()
+        if not edited:
+            assert result["ok"] and ids(b) == [original]
+        else:
+            assert not result["ok"] and result["skipped"] > 0
+            assert ids(later) == [different] and not ids(b)
