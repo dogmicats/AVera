@@ -9,7 +9,7 @@ import pytest
 from server.db.canonical import parse_media_identity
 from server.scraper.adapters import ScrapedRawRecord
 from test_subscription_inventory import api, _catalog, _source
-from tools.swarm26_scrape import VOLUMES, score
+from tools.swarm26_scrape import VOLUMES, Case, score
 
 
 @pytest.fixture(autouse=True)
@@ -33,11 +33,37 @@ def test_ambiguous_brackets_and_catalog_suffixes():
     assert parse_media_identity("ABCD-01.mkv").disc_part == ""
 
 
+@pytest.mark.parametrize("label", ["HEVC", "AVC", "HDR", "FLAC", "MAIN"])
+@pytest.mark.parametrize("units", [
+    "_10bit", " 10 bit", "-12BIT", "_720p", "_1080i", "_2160p",
+    "_60fps", "_23.976fps", "_120Hz", "_1920x1080",
+])
+def test_media_unit_does_not_claim_the_work(label, units):
+    suffix = f"{label}{units}.mp4"
+    assert parse_media_identity("[SSIS-521]归途 " + suffix).canonical_key == "SSIS-521"
+    assert parse_media_identity("【LUMA-537】林间 4K_" + suffix).canonical_key == "LUMA-537"
+    assert parse_media_identity("林间 4K_" + suffix).is_non_standard
+
+
+def test_real_numbers_and_letter_suffixes_survive_media_units():
+    for name, key in (("HEVC-010", "HEVC-010"), ("HEVC-010B", "HEVC-010"),
+                      ("AVC-720", "AVC-720"), ("SSIS-521P", "SSIS-521"),
+                      ("SSIS-521HD", "SSIS-521"), ("SSIS-521CD1", "SSIS-521")):
+        assert parse_media_identity(name + "_HEVC_10bit.mkv").canonical_key == key
+    assert parse_media_identity("AVC_10bit.mkv", "AVC-010").canonical_key == "AVC-010"
+    assert parse_media_identity("AVC_1080p_60fps.mkv").version_tags == ["1080P", "60FPS"]
+
+
 def test_same_title_different_codes_and_editions(api, tmp_path, monkeypatch):
     client, ctx = api
     # Let the scan enqueue its work, but keep the online enrichment worker off.
     monkeypatch.setattr(ctx.ingest_pipeline, "start_worker", lambda: None)
-    for i, case in enumerate(VOLUMES, 1):
+    cases = VOLUMES + (
+        Case("diskA/【LUMA-537】林间 4K_HEVC_10bit.mp4", "LUMA-537", tags=("4K",)),
+        Case("diskB/[SSIS-521]归途 HEVC_10bit.mp4", "SSIS-521"),
+        Case("diskB/HEVC-010.mp4", "HEVC-010"),
+    )
+    for i, case in enumerate(cases, 1):
         sample = tmp_path / case.path
         sample.parent.mkdir(parents=True, exist_ok=True)
         sample.write_bytes(bytes([i]) * (300_000 + i))
@@ -59,7 +85,7 @@ def test_same_title_different_codes_and_editions(api, tmp_path, monkeypatch):
             ).fetchall()
             works = conn.execute("SELECT count(*) FROM catalog_items").fetchone()[0]
         print("works", works, "sources", len(rows), "groups", dict(Counter(row[0] for row in rows)))
-        assert len(rows) == len(VOLUMES)
+        assert len(rows) == len(cases)
         return works, {Path(path).relative_to(tmp_path).as_posix(): (ck, part, sorted(json.loads(tags)), sid, iid)
                        for ck, path, part, tags, sid, iid in rows}
 
@@ -69,8 +95,8 @@ def test_same_title_different_codes_and_editions(api, tmp_path, monkeypatch):
     assert edit.is_success
     assert scan() == first
     works, sources = first
-    assert works == 4
-    for case in VOLUMES:
+    assert works == 7
+    for case in cases:
         assert sources[case.path][:3] == (case.key, case.disc, sorted(case.tags)), case.path
     detail = client.get("/api/v1/catalog/items/SSIS-406").json()
     assert detail["title"] == title

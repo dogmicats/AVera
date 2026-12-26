@@ -78,6 +78,12 @@ _AD_PREFIX_RE = re.compile(
     re.I,
 )
 _BRACKET_CODE_RE = re.compile(r"[\[【(]\s*([a-z0-9]{2,8}-\d{2,5})\s*[\]】)]", re.I)
+# Only mask explicit measurements when guessing a number from a file. The
+# prefix alone is ambiguous (HEVC_10bit is metadata, HEVC-010 is a code).
+_MEDIA_UNIT_RE = re.compile(
+    r"(?:(?<![a-z0-9])hdr10|(?<!\d)(?:\d{1,2}[\s_-]?bits?|\d{2,3}(?:\.\d+)?\s?(?:fps|hz)"
+    r"|(?:480|576|720|1080|1440|2160|4320)[pi]|\d{3,4}[x×]\d{3,4}))(?![a-z0-9])", re.I,
+)
 # Without a separator require a lowercase-to-uppercase boundary or an explicit code hyphen.
 _GLUED_AD_PREFIX_RE = re.compile(
     rf"^{_AD_HOST}(?:{_AD_TLD}"
@@ -352,8 +358,7 @@ def parse_media_identity(
     candidates = () if anime_location(str(p.parent), p.name) else (stem, parent_name)
     for candidate in candidates:
         cleaned = without_numbered_hosts(_clean_candidate(candidate))
-        # An edition label must not route unrelated works to the real code HDR-010.
-        cleaned = re.sub(r"(?<![a-z0-9])HDR10(?![a-z0-9])", " ", cleaned, flags=re.I)
+        cleaned = _MEDIA_UNIT_RE.sub(" ", cleaned)
         for pat in (_FC2_RE, _HEYZO_RE, _DATE_UNCENSORED_RE, _BARE_DATE_UNCENSORED_RE, _TOKYO_HOT_RE):
             if pat.search(cleaned):
                 ck = normalize_number(cleaned)
