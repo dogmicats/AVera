@@ -715,7 +715,7 @@ export function StoredLinks({
             )}
             <h2 className="text-sm font-semibold text-white">链接收藏</h2>
             <span className="rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] text-white/65 tabular-nums">
-              待下载 {pendingIds.length}{submittedIds.length > 0 ? ` · 已发云盘 ${submittedIds.length}` : ''}
+              待下载 {pendingIds.length}{submittedIds.length > 0 ? ` · 已有任务 ${submittedIds.length}` : ''}
             </span>
             {!anyUsableProvider && (
               <button
@@ -787,7 +787,7 @@ export function StoredLinks({
                 className="inline-flex h-8 items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.03] px-2.5 text-xs text-white/60 hover:text-white disabled:opacity-45 cursor-pointer"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                <span>清已发 ({submittedIds.length})</span>
+                <span>移除已有任务的链接 ({submittedIds.length})</span>
               </button>
             )}
 
@@ -1336,7 +1336,7 @@ export function StoredLinks({
                             onClick={onGoQueue}
                             className="shrink-0 rounded-full bg-[rgba(245,196,105,0.14)] px-2 py-0.5 text-[11px] font-medium text-[var(--gold)] hover:underline cursor-pointer"
                           >
-                            已发云盘 ›
+                            查看任务 ›
                           </button>
                         )}
                       </div>
