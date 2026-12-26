@@ -59,7 +59,16 @@ def test_library_group_filters_preserve_missing_offline_remote_and_multi(api):
     assert rows[a]["source_count"] == 0 and not rows[a]["is_online"]
     assert rows[b]["source_count"] == 1 and not rows[b]["is_online"]
     assert rows[e]["source_count"] == 2 and rows[e]["is_online"]
-    assert c.post("/api/v1/groups/preview", json={"filter": {"library_query": {"group_key": group}}}).status_code == 400
+    scoped = {"filter": {"library_query": {"group_key": group}}}
+    assert c.post("/api/v1/groups/preview", json=scoped).json()["total"] == len(expected)
+    assert c.put("/api/v1/groups/" + group, json=scoped).status_code == 400
+    scoped["filter"]["library_query"]["stock"] = "offline"
+    child = c.post("/api/v1/groups", json={**scoped, "name": "分组内离线"}).json()["group"]["group_key"]
+    assert set(_browse(c, {"group_key": child})) == {b}
+    cyclic = {"filter": {"library_query": {"group_key": child}}}
+    assert c.put("/api/v1/groups/" + group, json=cyclic).status_code == 400
+    assert c.post("/api/v1/groups/recompute").is_success
+    assert set(_browse(c, {"group_key": child})) == {b}
     invalid = {"filter": {"library_query": {"stock": "bad"}}}
     assert c.put("/api/v1/groups/" + group, json=invalid).status_code == 400
     assert c.post("/api/v1/groups", json={**invalid, "name": "无效条件"}).status_code == 400

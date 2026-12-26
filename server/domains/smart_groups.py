@@ -48,6 +48,19 @@ def _slugify_group_key(name: str, fallback_idx: int = 1) -> str:
     return f"grp-{fallback_idx}"
 
 
+def _check_group_reference(conn, key, params):
+    seen = {key}
+    while ref := (params or {}).get("group_key", "").strip():
+        if ref in seen:
+            raise ValueError("分组条件不能循环引用。")
+        seen.add(ref)
+        row = conn.execute("SELECT filter_json FROM smart_groups WHERE group_key=? AND visibility_mode!='private'",
+                           (ref,)).fetchone()
+        if not row:
+            raise ValueError("引用的分组不可用，请重新选择。")
+        params = json.loads(row[0] or "{}").get("library_query")
+
+
 def _norm_rel(raw: str) -> str:
     s = str(raw or "").strip().replace("\\", "/")
     while "//" in s:
@@ -404,9 +417,16 @@ class SmartGroupService:
                 return None
             if snap is None:
                 snap = engine._load_snapshot(connection=conn, focus=focus, allowed=allowed)
-            return set(engine._query_items_uncached(
+            matches = set(engine._query_items_uncached(
                 params, user_id=user_id, allowed_library_keys=allowed, card_style="membership", snapshot=snap,
             )["items"])
+            # The membership engine has no group service. Use materialized members
+            # in this transaction without recursively evaluating another filter.
+            if ref := params.get("group_key", "").strip():
+                matches.intersection_update(r[0] for r in conn.execute(
+                    "SELECT m.item_id FROM group_members m JOIN smart_groups g ON g.id=m.group_id "
+                    "WHERE g.group_key=? AND g.visibility_mode!='private'", (ref,)))
+            return matches
 
         return resolve
 
@@ -746,7 +766,7 @@ class SmartGroupService:
         exclude_keys: list[str] | None = None,
         user_id: int = 1,
     ) -> dict[str, Any]:
-        saved_params(filter_spec or {})
+        params = saved_params(filter_spec or {})
         clean_name = (name or "").strip()
         if not clean_name:
             raise ValueError("分组名称不能为空")
@@ -760,6 +780,7 @@ class SmartGroupService:
             # Ensure unique key on auto-generated slug
             if not group_key and cconn.execute("SELECT 1 FROM smart_groups WHERE group_key = ?", (gkey,)).fetchone():
                 gkey = f"{gkey}-{cnt + 1}"
+            _check_group_reference(cconn, gkey, params)
             cconn.execute(
                 "INSERT INTO smart_groups("
                 "group_key, name, icon, pinned, sort_order, visibility_mode, view_mode, default_sort, "
@@ -839,7 +860,7 @@ class SmartGroupService:
                 updates["default_sort"] = default_sort.strip()
             need_recompute = False
             if filter_spec is not None:
-                saved_params(filter_spec)
+                _check_group_reference(cconn, group_key, saved_params(filter_spec))
                 updates["filter_json"] = json.dumps(filter_spec, ensure_ascii=False)
                 need_recompute = True
             if include_keys is not None:

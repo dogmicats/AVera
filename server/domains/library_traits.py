@@ -10,7 +10,7 @@ DETAIL_FLAGS = ("has_cover", "has_stills", "has_plot", "has_cast", "has_tags", "
 LIBRARY_PARAMS = frozenset({
     "q", "qmode", "content_type", "content_types", "libs", "marks", "myrating", "min_score",
     "year_from", "year_to", "prefix", "studio", "series", "director", "tag_names", "actor_id",
-    "state", "multi", "online_only", "facet_kind", "facet_name",
+    "state", "multi", "online_only", "facet_kind", "facet_name", "group_key",
     "cast_age_min", "cast_age_max", "cast_age_gender", "female_n", "female_min", "male_n", "male_min",
     "stock", "has_metadata", "sub", "orientation", "duration_bucket", "non_standard",
     "file_min_bytes", "file_max_bytes", "file_min_seconds", "file_max_seconds",
