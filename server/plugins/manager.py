@@ -619,7 +619,7 @@ class PluginManager:
                 if id_to_ck:
                     ph2 = ",".join("?" * len(id_to_ck))
                     for sr in cconn.execute(
-                        "SELECT item_id,version_tags_json,file_path,is_online,provider,has_external_sub "
+                        "SELECT item_id,version_tags_json,file_path,is_online,provider,has_external_sub,media_info_json "
                         f"FROM catalog_sources cs WHERE item_id IN ({ph2}) AND " + visible +
                         " AND lower(file_path) NOT GLOB '*.part' AND lower(file_path) NOT GLOB '*.tmp' "
                         "AND lower(file_path) NOT GLOB '*.downloading'",

@@ -1900,7 +1900,10 @@ def build_m3_router() -> APIRouter:
             if (pid == "local_delete" or (matches[0].get("delivery") is False)
                     or matches[0].get("requires_admin") and not principal.is_admin):
                 raise PermissionError("此操作不能用于交付")
-            result = ctx.plugins.invoke_action(pid, aid, data)
+            result = ctx.plugins.invoke_action(
+                pid, aid, {**data, "user_id": principal.user_id},
+                is_admin=principal.is_admin, expected_version=matches[0].get("version"),
+            )
             # An exception after sending is not evidence that nothing reached the tool.
             if isinstance(result, dict) and result.get("ok") is False and result.get("error"):
                 return {"ok": False, "uncertain": True}

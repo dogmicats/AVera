@@ -1237,6 +1237,7 @@ class SubscriptionPoolService:
             "failed": failed,
             "failed_ids": [r["item_id"] for r in receipts if not r["ok"]],
             "trigger_action": act_spec,
+            "delivery_sent": sum((r.get("delivery") or {}).get("state") == "sent" for r in receipts),
             "delivery_failed": sum((r.get("delivery") or {}).get("state") == "failed" for r in receipts),
             "delivery_unknown": sum((r.get("delivery") or {}).get("state") in ("unknown", "sending") for r in receipts),
             "receipts": receipts,
