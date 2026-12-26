@@ -18,6 +18,24 @@ POLL_LEASE = POLL_TIMEOUT + 15
 LIVE = ("submitted", "running")
 
 
+def matches_order(task, reply):
+    """Older receivers need not echo the host IDs. An explicit conflict is never a match."""
+    return all(key not in reply or reply[key] == task.get(key)
+               for key in ("task_id", "resource_id", "request_id", "account_ref"))
+
+
+def settled(reply):
+    return (reply.get("final", True) is True and reply.get("confirmed", True) is True
+            and reply.get("retry_pending", False) is False)
+
+
+def fresh_reply(reply, *, after=0):
+    if "observed_at" not in reply:
+        return True
+    stamp = counter(reply["observed_at"])
+    return bool(stamp and stamp > after and 0 <= time.time() - stamp <= FRESH)
+
+
 def binding(task, entry):
     return q.digest(task["user_id"], task["task_id"], task["provider"], task["provider_plugin"],
                     entry.get("revision", ""), task["account_ref"], task["request_id"], task["remote_id"])

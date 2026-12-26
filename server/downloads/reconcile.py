@@ -636,7 +636,7 @@ def record_late(center, c, t, entry, reply):
     if (t["state"] != "completed" or t["issue"] != "owned_unconfirmed"
             or reply.get("state") not in ("downloaded", "failed")
             or any(not t[k] or reply.get(k) != t[k] for k in ("remote_id", "request_id", "account_ref"))
-            or reply.get("task_id", t["task_id"]) != t["task_id"]
+            or not observation.matches_order(t, reply) or not observation.settled(reply)
             or not observation.linked(c, t, entry) or not _authority(center, c, t, entry)):
         return False
     return bool(c.execute(

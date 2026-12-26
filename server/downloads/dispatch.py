@@ -47,16 +47,17 @@ def _progress(value):
 def _receipt(task, answer, *, query):
     """Normalize provider replies for display. Failover requires separate raw evidence."""
     state, accepted = answer.get("state"), task["remote_id"]
-    if (task["account_ref"] != answer.get("account_ref", task["account_ref"])
-            or "request_id" in answer and answer["request_id"] != task.get("request_id")):
+    if not obs.matches_order(task, answer):
         return dict(state="needs_review", issue="")
     if state in TRACKED:
         try:
             remote = q.remote_identifier(answer.get("remote_id", accepted))
         except ValueError:
             return dict(state="needs_review", issue="")
-        if accepted and remote != accepted:
+        if (accepted and remote != accepted) or (not query and answer.get("accepted") is False):
             return dict(state="needs_review", issue="")
+        if state == "downloaded" and not obs.settled(answer):
+            return dict(state="needs_review", remote_id=remote, issue="")
         progress = _progress(answer.get("progress"))
         if state == "downloaded":
             progress = 100
@@ -77,7 +78,12 @@ def _receipt(task, answer, *, query):
             if issue not in ("remote_failed", "remote_timeout", "remote_deleted", "remote_cancelled"):
                 issue = "remote_failed"
             return dict(state="failed", remote_id=remote, issue=issue)
-    if not query and not accepted and not answer.get("remote_id") and state in (*RETRYABLE, "waiting_resource", "failed"):
+    # Waiting makes an order sendable again; failure allows its owner to
+    # release the reservation. Neither is safe when acceptance is ambiguous.
+    if (not query and not accepted and not answer.get("remote_id")
+            and state in (*RETRYABLE, "waiting_resource", "failed")
+            and answer.get("accepted", False) is False and answer.get("file_created", False) is False
+            and obs.settled(answer)):
         return dict(state=state, issue="")
     return dict(state="needs_review", issue="")
 
@@ -655,14 +661,10 @@ class Dispatch:
                     or obs.binding(current, latest) != obs.binding(task, entry) or not obs.linked(c, current, latest)):
                 return current
             prior = obs.previous(c, task, entry)
-            if (answer.get("request_id", task["request_id"]) != task["request_id"]
-                    or answer.get("account_ref", task["account_ref"]) != task["account_ref"]
-                    or answer.get("remote_id", task["remote_id"]) != task["remote_id"]):
+            if (not obs.matches_order(task, answer)
+                    or answer.get("remote_id", task["remote_id"]) != task["remote_id"]
+                    or not obs.fresh_reply(answer, after=prior["sampled"])):
                 answer = {"state": "unavailable"}
-            if "observed_at" in answer:
-                stamp = obs.counter(answer["observed_at"])
-                if (not stamp or stamp <= prior["sampled"] or not 0 <= time.time() - stamp <= obs.FRESH):
-                    answer = {"state": "unavailable"}
             if answer.get("state") in obs.LIVE:
                 rotation.record(c, current, entry, answer)
             changes = remote_cancel.result(c, task, entry, answer, query=True)
@@ -674,9 +676,7 @@ class Dispatch:
                 # _receipt fills missing identifiers and normalizes unknown issues
                 # for display. Neither default constitutes a terminal receipt.
                 if (answer.get("remote_id") != current["remote_id"] or answer.get("issue") != changes["issue"]
-                        or answer.get("retry_pending", False) is not False
-                        or answer.get("file_created", False) is not False
-                        or answer.get("confirmed", True) is not True or answer.get("final", True) is not True):
+                        or answer.get("file_created", False) is not False or not obs.settled(answer)):
                     changes = dict(state="needs_review", issue="")
                     effective = "needs_review"
             if effective in obs.LIVE:

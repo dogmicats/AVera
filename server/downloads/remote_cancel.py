@@ -61,7 +61,8 @@ def option(center, c, task, entry):
 
 
 def exact(task, reply):
-    return all(task[k] and task[k] == reply.get(k) for k in ("account_ref", "remote_id", "request_id"))
+    return (obs.matches_order(task, reply)
+            and all(task[k] and task[k] == reply.get(k) for k in ("account_ref", "remote_id", "request_id")))
 
 
 def result(c, task, entry, reply, *, query=False):
@@ -72,13 +73,14 @@ def result(c, task, entry, reply, *, query=False):
                       (task["task_id"],)).fetchone()
     if not saved or saved[1] != obs.binding(task, entry):
         return None
-    if query and reply.get("state") == "downloaded" and exact(task, reply):
+    if query and reply.get("state") == "downloaded" and exact(task, reply) and obs.settled(reply):
         c.execute("UPDATE download_cancel_requests SET status='downloaded' WHERE task_id=?", (task["task_id"],))
         return None
     status = "unknown"
     if exact(task, reply) and reply.get("scope") == saved[0]:
-        if (reply["state"] == "cancelled" or query and reply["state"] == "failed"
-                and reply.get("issue") == "remote_cancelled") and reply.get("confirmed") is True:
+        if (reply.get("confirmed") is True and obs.settled(reply)
+                and (reply["state"] == "cancelled" or query and reply["state"] == "failed"
+                     and reply.get("issue") == "remote_cancelled")):
             status = "confirmed"
         elif reply["state"] in ("cancelling", "cancel_requested"):
             status = "pending"
@@ -127,7 +129,7 @@ def request(center, uid, tid, *, revision, confirm, confirmation, automatic=Fals
             raise ValueError
         center.access._unchanged(pid, entry)
         validate(c, current, entry)
-        verified = (exact(current, reply) and reply.get("state") == current["state"]
+        verified = (exact(current, reply) and obs.fresh_reply(reply) and reply.get("state") == current["state"]
                     and reply.get("cancel_scope") == scope and reply.get("can_cancel") is True
                     and obs.percent(reply.get("progress")) != 100)
         if verified and automatic:
