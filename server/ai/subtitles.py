@@ -6324,6 +6324,11 @@ class SubtitlePlotService:
             if getattr(self, "_chap_bf_running", False):
                 return {"ok": True, "already_running": True, **self.get_chapters_backfill_status()}
             targets, known_subs = self._chapter_targets(limit, force=force, automatic=automatic)
+            # A paused model cannot start a new manual batch. Keep the local fallback available.
+            if targets and not automatic and self.llm.cfg.paused and self.llm.is_configured("plot_split"):
+                reason = "AI 分析已暂停，请先恢复后再启动回填"
+                return {"ok": False, "running": False, "total": 0, "done": 0, "ok_count": 0,
+                        "skipped": 0, "errors": 0, "error": reason, "last_error": reason}
             self._chap_bf_stop = threading.Event()
             self._chap_bf_running = True
         finally:
