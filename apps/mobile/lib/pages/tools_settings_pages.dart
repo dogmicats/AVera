@@ -723,7 +723,7 @@ class _AiWarmupSettingsPageState extends State<AiWarmupSettingsPage> {
       if (putRes['ok'] == false) {
         throw Exception('${putRes['error'] ?? '配置写入被服务端拒绝'}');
       }
-      final pauseRes = await app.api.postJson('/api/v1/llm/pause', body: {'paused': _paused});
+      final pauseRes = await app.api.postJson('/api/v1/llm/pause', query: {'paused': _paused ? 'true' : 'false'}, body: {'paused': _paused});
       if (pauseRes['ok'] == false) {
         throw Exception('${pauseRes['error'] ?? '暂停状态更新失败'}');
       }
@@ -737,8 +737,8 @@ class _AiWarmupSettingsPageState extends State<AiWarmupSettingsPage> {
       final actualModel = '${vcfg['model'] ?? ''}'.trim();
       final mismatches = <String>[];
       if (actualPaused != _paused) mismatches.add('暂停状态');
-      if (actualDaily != null && actualDaily != wantDaily) mismatches.add('每日上限');
-      if (wantModel.isNotEmpty && actualModel.isNotEmpty && actualModel != wantModel) mismatches.add('模型名称');
+      if (actualDaily != wantDaily) mismatches.add('每日上限');
+      if (wantModel.isNotEmpty && actualModel != wantModel) mismatches.add('模型名称');
       await _loadConfig();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -828,6 +828,9 @@ class _AiWarmupSettingsPageState extends State<AiWarmupSettingsPage> {
                                 ),
                               ),
                               const SizedBox(height: 10),
+                              Material(
+                                type: MaterialType.transparency,
+                                child: Column(mainAxisSize: MainAxisSize.min, children: [
                               SwitchListTile(
                                 contentPadding: EdgeInsets.zero,
                                 dense: true,
@@ -841,6 +844,8 @@ class _AiWarmupSettingsPageState extends State<AiWarmupSettingsPage> {
                                 title: const Text('全局紧急暂停 AI 自动任务', style: TextStyle(fontSize: 13, color: AveraTokens.textPrimary)),
                                 value: _paused,
                                 onChanged: (v) => setState(() => _paused = v),
+                              ),
+                                ]),
                               ),
                               if (_loadFailed) ...[
                                 const SizedBox(height: 6),

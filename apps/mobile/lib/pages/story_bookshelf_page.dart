@@ -29,7 +29,6 @@ class _StoryBookshelfPageState extends State<StoryBookshelfPage> {
   Timer? _debounce;
 
   List<Map<String, dynamic>> _items = const [];
-  int _total = 0;
   int _storyTotal = 0;
   int _unwrittenTotal = 0;
   bool _loading = true;
@@ -119,7 +118,6 @@ class _StoryBookshelfPageState extends State<StoryBookshelfPage> {
       final total = (res['total'] as num?)?.toInt() ?? list.length;
       setState(() {
         _items = list;
-        _total = total;
         if (res['story_total'] is num) {
           _storyTotal = (res['story_total'] as num).toInt();
         } else if (_tab == 'books') {
@@ -171,7 +169,6 @@ class _StoryBookshelfPageState extends State<StoryBookshelfPage> {
       final dedup = more.where((m) => seen.add(_midOf(m))).toList();
       setState(() {
         _items = [..._items, ...dedup];
-        _total = total;
         _hasMore = _items.length < total && more.isNotEmpty;
         _loadingMore = false;
       });

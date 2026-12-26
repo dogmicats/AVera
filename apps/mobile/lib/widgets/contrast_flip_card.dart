@@ -44,13 +44,6 @@ class _ContrastFlipWallState extends State<ContrastFlipWall> {
   static String _pairKey(ContrastPair pair) =>
       '${pair.id}|${pair.canonicalKey}|${pair.frontUrl}|${pair.backUrl}';
 
-  static String _workKey(ContrastPair pair, int index) {
-    if (pair.id > 0) return 'm:${pair.id}';
-    if (pair.canonicalKey.trim().isNotEmpty) return 'k:${pair.canonicalKey.trim()}';
-    if (pair.number.trim().isNotEmpty) return 'n:${pair.number.trim()}';
-    return 'p:$index:${pair.backUrl}';
-  }
-
   List<ContrastPair> _visiblePairs() {
     final out = <ContrastPair>[];
     for (final p in widget.pairs) {
