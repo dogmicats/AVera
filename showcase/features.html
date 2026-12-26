@@ -264,24 +264,36 @@
         <a class="magnify" href="assets/caretaker.png" data-zoom aria-label="放大查看后台自动维护里的元数据补译、库内洗版与冗余评估、字幕自动补全"><picture><source media="(max-width: 680px)" srcset="assets/caretaker-mobile.png" width="596" height="281"><img src="assets/caretaker.png" alt="后台自动维护里的元数据补译、库内洗版与冗余评估、字幕自动补全" width="1491" height="281" loading="lazy" decoding="async"></picture></a>
       </figure>
   <p>想先补一批，在<strong>管理与设置 → 字幕</strong>里打开「缺字幕影片」挑片，或用「一键补全 50 部新缺字幕」。进度和结果都能在「寻字任务」里查。</p>
-  <figure class="shot narrow">
-        <a class="magnify" href="assets/auto-subtitle.png" data-zoom aria-label="放大查看全库字幕管理工作台，可批量补全 50 部缺字幕，也可看寻字任务和已存字幕台账"><img src="assets/auto-subtitle.png" alt="全库字幕管理工作台，可批量补全 50 部缺字幕，也可看寻字任务和已存字幕台账" width="636" height="210" loading="lazy" decoding="async"></a>
-      </figure>
+  <figure id="demo-17" class="shot guide-demo">
+    <a class="magnify" href="assets/guide-17.webp" data-zoom aria-label="放大查看寻字任务明细显示 ABW-265 已命中，下面是展映版的字幕文件名"><img src="assets/guide-17.webp" width="1920" height="1080" alt="寻字任务明细显示 ABW-265 已命中，下面是展映版的字幕文件名" loading="lazy" decoding="async"></a>
+    <figcaption>
+      <a class="btn guide-play" href="assets/guide-17.mp4" data-demo="给缺字幕的那部补上" aria-label="看操作，给缺字幕的那部补上，22 秒">看操作 <time datetime="PT21.6S">0:22</time></a>
+      <span>在「缺字幕影片」里勾选 <strong>ABW-265</strong>。任务命中后，到「已保存字幕」核对文件名。这次用的是本地展映字幕库。</span>
+    </figcaption>
+  </figure>
   <h3>同一部片有几份字幕，怎么挑？</h3>
-  <p>想自己挑字幕，在详情页打开<strong>外挂字幕</strong>，能看到同目录已经挂上的文件，也能按中文、日语或英语分开联网搜索，实时看到每家网站找到了什么。网盘片库默认不主动翻查远程目录或偷跑预览，开启前也会先说明读取上限，看片时主动让路。</p>
+  <p>想自己挑字幕，在详情页点<strong>字幕</strong>，能看到同目录已经挂上的文件，也能按中文、日语或英语分开联网搜索，实时看到每家网站找到了什么。网盘片库默认不主动翻查远程目录或偷跑预览，开启前也会先说明读取上限，看片时主动让路。</p>
   <figure class="shot">
         <a class="magnify" href="assets/subtitles.png" data-zoom aria-label="放大查看IPX-643 的外挂字幕管理，已挂载同目录字幕，支持自动补齐和多源在线搜索"><img src="assets/subtitles.png" alt="IPX-643 的外挂字幕管理，已挂载同目录字幕，支持自动补齐和多源在线搜索" width="1008" height="563" loading="lazy" decoding="async"></a>
       </figure>
   <p>手动搜出的候选里，带「正文已验」的结果会列出中文占比、条目数、时间分布和解码情况，方便对照后自己决定存哪份。</p>
-  <figure class="shot">
-        <a class="magnify" href="assets/score.png" data-zoom aria-label="放大查看IPX-643 的多源在线搜索，两份正文已验的结果，84 分和 54 分"><img src="assets/score.png" alt="IPX-643 的多源在线搜索，两份正文已验的结果，84 分和 54 分" width="921" height="324" loading="lazy" decoding="async"></a>
-      </figure>
-  <p>像 <span class="catalog-number">IPX-643</span> 这次在线搜索，两份都匹配番号且覆盖全片。84 分那份有 98% 的条目含中文，54 分那份条目更多却疑似乱码。<a class="text-link" href="help.html#subtitle-score">看字幕筛选与补译说明</a></p>
+  <figure id="demo-15" class="shot guide-demo">
+    <a class="magnify" href="assets/guide-15.webp" data-zoom aria-label="放大查看本地展映字幕库给出两份 ADN-738 字幕，正文评分分别为 90 和 60"><img src="assets/guide-15.webp" width="1920" height="1080" alt="本地展映字幕库给出两份 ADN-738 字幕，正文评分分别为 90 和 60" loading="lazy" decoding="async"></a>
+    <figcaption>
+      <a class="btn guide-play" href="assets/guide-15.mp4" data-demo="两份中字，哪份更完整" aria-label="看操作，两份中字，哪份更完整，24 秒">看操作 <time datetime="PT23.6S">0:24</time></a>
+      <span>两份中字从同一场戏开始。展开<strong>详情</strong>看时间，办公室选段在 00:50 结束，展映版一直到 02:19。</span>
+    </figcaption>
+  </figure>
+  <p><a class="text-link" href="help.html#subtitle-score">看字幕筛选与补译说明</a></p>
   <h3 id="sub-translate">在播放页核对字幕完整度与按需补译</h3>
   <p>看片时打开右侧<strong>字幕与章节 → 字幕翻译</strong>，可以直接查看当前原语字幕轨的条目数与完整度提示，按需生成<strong>仅中文</strong>或<strong>双语</strong>字幕；若之前翻译中断或有漏句，勾选<strong>自动补缺</strong>即可只续译缺漏段落，已有译文也可直接复用拼出双语。翻译结果始终保存为独立字幕轨，原字幕轨完整保留可随时切回。</p>
-  <figure class="shot narrow">
-        <a class="magnify" href="assets/sub-translate.png" data-zoom aria-label="放大查看播放页字幕与章节抽屉里的字幕翻译面板，支持原语轨完整度核对、仅中文或复用已有译文生成双语，以及自动补缺"><img src="assets/sub-translate.png" alt="播放页字幕与章节抽屉里的字幕翻译面板，支持原语轨完整度核对、仅中文或复用已有译文生成双语，以及自动补缺" width="268" height="424" loading="lazy" decoding="async"></a>
-      </figure>
+  <figure id="demo-16" class="shot guide-demo">
+    <a class="magnify" href="assets/guide-16.webp" data-zoom aria-label="放大查看播放器显示「我们决定要结婚了。」与原日语对白，右边是独立的双语字幕轨"><img src="assets/guide-16.webp" width="1920" height="1080" alt="播放器显示「我们决定要结婚了。」与原日语对白，右边是独立的双语字幕轨" loading="lazy" decoding="async"></a>
+    <figcaption>
+      <a class="btn guide-play" href="assets/guide-16.mp4" data-demo="同一句话，切到中日双语" aria-label="看操作，同一句话，切到中日双语，31 秒">看操作 <time datetime="PT31.0S">0:31</time></a>
+      <span>在这句婚讯上暂停，选<strong>双语</strong>。翻译好后，同一帧多了一行中文。切回日语，原字幕还在。</span>
+    </figcaption>
+  </figure>
 </section>
 <section id="cast">
   <p class="eyebrow">02 / 丰富档案 · 演员</p>
