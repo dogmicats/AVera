@@ -21,6 +21,12 @@ _CATALOG = {
 _PERSONAL = {
     # Partial exports predate the complete user schema. Compare available
     # rows there too, and require these journals in a full installation.
+    "watch_later": (23, "user_id canonical_key", "created_at"),
+    "collections": (23, "id", "user_id name kind rule_json created_at"),
+    "collection_items": (23, "collection_id canonical_key start_ms end_ms", "user_id note created_at"),
+    "facet_hidden": (23, "user_id kind facet_key", "created_at"),
+    "user_preferences": (3, "user_id", "prefs_json"),
+    "personal_tags": (17, "user_id canonical_key name", "origin removed updated_at"),
     "user_comments": (23, "id", "user_id canonical_key body created_at updated_at"),
     "history_versions": (12, "user_id canonical_key file_key",
                          "source_stamp position duration played_at client_ts finished"),
@@ -220,9 +226,18 @@ def personal_journal(c, version):
         "SELECT job_id,identity,user_id,item_id,source_id,target_key,choice,label,title,target_name,state,"
         "failure,bytes_done,bytes_total,local_source_id,generation,manifest_json,created_at,updated_at,"
         + method + " FROM local_copy_jobs ORDER BY job_id") if version >= 13 else ())
-    # The first schema included these tables. Partial older export formats
-    # predate the full subscription and queue contract.
+    # Compare saved notes and clips against the defaults actually added by
+    # v10/v12/v16/v22, including a pre-existing playlist that gains a role.
+    provenance = "needs_version_match source_uid legacy_file_key" if version >= 10 else "0 '' ''"
+    stamp = "source_stamp" if version >= 16 else "''"
+    edition = "file_key source_stamp" if version >= 12 else "'' ''"
+    role = "quick_save" if version >= 22 else "0"
+    clip = "moment_kind file_revision" if version >= 22 else "'segment' ''"
     result.update(_journal(c, version, {
+        "annotations": (23, "id", f"user_id canonical_key file_key t_ms body created_at {provenance} {stamp}"),
+        "moment_playlists": (23, "id", f"user_id name description created_at updated_at {role}"),
+        "moment_playlist_items": (23, "id", "playlist_id canonical_key label start_ms end_ms quote_text "
+                                            f"sort_order created_at {edition} {clip}"),
         "subscription_pool_items": (23, "id", "user_id canonical_key channel decision ingest_note "
                                              "meta_json created_at updated_at"),
         "tombstone_ledger": (23, "user_id canonical_key", "reason source created_at"),
