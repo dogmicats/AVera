@@ -1040,6 +1040,25 @@ const AiModelsTab: React.FC = () => {
   const [liveModels, setLiveModels] = useState<string[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [testState, setTestState] = useState<{ ok: boolean | null; msg: string }>({ ok: null, msg: '' });
+  const reqRef = useRef({ draft: 0, test: 0, keyUrl: '', curUrl: '' });
+  reqRef.current.curUrl = baseUrl;
+  const normUrl = (raw?: string | null) => {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    try {
+      const u = new URL(s);
+      const p = (u.protocol === 'http:' && u.port === '80') || (u.protocol === 'https:' && u.port === '443') ? '' : u.port;
+      return `${u.protocol.toLowerCase()}//${u.hostname.toLowerCase()}${p ? `:${p}` : ''}${u.pathname.replace(/\/+$/, '')}${u.search}`;
+    } catch { return s.replace(/\/+$/, ''); }
+  };
+  const sameUrl = (a?: string | null, b?: string | null) => Boolean(normUrl(a)) && normUrl(a) === normUrl(b);
+  const clearDraft = (dropKey = false) => {
+    reqRef.current.draft += 1;
+    setLiveModels([]);
+    setFetchingModels(false);
+    setTestState({ ok: null, msg: '' });
+    if (dropKey) { setApiKey(''); reqRef.current.keyUrl = ''; }
+  };
   const [aliasFrom, setAliasFrom] = useState('');
   const [aliasTo, setAliasTo] = useState('');
 
@@ -1049,6 +1068,8 @@ const AiModelsTab: React.FC = () => {
     const nextModel = String(cfg.model || '');
     const detected = detectLlmPresetId(nextUrl, presets);
     const matchedPreset = presets.find((p) => p.id === detected);
+    const [prevNorm, nextNorm] = [normUrl(reqRef.current.curUrl), normUrl(nextUrl)];
+    if (prevNorm !== nextNorm) clearDraft(Boolean(prevNorm || (reqRef.current.keyUrl && reqRef.current.keyUrl !== nextNorm)));
     setBaseUrl(nextUrl);
     setModel(nextModel);
     setPresetId(detected);
@@ -1073,6 +1094,10 @@ const AiModelsTab: React.FC = () => {
   const hasSavedKey = Boolean(cfg?.has_api_key);
   const poolDefault = cfg?.profiles?.find((p) => p.id === cfg.default_profile_id);
   const savedKeyMasked = String(cfg?.api_key_masked || '');
+  const draftOwner = editingProfileId ? cfg?.profiles?.find((p) => p.id === editingProfileId) : cfg;
+  const draftSameUrl = sameUrl(baseUrl, draftOwner?.base_url);
+  const draftHasSavedKey = Boolean(draftOwner?.has_api_key) && draftSameUrl;
+  const draftSavedKeyMasked = draftHasSavedKey ? String(draftOwner?.api_key_masked || '') : '';
   const isConfigured = Boolean((cfg?.base_url || '').trim() && (cfg?.model || '').trim());
   const savedPreset = useMemo(
     () => presets.find((p) => p.id === detectLlmPresetId(String(cfg?.base_url || ''), presets)) || null,
@@ -1108,11 +1133,13 @@ const AiModelsTab: React.FC = () => {
 
   const handleSelectPreset = (nextId: string) => {
     setPresetId(nextId);
-    setLiveModels([]);
-    setTestState({ ok: null, msg: '' });
-    if (!nextId) return;
-    const chosen = presets.find((p) => p.id === nextId);
-    if (!chosen) return;
+    const chosen = nextId ? presets.find((p) => p.id === nextId) : undefined;
+    if (!chosen) { clearDraft(false); return; }
+    const prevNorm = normUrl(baseUrl);
+    const nextNorm = chosen.id !== 'custom' ? normUrl(chosen.baseUrl) : prevNorm;
+    const dropKey = prevNorm !== nextNorm && Boolean((reqRef.current.keyUrl && reqRef.current.keyUrl !== nextNorm) || prevNorm);
+    clearDraft(dropKey);
+    if (!dropKey && nextNorm && apiKey.trim()) reqRef.current.keyUrl = nextNorm;
     if (chosen.id !== 'custom') {
       setBaseUrl(chosen.baseUrl);
       setModel(chosen.defaultModel || chosen.models[0] || '');
@@ -1457,8 +1484,8 @@ const AiModelsTab: React.FC = () => {
             <div>
               <label htmlFor="llm-api-key" className="flex items-center justify-between text-[var(--text-dim)] mb-1.5">
                 <span className="font-medium text-white/90">2. API Key（只写不回显）</span>
-                {hasSavedKey ? (
-                  <span className="text-[10px] text-emerald-300">已存密钥 {savedKeyMasked} · 留空保持不变</span>
+                {draftHasSavedKey ? (
+                  <span className="text-[10px] text-emerald-300">已存密钥{draftSavedKeyMasked ? ` ${draftSavedKeyMasked}` : ''} · 留空保持不变</span>
                 ) : activePreset && !activePreset.requiresKey ? (
                   <span className="text-[10px] text-emerald-300">本地服务可留空</span>
                 ) : activePreset ? (
@@ -1471,14 +1498,14 @@ const AiModelsTab: React.FC = () => {
                   ref={apiKeyInputRef}
                   type={showKey ? 'text' : 'password'}
                   value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
+                  onChange={(e) => { setApiKey(e.target.value); reqRef.current.keyUrl = e.target.value.trim() ? normUrl(baseUrl) : ''; }}
                   placeholder={
-                    hasSavedKey
+                    draftHasSavedKey
                       ? '已存密钥，留空保持不变；输入新 Key 将覆盖'
                       : activePreset?.keyPlaceholder || '选择左侧服务商后在此粘贴 API Key'
                   }
                   className={`w-full pl-3 pr-9 py-2.5 rounded-xl bg-white/[0.06] border text-white focus:outline-none focus:border-[var(--accent)] ${
-                    activePreset?.requiresKey && !hasSavedKey && !apiKey.trim()
+                    activePreset?.requiresKey && !draftHasSavedKey && !apiKey.trim()
                       ? 'border-[var(--accent)]/60'
                       : 'border-[var(--stroke)]'
                   }`}
@@ -1507,6 +1534,8 @@ const AiModelsTab: React.FC = () => {
                     type="button"
                     disabled={fetchingModels || !baseUrl.trim()}
                     onClick={async () => {
+                      const reqGen = reqRef.current.draft;
+                      if (apiKey.trim()) reqRef.current.keyUrl = normUrl(baseUrl);
                       setFetchingModels(true);
                       try {
                         const r = await fetchV1LlmModels({
@@ -1516,6 +1545,7 @@ const AiModelsTab: React.FC = () => {
                             ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
                           },
                         });
+                        if (reqGen !== reqRef.current.draft) return;
                         if (r.ok && r.models.length > 0) {
                           setLiveModels(r.models);
                           setCustomModelMode(false);
@@ -1527,9 +1557,10 @@ const AiModelsTab: React.FC = () => {
                           pushToast(r.error || '未能拉取模型列表，请检查接口地址与 API Key', 'danger');
                         }
                       } catch {
+                        if (reqGen !== reqRef.current.draft) return;
                         pushToast('拉取模型列表失败，请检查网络或代理', 'danger');
                       } finally {
-                        setFetchingModels(false);
+                        if (reqGen === reqRef.current.draft) setFetchingModels(false);
                       }
                     }}
                     className="text-[11px] text-emerald-300 hover:underline cursor-pointer disabled:opacity-50"
@@ -1610,9 +1641,12 @@ const AiModelsTab: React.FC = () => {
                 value={baseUrl}
                 onChange={(e) => {
                   const val = e.target.value;
+                  const nextNorm = normUrl(val);
+                  if (normUrl(baseUrl) !== nextNorm) clearDraft(Boolean(reqRef.current.keyUrl && reqRef.current.keyUrl !== nextNorm));
                   setBaseUrl(val);
                   setPresetId(detectLlmPresetId(val, presets));
                 }}
+                onBlur={(e) => { if (apiKey.trim() && !reqRef.current.keyUrl) reqRef.current.keyUrl = normUrl(e.target.value); }}
                 placeholder="https://api.deepseek.com/v1"
                 className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white/90 focus:outline-none focus:border-[var(--accent)]"
               />
@@ -1630,9 +1664,8 @@ const AiModelsTab: React.FC = () => {
                 onClick={() => {
                   setEditingProfileId('');
                   setProfName('');
-                  setApiKey('');
                   setSupportsVision(false);
-                  setTestState({ ok: null, msg: '' });
+                  clearDraft(true);
                 }}
                 className="text-[var(--ink)] hover:underline cursor-pointer"
               >
@@ -1796,9 +1829,12 @@ const AiModelsTab: React.FC = () => {
                   setTestState({ ok: false, msg: '请先选择服务商或填写接口地址' });
                   return;
                 }
+                const reqGen = reqRef.current.draft;
+                const testGen = ++reqRef.current.test;
+                if (apiKey.trim()) reqRef.current.keyUrl = normUrl(cleanUrl);
                 setTestState({ ok: null, msg: '测通中…' });
                 try {
-                  const r = editingProfileId || apiKey.trim() || cleanUrl !== String(cfg?.base_url || '').trim()
+                  const r = editingProfileId || apiKey.trim() || !sameUrl(cleanUrl, cfg?.base_url)
                     ? await testV1LlmProfile({
                         profile_id: editingProfileId || undefined,
                         draft: {
@@ -1812,6 +1848,7 @@ const AiModelsTab: React.FC = () => {
                         model: cleanModel,
                         ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
                       });
+                  if (reqGen !== reqRef.current.draft || testGen !== reqRef.current.test) return;
                   let fetched = Array.isArray((r as { available_models?: unknown }).available_models)
                     ? ((r as { available_models?: string[] }).available_models ?? [])
                     : [];
@@ -1826,6 +1863,7 @@ const AiModelsTab: React.FC = () => {
                       // non-fatal
                     }
                   }
+                  if (reqGen !== reqRef.current.draft || testGen !== reqRef.current.test) return;
                   if (fetched.length > 0) {
                     setLiveModels(fetched);
                     if (!r.ok && !fetched.includes(cleanModel)) {
@@ -1839,6 +1877,7 @@ const AiModelsTab: React.FC = () => {
                       : { ok: false, msg: `连接失败：${String(r.error || '请检查 API Key 或网络')}` },
                   );
                 } catch (e) {
+                  if (reqGen !== reqRef.current.draft || testGen !== reqRef.current.test) return;
                   setTestState({ ok: false, msg: e instanceof Error ? e.message : '测试失败' });
                 }
               }}
@@ -1870,6 +1909,7 @@ const AiModelsTab: React.FC = () => {
           hideAddForm
           onAddNew={() => {
             setEditingProfileId('');
+            clearDraft(true);
             setProfName('');
             setApiKey('');
             setSupportsVision(false);
@@ -1880,6 +1920,7 @@ const AiModelsTab: React.FC = () => {
           onEditProfile={(p: V1LlmProfileItem) => {
             const pid = detectLlmPresetId(p.base_url, presets);
             const matched = presets.find((x) => x.id === pid);
+            clearDraft(true);
             setEditingProfileId(p.id);
             setPresetId(pid);
             setBaseUrl(p.base_url);
