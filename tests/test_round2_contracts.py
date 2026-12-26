@@ -46,3 +46,34 @@ def test_companion_keeps_restricted_token_and_wanted_only(api):
     with ctx.db.user_db() as db:
         assert db.execute("SELECT count(*) FROM download_tasks").fetchone()[0] == 0
     assert c.post("/api/v1/catalog/quick-add", json=quick).is_success
+
+
+def test_mobile_ai_write_read_pause_and_profile_switch(api):
+    c, ctx = api
+    path = "/api/user/ai/config"
+    light = c.get(path).json()["config"]["daily_light_token_limit"]
+    assert c.put(path, json={"api_key": "fixture-offline"}).is_success
+    fields = {"model": "offline-sample-26", "daily_backfill_token_limit": 326,
+              "daily_backfill_item_limit": 7, "price_in_per_m": 0.63, "price_out_per_m": 1.06}
+    saved = c.put(path, json=dict(fields, api_key=""))
+    assert saved.is_success and "fixture-offline" not in saved.text
+    for response in (saved, c.get(path)):
+        config = response.json()["config"]
+        assert fields.items() <= config.items()
+        assert config["daily_light_token_limit"] == light
+        assert "api_key" not in config and config["has_api_key"]
+    token = ctx.auth.create_scoped_token(1, "userscript", "userscript")["token"]
+    headers = {"Authorization": "Bearer " + token}
+    assert c.put(path, json={"model": "blocked"}, headers=headers).status_code == 403
+    assert c.get(path).json()["config"]["model"] == fields["model"]
+    for paused in (True, False):
+        assert c.post("/api/v1/llm/pause", params={"paused": paused}).json()["paused"] is paused
+        assert c.get(path).json()["config"]["paused"] is paused
+    profiles = "/api/v1/llm/profiles"
+    for name in ("a", "b"):
+        assert c.post(profiles, json={"name": name, "model": "fixture-" + name}).is_success
+    for name in ("b", "a"):
+        assert c.post(f"{profiles}/{name}/activate").json()["active"] == name
+        current = c.get(path).json()["config"]
+        assert current["model"] == "fixture-" + name and current["has_api_key"]
+        assert current["daily_light_token_limit"] == light
