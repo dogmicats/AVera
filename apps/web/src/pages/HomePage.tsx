@@ -58,6 +58,14 @@ import { useTonight } from '@/components/Tonight';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 
 const HOME_SCROLL_PREFIX = 'avera:home:scroll:';
+const HERO_POOL_STORAGE_PREFIX = 'avera_hero_pool_filter:';
+const readHeroPool = (scope: string): HeroPoolFilter => {
+  if (!scope) return {};
+  try {
+    const parsed = JSON.parse(localStorage.getItem(`${HERO_POOL_STORAGE_PREFIX}${scope}`) || 'null');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as HeroPoolFilter) : {};
+  } catch { return {}; }
+};
 
 export const HomePage: React.FC = () => {
   const navigate = useNavigate();
@@ -74,20 +82,25 @@ export const HomePage: React.FC = () => {
   const [poolOpen, setPoolOpen] = useState(false);
   const poolPopoverRef = useRef<HTMLDivElement | null>(null);
   const libCoverMenuRef = useRef<HTMLDivElement | null>(null);
-  const [heroPool, setHeroPoolState] = useState<HeroPoolFilter>(() => {
-    try {
-      const raw = localStorage.getItem('avera_hero_pool_filter');
-      return raw ? (JSON.parse(raw) as HeroPoolFilter) : {};
-    } catch {
-      return {};
-    }
-  });
-  const [poolDraft, setPoolDraft] = useState<HeroPoolFilter>(heroPool);
+  const [heroPoolScope, setHeroPoolScope] = useState(smartGroupsOwner);
+  const [heroPoolState, setHeroPoolState] = useState<HeroPoolFilter>(() => readHeroPool(smartGroupsOwner));
+  const [poolDraftState, setPoolDraft] = useState<HeroPoolFilter>(heroPoolState);
+  const scopeChanged = heroPoolScope !== smartGroupsOwner;
+  const heroPool = scopeChanged ? readHeroPool(smartGroupsOwner) : heroPoolState;
+  const poolDraft = scopeChanged ? heroPool : poolDraftState;
+  if (scopeChanged) {
+    setHeroPoolScope(smartGroupsOwner);
+    setHeroPoolState(heroPool);
+    setPoolDraft(heroPool);
+    setPoolOpen(false);
+    setHeroIdx(0);
+  }
   const setHeroPool = (next: HeroPoolFilter) => {
     setHeroPoolState(next);
     setPoolDraft(next);
+    if (!smartGroupsOwner) return;
     try {
-      localStorage.setItem('avera_hero_pool_filter', JSON.stringify(next));
+      localStorage.setItem(`${HERO_POOL_STORAGE_PREFIX}${smartGroupsOwner}`, JSON.stringify(next));
     } catch {
       // ignore
     }
@@ -218,10 +231,10 @@ export const HomePage: React.FC = () => {
   const [dismissedDailyIds, setDismissedDailyIds] = useState<Record<number, boolean>>({});
 
   const { data: home, isLoading, isError, refetch, isFetching } = useQuery({
-    queryKey: ['home', heroPool, dailyBatch],
+    queryKey: ['home', smartGroupsOwner, heroPool, dailyBatch],
     queryFn: () => fetchHome(false, heroPool, dailyBatch, 'all'),
     staleTime: 60_000,
-    placeholderData: (prev) => prev,
+    placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === smartGroupsOwner ? prev : undefined),
   });
 
   const { data: smartGroups = [] } = useQuery({
@@ -420,7 +433,7 @@ export const HomePage: React.FC = () => {
   const handleRefreshHero = async () => {
     try {
       const fresh = await fetchHome(true, heroPool, dailyBatch, 'all');
-      qc.setQueryData(['home', heroPool, dailyBatch], fresh);
+      qc.setQueryData(['home', smartGroupsOwner, heroPool, dailyBatch], fresh);
       setReplay((n) => n + 1);
       setHeroIdx(0);
     } catch {
@@ -434,9 +447,9 @@ export const HomePage: React.FC = () => {
     setShufflingDaily(true);
     try {
       const pack = await fetchDailyDecksV1('all', nextBatch, 12);
-      const base = qc.getQueryData<typeof home>(['home', heroPool, dailyBatch]) ?? home;
+      const base = qc.getQueryData<typeof home>(['home', smartGroupsOwner, heroPool, dailyBatch]) ?? home;
       if (base) {
-        qc.setQueryData<typeof home>(['home', heroPool, nextBatch], {
+        qc.setQueryData<typeof home>(['home', smartGroupsOwner, heroPool, nextBatch], {
           ...base,
           recommend: pack.recommend ?? base.recommend,
           daily_decks: pack.decks ?? base.daily_decks,

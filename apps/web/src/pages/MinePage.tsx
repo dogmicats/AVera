@@ -559,7 +559,12 @@ function WatchHistoryView() {
     try {
       await task();
       pushToast(toastMsg, 'info');
+      const statsKeys = [
+        ['stats-overview'], ['stats-calendar'], ['v1-stats-visual'],
+        ['v1-stats-satisfaction'], ['v1-stats-annual-hero'], ['v1-stats-dropcurve'],
+      ] as const;
       qc.removeQueries({ queryKey: ['home'] });
+      statsKeys.forEach((queryKey) => qc.removeQueries({ queryKey, type: 'inactive' }));
       void Promise.all([
         qc.invalidateQueries({ queryKey: ['history'] }),
         qc.invalidateQueries({ queryKey: ['home'] }),
@@ -567,6 +572,7 @@ function WatchHistoryView() {
         qc.invalidateQueries({ queryKey: ['stats'] }),
         qc.invalidateQueries({ queryKey: ['mine-stats'] }),
         qc.invalidateQueries({ queryKey: ['user-stats'] }),
+        ...statsKeys.map((queryKey) => qc.invalidateQueries({ queryKey })),
       ]);
     } catch {
       setDeleteError(true);
