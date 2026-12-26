@@ -35,7 +35,7 @@ from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mou
 from server.media.scene_art import still_refs
 
 TAGGER_VER = 3
-POLICY = 3
+POLICY = 4
 FAMILY_MARGIN = 0.004
 _DEBIAS_MIN_BATCH = 32
 _DEBIAS_Z_POS = 1.65
@@ -44,6 +44,8 @@ _DEBIAS_MIN_CENTERED_MARGIN = 0.016
 _BARE_CONFLICT = frozenset({
     "white-shirt", "ol", "uniform", "maid", "kimono", "yukata", "dress",
     "miniskirt", "suit", "bathrobe", "cosplay", "battlesuit", "unbuttoned",
+    "nurse", "cabin-crew", "police", "bunny", "qipao", "wedding", "gown",
+    "pajamas", "nightdress", "apron", "sweater", "knit", "jeans",
 })
 GROUP_CAPS = {"scene": 2, "outfit": 4, "look": 3, "state": 2, "action": 3, "angle": 3}
 _FAMILIES = frozenset({"scene_place", "hair_style", "hair_color", "dress_state", "headcount", "framing", "pose"})
@@ -117,19 +119,19 @@ CONCEPTS: dict[str, Concept] = {
     "living-room": Concept(
         "living-room",
         ("a living room with a sofa and coffee table", "a residential lounge with couch and television"),
-        ("a bedroom with a bed", "an outdoor street scene"),
+        ('a bedroom with a bed in this scene', 'an outdoor street scene in this scene'),
         0.028, 0.016, "scene_place",
     ),
     "sofa": Concept(
         "sofa",
         ("a sofa or couch with cushions in the frame", "a person sitting on a sofa couch"),
-        ("a bedroom bed with pillows", "an outdoor street scene"),
+        ("a bedroom bed with pillows", 'an outdoor street without a sofa or couch'),
         0.030, 0.018, "scene_place",
     ),
     "tatami": Concept(
         "tatami",
         ("a japanese room with tatami straw mat flooring", "a washitsu interior with tatami mats and sliding screens"),
-        ("a modern bedroom with a bed and carpet", "an outdoor street scene"),
+        ("a modern bedroom with a bed and carpet", 'an outdoor street without tatami flooring'),
         0.035, 0.020, "scene_place",
     ),
     "outdoors": Concept(
@@ -153,8 +155,8 @@ CONCEPTS: dict[str, Concept] = {
     "effects": Concept(
         "effects",
         ("a tokusatsu special effects scene with a costumed hero and set", "a japanese special effects superhero costume and miniature set", "a costumed armored hero on a fantasy action set"),
-        ("a plain bedroom portrait with no costume", "a casual street snapshot", "two people eating at a restaurant table", "an audience watching a live stage performance with glow sticks"),
-        0.040, 0.022,
+        ("a plain bedroom portrait with no costume", "a casual street snapshot", "ordinary indoor bedroom lighting without a superhero costume", "two people eating at a restaurant table", "an audience watching a live stage performance with glow sticks"),
+        0.058, 0.026,
     ),
     # outfit --------------------------------------------------------------
     "white-shirt": Concept(
@@ -177,9 +179,9 @@ CONCEPTS: dict[str, Concept] = {
     ),
     "maid": Concept(
         "maid",
-        ("a maid outfit with apron and frilled headdress", "a black and white maid costume"),
-        ("a business suit in an office", "a casual t-shirt and shorts"),
-        0.070, 0.014,
+        ("a woman wearing a black and white french maid uniform with white apron and frilled headband", "a french maid costume dress with ruffled white apron and maid headdress", "a cosplay french maid outfit with frilly white apron"),
+        ("nude bare skin or plain black panties without a maid apron", "a man in a plain white dress shirt collar", "a casual t-shirt or ordinary office suit without apron"),
+        0.076, 0.018,
     ),
     "kimono": Concept(
         "kimono",
@@ -232,7 +234,7 @@ CONCEPTS: dict[str, Concept] = {
     "dress": Concept(
         "dress",
         ("a woman wearing a dress", "a one piece dress outfit"),
-        ("a t-shirt and jeans outfit", "a business suit"),
+        ("a t-shirt and jeans outfit", 'a business suit in this scene'),
         0.062, 0.012,
     ),
     "miniskirt": Concept(
@@ -244,7 +246,7 @@ CONCEPTS: dict[str, Concept] = {
     "suit": Concept(
         "suit",
         ("a business suit with blazer and trousers", "a formal suit jacket and dress pants", "a tailored blazer with lapels and a formal collar"),
-        ("a bikini swimsuit", "casual sportswear and sneakers", "a superhero in rigid armor wearing a helmet", "a spandex bodysuit or metallic superhero costume"),
+        ('a bikini swimsuit in this scene', "casual sportswear and sneakers", "a superhero in rigid armor wearing a helmet", "a spandex bodysuit or metallic superhero costume"),
         0.068, 0.013,
     ),
     "black-stockings": Concept(
@@ -256,7 +258,7 @@ CONCEPTS: dict[str, Concept] = {
     "white-stockings": Concept(
         "white-stockings",
         ('white thigh high socks with a visible band', 'white over the knee socks', 'white tights or white pantyhose on both legs'),
-        ('a pair of naked feet and toes', 'black tights', 'bare knees and uncovered shins'),
+        ('a pair of naked feet and toes in this scene', 'black tights', 'bare knees and uncovered shins'),
         0.072, 0.012
     ),
     "fishnets": Concept(
@@ -268,7 +270,7 @@ CONCEPTS: dict[str, Concept] = {
     "hosiery": Concept(
         "hosiery",
         ('a photo of legs in tights', 'a pair of thigh high stockings with a visible band', 'a woman wearing pantyhose'),
-        ('a pair of naked feet and toes', 'a woman wearing trousers and jeans'),
+        ('bare feet and toes without any hosiery', 'a woman wearing trousers and jeans'),
         0.072, 0.012
     ),
     "glasses": Concept(
@@ -286,8 +288,8 @@ CONCEPTS: dict[str, Concept] = {
     "battlesuit": Concept(
         "battlesuit",
         ("a tight battle suit armor costume with hero style", "a futuristic combat bodysuit costume"),
-        ("ordinary casual clothes like a t-shirt", "a business suit in an office"),
-        0.070, 0.015,
+        ("ordinary casual clothes like a t-shirt", 'a business suit in an office in this scene', "a plain swimsuit or lingerie without futuristic armor"),
+        0.078, 0.018,
     ),
     # look ----------------------------------------------------------------
     "long-hair": Concept(
@@ -299,7 +301,7 @@ CONCEPTS: dict[str, Concept] = {
     "short-hair": Concept(
         "short-hair",
         ("short hair cut above the shoulders", "a person with a short bob haircut", "a visible bob haircut ending by the chin"),
-        ("long hair flowing past the shoulders", "a ponytail with long hair", "a full helmet hiding the head and hair", "a metal mask and a helmet covering the hair"),
+        ('long hair flowing past the shoulders in this scene', "a ponytail with long hair", "a full helmet hiding the head and hair", "a metal mask and a helmet covering the hair"),
         0.062, 0.013, "hair_style",
     ),
     "ponytail": Concept(
@@ -391,7 +393,7 @@ CONCEPTS: dict[str, Concept] = {
     "pair": Concept(
         "pair",
         ("two people together in the frame as a couple", "a pair of people facing each other"),
-        ("a single person alone in the frame", "a large crowd of many people"),
+        ('a single person alone in the frame in this scene', "a large crowd of many people"),
         0.045, 0.014, "headcount",
     ),
     "crowd": Concept(
@@ -403,7 +405,7 @@ CONCEPTS: dict[str, Concept] = {
     "kiss": Concept(
         "kiss",
         ("two people kissing on the lips", "a close up of a couple kissing"),
-        ("two people standing apart without touching", "a single person alone in the frame"),
+        ("two people standing apart without touching", 'only one person visible without a crowd'),
         0.055, 0.014,
     ),
     "cuddle": Concept(
@@ -468,6 +470,22 @@ CONCEPTS: dict[str, Concept] = {
         0.040, 0.012, "framing",
     ),
 }
+
+CONCEPTS.update({
+    'deep-kiss': Concept('deep-kiss', ('a couple passionately french kissing in close up', 'two lovers tongue kissing with faces close together'), ('two people standing apart without kissing',), 0.075, 0.020),
+    'caress': Concept('caress', ('hands intimately caressing a partner breast and bare skin', 'a lover gently stroking another person body skin'), ('a solo standing portrait with hands at sides',), 0.075, 0.020),
+    'tease': Concept('tease', ('a seductive pose lifting a skirt to tease a partner', 'a woman teasingly pulling her lingerie strap'), ('a formal passport headshot with neutral expression',), 0.075, 0.020),
+    'self': Concept('self', ('a solo woman masturbating on a bed with hand between thighs', 'a woman alone touching herself intimately between her legs'), ('a formal business meeting at a desk',), 0.075, 0.020),
+    'oral': Concept('oral', ('a woman performing oral sex with her face close to a partner crotch', 'a close view of a blowjob between adult partners'), ('one person drinking coffee alone from a mug',), 0.075, 0.020),
+    'chest': Concept('chest', ('paizuri sex with a penis pressed between breasts', 'a woman pressing her cleavage together for a titjob'), ('a flat empty tabletop with nothing on it',), 0.075, 0.020),
+    'foot': Concept('foot', ('a footjob with bare feet pressed against a partner body', 'stockinged feet sensually stroking a partner in a footjob'), ('an empty ceiling with a single lamp',), 0.075, 0.020),
+    'missionary': Concept('missionary', ('a couple having sex in missionary position face to face on a bed', 'one partner lying above the other in face to face missionary intercourse'), ('a single person walking on a sidewalk',), 0.075, 0.020),
+    'riding': Concept('riding', ('a woman straddling her partner on top in cowgirl sex position', 'a couple having sex with the woman riding on top'), ('one person standing alone by a blank wall',), 0.075, 0.020),
+    'behind': Concept('behind', ('a couple having doggy style sex from behind on hands and knees', 'a partner penetrates from behind while the other kneels'), ('a solo front portrait looking straight ahead',), 0.075, 0.020),
+    'threesome': Concept('threesome', ('a threesome sex scene with one woman between two men on a bed', 'three adult partners intimately engaged in a sexual threesome'), ('a solo portrait of only one woman alone',), 0.075, 0.020),
+    'bound': Concept('bound', ('wrists tied together with bondage rope in a restraint scene', 'adult wrists held in handcuffs as a bondage restraint'), ('a person waving both free hands outdoors',), 0.075, 0.020),
+    'toys': Concept('toys', ('an adult vibrator sex toy held against a body', 'a sexual massager wand touching an adult body'), ('an empty kitchen counter without objects',), 0.075, 0.020),
+})
 
 for _term, _concept in CONCEPTS.items():
     if (_term != _concept.term or _term not in TERMS or _term in ACTIVE_ONLY | FIXED
@@ -701,7 +719,7 @@ def _score(engine: Any, active_space: str, vectors: list[Any], reference=None) -
                     continue
             elif not strong and (best < .09 or margin < .03 or (not double and (best < .25 or margin < .10))):
                 continue
-            if term in ("white-shirt", "mirror-selfie", "fishnets") and (not double or runner < .75*best):
+            if term in ("white-shirt", "mirror-selfie", "fishnets", "maid", "effects", "battlesuit") and (not double or runner < .75*best):
                 continue
             if term == "mirror-selfie" and runner < .07:
                 continue
@@ -860,7 +878,7 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
                     if (not isinstance(previous, dict) or previous.get("method") != "verified_still"
                             or previous.get("ver") not in (2, TAGGER_VER)
                             or previous.get("model") != active_space
-                            or previous.get("policy", 0) not in (0, 1, 2)):
+                            or previous.get("policy", 0) not in (0, 1, 2, 3)):
                         skipped += 1
                         continue
                 original = still_index.resolve(ref, attr_data, current[key])
@@ -1013,6 +1031,71 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
     if review:
         result["other_space"] = other_space
     return result
+
+
+def upgrade_outdated_policy(ctx: Any, batch_size: int = 512, max_batches: int = 200) -> int:
+    """Re-score verified machine proofs from existing vectors, preserving other marks."""
+    engine, space = _active_engine(getattr(ctx, "vision", None))
+    if engine is None or not space or batch_size <= 0 or max_batches <= 0:
+        return 0
+    db = ctx.db
+    reference = _db_reference_baseline(db, engine, space)
+    cursor = ("", "")
+    changed = 0
+    for batch in range(max_batches):
+        with db.user_db() as conn:
+            rows = conn.execute(
+                "SELECT e.canonical_key,e.still_ref,e.model,e.vector_blob,e.updated_at,a.attrs_json "
+                "FROM still_embeddings e JOIN still_attrs a USING(canonical_key,still_ref) "
+                "WHERE e.model=? AND (e.canonical_key>? OR (e.canonical_key=? AND e.still_ref>?)) "
+                "AND json_valid(a.attrs_json) AND json_extract(a.attrs_json,'$.gallery_v1.method')='verified_still' "
+                "AND COALESCE(json_extract(a.attrs_json,'$.gallery_v1.policy'),0) < ? "
+                "ORDER BY e.canonical_key,e.still_ref LIMIT ?",
+                (space, cursor[0], cursor[0], cursor[1], POLICY, batch_size)).fetchall()
+        if not rows:
+            break
+        cursor = (rows[-1][0], rows[-1][1])
+        pending = []
+        for key, ref, model, blob, when, raw in rows:
+            try:
+                attrs = json.loads(raw)
+                proof = attrs.get("gallery_v1")
+                if (not isinstance(proof, dict) or proof.get("method") != "verified_still"
+                        or proof.get("model") != space or proof.get("ver") not in (2, TAGGER_VER)
+                        or not proof.get("sha256")):
+                    continue
+                if attrs.get("content_sha256") and attrs["content_sha256"] != proof["sha256"]:
+                    continue
+                vector = reference_vector(space, blob, attrs)
+                if vector is not None:
+                    pending.append((key, ref, model, blob, when, raw, proof, vector))
+            except (TypeError, ValueError, AttributeError):
+                continue
+        if pending:
+            scores = _score(engine, space, [item[-1] for item in pending], reference=reference)
+            if scores is None or len(scores) != len(pending) or _active_engine(ctx.vision)[1] != space:
+                break
+            with db.user_db() as conn:
+                for item, selected in zip(pending, scores):
+                    key, ref, model, blob, when, raw, old, _ = item
+                    proof = dict(old, ver=TAGGER_VER, policy=POLICY,
+                                 labels=sorted(t for t in selected if not TERMS[t].person),
+                                 subjects=[sorted(t for t in selected if TERMS[t].person)] if any(TERMS[t].person for t in selected) else [],
+                                 subject_scope="frame")
+                    changed += conn.execute(
+                        "UPDATE still_attrs SET attrs_json=json_set(attrs_json,'$.gallery_v1',json(?)), updated_at=? "
+                        "WHERE canonical_key=? AND still_ref=? AND attrs_json=? "
+                        "AND EXISTS (SELECT 1 FROM still_embeddings e WHERE e.canonical_key=still_attrs.canonical_key "
+                        "AND e.still_ref=still_attrs.still_ref AND e.model=? AND e.updated_at=? AND e.vector_blob=?)",
+                        (json.dumps(proof, ensure_ascii=False), datetime.now(timezone.utc).isoformat(),
+                         key, ref, raw, model, when, blob)).rowcount
+        if len(rows) < batch_size:
+            break
+        time.sleep(.05)
+    if changed:
+        ctx.vision._picture_observations = None
+        ctx.vision._picture_neighbours = None
+    return changed
 
 
 def review_scores(db, engine, space, vectors, visible):

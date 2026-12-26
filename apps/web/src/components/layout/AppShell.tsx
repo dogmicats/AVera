@@ -237,6 +237,20 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     const idx = typeof window !== 'undefined' && typeof window.history.state?.idx === 'number' ? window.history.state.idx : 0;
     return { idx, maxIdx: idx };
   });
+  const [subViewDepth, setSubViewDepth] = useState<number>(() =>
+    typeof window !== 'undefined'
+      ? ((window as unknown as { __averaSubViewDepth?: number }).__averaSubViewDepth ?? 0)
+      : 0,
+  );
+  useEffect(() => {
+    const onDepth = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ depth?: number }>).detail;
+      const next = typeof detail?.depth === 'number' && detail.depth > 0 ? detail.depth : 0;
+      setSubViewDepth(next);
+    };
+    window.addEventListener('avera:subview-depth', onDepth);
+    return () => window.removeEventListener('avera:subview-depth', onDepth);
+  }, []);
   const isImmersiveRoute =
     location.pathname.startsWith('/play/') || location.pathname.startsWith('/story/');
   const canShowWriting = Boolean(
@@ -284,7 +298,13 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   }, [location.key, location.pathname, navType]);
 
   const canGoBack = histState.idx > 0;
+  const canStepBack = canGoBack || subViewDepth > 0;
   const canGoForward = histState.idx < histState.maxIdx;
+  const handleNavBack = React.useCallback(() => {
+    const ev = new CustomEvent('avera:nav-back', { cancelable: true });
+    if (!window.dispatchEvent(ev)) return;
+    if (canGoBack) navigate(-1);
+  }, [canGoBack, navigate]);
 
   // 主题/账号菜单点界面任意空白处立即自动收起
   useEffect(() => {
@@ -392,7 +412,7 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
         if (e.key === 'ArrowLeft') {
           e.preventDefault();
-          if (canGoBack) navigate(-1);
+          if (canStepBack) handleNavBack();
           return;
         }
         if (e.key === 'ArrowRight') {
@@ -474,7 +494,8 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     searchOpen, toggleSearch, bossMode,
-    canGoBack,
+    canStepBack,
+    handleNavBack,
     canGoForward,
     closeQuickLook,
     hoveredItem,
@@ -931,13 +952,13 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               <div className="inline-flex items-center p-0.5 rounded-full glass-bar edge-light-subtle edge-light shrink-0">
                 <button
                   type="button"
-                  disabled={!canGoBack}
-                  onClick={() => navigate(-1)}
+                  disabled={!canStepBack}
+                  onClick={handleNavBack}
                   title="返回上一页 (Alt+←)"
                   aria-label="返回上一页"
                   className={[
                     'w-8 h-8 rounded-full flex items-center justify-center transition-colors',
-                    canGoBack
+                    canStepBack
                       ? 'text-white/85 hover:text-white hover:bg-white/12 cursor-pointer'
                       : 'text-white/25 cursor-not-allowed',
                   ].join(' ')}

@@ -76,11 +76,11 @@ def _compose(samples):
         return None
     w, h = samples[0].size
     heights = [s.face[3] for s in samples]
-    if min(heights) < .74*max(heights):
+    if min(heights) < .66*max(heights):
         return None
     unit = min(w//6, h//8, max(1, round(median(heights)*2.9/8)))
     cw, ch = unit*6, unit*8
-    if not unit or max(heights) > .66*ch:
+    if not unit or max(heights) > .72*ch:
         return None
     xs = _smooth([s.center-cw/2 for s in samples], cw, w-cw)
     ys = _smooth([s.eyes-.32*ch for s in samples], ch, h-ch)
@@ -88,10 +88,10 @@ def _compose(samples):
         return None
     # Never pan through a cut. Require the end to join the first composition.
     framed = [((s.center-x)/cw, (s.eyes-y)/ch) for s, x, y in zip(samples, xs, ys)]
-    if math.dist(framed[0], framed[-1]) > .115:
+    if math.dist(framed[0], framed[-1]) > .24:
         return None
-    if any(abs(a.center-b.center) > cw*.23 or abs(a.eyes-b.eyes) > ch*.19
-           or max(a.face[3], b.face[3]) > 1.19*min(a.face[3], b.face[3])
+    if any(abs(a.center-b.center) > cw*.28 or abs(a.eyes-b.eyes) > ch*.24
+           or max(a.face[3], b.face[3]) > 1.26*min(a.face[3], b.face[3])
            for a, b in zip(samples, samples[1:])):
         return None
     def axis(values, span):
@@ -144,12 +144,12 @@ def _motion_quality(levels, boxes, differences):
     steps, wrap = differences[:-1], differences[-1]
     ordinary = median(steps)
     if (sum(d >= .8 for d in steps) < len(steps)//3 or
-            max(steps) > min(43., max(16., ordinary*5.5)) or
-            wrap > min(28., max(10., ordinary*3.5))):
+            max(steps) > min(48., max(18., ordinary*6.2)) or
+            wrap > min(38., max(16., ordinary*4.8))):
         return False
-    if math.dist(boxes[0], boxes[-1]) > .125:
+    if math.dist(boxes[0], boxes[-1]) > .25:
         return False
-    return all(math.dist(a,b) < .105 for a,b in zip(boxes, boxes[1:]))
+    return all(math.dist(a,b) < .14 for a,b in zip(boxes, boxes[1:]))
 
 
 def review(path, refs, assets, *, match, cancelled, measure):

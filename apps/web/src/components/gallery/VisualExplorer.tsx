@@ -1028,6 +1028,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   onSimilar,
   onLegacy,
   onSavedStills,
+  onClearDeepLink,
 }) => {
   const queryClient = useQueryClient();
   const stateKey = useMemo(
@@ -1613,6 +1614,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   const handleReturnOverview = useCallback(() => {
     const targetY = overviewScrollRef.current;
     pendingRestoreScrollRef.current = targetY;
+    appliedInitialTermsRef.current = '';
     setMode('overview');
     setQuery(EMPTY_SELECTION);
     setFocus(undefined);
@@ -1620,8 +1622,10 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
     setEditingChannelId(null);
     setFeedbackDiff(null);
     setMissingFocusNotice(null);
+    setTopPanel('none');
     stepHistoryRef.current = [];
-  }, []);
+    onClearDeepLink?.();
+  }, [onClearDeepLink]);
 
   const runManage = useCallback(
     async (
@@ -1979,6 +1983,46 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   const showingResults = mode === 'results' || hasSelection(query);
   const canUseActorWall = showingResults && !browsingCollection && !query.actor;
   const effectiveResultView: 'actors' | 'photos' = canUseActorWall ? resultView : 'photos';
+
+  // 处于画廊次级结果态时，通知顶栏启用 `<` 返回按钮，并拦截返回先退回画廊主页。
+  useEffect(() => {
+    const win = window as unknown as { __averaSubViewDepth?: number };
+    const depth = showingResults ? 1 : 0;
+    win.__averaSubViewDepth = depth;
+    window.dispatchEvent(new CustomEvent('avera:subview-depth', { detail: { depth } }));
+    return () => {
+      win.__averaSubViewDepth = 0;
+      window.dispatchEvent(new CustomEvent('avera:subview-depth', { detail: { depth: 0 } }));
+    };
+  }, [showingResults]);
+
+  useEffect(() => {
+    if (!showingResults) return;
+    const onNavBack = (ev: Event) => {
+      ev.preventDefault();
+      if (stepHistoryRef.current.length > 0) {
+        handleStepBack();
+      } else {
+        handleReturnOverview();
+      }
+    };
+    window.addEventListener('avera:nav-back', onNavBack);
+    return () => window.removeEventListener('avera:nav-back', onNavBack);
+  }, [showingResults, handleStepBack, handleReturnOverview]);
+
+  const primaryFeedbackTermId = useMemo(() => {
+    if (!showingResults || effectiveResultView !== 'photos') return null;
+    if (
+      !singleActiveTermId ||
+      singleActiveTermId === 'all-stills' ||
+      singleActiveTermId === 'without-theme'
+    ) {
+      return null;
+    }
+    const term = termMap.get(singleActiveTermId);
+    if (term && term.markable === false) return null;
+    return singleActiveTermId;
+  }, [showingResults, effectiveResultView, singleActiveTermId, termMap]);
 
   const loadActorWall = useCallback(
     async (offset: number, append: boolean) => {
@@ -2558,9 +2602,9 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
       {feedbackDiff ? (
         <div className="rounded-xl bg-[var(--bg-raised)] border border-[var(--stroke-hi)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="text-[var(--text-primary)]">
-            已按「{feedbackDiff.kind === 'positive' ? '就是这种' : '不像这种'}」更新「
-            {resolveTermName(termMap, feedbackDiff.termId)}」：首屏新进入 {feedbackDiff.addedCount} 张，移出{' '}
-            {feedbackDiff.removedCount} 张。
+            {feedbackDiff.kind === 'negative'
+              ? `已移除不符画面并优化「${resolveTermName(termMap, feedbackDiff.termId)}」同类排序（移出 ${feedbackDiff.removedCount} 张，补入 ${feedbackDiff.addedCount} 张）`
+              : `已按「就是这种」更新「${resolveTermName(termMap, feedbackDiff.termId)}」：首屏新进入 ${feedbackDiff.addedCount} 张，移出 ${feedbackDiff.removedCount} 张。`}
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             <button
@@ -2569,7 +2613,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
               onClick={() => handleUndoTerm(feedbackDiff.termId)}
               className="inline-flex items-center gap-1 rounded-full bg-[var(--soft)] text-[var(--ink)] px-2.5 py-1 font-medium cursor-pointer"
             >
-              <Undo2 className="w-3 h-3" /> 撤销本次修正
+              <Undo2 className="w-3 h-3" /> 撤销
             </button>
             <button
               type="button"
@@ -3138,6 +3182,34 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                           {photo.number || photo.title}
                         </button>
                         <div className="flex items-center gap-0.5 shrink-0">
+                          {(() => {
+                            const negTermId =
+                              primaryFeedbackTermId ??
+                              (showingResults && effectiveResultView === 'photos' && query.groups.length === 1
+                                ? query.groups[0].find(
+                                    (id) =>
+                                      id !== 'all-stills' &&
+                                      id !== 'without-theme' &&
+                                      photo.tags.includes(id) &&
+                                      termMap.get(id)?.markable !== false,
+                                  ) ?? null
+                                : null);
+                            if (!negTermId) return null;
+                            const termLabel = resolveTermName(termMap, negTermId);
+                            return (
+                              <button
+                                type="button"
+                                disabled={managing}
+                                title={`这张不算「${termLabel}」（移除并优化同类识别）`}
+                                aria-label={`这张不算${termLabel}`}
+                                onClick={() => handleFeedback('negative', negTermId, photo.id)}
+                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-lg text-[10.5px] text-[var(--text-dim)] hover:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer whitespace-nowrap"
+                              >
+                                <X className="w-3 h-3" />
+                                <span>不符</span>
+                              </button>
+                            );
+                          })()}
                           <button
                             type="button"
                             disabled={managing}

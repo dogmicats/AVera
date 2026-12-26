@@ -546,6 +546,7 @@ export const DetailPage: React.FC = () => {
         setDeleteSourceNotice(null);
         await Promise.all([
           qc.invalidateQueries({ queryKey: ['item', metaId] }),
+          qc.invalidateQueries({ queryKey: ['item-v1'] }),
           qc.invalidateQueries({ queryKey: ['streams', metaId] }),
           qc.invalidateQueries({ queryKey: ['stream-choice', metaId] }),
           qc.invalidateQueries({ queryKey: ['local-copies'] }),
@@ -4753,40 +4754,65 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
               initialQuery={number}
               captchaRevision={captchaRevision}
               onCaptcha={() => void loadInlineCaptcha()}
+              renderProviderInline={(providerId) => {
+                if (providerId !== 'javzimu' || (!captchaLoading && !captchaImg)) return null;
+                return (
+                  <div className="mt-1.5 pt-2 border-t border-amber-400/20 space-y-2">
+                    {captchaLoading ? (
+                      <p role="status" className="text-xs text-amber-200/90">
+                        正在获取验证码…
+                      </p>
+                    ) : null}
+                    {captchaImg ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          aria-label="点击刷新验证码"
+                          title="点击刷新验证码"
+                          disabled={captchaSubmitting}
+                          onClick={() => void loadInlineCaptcha()}
+                        >
+                          {captchaImg.startsWith('data:') || captchaImg.startsWith('http') ? (
+                            <img
+                              src={captchaImg}
+                              alt="验证码"
+                              title="点击刷新验证码"
+                              className="h-10 min-w-[96px] rounded-lg bg-white p-1 cursor-pointer object-contain"
+                            />
+                          ) : captchaImg.trim().startsWith('<svg') ? (
+                            // 第三方 SVG 仅作为图片加载，避免将其脚本或事件属性插入页面。
+                            <div className="h-10 min-w-[96px] rounded-lg bg-white p-1 cursor-pointer flex items-center justify-center">
+                              <img
+                                alt="验证码"
+                                className="h-full mx-auto"
+                                src={`data:image/svg+xml,${encodeURIComponent(captchaImg)}`}
+                              />
+                            </div>
+                          ) : null}
+                        </button>
+                        <input
+                          autoFocus
+                          value={captchaCode}
+                          disabled={captchaSubmitting}
+                          onChange={(e) => setCaptchaCode(e.target.value)}
+                          onKeyDown={(e) => e.key === 'Enter' && void submitInlineCaptcha()}
+                          placeholder="输入图中验证码"
+                          className="w-32 px-2.5 py-1.5 rounded-xl bg-black/40 border border-white/15 text-xs text-white focus:outline-none focus:border-[var(--ink)]"
+                        />
+                        <PrimaryCta
+                          size="sm"
+                          disabled={!captchaCode.trim() || captchaSubmitting}
+                          onClick={() => void submitInlineCaptcha()}
+                        >
+                          {captchaSubmitting ? '校验中…' : '验证并重搜'}
+                        </PrimaryCta>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              }}
               onSaved={() => { pushToast('已加入影片字幕，原选择已保留', 'accent'); void refetch(); }}
             />
-            {captchaLoading ? <p role="status">正在获取验证码…</p> : null}
-            {captchaImg ? (
-                  <div className="pt-2 border-t border-amber-400/20 flex flex-wrap items-center gap-2">
-                    <button type="button" aria-label="点击刷新验证码" title="点击刷新验证码"
-                      disabled={captchaSubmitting} onClick={() => void loadInlineCaptcha()}>
-                      {captchaImg.startsWith('data:') || captchaImg.startsWith('http') ? (
-                        <img src={captchaImg} alt="验证码" title="点击刷新验证码"
-                          className="h-10 min-w-[96px] rounded-lg bg-white p-1 cursor-pointer object-contain" />
-                      ) : captchaImg.trim().startsWith('<svg') ? (
-                        // 第三方 SVG 仅作为图片加载，避免将其脚本或事件属性插入页面。
-                        <div className="h-10 min-w-[96px] rounded-lg bg-white p-1 cursor-pointer flex items-center justify-center">
-                          <img
-                            alt="验证码"
-                            className="h-full mx-auto"
-                            src={`data:image/svg+xml,${encodeURIComponent(captchaImg)}`}
-                          />
-                        </div>
-                      ) : null}
-                    </button>
-                    <input
-                      value={captchaCode}
-                      disabled={captchaSubmitting}
-                      onChange={(e) => setCaptchaCode(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && void submitInlineCaptcha()}
-                      placeholder="输入图中验证码"
-                      className="w-32 px-2.5 py-1.5 rounded-xl bg-black/40 border border-white/15 text-xs text-white"
-                    />
-                    <PrimaryCta size="sm" disabled={!captchaCode.trim() || captchaSubmitting} onClick={() => void submitInlineCaptcha()}>
-                      {captchaSubmitting ? '校验中…' : '验证并重搜'}
-                    </PrimaryCta>
-                  </div>
-                ) : null}
           </div>
 
           {/* URL 导入 */}

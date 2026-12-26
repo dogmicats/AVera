@@ -547,7 +547,7 @@ class SearchAndCurateService:
         from server.ai.daily_curator import build_daily_decks, daily_dismissals, load_visual_signals
         if allowed_library_keys is not None and not allowed_library_keys:
             return []
-        day = date_iso or dt.date.today().isoformat()
+        day = date_iso or (dt.datetime.now() - dt.timedelta(hours=6)).date().isoformat()
         libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
         key = (user_id, "decks", day, mode, batch, libs, limit_decks)
         version = self.db.version("catalog_items", "catalog_sources", "personal_works", "favorites", "history", "user_ratings", "tombstone_ledger", "smart_groups", "group_members", "app_settings", "still_attrs", "still_likes", "watch_later", "media_plot_tags", "media_chapters", "story_scripts", "actors", "radar_follows")

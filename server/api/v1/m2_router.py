@@ -1014,6 +1014,9 @@ def build_m2_router() -> APIRouter:
         except OSError as exc:
             raise HTTPException(status_code=409, detail="存储不可用，请核对文件与挂载状态。") from exc
         if res.get("removed"):
+            from server.ingest.inventory import heal_item_offline_sources
+            ctx.query_builder.invalidate_catalog()
+            heal_item_offline_sources(ctx, item_id)
             _refresh_catalog(ctx, [str(res.get("canonical_key") or "")])
             ctx._home_snapshot_cache.clear()
         return res

@@ -181,6 +181,11 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                     library.visible(ctx, AuthPrincipal(user_id=1, username="admin", role="admin", auth_mode="cookie"))
                 except Exception:
                     logging.getLogger("avera.startup").exception("Gallery prewarm failed")
+                try:
+                    from server.ai.gallery.tagger import upgrade_outdated_policy
+                    upgrade_outdated_policy(ctx)
+                except Exception:
+                    logging.getLogger("avera.startup").exception("Gallery policy upgrade failed")
             threading.Thread(target=_prewarm, name="avera-prewarm", daemon=True).start()
         ctx.subtitles.resume_auto_tasks()
         ctx.creator_enrichment.resume_sweeps()

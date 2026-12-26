@@ -1386,6 +1386,22 @@ export const DiscoverPage: React.FC = () => {
                 }}
                 onLegacy={openLegacyGallery}
                 onSavedStills={() => navigate('/mine?tab=favorites&sub=stills')}
+                onClearDeepLink={() => {
+                  if (
+                    !searchParams.has('gterms') &&
+                    !searchParams.has('glabel') &&
+                    !searchParams.has('gmode') &&
+                    !searchParams.has('gv')
+                  ) {
+                    return;
+                  }
+                  const next = new URLSearchParams(searchParams);
+                  next.delete('gterms');
+                  next.delete('glabel');
+                  next.delete('gmode');
+                  next.delete('gv');
+                  setSearchParams(next, { replace: true });
+                }}
               />
             ) : (
             <div className="space-y-5">

@@ -200,6 +200,7 @@ export interface VisualExplorerProps {
   onSimilar: (url: string) => void;
   onLegacy: () => void;
   onSavedStills: () => void;
+  onClearDeepLink?: () => void;
 }
 
 export const MAX_REFS = 5;

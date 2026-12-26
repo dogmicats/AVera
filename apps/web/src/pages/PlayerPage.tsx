@@ -168,23 +168,87 @@ function createEmptyPlaybackSession(
   };
 }
 
-function attachSubtitleTrackRef(el: HTMLTrackElement | null): (() => void) | void {
-  if (!el) return;
-  const trackEl = el;
-  return () => {
-    const track = trackEl.track;
-    if (!track) return;
-    const cues = track.cues ? Array.from(track.cues) : [];
-    track.mode = 'disabled';
-    for (const cue of new Set(cues)) {
-      if (cue.track === null || (cue.track && cue.track !== track)) continue;
-      try {
-        track.removeCue(cue);
-      } catch (err) {
-        if (!(err && typeof err === 'object' && 'name' in err && err.name === 'NotFoundError')) throw err;
-      }
+interface ParsedVttLine {
+  text: string;
+  isOrig: boolean;
+}
+
+interface ParsedVttCue {
+  start: number;
+  end: number;
+  lines: ParsedVttLine[];
+}
+
+function parseVttTimeSec(raw: string): number {
+  const clean = raw.trim().replace(',', '.');
+  const parts = clean.split(':');
+  if (parts.length === 3) {
+    const h = Number(parts[0]);
+    const m = Number(parts[1]);
+    const s = Number(parts[2]);
+    return Number.isFinite(h) && Number.isFinite(m) && Number.isFinite(s) ? h * 3600 + m * 60 + s : NaN;
+  }
+  if (parts.length === 2) {
+    const m = Number(parts[0]);
+    const s = Number(parts[1]);
+    return Number.isFinite(m) && Number.isFinite(s) ? m * 60 + s : NaN;
+  }
+  return NaN;
+}
+
+function cleanVttLineText(raw: string): string {
+  return raw
+    .replace(/<rt>[\s\S]*?<\/rt>/gi, '')
+    .replace(/<\/?(?:c(?:\.[^>]*)?|i|b|u|v(?:\s+[^>]*)?|ruby|lang(?:\s+[^>]*)?|\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})>/gi, '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .trim();
+}
+
+function parseWebVttCues(vtt: string): ParsedVttCue[] {
+  if (!vtt) return [];
+  const blocks = vtt.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split(/\n{2,}/);
+  const cues: ParsedVttCue[] = [];
+  const timeRe = /^(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})/;
+  for (const block of blocks) {
+    const rawLines = block.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (rawLines.length === 0) continue;
+    const head = rawLines[0];
+    if (/^(?:WEBVTT|NOTE|STYLE|REGION)\b/i.test(head)) continue;
+    let timeIdx = rawLines.findIndex((l) => l.includes('-->'));
+    if (timeIdx < 0) continue;
+    const match = rawLines[timeIdx].match(timeRe);
+    if (!match) continue;
+    const start = parseVttTimeSec(match[1]);
+    const end = parseVttTimeSec(match[2]);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+    const bodyLines = rawLines.slice(timeIdx + 1);
+    const parsedLines: ParsedVttLine[] = [];
+    for (const ln of bodyLines) {
+      const isOrig = /<c\.sub-orig\b/i.test(ln) && !/<c\.sub-zh\b/i.test(ln);
+      const text = cleanVttLineText(ln);
+      if (text) parsedLines.push({ text, isOrig });
     }
-  };
+    if (parsedLines.length > 0) {
+      cues.push({ start, end, lines: parsedLines });
+    }
+  }
+  return cues;
+}
+
+function formatSubShortLabel(label?: string): string {
+  const s = (label || '').trim();
+  if (!s) return '开';
+  if (/双语|中日|中英/i.test(s)) return '双语';
+  if (/简|繁|中|zh|chs|cht/i.test(s)) return '中文';
+  if (/日|ja|jpn/i.test(s)) return '日语';
+  if (/英|en|eng/i.test(s)) return '英语';
+  return '开';
 }
 
 export const PlayerPage: React.FC = () => {
@@ -253,7 +317,10 @@ export const PlayerPage: React.FC = () => {
   const [savingSub, setSavingSub] = useState(false);
   const savingSubRef = useRef(false);
   const [subOffset, setSubOffset] = useState(0);
-  const [subBlobUrl, setSubBlobUrl] = useState('');
+  const [subMenuOpen, setSubMenuOpen] = useState(false);
+  const subMenuRef = useRef<HTMLDivElement | null>(null);
+  const subMenuOpenRef = useRef(subMenuOpen);
+  subMenuOpenRef.current = subMenuOpen;
   const [aspectMode, setAspectMode] = useState<'contain' | 'cover' | '16:9'>('contain');
   const [activeKeyOverride, setActiveKeyOverride] = useState('');
   const [unassignedOpen, setUnassignedOpen] = useState(false);
@@ -381,9 +448,16 @@ export const PlayerPage: React.FC = () => {
     }
     return { sourceOptions, sourceOptionById, sourceOptionByKey, editions, hasSegmentedParts: editions.count > 0 };
   }, [v1Sources, detail?.files, detail?.sources, copySourceById]);
+  const firstOnlineSource = v1Sources.find((s) => s.is_online == null || Boolean(s.is_online));
   const effectiveKey = activeKeyOverride || fileKey || savedStreamKey;
   const matchedSource = effectiveKey ? v1Sources.find((s) => matchesSourceKey(s, effectiveKey)) : undefined;
-  const primarySource = matchedSource ?? v1Sources[0];
+  const matchedIsOffline = Boolean(
+    matchedSource && matchedSource.is_online != null && !Boolean(matchedSource.is_online),
+  );
+  const primarySource =
+    !activeKeyOverride && !fileKey && matchedIsOffline && firstOnlineSource
+      ? firstOnlineSource
+      : matchedSource ?? firstOnlineSource ?? v1Sources[0];
   const primarySourceId = typeof primarySource?.id === 'number' && Number.isFinite(primarySource.id) && primarySource.id > 0
     ? primarySource.id
     : 0;
@@ -1345,7 +1419,7 @@ export const PlayerPage: React.FC = () => {
     setChromeVisible(true);
     if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
     hideTimerRef.current = window.setTimeout(() => {
-      if (videoRef.current && !videoRef.current.paused) setChromeVisible(false);
+      if (videoRef.current && !videoRef.current.paused && !subMenuOpenRef.current) setChromeVisible(false);
     }, 3500);
   };
 
@@ -1448,21 +1522,53 @@ export const PlayerPage: React.FC = () => {
     };
   }, [selectedSubId, activeSubId, activeSubName, activeSubUrl, activeSubSourceId, subtitlesLoaded, metaId, useNativeMpv, nativeSubReady, nativeReadyToken, shouldOffNative, subOffMark]);
 
-  // 字幕偏移实时生效（Web + libmpv 双向同步；转码管道流同步扣除服务端起点偏移）
+  // 字幕偏移实时同步：桌面 libmpv 同步 sub_delay；Web 端直接解析为高清自定义 HTML 字幕队列（彻底告别原生 ::cue 黑胶带）
   useEffect(() => {
     if (useNativeMpv) {
       void desktopBridge.mpvCommand('sub_delay', subOffset);
     }
-    if (!rawVtt) {
-      setSubBlobUrl('');
-      return;
+  }, [subOffset, useNativeMpv]);
+
+  const parsedWebCues = useMemo(
+    () => (rawVtt && !useNativeMpv ? parseWebVttCues(shiftVttTimestamps(rawVtt, subOffset)) : []),
+    [rawVtt, subOffset, useNativeMpv],
+  );
+  const activeWebCues = useMemo(() => {
+    if (parsedWebCues.length === 0 || useNativeMpv || !selectedSubId) return [];
+    const t = currentTime;
+    return parsedWebCues.filter((c) => t >= c.start && t <= c.end);
+  }, [parsedWebCues, currentTime, useNativeMpv, selectedSubId]);
+
+  useEffect(() => {
+    if (!subMenuOpen) return;
+    setChromeVisible(true);
+    if (hideTimerRef.current) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
     }
-    const shifted = shiftVttTimestamps(rawVtt, subOffset - (isTranscodeMode ? transcodeOriginSec : 0));
-    const blob = new Blob([shifted], { type: 'text/vtt' });
-    const url = URL.createObjectURL(blob);
-    setSubBlobUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [rawVtt, subOffset, useNativeMpv, isTranscodeMode, transcodeOriginSec]);
+    const onPointerDown = (ev: PointerEvent) => {
+      if (subMenuRef.current && !subMenuRef.current.contains(ev.target as Node)) {
+        setSubMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setSubMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [subMenuOpen]);
+
+  useEffect(() => {
+    if (bossMode) setSubMenuOpen(false);
+  }, [bossMode]);
 
   // 定期上报播放进度（支持 Web HTML5 与桌面原生 libmpv 双模式，补齐 pagehide/切后台/卸载兜底）
   useEffect(() => {
@@ -1919,9 +2025,9 @@ export const PlayerPage: React.FC = () => {
       onMouseMove={bumpChrome}
       className="fixed inset-0 bg-[#07070A] text-white flex overflow-hidden select-none"
       onWheel={(e) => {
-        // Do not hijack wheel scrolling inside side drawers (subtitles, chapters, story reader) or dialogs
+        // Do not hijack wheel scrolling inside side drawers (subtitles, chapters, story reader), popovers or dialogs
         const target = e.target as HTMLElement | null;
-        if (target?.closest('aside, [data-player-drawer], [role="dialog"], .overflow-y-auto')) return;
+        if (target?.closest('aside, [data-player-drawer], [data-player-popover], [role="dialog"], .overflow-y-auto')) return;
         if (Math.abs(e.deltaY) < 4) return;
         const nextVol = Math.max(0, Math.min(1, volume + (e.deltaY < 0 ? 0.05 : -0.05)));
         setVolume(nextVol);
@@ -1933,37 +2039,6 @@ export const PlayerPage: React.FC = () => {
         flashHud(`音量 ${Math.round(nextVol * 100)}%`);
       }}
     >
-      {/* 字幕样式动态注入（与鸿蒙端 SubStyle 对齐，保留双语换行与主/次行视觉层级） */}
-      <style>{`
-        video::cue {
-          font-size: ${prefs.subStyle.fontSize}px;
-          color: ${prefs.subStyle.color};
-          background-color: rgba(0, 0, 0, ${prefs.subStyle.bgOpacity});
-          text-shadow: 0 2px 6px rgba(0,0,0,0.95);
-          white-space: pre-line;
-          line-height: 1.42;
-        }
-        video::cue(.sub-zh) {
-          font-size: ${prefs.subStyle.fontSize}px;
-          color: ${prefs.subStyle.color};
-          font-weight: 600;
-        }
-        video::cue(.sub-orig) {
-          font-size: ${Math.max(12, Math.round(prefs.subStyle.fontSize * 0.78))}px;
-          color: rgba(255, 255, 255, 0.78);
-          font-weight: 400;
-        }
-        video::-webkit-media-text-track-container {
-          transform: translateY(${chromeVisible ? '-96px' : `-${Math.max(8, prefs.subStyle.bottomOffset || 10)}px`});
-          transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
-        }
-        @media (max-width: 639px) {
-          video::-webkit-media-text-track-container {
-            transform: translateY(${chromeVisible ? '-116px' : `-${Math.max(8, prefs.subStyle.bottomOffset || 10)}px`});
-          }
-        }
-      `}</style>
-
       {/* 主画面区 */}
       <div className="flex-1 relative min-w-0 bg-black overflow-hidden">
         {/* 顶部悬浮信息栏 */}
@@ -2558,11 +2633,74 @@ export const PlayerPage: React.FC = () => {
                     ? 'w-full aspect-video max-h-full my-auto object-fill'
                     : 'w-full h-full object-contain'
               }
-            >
-              {subBlobUrl ? (
-                <track key={subBlobUrl} ref={attachSubtitleTrackRef} kind="subtitles" src={subBlobUrl} srcLang="zh" label="外挂字幕" default />
+            />
+              {/* 影院级自定义 HTML 字幕渲染层（仅 Web 模式，自动避让播控栏） */}
+              {!useNativeMpv && activeWebCues.length > 0 && !playError ? (
+                <div
+                  aria-live="off"
+                  className="pointer-events-none select-none absolute inset-x-4 sm:inset-x-10 z-10 flex flex-col items-center gap-1 text-center transition-[bottom] duration-300 ease-out"
+                  style={{
+                    bottom: chromeVisible
+                      ? isNarrowViewport
+                        ? '122px'
+                        : '104px'
+                      : `${Math.max(20, (prefs.subStyle.bottomOffset || 10) + 14)}px`,
+                  }}
+                >
+                  {activeWebCues.map((cue, cIdx) => {
+                    const isStrokeOnly = prefs.subStyle.bgOpacity <= 0.05;
+                    const primaryFontSize = prefs.subStyle.fontSize || 20;
+                    const origFontSize = Math.max(12, Math.round(primaryFontSize * 0.78));
+                    return (
+                      <div
+                        key={`${cue.start}-${cue.end}-${cIdx}`}
+                        className={
+                          isStrokeOnly
+                            ? 'max-w-[min(92vw,860px)] space-y-0.5'
+                            : 'max-w-[min(92vw,860px)] px-4 py-1.5 rounded-2xl backdrop-blur-md border border-white/10 shadow-xl space-y-0.5'
+                        }
+                        style={
+                          isStrokeOnly
+                            ? undefined
+                            : { backgroundColor: `rgba(8, 8, 14, ${prefs.subStyle.bgOpacity})` }
+                        }
+                      >
+                        {cue.lines.map((ln, lIdx) => (
+                          <div
+                            key={lIdx}
+                            className={
+                              ln.isOrig
+                                ? 'font-normal tracking-wide leading-snug break-words'
+                                : 'font-semibold tracking-wide leading-snug break-words'
+                            }
+                            style={
+                              isStrokeOnly
+                                ? {
+                                    fontSize: `${ln.isOrig ? origFontSize : primaryFontSize}px`,
+                                    color: ln.isOrig ? 'rgba(255, 255, 255, 0.84)' : prefs.subStyle.color,
+                                    paintOrder: 'stroke fill',
+                                    WebkitTextStroke: ln.isOrig
+                                      ? '2.2px rgba(0, 0, 0, 0.78)'
+                                      : '3px rgba(0, 0, 0, 0.82)',
+                                    textShadow: ln.isOrig
+                                      ? '0 1px 4px rgba(0, 0, 0, 0.92), 0 3px 12px rgba(0, 0, 0, 0.68)'
+                                      : '0 2px 6px rgba(0, 0, 0, 0.95), 0 4px 18px rgba(0, 0, 0, 0.72)',
+                                  }
+                                : {
+                                    fontSize: `${ln.isOrig ? origFontSize : primaryFontSize}px`,
+                                    color: ln.isOrig ? 'rgba(255, 255, 255, 0.78)' : prefs.subStyle.color,
+                                    textShadow: '0 1px 3px rgba(0, 0, 0, 0.8)',
+                                  }
+                            }
+                          >
+                            {ln.text}
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })}
+                </div>
               ) : null}
-              </video>
               {buffering && !playError ? (
                 <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 px-4 py-3">
                   <div
@@ -2844,6 +2982,230 @@ export const PlayerPage: React.FC = () => {
                 </select>
               ) : null}
 
+              {/* 底栏直达「字幕」选择与样式浮层 */}
+              <div ref={subMenuRef} className="relative shrink-0">
+                <GlassCapsule
+                  size="sm"
+                  active={subMenuOpen || Boolean(selectedSubId)}
+                  aria-expanded={subMenuOpen}
+                  onClick={() => setSubMenuOpen((v) => !v)}
+                  title="选择字幕与调整字幕样式"
+                  className="whitespace-nowrap shrink-0"
+                >
+                  <Subtitles className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+                  <span>
+                    {selectedSubId
+                      ? `字幕 · ${formatSubShortLabel(activeSub?.label || activeSub?.name)}`
+                      : '字幕'}
+                  </span>
+                </GlassCapsule>
+                {subMenuOpen ? (
+                  <div
+                    data-player-popover=""
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute bottom-full right-0 mb-2.5 w-[290px] sm:w-[320px] max-w-[calc(100vw-24px)] max-h-[70vh] overflow-y-auto rounded-2xl bg-[#12101A]/94 backdrop-blur-2xl border border-white/15 shadow-2xl p-3.5 space-y-3 z-40 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-white inline-flex items-center gap-1.5">
+                        <Subtitles className="w-3.5 h-3.5 text-[var(--ink)]" /> 字幕与样式
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {metaId > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSubMenuOpen(false);
+                              navigate(`/item/${metaId}`);
+                            }}
+                            className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                          >
+                            在线搜字幕 →
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          aria-label="收起字幕浮层"
+                          onClick={() => setSubMenuOpen(false)}
+                          className="p-0.5 text-white/55 hover:text-white cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 字幕轨切换 */}
+                    <div className="space-y-1">
+                      <button
+                        type="button"
+                        disabled={savingSub}
+                        onClick={() => void selectSubtitle()}
+                        className={`w-full px-2.5 py-1.5 rounded-xl text-left text-xs cursor-pointer transition-colors ${
+                          selectedSubId === ''
+                            ? 'bg-[var(--soft)] text-[var(--ink)] font-semibold border border-[rgba(var(--ink-rgb),0.4)]'
+                            : 'bg-white/[0.04] text-[var(--text-dim)] hover:bg-white/[0.08]'
+                        }`}
+                      >
+                        关闭字幕
+                      </button>
+                      {subtitles.map((s) => (
+                        <button
+                          key={s.id}
+                          type="button"
+                          disabled={savingSub}
+                          onClick={() => void selectSubtitle(s)}
+                          className={`w-full px-2.5 py-1.5 rounded-xl text-left text-xs truncate cursor-pointer transition-colors ${
+                            selectedSubId === s.id
+                              ? 'bg-[var(--soft)] text-[var(--ink)] font-semibold border border-[rgba(var(--ink-rgb),0.4)]'
+                              : 'bg-white/[0.04] text-white/85 hover:bg-white/[0.08]'
+                          }`}
+                        >
+                          {s.label || s.name}
+                        </button>
+                      ))}
+                      {subtitles.length === 0 ? (
+                        <div className="rounded-xl bg-white/[0.03] border border-white/[0.07] px-2.5 py-2 text-[11px] text-[var(--text-dim)] flex items-center justify-between gap-2">
+                          <span>当前影片暂无外挂字幕</span>
+                          {metaId > 0 ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSubMenuOpen(false);
+                                navigate(`/item/${metaId}`);
+                              }}
+                              className="text-[var(--ink)] hover:underline shrink-0 cursor-pointer font-medium"
+                            >
+                              去详情页搜 →
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+
+                    {!transport.isDemoMode() && (
+                      <SubtitleTranslation
+                        key={`pop-${metaId}`}
+                        itemId={metaId}
+                        selected={selectedSubId}
+                        onReady={() => void qc.invalidateQueries({ queryKey: ['subtitles', metaId] })}
+                      />
+                    )}
+
+                    {/* 样式与时间同步 */}
+                    <div className="pt-2.5 border-t border-white/10 space-y-2.5 text-[11px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[var(--text-dim)]">底色风格</span>
+                        <div className="flex items-center gap-1">
+                          {[
+                            { v: 0, lbl: '影院描边' },
+                            { v: 0.45, lbl: '磨砂胶囊' },
+                            { v: 0.78, lbl: '深底胶囊' },
+                          ].map((bg) => (
+                            <button
+                              key={bg.lbl}
+                              type="button"
+                              onClick={() => updatePrefs({ subStyle: { ...prefs.subStyle, bgOpacity: bg.v } })}
+                              className={`px-2 py-0.5 rounded-lg cursor-pointer transition-colors ${
+                                Math.abs(prefs.subStyle.bgOpacity - bg.v) < 0.05
+                                  ? 'bg-[var(--soft)] text-[var(--ink)] font-medium'
+                                  : 'bg-white/10 text-white/75 hover:bg-white/15'
+                              }`}
+                            >
+                              {bg.lbl}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[var(--text-dim)]">字号</span>
+                        <div className="flex items-center gap-1">
+                          {[
+                            { sz: 16, lbl: '小' },
+                            { sz: 20, lbl: '标准' },
+                            { sz: 24, lbl: '大' },
+                            { sz: 28, lbl: '特大' },
+                          ].map((opt) => (
+                            <button
+                              key={opt.sz}
+                              type="button"
+                              onClick={() => {
+                                updatePrefs({ subStyle: { ...prefs.subStyle, fontSize: opt.sz } });
+                                if (useNativeMpv) void desktopBridge.mpvCommand('sub_scale', Number((opt.sz / 20).toFixed(2)));
+                              }}
+                              className={`px-2 py-0.5 rounded-lg cursor-pointer transition-colors ${
+                                prefs.subStyle.fontSize === opt.sz
+                                  ? 'bg-[var(--soft)] text-[var(--ink)] font-medium'
+                                  : 'bg-white/10 text-white/75 hover:bg-white/15'
+                              }`}
+                            >
+                              {opt.lbl}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[var(--text-dim)]">字色</span>
+                        <div className="flex items-center gap-2">
+                          {[
+                            { c: '#FFFFFF', lbl: '纯白' },
+                            { c: '#F6CD84', lbl: '暖金' },
+                            { c: '#78E2D7', lbl: '青碧' },
+                            { c: '#FF9EBF', lbl: '樱粉' },
+                          ].map((opt) => (
+                            <button
+                              key={opt.c}
+                              type="button"
+                              title={opt.lbl}
+                              onClick={() => updatePrefs({ subStyle: { ...prefs.subStyle, color: opt.c } })}
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg cursor-pointer transition-colors ${
+                                prefs.subStyle.color === opt.c
+                                  ? 'bg-[var(--soft)] text-[var(--ink)]'
+                                  : 'bg-white/[0.06] text-white/70 hover:bg-white/10'
+                              }`}
+                            >
+                              <span
+                                className="w-2.5 h-2.5 rounded-full border border-white/30 shrink-0"
+                                style={{ backgroundColor: opt.c }}
+                              />
+                              <span>{opt.lbl}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[var(--text-dim)]">时间偏移</span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setSubOffset((o) => Number((o - 0.5).toFixed(1)))}
+                            className="px-2 py-0.5 rounded-lg bg-white/10 hover:bg-white/20 cursor-pointer"
+                          >
+                            -0.5s
+                          </button>
+                          <button
+                            type="button"
+                            title="点击归零"
+                            onClick={() => setSubOffset(0)}
+                            className="w-12 text-center text-[var(--ink)] tabular-nums hover:underline cursor-pointer"
+                          >
+                            {subOffset === 0 ? '归零' : subOffset > 0 ? `+${subOffset}s` : `${subOffset}s`}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSubOffset((o) => Number((o + 0.5).toFixed(1)))}
+                            className="px-2 py-0.5 rounded-lg bg-white/10 hover:bg-white/20 cursor-pointer"
+                          >
+                            +0.5s
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+
               <GlassCapsule
                 size="sm"
                 onClick={() => {
@@ -3124,12 +3486,12 @@ export const PlayerPage: React.FC = () => {
                 </div>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-[var(--text-dim)]">底色透明</span>
+                <span className="text-[var(--text-dim)]">底色风格</span>
                 <div className="flex items-center gap-1">
                   {[
-                    { v: 0, lbl: '无底' },
-                    { v: 0.45, lbl: '半透' },
-                    { v: 0.78, lbl: '深底' },
+                    { v: 0, lbl: '影院描边' },
+                    { v: 0.45, lbl: '磨砂胶囊' },
+                    { v: 0.78, lbl: '深底胶囊' },
                   ].map((bg) => (
                     <button
                       key={bg.lbl}

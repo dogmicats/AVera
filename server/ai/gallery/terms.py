@@ -85,7 +85,7 @@ curly-hair/卷发/捲髮 ponytail/马尾/馬尾/ポニーテール updo/盘发/�
 black-hair/黑发/黑髮 brown-hair/棕发/棕髮 blonde/金发/金髮 silver-hair/银发/銀髮 dyed-hair/彩发/彩髮
 light-makeup/淡妆/淡妝 heavy-makeup/浓妆/濃妝 red-lips/红唇/紅唇 smokey/烟熏妆/煙燻妝
 slim/纤细/纖細 tall/高挑 petite/娇小/嬌小 full/丰满/豐滿 curves/肉感 athletic/健美
-bust/丰胸/豐胸 waist/纤腰/纖腰 long-legs/长腿/長腿 hips/美臀 abs/腹肌 tan/晒痕/曬痕
+bust/巨乳/大胸/爆乳/丰胸/豐胸 waist/纤腰/纖腰 long-legs/长腿/長腿 hips/美臀 abs/腹肌 tan/晒痕/曬痕
 tattoo/纹身/紋身 piercing/穿孔 cultured/知性 gentle/温柔/溫柔 cool/冷艳/冷豔 sweet/甜美
 mature/成熟/成熟感 bold/强势/強勢 confident/御姐/御姊 gyaru/辣妹/ギャル neighbor/邻家/鄰家
 pure/清纯/清純 dignified/端庄/端莊 sexy/性感
@@ -99,10 +99,10 @@ bare-makeup/素颜感/素顏感 smudged/妆花/妝花 messy-hair/凌乱发型/�
 """, person=True)
 
 add("action", """
-kiss/接吻/亲吻 deep-kiss/深吻 cuddle/拥抱/擁抱 caress/爱抚/愛撫 tease/挑逗 massage/按摩
+kiss/接吻/亲吻 deep-kiss/深吻 cuddle/贴身拥吻/拥抱/擁抱 caress/爱抚/愛撫 tease/挑逗 massage/按摩
 alone/单人/單人 pair/双人/雙人 crowd/多人 threesome/3P group/群交 women/女女
 self/自慰 hand/手交 oral/口交 chest/乳交 foot/足交 sixty-nine/69 missionary/正常位 riding/骑乘位/騎乘位
-behind/后入/後入 lying/侧卧/側臥 standing/站立 seated/坐姿/坐在 toys/玩具 massager/按摩棒 blindfold/眼罩
+behind/后入/後入 lying/卧床缠绵/侧卧/側臥 standing/站立 seated/坐姿/坐在 toys/玩具 massager/按摩棒 blindfold/眼罩
 handcuffs/手铐/手銬 rope/绳缚/繩縛 bound/束缚/束縛 shiatsu/油压/油壓 feet/恋足/戀足
 role/角色扮演 maid-service/女仆侍奉/女僕侍奉 dominant/主导/主導 submissive/服从/服從 bdsm/BDSM
 """)

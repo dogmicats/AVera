@@ -58,6 +58,7 @@ export interface SubtitleFinderProps {
   onStarted?: (id: string) => void;
   onSaved?: () => void;
   onCaptcha?: (provider: string) => void;
+  renderProviderInline?: (providerId: string) => React.ReactNode;
   captchaRevision?: number;
 }
 
@@ -729,6 +730,7 @@ export function SubtitleFinder({
   onStarted,
   onSaved,
   onCaptcha,
+  renderProviderInline,
   captchaRevision = 0,
 }: SubtitleFinderProps) {
   const inputId = useId();
@@ -1573,6 +1575,7 @@ export function SubtitleFinder({
                           {providerMsg}{hasVerifiedForProvider && ' 已核对的字幕仍可保存。'}
                         </div>
                       ) : null}
+                      {renderProviderInline ? renderProviderInline(provider.id) : null}
                     </div>
                   );
                 })}

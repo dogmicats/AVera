@@ -70,7 +70,7 @@ const DEFAULT_PREFS: LocalUserPrefs = {
   seekStep: 10,
   subStyle: {
     fontSize: 20,
-    bgOpacity: 0.55,
+    bgOpacity: 0,
     bottomOffset: 10,
     color: '#FFFFFF',
   },
@@ -206,10 +206,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const raw = localStorage.getItem(USER_PREFS_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<LocalUserPrefs>;
+        const parsedSub: Partial<LocalUserPrefs['subStyle']> = parsed.subStyle || {};
+        // Smoothly upgrade the legacy default 0.55 black tape to cinema stroke (0) if untouched.
+        const migratedBgOpacity =
+          typeof parsedSub.bgOpacity === 'number' && Math.abs(parsedSub.bgOpacity - 0.55) < 0.005
+            ? 0
+            : parsedSub.bgOpacity;
         return {
           ...DEFAULT_PREFS,
           ...parsed,
-          subStyle: { ...DEFAULT_PREFS.subStyle, ...(parsed.subStyle || {}) },
+          subStyle: {
+            ...DEFAULT_PREFS.subStyle,
+            ...parsedSub,
+            ...(migratedBgOpacity !== undefined ? { bgOpacity: migratedBgOpacity } : {}),
+          },
           shortcuts: { ...DEFAULT_SHORTCUTS, ...(parsed.shortcuts || {}) },
         };
       }

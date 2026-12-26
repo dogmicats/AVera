@@ -13,7 +13,17 @@ import type { MediaItem } from '@/types/amane';
 type TonightMediaItem = MediaItem & { preview_source_id?: number };
 
 const STORAGE_PREFIX = 'avera_tonight_ids:v1:';
+const STORAGE_LEGACY_PREFIX = 'avera_tonight_ids:';
+const TONIGHT_RESET_HOUR = 6;
 const MAX_TONIGHT_IDS = 24;
+
+function getTonightNightKey(now = new Date()): string {
+  const shifted = new Date(now.getTime() - TONIGHT_RESET_HOUR * 3600_000);
+  const y = shifted.getFullYear();
+  const m = String(shifted.getMonth() + 1).padStart(2, '0');
+  const d = String(shifted.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
 
 type HeroSkipAction =
   | { type: 'id'; id: number }
@@ -96,22 +106,57 @@ function sanitizeIds(raw: unknown): number[] {
 }
 
 function readIdsFromStorage(key: string): number[] {
+  const currentNight = getTonightNightKey();
   try {
-    const raw = window.sessionStorage.getItem(key);
-    if (!raw) return [];
-    return sanitizeIds(JSON.parse(raw));
+    const raw = window.localStorage.getItem(key);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { night?: unknown; ids?: unknown } | unknown[];
+      if (parsed && !Array.isArray(parsed) && typeof parsed === 'object') {
+        if (parsed.night === currentNight) {
+          return sanitizeIds(parsed.ids);
+        }
+        window.localStorage.removeItem(key);
+        return [];
+      }
+      // Legacy bare-array fallback in localStorage
+      const migrated = sanitizeIds(parsed);
+      writeIdsToStorage(key, migrated);
+      return migrated;
+    }
   } catch {
-    return [];
+    // ignore storage errors
   }
+  try {
+    const legacySessionRaw = window.sessionStorage.getItem(key);
+    if (legacySessionRaw) {
+      const migrated = sanitizeIds(JSON.parse(legacySessionRaw));
+      window.sessionStorage.removeItem(key);
+      if (migrated.length > 0) {
+        writeIdsToStorage(key, migrated);
+      }
+      return migrated;
+    }
+  } catch {
+    // ignore
+  }
+  return [];
 }
 
 function writeIdsToStorage(key: string, ids: number[]): void {
   try {
+    window.sessionStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+  try {
     const clean = sanitizeIds(ids);
     if (clean.length === 0) {
-      window.sessionStorage.removeItem(key);
+      window.localStorage.removeItem(key);
     } else {
-      window.sessionStorage.setItem(key, JSON.stringify(clean));
+      window.localStorage.setItem(
+        key,
+        JSON.stringify({ night: getTonightNightKey(), ids: clean }),
+      );
     }
   } catch {
     // ignore storage quota/privacy restrictions
@@ -119,20 +164,24 @@ function writeIdsToStorage(key: string, ids: number[]): void {
 }
 
 function purgeTonightStorage(keepKey?: string): void {
-  try {
-    const toDelete: string[] = [];
-    for (let i = 0; i < window.sessionStorage.length; i += 1) {
-      const k = window.sessionStorage.key(i);
-      if (k && k.startsWith(STORAGE_PREFIX) && k !== keepKey) {
-        toDelete.push(k);
+  const sweep = (store: Storage) => {
+    try {
+      const toDelete: string[] = [];
+      for (let i = 0; i < store.length; i += 1) {
+        const k = store.key(i);
+        if (k && k.startsWith(STORAGE_LEGACY_PREFIX) && k !== keepKey) {
+          toDelete.push(k);
+        }
       }
+      for (const k of toDelete) {
+        store.removeItem(k);
+      }
+    } catch {
+      // ignore
     }
-    for (const k of toDelete) {
-      window.sessionStorage.removeItem(k);
-    }
-  } catch {
-    // ignore
-  }
+  };
+  sweep(window.localStorage);
+  sweep(window.sessionStorage);
 }
 
 function isImmersiveOrPlayerPath(pathname: string): boolean {
@@ -212,6 +261,7 @@ export const TonightProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Tracks the last resolved authenticated (server + user) scope in this mounted session.
   // Remains null during initial startup hydration so an empty authUser before boot completes never clears storage.
   const lastAuthScopeRef = useRef<string | null>(null);
+  const nightKeyRef = useRef<string>(getTonightNightKey());
   const idsRef = useRef<number[]>(ids);
   idsRef.current = ids;
 
@@ -243,13 +293,15 @@ export const TonightProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (realScopeKey) {
       const prev = lastAuthScopeRef.current;
       if (prev === null) {
-        // First time resolving after mount/refresh: restore this user's session IDs and drop any other account's stale keys
+        // First time resolving after mount/refresh: restore this user's tonight IDs and drop any other account's stale keys
         purgeTonightStorage(realScopeKey);
+        nightKeyRef.current = getTonightNightKey();
         setIds(readIdsFromStorage(realScopeKey));
         lastAuthScopeRef.current = realScopeKey;
       } else if (prev !== realScopeKey) {
-        // Account or server switch: immediately clear old & new session storage and memory
+        // Account or server switch: immediately clear old & new storage and memory
         purgeTonightStorage();
+        nightKeyRef.current = getTonightNightKey();
         setIds([]);
         setDrawerOpen(false);
         resetHeroSkips();
@@ -270,6 +322,33 @@ export const TonightProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
   }, [isDemo, realScopeKey, resetHeroSkips, app.connectModalOpen, app.connecting, app.connectionError]);
+
+  // 每早 06:00 自动翻篇清空；深夜跨 00:00 绝不清空
+  useEffect(() => {
+    if (!activeStorageKey) return;
+    const checkRollover = () => {
+      const curNight = getTonightNightKey();
+      if (nightKeyRef.current !== curNight) {
+        nightKeyRef.current = curNight;
+        if (idsRef.current.length > 0) {
+          idsRef.current = [];
+          setIds([]);
+          setDrawerOpen(false);
+        }
+        writeIdsToStorage(activeStorageKey, []);
+      }
+    };
+    checkRollover();
+    const timer = window.setInterval(checkRollover, 60_000);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') checkRollover();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [activeStorageKey]);
 
   // Automatically close drawer when suppressed (boss mode, overlays, player/immersive route, disconnected)
   useEffect(() => {
@@ -629,7 +708,7 @@ export const TonightDock: React.FC = () => {
                   </button>
                 </div>
                 <span className="hidden sm:inline text-[11px] text-[var(--text-faint)] truncate">
-                  {dockTab === 'tonight' ? '仅本次浏览有效的临时比选篮' : '跨设备持久保存的待看队列'}
+                  {dockTab === 'tonight' ? '每早 06:00 自动翻篇 · 深夜跨零点不清空' : '跨设备持久保存的待看队列'}
                 </span>
               </div>
               <div className="flex items-center gap-2 shrink-0">

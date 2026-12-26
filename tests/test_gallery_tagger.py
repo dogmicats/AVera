@@ -73,7 +73,7 @@ def proof_for(ctx, key, ref):
 
 
 def test_lexicon_covers_groups_and_classics_without_light_words():
-    assert 55 <= len(tagger.CONCEPTS) <= 75
+    assert 55 <= len(tagger.CONCEPTS) <= 90
     groups = set()
     for key, concept in tagger.CONCEPTS.items():
         assert key == concept.term
@@ -310,3 +310,26 @@ def test_cold_boot_model_id_uses_store_locate():
     assert siglip.SiglipEngine(MissingStore()).model_id == siglip.MODEL
     cold._model = ((), "existing", "int8", 0)
     assert cold.model_id == siglip.MODEL
+
+
+def test_policy_upgrade_preserves_manual_marks_and_skips_unverified(api):
+    _client, ctx = api
+    vector = _still_vector({"office": 1.0})
+    _, path = sample(ctx, "UPGRADE-A", [], [], model=siglip.MODEL_256, vector=vector)
+    _, unverified = sample(ctx, "UPGRADE-B", [], [], model=siglip.MODEL_256, vector=vector, i=1, verified=False)
+    ctx.vision.local_encoder = FakeEngine()
+    assert tagger.tag_existing_stills(ctx=ctx, canonical_keys=["UPGRADE-A"])["tagged"] == 1
+    with ctx.db.user_db() as conn:
+        row = conn.execute("SELECT attrs_json FROM still_attrs WHERE canonical_key=? AND still_ref=?", ("UPGRADE-A", str(path))).fetchone()
+        attrs = json.loads(row[0])
+        attrs["gallery_v1"]["policy"] = 3
+        attrs["manual_mark"] = {"keep": True}
+        conn.execute("UPDATE still_attrs SET attrs_json=? WHERE canonical_key=? AND still_ref=?", (json.dumps(attrs), "UPGRADE-A", str(path)))
+        old = conn.execute("SELECT attrs_json FROM still_attrs WHERE canonical_key=? AND still_ref=?", ("UPGRADE-B", str(unverified))).fetchone()[0]
+    assert tagger.upgrade_outdated_policy(ctx, batch_size=1, max_batches=5) == 1
+    with ctx.db.user_db() as conn:
+        current = json.loads(conn.execute("SELECT attrs_json FROM still_attrs WHERE canonical_key=? AND still_ref=?", ("UPGRADE-A", str(path))).fetchone()[0])
+        assert current["gallery_v1"]["policy"] == 4
+        assert current["manual_mark"] == {"keep": True}
+        assert conn.execute("SELECT attrs_json FROM still_attrs WHERE canonical_key=? AND still_ref=?", ("UPGRADE-B", str(unverified))).fetchone()[0] == old
+    assert tagger.upgrade_outdated_policy(ctx) == 0

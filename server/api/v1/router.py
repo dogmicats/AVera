@@ -2407,6 +2407,9 @@ def build_v1_router() -> APIRouter:
         if not src["is_online"] and (not src["is_strm"] or src["provider"] in ("emby", "jellyfin")):
             raise HTTPException(status_code=404, detail="Media source is currently offline (cold drive unmounted)")
         file_path = ctx.resolve_local_media_path(src["file_path"]) if str(src["file_path"] or "").strip() else Path("")
+        if not src["is_strm"] and src["provider"] in ("local", "legacy_amane") and not file_path.is_file():
+            from server.ingest.inventory import heal_item_offline_sources
+            heal_item_offline_sources(ctx, int(src["item_id"]))
         if hasattr(ctx, "previews"):
             ctx.previews.observe()
         remote = _remote_media_response(ctx, src, file_path, request, bool(download or dl))

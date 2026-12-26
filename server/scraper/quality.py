@@ -727,6 +727,8 @@ class QualityVersionManager:
                 ).fetchone()[0]
             )
 
+        if getattr(self, "query_builder", None) is not None:
+            self.query_builder.invalidate_catalog()
         with self.db.user_db() as conn:
             conn.execute(
                 "DELETE FROM stream_choice WHERE canonical_key = ? AND file_key = ?",

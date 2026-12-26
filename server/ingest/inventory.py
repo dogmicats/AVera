@@ -189,10 +189,43 @@ def _heal_rows(ctx, rows):
     return changed
 
 
+def _library_root_actively_mounted(ctx, library_key: str, cache: dict[str, bool]) -> bool:
+    from server.providers.fs_probe import PathState, probe_path
+    if library_key not in cache:
+        with ctx.db.catalog_db() as conn:
+            row = conn.execute("SELECT root_path FROM libraries WHERE library_key=? AND provider IN ('local','legacy_amane')", (library_key,)).fetchone()
+        active = False
+        if row and row["root_path"]:
+            try:
+                root = ctx.resolve_local_media_path(row["root_path"])
+                active = probe_path(root).state == PathState.PRESENT_DIR and any(root.iterdir())
+            except OSError:
+                pass
+        cache[library_key] = active
+    return cache[library_key]
+
+
 def heal_item_offline_sources(ctx, item_id: int) -> int:
+    from server.providers.fs_probe import PathState, probe_path
     with ctx.db.catalog_db() as conn:
-        rows = conn.execute("SELECT id,file_path FROM catalog_sources WHERE item_id=? AND is_online=0 AND is_strm=0 AND provider IN ('local','legacy_amane') AND file_path!=''", (item_id,)).fetchall()
-    return _heal_rows(ctx, rows) if rows else 0
+        rows = conn.execute("SELECT id,library_key,file_path,is_online FROM catalog_sources WHERE item_id=? AND is_strm=0 AND provider IN ('local','legacy_amane') AND file_path!=''", (item_id,)).fetchall()
+    found, missing, cache = [], [], {}
+    for row in rows:
+        result = probe_path(ctx.resolve_local_media_path(row["file_path"]))
+        size = getattr(result.stat, "st_size", 0)
+        if not row["is_online"] and result.state == PathState.PRESENT_FILE and size > 0:
+            found.append((int(size), row["id"], row["file_path"]))
+        elif row["is_online"] and result.state == PathState.MISSING and _library_root_actively_mounted(ctx, row["library_key"], cache):
+            missing.append((row["id"], row["file_path"]))
+    changed = 0
+    with ctx.db.catalog_db() as conn:
+        for size, source_id, path in found:
+            changed += conn.execute("UPDATE catalog_sources SET is_online=1, file_size=CASE WHEN file_size>0 THEN file_size ELSE ? END, updated_at=CURRENT_TIMESTAMP WHERE id=? AND file_path=? AND is_online=0 AND is_strm=0 AND provider IN ('local','legacy_amane')", (size, source_id, path)).rowcount
+        for source_id, path in missing:
+            changed += conn.execute("UPDATE catalog_sources SET is_online=0, updated_at=CURRENT_TIMESTAMP WHERE id=? AND file_path=? AND is_online!=0 AND is_strm=0 AND provider IN ('local','legacy_amane')", (source_id, path)).rowcount
+    if changed:
+        ctx.query_builder.invalidate_catalog()
+    return changed
 
 
 def heal_false_offline_sources(ctx, *, max_checks: int = 800) -> int:
