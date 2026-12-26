@@ -187,13 +187,21 @@ def test_radar_index_media_and_edition_selection(api, monkeypatch):
                                  jacket_full_url="mono/movie/adult/118ftktdoc011/118ftktdoc011pl"),
               "TKTDOC-011": dict(fact, actress=[2], title_ja="【数量限定】A long example 特典付き")}
     with ctx.db.user_db() as db:
-        store(db, 1, NAME, [(k,"r18dev_local",v["title_ja"],"2019-01-01",0,"") for k,v in fields.items()], "now")
+        store(db, 1, NAME, [(k,"r18dev_local",v["title_ja"],"2019-01-01",int("TKT" in k),"") for k,v in fields.items()], "now")
     monkeypatch.setattr(ctx.scraper.r18, "card_records", lambda keys: fields)
     rows = {r["number"]:r for r in feed(c, aid)["items"]}
     assert rows["FTKTDOC-011"]["edition_of"] == "DOC-011"
     assert rows["FTKTDOC-011"]["cover"]
     assert "edition_of" not in rows["TKTDOC-011"]
+    assert rows["TKTDOC-011"]["pick_state"] == "uncertain"
+    assert choice(c, "TKTDOC-011").status_code == 409
+    assert choice(c, "FTKTDOC-012").status_code == 409
+    assert feed(c, aid)["collection"]["total"] == 1
+    fields["FTKTDOC-011"]["runtime_mins"] = "130"
+    assert choice(c, "FTKTDOC-011").status_code == 409
+    fields["FTKTDOC-011"]["runtime_mins"] = "120"
     assert choice(c, "FTKTDOC-011").is_success
+    assert choice(c, "FTKTDOC-011").json()["created"] is False
     with ctx.db.user_db() as db:
         assert [r[0] for r in db.execute("SELECT canonical_key FROM subscription_pool_items")] == ["FTKTDOC-011"]
         assert not db.execute("SELECT 1 FROM download_tasks").fetchone()

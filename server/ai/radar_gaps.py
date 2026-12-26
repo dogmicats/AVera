@@ -42,6 +42,29 @@ def _metadata(conn, uid, name, keys, hidden=None):
     return found
 
 
+_BONUS = re.compile(r"(?:F|Z|J|SR)?TKT([A-Z]{2,4}-[0-9]{2,5})")
+
+
+def _bonus_rows(conn, uid, name, items):
+    """Expand local bonus records only for manual selection, without changing roster totals."""
+    bases = {r["number"]: r for r in items if r["state"] in BUCKET and "r18dev_local" in r["sources"]}
+    if not bases:
+        return []
+    rows = []
+    for key, title, released in conn.execute(
+            "SELECT number,title,released FROM radar_catalogue WHERE user_id=? AND target=? "
+            "AND site='r18dev_local' AND folded>=0 AND number LIKE '%TKT%' "
+            "AND number NOT IN (SELECT canonical_key FROM personal_hidden_metadata WHERE user_id=?)",
+            (uid, name, uid)):
+        match = _BONUS.fullmatch(key)
+        base = bases.get(match[1]) if match else None
+        if (base and not base["owned"] and work_records.valid_key(base["number"])
+                and released and released == base["released"] and key not in bases):
+            rows.append(dict(number=key, title=title, released=released, state=base["state"],
+                             sources=["r18dev_local"], owned=False))
+    return rows
+
+
 def offline_cards(index, entries, hidden):
     """Fill presentation only. A bundle suggestion never changes ownership or identity."""
     from server.scraper.r18_index import _image
@@ -60,7 +83,7 @@ def offline_cards(index, entries, hidden):
         images = [work_records.artwork(_image(row.get(field, "")), key) for field in
                   ("jacket_full_url", "jacket_thumb_url", "gallery_full_first", "gallery_full_last")]
         cards[key] = dict(cover=images[0] or images[1], stills=list(filter(None, images[2:])))
-        match = re.fullmatch(r"(?:F|Z|J|SR)?TKT([A-Z]{2,4}-[0-9]{2,5})", key)
+        match = _BONUS.fullmatch(key)
         if not match:
             continue
         base = facts.get(match[1])
@@ -132,6 +155,7 @@ def collection(ctx, uid, follow, alerts, groups, data):
     entries = [r for r in data["items"] if r["state"] in BUCKET]
     originals = {item["canonical_key"]: item for item in alerts}
     with ctx.db.user_db() as c:
+        entries.extend(_bonus_rows(c, uid, name, entries))
         keys = [r["number"] for r in entries]
         hidden = set()
         reference_keys = [r["number"] for r in data["items"] if r["state"] == "owned"]
@@ -150,7 +174,8 @@ def collection(ctx, uid, follow, alerts, groups, data):
             elif state in WAIT or state in SUBMITTED:
                 deliveries.setdefault(code, "queued")
     tabs = {key: [] for key in ("all", "missing_old", "missing_new", "upcoming", "wanted")}
-    offline = offline_cards(getattr(getattr(ctx, "scraper", None), "r18", None), data["items"], hidden)
+    references = [r for r in data["items"] if r["state"] == "owned"]
+    offline = offline_cards(getattr(getattr(ctx, "scraper", None), "r18", None), entries + references, hidden)
     for row in entries:
         key, bucket = row["number"], BUCKET[row["state"]]
         original = originals.get(key, {})
@@ -176,7 +201,7 @@ def collection(ctx, uid, follow, alerts, groups, data):
                     state=original.get("state", "new"), pick_state=stage)
         if fallback.get("edition_of"):
             card.update(edition_of=fallback["edition_of"], base_owned=fallback["base_owned"])
-        if not work_records.valid_key(key) and not delivery:
+        elif not work_records.valid_key(key) and not delivery:
             card.update(pick_state="uncertain", pick_reason="编号格式待核对，保留完整编号")
         tabs[bucket].append(card)
         if bucket != "upcoming":
@@ -192,9 +217,10 @@ def admit(ctx, uid, name, key, action):
     """No auto-push, source requests or task writes. Recheck under the same lock as the choice."""
     if action not in ("pick", "new", "wanted", "ignored") or not name or not key or len(key) > 80:
         raise ValueError("请选择一部作品后重试。")
-    if action != "ignored" and not work_records.valid_key(key):
+    bonus = _BONUS.fullmatch(key) if not work_records.valid_key(key) else None
+    if action != "ignored" and not bonus and not work_records.valid_key(key):
         raise ValueError("编号需要核对，未加入挑选。")
-    keys = expand({key})
+    keys = expand({key, bonus[1]} if bonus else {key})
     prior = ctx.plugins.review_history(uid, keys)
     with ctx.db.user_db() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -202,6 +228,16 @@ def admit(ctx, uid, name, key, action):
             raise LookupError
         data = selection(ctx.db, uid, name, c)
         item = next((i for i in data["items"] if i["number"] == key), None)
+        if bonus:
+            base = next((r for r in data["items"] if r["number"] == bonus[1]), None)
+            variants = _bonus_rows(c, uid, name, [base]) if base else []
+            item = next((r for r in variants if r["number"] == key), None)
+            if item:
+                hidden = set()
+                _metadata(c, uid, name, [base["number"]], hidden)
+                proof = offline_cards(ctx.scraper.r18, [base, item], hidden).get(key, {})
+                if proof.get("edition_of") != base["number"]:
+                    raise ValueError("附赠版信息已变化，请刷新作品列表。")
         if not item or item["state"] not in BUCKET or item["owned"]:
             raise ValueError("这部作品已收录、已处理或待核对，请刷新作品列表。")
         if action == "pick" and item["state"] == "upcoming":
@@ -230,6 +266,8 @@ def admit(ctx, uid, name, key, action):
         media = _metadata(c, uid, name, [key]).get(key, {})
         if media:
             meta.update(work_records.normalized_fields(media, key))
+        if bonus:
+            meta["edition_of"] = bonus[1]
         raw = work_records.dumps(meta)
         if existing and action != "pick" and not any(r["channel"] == "actor_radar" for r in existing.rows):
             raise ValueError("已有其他来源的记录，请在挑选页调整。")
@@ -239,7 +277,7 @@ def admit(ctx, uid, name, key, action):
                       (uid, key, "wanted" if action == "wanted" else "pending", "追更手动挑选", raw, now, now))
         c.execute("INSERT OR IGNORE INTO radar_items(user_id,kind,canonical_key,actor_key,source,"
                   "meta_json,state,updated_at) VALUES(?,'actor',?,?,?,?,?,?)",
-                  (uid, key, name, ",".join(item["sources"]), raw, "new", now))
+                  (uid, key, name, ",".join(item["sources"]), raw, "legit" if bonus and action == "pick" else "new", now))
         if action != "pick":
             c.execute("UPDATE radar_items SET state=?,updated_at=? WHERE user_id=? AND canonical_key=? "
                       "AND state NOT IN ('ignored','folded_compilation')", (action, now, uid, key))
