@@ -120,6 +120,12 @@ def _parse_str_csv(raw: str, *, max_items: int = 20) -> list[str]:
     return out
 
 
+def _cast_and_tags(row, fields):
+    actors, tags = fields.get("actors"), fields.get("tags")
+    return (actors if isinstance(actors, list) and actors else row["_actors"],
+            tags if isinstance(tags, list) and tags else row["_tags"])
+
+
 def _best_score_of(scores_json: str) -> float:
     try:
         scores = json.loads(scores_json or "{}")
@@ -1068,10 +1074,13 @@ class UnifiedQueryBuilder:
         # 2. Load catalog base pool + source stats + actor metadata in bulk (fast & avoids N+1!)
         excluded = exclude_director or str(params.get("exclude_director") or "")
         directors = tuple(dict.fromkeys(name.strip() for name in excluded.split(",") if name.strip()))
-        simple_keys = {"limit", "offset", "sort", "sort_by", "order"}
+        # These filters only need inventory, episode keys or searchable metadata.
+        # Any filter inspecting a particular file still takes the full path.
+        simple_keys = {"limit", "offset", "sort", "sort_by", "order", "stock", "series_collapse",
+                       "library_key", "online_only", "q", "search", "qmode", "tag"}
         lazy = (snapshot is None and not directors and card_style != "membership"
                 and sort_key in {"recent", "created_at", "updated_at", "release", "number", "title", "runtime", "random", "versions", "file_count", "myrating", "rated_at"}
-                and not any(k not in simple_keys and v not in (None, "", False) for k, v in params.items()))
+                and not any(k not in simple_keys and v not in (None, "") for k, v in params.items()))
         snap = snapshot or self._catalog_snapshot(directors, allowed_library_keys, owner=user_id, lazy=lazy)
         lazy = snap.get("lazy", False)
         lib_id_to_key = snap["lib_id_to_key"]
@@ -1287,6 +1296,17 @@ class UnifiedQueryBuilder:
                 if allowed_library_keys is not None and not (sinfo["libs"] & allowed_library_keys):
                     continue
 
+                # Multi-library AND semantics (inherits core/filters.py)
+                if req_lib_keys and not all(lk in sinfo["libs"] for lk in req_lib_keys):
+                    continue
+
+                if lazy:
+                    if not (tokens or tag_filter):
+                        # Sort and fold visible candidates before expanding just the requested page.
+                        matched.append({"row": r, "sinfo": sinfo, "my_rating": user_ratings_map.get(ck, 0)})
+                        continue
+                    snap["hydrate_row"](r)
+
                 rel_rank, reasons = 4, ()
                 if tokens:
                     linked = () if "_keywords" in r else [
@@ -1299,10 +1319,6 @@ class UnifiedQueryBuilder:
                     if match is None:
                         continue
                     rel_rank, reasons = match
-
-                # Multi-library AND semantics (inherits core/filters.py)
-                if req_lib_keys and not all(lk in sinfo["libs"] for lk in req_lib_keys):
-                    continue
 
                 # Relative Folder Scopes (OR across scopes — immune to mount path moves)
                 if folder_scopes_parsed:
@@ -1374,16 +1390,12 @@ class UnifiedQueryBuilder:
                     if str(params.get("prefix_exact")) == "1" and _number_family(number) != prefix_raw:
                         continue
 
-                actors, tags, score_val = ((), (), 0.0) if lazy else (r["_actors"], r["_tags"], r["_score"])
-
                 fields = user_override_fields.get(ck, {})
+                actors, tags = _cast_and_tags(r, fields)
+                score_val = r["_score"]
                 studio = fields.get("studio") or r["studio"] or ""
                 series = fields.get("series") or r["series"] or ""
                 release = fields.get("release") or r["release_date"]
-                if isinstance(fields.get("actors"), list) and fields["actors"]:
-                    actors = fields["actors"]
-                if isinstance(fields.get("tags"), list) and fields["tags"]:
-                    tags = fields["tags"]
 
                 if facet_kind and facet_name:
                     facet_field = {"tag": "tags", "actor": "actors"}.get(facet_kind, facet_kind)
@@ -1477,9 +1489,9 @@ class UnifiedQueryBuilder:
                     continue
 
                 total_cast = len(actors)
-                m_cnt = 0 if lazy else r["_male"]
+                m_cnt = r["_male"]
                 f_cnt = total_cast - m_cnt
-                ages_gender = () if lazy else r["_ages"][cast_age_gender]
+                ages_gender = r["_ages"][cast_age_gender]
 
                 if female_n and f_cnt not in female_n:
                     continue
@@ -1696,13 +1708,16 @@ class UnifiedQueryBuilder:
                 r, sinfo = e["row"], e["sinfo"]
                 snap["hydrate_row"](r)
                 snap["hydrate_sources"](sinfo)
-                e["actors"], e["tags"], e["score"] = r["_actors"], r["_tags"], r["_score"]
+                e["actors"], e["tags"] = _cast_and_tags(r, user_override_fields.get(r["canonical_key"], {}))
+                e["score"] = r["_score"]
                 e["male_count"] = r["_male"]
-                e["cast_total"] = len(r["_actors"])
+                e["cast_total"] = len(e["actors"])
                 e["female_count"] = e["cast_total"] - e["male_count"]
                 e["fact"] = file_facts.choose(sinfo, facts_limits, sort_key, marks=req_marks_filter,
                     sub=sub_raw, stock=stock, online=online_only, libs=req_lib_keys, folders=folder_scopes_parsed)
-                e["dates"].update(first_source_at=sinfo.get("first_source_at", ""), latest_source_at=sinfo.get("latest_source_at", ""))
+                e["dates"] = dict(first_source_at=sinfo.get("first_source_at", ""),
+                                  latest_source_at=sinfo.get("latest_source_at", ""),
+                                  metadata_updated_at=snap["metadata_changes"].get(r["id"], ""))
 
         # 6. Enrich page cards with overrides, cover_override, temp_cover, marks, collections, history progress (P1-8)
         page_cks = [str(e["row"]["canonical_key"]) for e in page]

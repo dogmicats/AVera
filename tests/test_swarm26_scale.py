@@ -1,0 +1,65 @@
+"""Keep the default folded library and ordinary API pages equal to a full read."""
+import json
+from collections import Counter
+
+from server.domains.file_facts import Evidence
+from test_catalog_visibility import apply
+from test_source_clues import viewer
+from test_subscription_inventory import api
+from tools.swarm26_scale import DEFAULT, V1, WEB, seed
+
+
+def test_folded_web_measures_only_representatives_on_page(api, monkeypatch):
+    client, ctx = api
+    seed(ctx.db, 122)
+    measured = []
+    original = Evidence.measure
+
+    def count(self, row, *args, **kwargs):
+        measured.append(row["item_id"])
+        return original(self, row, *args, **kwargs)
+
+    monkeypatch.setattr(Evidence, "measure", count)
+    pages = [client.get(WEB, params=dict(DEFAULT, limit=4, offset=offset)).json() for offset in (0, 4)]
+    assert [p["total"] for p in pages] == [118, 118]
+    assert pages[0]["items"][0]["series_episode_count"] == 2
+    ids = [card["id"] for p in pages for card in p["items"]]
+    assert ids == list(range(121, 113, -1))
+    # 122 is folded into 121. Only 120 has a second file on these pages.
+    assert Counter(measured) == Counter(ids + [120])
+
+
+def test_folding_filters_and_owner_metadata_match_full_snapshot(api):
+    client, ctx = api
+    other = viewer(client)
+    uid = client.get("/api/v1/auth/me", headers=other).json()["user_id"]
+    seed(ctx.db, 122)
+    with ctx.db.catalog_db() as conn:
+        conn.execute("DELETE FROM catalog_sources WHERE item_id=118")
+    assert apply(ctx, [(118, "SCL-000118")]) == 1
+    with ctx.db.user_db() as conn:
+        conn.execute("INSERT INTO meta_override(user_id,canonical_key,fields_json,updated_at) "
+                     "VALUES(1,'SCL-000120',?,'now')",
+                     (json.dumps({"actors": ["甲", "乙"], "tags": ["专属"], "title": "校正标题"}),))
+
+    qb = ctx.query_builder
+    for user, allowed in ((1, None), (uid, None), (1, {"east"})):
+        full = qb._catalog_snapshot(owner=user, allowed=allowed)
+        for params in ({}, DEFAULT, dict(DEFAULT, offset=4), {"stock": "missing"},
+                       {"stock": "offline"}, {"stock": "online", "sort": "file_count"},
+                       {"tag": "专属"}, {"q": "校正标题"}, {"q": "雪桥", "stock": "all"},
+                       {"sort": "release", "order": "asc", "offset": 11},
+                       {"tag": "晨光", "library_key": "east", "online_only": "1"},
+                       {"file_min_bytes": "1000000015"}, {"non_standard": 0}):
+            options = dict(user_id=user, allowed_library_keys=allowed, card_style="v1")
+            query = dict(params, limit=4)
+            expected = qb._query_items_uncached(query, snapshot=full, **options)
+            assert qb.query_items(query, **options) == expected, (user, allowed, params)
+
+    assert client.get(WEB, params={"stock": "missing"}).json()["total"] == 0
+    assert client.get(WEB, params={"stock": "missing"}, headers=other).json()["total"] == 1
+    assert client.get(WEB, params={"tag": "专属"}, headers=other).json()["total"] == 0
+    mine, = client.get(WEB, params={"tag": "专属"}).json()["items"]
+    assert mine["id"] == 120 and mine["cast_total"] == 2 and mine["actors"] == ["甲", "乙"]
+    plain = client.get(V1, params={"limit": 4}).json()["items"][2]
+    assert plain["id"] == 120 and plain["cast_total"] == 2 and plain["actors"] == ["甲", "乙"]
