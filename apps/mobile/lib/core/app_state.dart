@@ -796,7 +796,7 @@ class AveraAppState extends ChangeNotifier {
         bodyReceived += chunk.length;
         if (total == 0 || received > total) _runningBytes[runId] = received;
         activeSink.add(chunk);
-        if (DateTime.now().difference(lastNotify).inMilliseconds > 350) {
+        if (bodyReceived == chunk.length || DateTime.now().difference(lastNotify).inMilliseconds > 350) {
           lastNotify = DateTime.now();
           _updateTask(task.canonicalKey, task.fileKey,
               (t) => t.copyWith(status: 'run', doneBytes: received, totalBytes: total, localPath: filePath),
