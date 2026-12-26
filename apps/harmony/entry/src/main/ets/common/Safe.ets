@@ -663,7 +663,7 @@ export function safeDetail(raw: ItemDetail): ItemDetail {
   d.chapter_count = Math.trunc(num(raw.chapter_count === undefined ? 0 : raw.chapter_count));
   d.has_story = raw.has_story === true;
   d.story_styles = strList(raw.story_styles === undefined ? [] : raw.story_styles);
-  d.plot_summary = str(raw.plot_summary);
+  d.plot_summary = raw.plot_summary === undefined || raw.plot_summary === null ? '' : str(raw.plot_summary);
   d.plot_tags = strList(raw.plot_tags === undefined ? [] : raw.plot_tags);
   if (raw.original_title !== undefined && raw.original_title !== null) {
     d.original_title = str(raw.original_title);
@@ -710,7 +710,7 @@ export function safeHistory(list: HistoryItem[]): HistoryItem[] {
       my_rating: Math.trunc(num(raw.my_rating === undefined || raw.my_rating === null
         ? 0 : raw.my_rating)),
       collection_ids: Array.isArray(raw.collection_ids) ? raw.collection_ids : [],
-      original_title: str(raw.original_title),
+      original_title: raw.original_title === undefined || raw.original_title === null ? '' : str(raw.original_title),
       display_title: raw.display_title !== undefined && raw.display_title !== null ? str(raw.display_title) : undefined,
       actors: Array.isArray(raw.actors) ? strList(raw.actors) : undefined,
       release: raw.release !== undefined && raw.release !== null ? str(raw.release) : undefined,

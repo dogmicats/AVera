@@ -237,6 +237,7 @@ export interface ItemDetail {
   plot_summary?: string;
   plot_tags?: string[];
   metadata_origin?: MetadataOrigin;
+  original_title?: string;
   display_title?: string;
   removal_revision?: string;
 }
