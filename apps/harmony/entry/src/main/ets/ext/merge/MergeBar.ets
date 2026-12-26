@@ -7,6 +7,7 @@ import {
   MergeApply, MergeJob, MergePreview, MergeRef,
   emptyJob, emptyPreview, safeApply, safeJob, safePreview
 } from './MergeTypes';
+interface ApplyRaw { ok?: boolean | null; jobId?: number | null; nfoTotal?: number | null; kind?: string | null; target?: MergeRef | null; }
 
 /**
  * 底部悬浮胶囊（58 高 + 12 底距）之上留出的安全距离。
@@ -55,8 +56,11 @@ export struct MergeBar {
   @State phase: string = 'pick';
   @State msg: string = '';
   private timer: number = -1;
+  private previewSeq: number = 0;
+  private alive: boolean = true;
 
   aboutToDisappear(): void {
+    this.alive = false; this.previewSeq++;
     this.stopPoll();
   }
 
@@ -114,6 +118,7 @@ export struct MergeBar {
       this.targetId = this.defaultTarget();
     }
     this.pickedSheet = false;
+    this.previewSeq++;
     this.preview = emptyPreview();
     this.hasPreview = false;
     this.job = emptyJob();
@@ -128,17 +133,20 @@ export struct MergeBar {
   }
 
   private async loadPreview(): Promise<void> {
-    if (this.targetId <= 0 || this.sourceIds().length === 0) {
-      return;
-    }
-    this.msg = '';
+    const seq: number = ++this.previewSeq;
+    const targetId: number = this.targetId; const sourceIds: number[] = this.sourceIds();
+    this.preview = emptyPreview(); this.hasPreview = false; this.msg = '';
+    if (targetId <= 0 || sourceIds.length === 0) { return; }
     try {
       const text: string = await httpPost(
         `${Store.I.user}/api/user/facetmerge/preview`, Store.I.token,
-        JSON.stringify({ kind: this.kind, target_id: this.targetId, source_ids: this.sourceIds() }));
-      this.preview = safePreview(JSON.parse(text) as MergePreview);
-      this.hasPreview = this.preview.target.id > 0;
+        JSON.stringify({ kind: this.kind, target_id: targetId, source_ids: sourceIds }));
+      if (!this.alive || seq !== this.previewSeq || this.targetId !== targetId || this.phase !== 'pick') { return; }
+      const p: MergePreview = safePreview(JSON.parse(text) as MergePreview);
+      if (p.target.id !== targetId) { this.msg = '预览目标不匹配，请重试'; return; }
+      this.preview = p; this.hasPreview = true;
     } catch (err) {
+      if (!this.alive || seq !== this.previewSeq || this.targetId !== targetId || this.phase !== 'pick') { return; }
       const e = err as BusinessError;
       console.error(`[amane] facet merge preview: ${e.code} ${e.message}`);
       this.hasPreview = false;
@@ -149,30 +157,53 @@ export struct MergeBar {
   }
 
   private async submit(): Promise<void> {
-    if (this.phase === 'run') {
-      return;
-    }
+    const targetId: number = this.targetId; const sourceIds: number[] = this.sourceIds();
+    if (this.phase === 'run' || !this.hasPreview || targetId <= 0
+      || this.preview.target.id !== targetId || sourceIds.length === 0) { return; }
+    const kind: string = this.kind; const previewName: string = this.preview.target.name; this.previewSeq++;
     this.phase = 'run';
     this.msg = '';
     try {
       const text: string = await httpPost(
         `${Store.I.user}/api/user/facetmerge/apply`, Store.I.token,
-        JSON.stringify({ kind: this.kind, target_id: this.targetId, source_ids: this.sourceIds() }));
-      const r: MergeApply = safeApply(JSON.parse(text) as MergeApply);
-      if (r.nfoTotal <= 0) {
+        JSON.stringify({ kind: kind, target_id: targetId, source_ids: sourceIds }));
+      if (!this.alive) { return; }
+      const parsed: Object | null = JSON.parse(text) as Object | null;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { this.phase = 'error'; this.msg = '合并回执异常，请核对库内结果'; return; }
+      const raw: ApplyRaw = parsed as ApplyRaw;
+      if (raw.ok === false) { this.phase = 'error'; this.msg = '服务端拒绝合并，请核对后重试'; return; }
+      const t: MergeRef | null | undefined = raw.target;
+      if ((raw.ok !== undefined && typeof raw.ok !== 'boolean')
+        || (raw.kind !== undefined && raw.kind !== null && (typeof raw.kind !== 'string' || (raw.kind.length > 0 && raw.kind !== kind)))
+        || (t !== undefined && t !== null && (typeof t !== 'object' || t.id !== targetId))
+        || (raw.nfoTotal !== undefined && (typeof raw.nfoTotal !== 'number' || !Number.isFinite(raw.nfoTotal) || raw.nfoTotal < 0))
+        || (raw.jobId !== undefined && raw.jobId !== null && (typeof raw.jobId !== 'number' || !Number.isFinite(raw.jobId) || raw.jobId < 0))) {
+        this.phase = 'error'; this.msg = '合并回执异常，请核对库内结果'; return;
+      }
+      const r: MergeApply = safeApply(parsed as MergeApply);
+      if (r.nfoTotal > 0 && r.jobId <= 0) { this.phase = 'error'; this.msg = '合并回执缺少任务号，请核对库内结果'; return; }
+      if (raw.ok !== true && !(t !== undefined && t !== null && typeof raw.nfoTotal === 'number' && r.nfoTotal === 0) && r.jobId <= 0) {
+        this.phase = 'error'; this.msg = '合并结果未确认，请核对库内结果'; return;
+      }
+      const targetName: string = r.target.name.trim().length > 0 ? r.target.name : previewName;
+      const jobKind: string = r.kind.length > 0 ? r.kind : kind;
+      if (r.nfoTotal <= 0 && r.jobId <= 0) {
+        const doneJob: MergeJob = emptyJob(); doneJob.kind = jobKind; doneJob.targetName = targetName; doneJob.status = 'done';
+        this.job = doneJob;
         this.phase = 'done';
         this.msg = '';
         this.onMerged();
         return;
       }
       this.job = {
-        id: r.jobId, kind: r.kind, targetName: r.target.name, status: 'queued',
+        id: r.jobId, kind: jobKind, targetName: targetName, status: 'queued',
         total: r.nfoTotal, done: 0, skipped: 0, missing: 0, failed: 0,
         createdAt: '', updatedAt: ''
       };
       this.onMerged();
       this.poll(r.jobId);
     } catch (err) {
+      if (!this.alive) { return; }
       const e = err as BusinessError;
       console.error(`[amane] facet merge apply: ${e.code} ${e.message}`);
       this.phase = 'error';
@@ -437,7 +468,7 @@ export struct MergeBar {
           .backgroundColor(this.hasPreview ? Theme.ACCENT : Theme.CARD_HI)
           .borderRadius(12)
           .onClick(() => {
-            if (this.hasPreview) {
+            if (this.hasPreview && this.preview.target.id === this.targetId) {
               this.submit();
             }
           })
@@ -504,7 +535,7 @@ export struct MergeBar {
           .width('100%')
       } else {
         Text(this.phase === 'done'
-          ? `已并入「${this.job.targetName}」`
+          ? `已并入「${this.job.targetName || this.preview.target.name}」`
           : '合并未完成')
           .fontSize(15)
           .fontWeight(FontWeight.Bold)
