@@ -41,6 +41,13 @@ interface ChannelStillsResp {
   ok: boolean;
   items: ChannelStillItem[];
   hint?: string;
+  message?: string;
+}
+
+interface SimilarStillsReq {
+  still_url: string;
+  metadata_id: number;
+  limit: number;
 }
 
 interface VisionWarmState {
@@ -545,7 +552,6 @@ struct VisualChannelsPage {
       this.openChannel(placeholder, false);
     }
     this.loadChannels();
-    this.loadPoolStatus();
     this.probeVisionOnboarding();
     if (this.galleryTimer < 0) {
       this.galleryTimer = setInterval(() => {
@@ -792,21 +798,19 @@ struct VisualChannelsPage {
     this.stillsLoading = true;
     this.stills = [];
     try {
-      const qs: string[] = ['limit=36'];
-      if (key.length > 0) {
-        qs.push(`key=${encodeURIComponent(key)}`);
-      }
-      if (url.length > 0) {
-        qs.push(`url=${encodeURIComponent(url)}`);
-      }
-      if (mid > 0) {
-        qs.push(`mid=${mid}`);
-      }
-      const raw: string = await httpGet(
-        `${Store.I.user}/api/user/stills/similar?${qs.join('&')}`, Store.I.token);
+      const req: SimilarStillsReq = { still_url: url, metadata_id: mid, limit: 36 };
+      const raw: string = await httpPost(
+        `${Store.I.user}/api/user/stills/similar`, Store.I.token, JSON.stringify(req));
       const data = JSON.parse(raw) as ChannelStillsResp;
-      this.stills = Array.isArray(data.items) ? data.items : [];
-      const hintStr: string = data.hint !== undefined ? data.hint : '';
+      const items: ChannelStillItem[] = Array.isArray(data.items) ? data.items : [];
+      for (let i: number = 0; i < items.length; i++) {
+        const it: ChannelStillItem = items[i];
+        if (!it.still_key) {
+          it.still_key = `${it.metadata_id}:${it.url}`;
+        }
+      }
+      this.stills = items;
+      const hintStr: string = data.hint ? data.hint : (data.message ? data.message : '');
       if (this.stills.length === 0 && hintStr.length > 0) {
         this.flash(hintStr);
       }
@@ -1032,13 +1036,15 @@ struct VisualChannelsPage {
                 this.openChannel(ch);
               })
 
-              Text('编辑')
-                .fontSize(11)
-                .fontColor(Theme.ACCENT_INK)
-                .padding({ left: 8, right: 8, top: 5, bottom: 5 })
-                .backgroundColor('#1AFFFFFF')
-                .borderRadius(8)
-                .onClick(() => { this.openEdit(ch); })
+              if (!ch.is_builtin) {
+                Text('编辑')
+                  .fontSize(11)
+                  .fontColor(Theme.ACCENT_INK)
+                  .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+                  .backgroundColor('#1AFFFFFF')
+                  .borderRadius(8)
+                  .onClick(() => { this.openEdit(ch); })
+              }
 
               if (ch.is_builtin) {
                 Text(ch.hidden === true ? '显示' : '隐藏')
@@ -1101,9 +1107,6 @@ struct VisualChannelsPage {
               .borderRadius(13)
               .onClick(() => {
                 this.manageMode = !this.manageMode;
-                if (this.manageMode) {
-                  this.loadPoolStatus();
-                }
               })
             if (!this.manageMode) {
               Text('+ 新建')
