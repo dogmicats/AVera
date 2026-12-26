@@ -1,10 +1,23 @@
 name: AVera CI
 
 on:
+  workflow_dispatch:
+    inputs:
+      journeys:
+        description: Run all Web journeys against a disposable server
+        type: boolean
+        default: false
+      native:
+        description: Compile ArkTS and test Flutter on the prepared Windows SDK runner (default branch only)
+        type: boolean
+        default: false
   push:
     branches: [main]
   pull_request:
     branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   gates-and-tests:
@@ -20,6 +33,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
+
+      - name: Install video and headless browser test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          python -m playwright install --with-deps chromium
+
+      - name: OpenAPI contract
+        run: python -m tools.export_openapi --check
 
       - name: Secret & Purity Gate
         run: python tools/check_secrets.py --all
@@ -61,3 +83,37 @@ jobs:
 
       - name: Run Unit, Migration & Golden Tests
         run: pytest -v
+
+      - name: Full Web journeys
+        if: github.event_name == 'workflow_dispatch' && inputs.journeys
+        run: python tools/e2e_real_journeys.py
+
+  native:
+    # Only trusted default-branch code may run on a host with the vendor SDK.
+    if: github.event_name == 'workflow_dispatch' && inputs.native && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, Windows, avera-sdk]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Compile HarmonyOS entry (DevEco, ohpm and Python required)
+        working-directory: apps/harmony
+        shell: cmd
+        run: |
+          if not defined DEVECO_HOME exit /b 1
+          set "DEVECO_SDK_HOME=%DEVECO_HOME%\sdk"
+          set "PATH=%DEVECO_HOME%\jbr\bin;%DEVECO_HOME%\tools\node;%DEVECO_HOME%\tools\ohpm\bin;%PATH%"
+          call ohpm install || exit /b 1
+          python tools\fix_mpv_har.py || exit /b 1
+          python tools\fix_mpv_har.py --check || exit /b 1
+          call "%DEVECO_HOME%\tools\hvigor\bin\hvigorw.bat" --mode module -p product=default -p module=entry@default default@CompileArkTS --no-daemon
+
+      - name: Flutter regression tests including account changes
+        if: ${{ !cancelled() }}
+        working-directory: apps/mobile
+        shell: cmd
+        run: |
+          call flutter pub get --enforce-lockfile || exit /b 1
+          call flutter test --no-pub
