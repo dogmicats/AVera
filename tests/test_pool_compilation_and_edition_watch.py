@@ -13,7 +13,7 @@ def test_compilation_and_reissue_items_fold_out_of_review_and_can_be_promoted(ap
     c, ctx = api
     now = utc_now_iso()
 
-    # Feed 2 genuine solo works + 8 noise/compilation/re-issue works matching real NAS cases
+    # Two solo works, two edition aliases and nine genuinely folded titles.
     feed(
         c,
         [
@@ -60,15 +60,15 @@ def test_compilation_and_reissue_items_fold_out_of_review_and_can_be_promoted(ap
 
     review = listing(c, POOL + "/items", state="review")
     review_keys = {it["canonical_key"] for it in review["items"]}
-    assert review_keys == {"IPX-675", "IPX-934"}
-    assert review["counts"]["folded_compilation"] == 11
+    # Radar ingestion records a reissue against its base work, like the catalogue.
+    assert review_keys == {"IPX-675", "IPX-934", "IPX-691", "IPX-885"}
+    assert review["counts"]["folded_compilation"] == 9
+    assert all(not it["work"].get("noise_reason") for it in review["items"])
 
     folded = listing(c, POOL + "/items", state="folded_compilation")
     folded_keys = {it["canonical_key"] for it in folded["items"]}
     assert folded_keys == {
-        "KIPX-691",
         "WICP-003",
-        "TKIPX-885",
         "WICP-008",
         "RBB-279",
         "IPOK-027",
@@ -82,13 +82,14 @@ def test_compilation_and_reissue_items_fold_out_of_review_and_can_be_promoted(ap
         assert it["work"]["noise_reason"], f"missing noise_reason for {it['canonical_key']}"
 
     # Promote one folded item back into review and verify it stays rescued
-    kipx = next(it for it in folded["items"] if it["canonical_key"] == "KIPX-691")
-    resp = c.post(f"{POOL}/items/{kipx['id']}/decide", json={"decision": "promote"})
+    campaign = next(it for it in folded["items"] if it["canonical_key"] == "WICP-003")
+    resp = c.post(f"{POOL}/items/{campaign['id']}/decide", json={"decision": "promote"})
     assert resp.is_success, resp.text
 
     review_after = listing(c, POOL + "/items", state="review")
-    assert {it["canonical_key"] for it in review_after["items"]} == {"IPX-675", "IPX-934", "KIPX-691"}
-    assert review_after["counts"]["folded_compilation"] == 10
+    assert {it["canonical_key"] for it in review_after["items"]} == review_keys | {"WICP-003"}
+    assert review_after["counts"]["folded_compilation"] == 8
+    assert len(listing(c, POOL + "/items", state="folded_compilation")["items"]) == 8
 
 
 def test_five_state_resource_sniff_and_min_edition_watch(api, monkeypatch):
