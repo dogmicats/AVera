@@ -200,17 +200,12 @@ class BackupManager:
         }
 
     def prune_hot_backups(self) -> int:
+        # Upgrade snapshots have separate per-database retention in DatabaseManager.
         obsolete, _, _ = trim_zips(self.backups_dir, self.retention, automatic=True)
         removed = 0
         for path in obsolete:
             path.unlink()
             removed += 1
-        if not linked(self.backups_dir):
-            upgrades = sorted((p for p in self.backups_dir.glob("pre_upgrade_*.db") if not linked(p)),
-                              key=lambda p: p.stat().st_mtime, reverse=True)
-            for old in upgrades[self.retention:]:
-                old.unlink(missing_ok=True)
-                removed += 1
         return removed
 
     def _prune_imports(self, user_id: int) -> None:
