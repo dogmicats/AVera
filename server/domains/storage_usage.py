@@ -1,6 +1,11 @@
 """Storage accounting and allowlisted maintenance of AVera-managed files."""
 from __future__ import annotations
 
+import json
+import tempfile
+import zipfile
+import zlib
+from contextlib import closing
 import shutil
 import sqlite3
 import stat
@@ -137,14 +142,38 @@ def stale_backups(root: Path):
             yield path
 
 
-def trim_zips(root: Path) -> tuple[list[Path], int]:
+def valid_hot_backup(path: Path) -> bool:
+    """Only count a backup after checking the manifest and its actual SQLite payload."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = archive.namelist()
+            if names.count("manifest.json") != 1 or names.count("user.db") != 1:
+                return False
+            meta = json.loads(archive.read("manifest.json"))
+            if not isinstance(meta, dict) or meta.get("format") != "avera.hotbackup.v1":
+                return False
+            with tempfile.TemporaryDirectory() as tmp:
+                db = Path(tmp) / "user.db"
+                with archive.open("user.db") as src, db.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                with closing(sqlite3.connect(db.as_uri() + "?immutable=1&mode=ro", uri=True)) as conn:
+                    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='favorites'").fetchone()
+                                and conn.execute("PRAGMA quick_check").fetchone() == ("ok",))
+    except (OSError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile, zlib.error, sqlite3.Error):
+        return False
+
+
+def trim_zips(root: Path, keep: int = 3, *, automatic=False) -> tuple[list[Path], int, int]:
     if linked(root) or not root.is_dir():
-        return [], 0
+        return [], 0, 0
     archives = [p for p in root.iterdir()
                 if p.name.lower().startswith("avera_hot_") and p.suffix.lower() == ".zip"
                 and not linked(p) and p.is_file()]
+    if automatic and len(archives) <= keep:
+        return [], 0, 0
     archives.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
-    return archives[3:], min(len(archives), 3)
+    valid = [p for p in archives if valid_hot_backup(p)]
+    return valid[keep:], min(len(valid), keep), len(archives) - len(valid)
 
 
 def remove_files(roots, *, cutoff: float | None = None, prune: bool = False) -> tuple[int, int, int]:

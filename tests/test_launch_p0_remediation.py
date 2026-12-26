@@ -169,15 +169,16 @@ def test_backup_clean_defaults_to_three_archives(api):
     _, ctx = api
     root = ctx.search_stats_tier.backups_dir
     root.mkdir(parents=True, exist_ok=True)
+    sizes = []
     for i in range(5):
-        path = root / f'avera_hot_test{i}.zip'
-        path.write_bytes(b'archive')
+        path = root / ctx.backup.create_hot_backup()['filename']
+        sizes.append(path.stat().st_size)
         os.utime(path, (1000 + i, 1000 + i))
     (root / 'unrelated.txt').write_text('keep')
     (root / 'unrelated.zip').write_bytes(b'keep')
     result = ctx.search_stats_tier.clean_storage('backup')
     assert result['ok'] and result['removed'] == 2 and result['kept'] == 3
-    assert result['freed_bytes'] == 14
+    assert result['freed_bytes'] == sum(sizes[:2])
     assert (root / 'unrelated.txt').exists()
     assert (root / 'unrelated.zip').exists()
 

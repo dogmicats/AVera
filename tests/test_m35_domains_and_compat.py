@@ -572,7 +572,8 @@ def test_storage_refresh_and_safe_cleanup_both_routes(tmp_path):
         put(assets / name / "nested" / "cache.bin", MIB // 8)
     zips = []
     for i in range(6):
-        path = put(service.backups_dir / f"{9-i}.zip")
+        protected.append(put(service.backups_dir / f"{9-i}.zip"))
+        path = service.backups_dir / ctx.backup.create_hot_backup()["filename"]
         os.utime(path, (1000000000+i, 1000000000+i))
         zips.append(path)
     protected.append(put(service.backups_dir / "manual.db"))
@@ -598,8 +599,9 @@ def test_storage_refresh_and_safe_cleanup_both_routes(tmp_path):
     assert clean("db_stale_backups", "user")["freed_mb"] == 2
     assert not old.exists() and not bak.exists() and not old.parents[1].exists()
     assert block(report(), "db_stale_backups")["files"] == 0
+    expected_bytes = sum(p.stat().st_size for p in zips[:3])
     trim = clean("backup_keep3")
-    assert trim["kept"] == 3 and trim["freed_mb"] == 3
+    assert trim["kept"] == 3 and trim["freed_bytes"] == expected_bytes
     assert [p for p in zips if p.exists()] == zips[-3:]
     assert clean("backup_keep3")["removed"] == 0
     assert clean("derived_media_cache", "user")["removed"] == len(DERIVED)

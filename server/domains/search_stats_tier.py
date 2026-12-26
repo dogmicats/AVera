@@ -2890,7 +2890,7 @@ class SearchStatsTierService:
         elif key == "derived_media_cache":
             roots = [self.assets_dir / name for name in storage.DERIVED]
         elif key == "backup_keep3" or (key == "backup" and not confirm_delete_all):
-            roots, extra["kept"] = storage.trim_zips(self.backups_dir)
+            roots, extra["kept"], extra["unverified"] = storage.trim_zips(self.backups_dir)
         elif key in ("temp_cache", "clean_temp"):
             roots = [
                 self.assets_dir / "play-cache",

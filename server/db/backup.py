@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from server.config import VERSION
+from server.domains.storage_usage import linked, trim_zips
 from server.domains.playback_history import merge_imported_progress
 from server.db.connection import DatabaseManager, sqlite_hot_copy, utc_now_iso
 
@@ -184,8 +185,12 @@ class BackupManager:
         }
 
     def prune_hot_backups(self) -> int:
+        obsolete, _, _ = trim_zips(self.backups_dir, self.retention, automatic=True)
         removed = 0
-        for pattern in ("avera_hot_*.zip", "pre_import_*.json", "pre_upgrade_*.db"):
+        for path in obsolete:
+            path.unlink()
+            removed += 1
+        for pattern in ("pre_import_*.json", "pre_upgrade_*.db"):
             files = sorted(
                 self.backups_dir.glob(pattern),
                 key=lambda p: p.stat().st_mtime,
