@@ -55,6 +55,13 @@ def dispatch_ready_wanted_items(ctx, user_id: int, *, item_ids: list[int] | None
     from server.ingest.work_cards import listing, link_matches_wait_target
 
     limit = max(1, min(100, int(limit)))
+    def already_queued(key):
+        with ctx.db.user_db() as conn:
+            return conn.execute(
+                "SELECT 1 FROM download_tasks WHERE user_id=? AND work_key=? AND state!='cancelled' LIMIT 1",
+                (user_id, queue.work_key(key)),
+            ).fetchone() is not None
+
     dispatched = skipped = failed = examined = 0
     for row in _wanted_rows(ctx.db, user_id, item_ids):
         if dispatched >= limit:
@@ -69,10 +76,7 @@ def dispatch_ready_wanted_items(ctx, user_id: int, *, item_ids: list[int] | None
             continue
         examined += 1
         try:
-            with ctx.db.user_db() as conn:
-                existing = conn.execute("SELECT 1 FROM download_tasks WHERE user_id=? AND work_key=? AND state!='cancelled' LIMIT 1",
-                                        (user_id, queue.work_key(row['canonical_key']))).fetchone()
-            if existing:
+            if already_queued(row['canonical_key']):
                 skipped += 1
                 continue
             choices = ctx.downloads.choices(user_id)
@@ -92,8 +96,16 @@ def dispatch_ready_wanted_items(ctx, user_id: int, *, item_ids: list[int] | None
                 preview = ctx.downloads.planning.preview(user_id, [pick]).get('items') or []
                 if not preview or not preview[0].get('can_confirm') or preview[0].get('existing'):
                     continue
-                result = ctx.downloads.planning.select(user_id, plan_revision=preview[0]['revision'],
-                                                       _wanted_auto=only_auto_download, **pick)
+                try:
+                    result = ctx.downloads.planning.select(user_id, plan_revision=preview[0]['revision'],
+                                                           _wanted_auto=only_auto_download, **pick)
+                except ValueError:
+                    # A different request can reserve this work after our preview.
+                    if not already_queued(row['canonical_key']):
+                        raise
+                    skipped += 1
+                    selected = True
+                    break
                 dispatched += int(bool(result.get('created')))
                 skipped += int(not result.get('created'))
                 selected = True

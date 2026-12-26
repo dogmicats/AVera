@@ -42,3 +42,37 @@ def test_recheck_ready_and_resolution(api, monkeypatch):
     assert keys == ["FERRY-003", "FERRY-005", "FERRY-006", "FERRY-007"], res
     assert res["auto_dispatched"] == 4
     assert c.post(RECHECK, json={}).json()["auto_dispatched"] == 0
+
+
+def test_concurrent_confirmation_is_skipped_only_for_an_existing_task(api, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    c, ctx = api
+    _ready_receiver(c, ctx)
+    with ctx.db.user_db() as db:
+        for n in (1, 2):
+            insert(db, n, link=ed(n, f"FERRY-{n:03}-"), decision="wanted")
+    planner = ctx.downloads.planning
+    select = planner.select
+    barrier = Barrier(2)
+
+    def together(*args, **kwargs):
+        barrier.wait(timeout=8)
+        return select(*args, **kwargs)
+
+    monkeypatch.setattr(planner, "select", together)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        replies = list(workers.map(lambda _: c.post(DISPATCH, json={"item_ids": [1]}).json(), range(2)))
+    assert sorted((r["dispatched"], r["skipped"], r["failed"]) for r in replies) == [(0, 1, 0), (1, 0, 0)]
+    cards = c.get("/api/v1/pool/items", params={"state": "wanted"}).json()["items"]
+    assert len(next(i for i in cards if i["id"] == 1)["work"]["jobs"]) == 1
+
+    def rejected(*args, **kwargs):
+        raise ValueError("changed target")
+
+    monkeypatch.setattr(planner, "select", rejected)
+    reply = c.post(DISPATCH, json={"item_ids": [2]}).json()
+    assert (reply["dispatched"], reply["skipped"], reply["failed"]) == (0, 0, 1)
+    with ctx.db.user_db() as db:
+        assert [r[0] for r in db.execute("SELECT canonical_key FROM download_tasks")] == ["FERRY-001"]
