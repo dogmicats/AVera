@@ -1676,12 +1676,22 @@ class _DiscoverPageState extends State<DiscoverPage> with WidgetsBindingObserver
   Future<void> _openTombstonesSheet() async {
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
+    final scope = _scopeKey(app);
     List<Map<String, dynamic>> items = const [];
+    var ok = false;
     try {
       final res = await app.api.getJson('/api/v1/pool/tombstones', query: {'limit': '100'});
-      items = ((res['items'] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
+      final raw = res['items'];
+      if (raw is List) {
+        items = raw.whereType<Map<String, dynamic>>().toList();
+        ok = true;
+      }
     } catch (_) {}
-    if (!mounted) return;
+    if (!mounted || _scopeKey(AveraAppScope.of(context)) != scope) return;
+    if (!ok) {
+      _poolNote('读取失败，请重试');
+      return;
+    }
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: pal.card,
