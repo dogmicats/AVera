@@ -92,3 +92,49 @@ def test_task_profile_rebind_keeps_other_routes_and_local_anonymous(api):
     for task in ("story", "search"):
         reopened.chat_complete("test", "fixture", task_type=task, ignore_window=True)
     assert calls == [("localhost", "/v1/chat/completions", None), ("two.invalid", "/v1/chat/completions", "main")]
+
+
+def test_draft_probe_and_models_keep_endpoint_and_account_together(api):
+    c, ctx = api
+    keys, calls = provider(ctx)
+    route = dict(id="r", base_url=B, model="task", api_key=keys["route"])
+    saved = c.put(CFG, json=dict(base_url=A, api_key=keys["main"], model="fixture",
+                                 profiles=[route], default_profile_id="r")).json()["config"]
+    token = ctx.auth.create_scoped_token(1, "userscript", "userscript")["token"]
+    denied = {"Authorization": "Bearer " + token}
+    for root in ("/api/user/ai", "/api/v1/ai/llm"):
+        for action, suffix in (("test-profile", "/chat/completions"), ("models", "/models")):
+            url = root + "/" + action
+            assert c.post(url, headers=denied, json={}).status_code == 403
+            assert not calls
+            for base, extra, pid, host, owner in (
+                (A, {}, "", "one.invalid", "main"),
+                (EQUIVALENT, {"api_key": "  "}, "", "one.invalid", "main"),
+                (A, {"api_key": saved["api_key_masked"]}, "", "one.invalid", "main"),
+                (B, {}, "r", "two.invalid", "route"),
+                (B, {"api_key": keys["second"]}, "", "two.invalid", "second"),
+                (LOCAL, {"api_key": "***"}, "r", "localhost", None),
+            ):
+                draft = dict(base_url=base, model="fixture", **extra)
+                result = c.post(url, json={"profile_id": pid, "draft": draft}).json()
+                assert result["ok"] and calls.pop() == (host, "/v1" + suffix, owner)
+                if action == "models":
+                    assert result["models"] == ["fixture"]
+            for target, pid in ((B, ""), (A, "r"), (A + "/tenant", ""), (A, "unknown")):
+                draft = dict(base_url=target, model="fixture", api_key="***")
+                res = c.post(url, json={"profile_id": pid, "draft": draft}).json()
+                if action == "test-profile":
+                    assert not res["ok"] and not calls
+                else:
+                    # Public model directories may answer anonymously.
+                    assert calls.pop()[2] is None
+
+    legacy = "/api/v1/llm/test"
+    assert c.post(legacy, headers=denied, json={}).status_code == 403
+    for base, key, expected in ((EQUIVALENT, "***", "main"), (B, "", None),
+                                (B, keys["second"], "second"), (LOCAL, "…", None)):
+        assert c.post(legacy, json={"base_url": base, "api_key": key}).json()["ok"]
+        assert calls.pop()[2] == expected
+    assert not calls
+    assert c.get(CFG).json()["config"] == saved
+    assert ctx.llm.today_usage("light")["tok_total"] == ctx.llm.today_usage("backfill")["tok_total"] == 0

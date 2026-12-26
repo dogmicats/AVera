@@ -798,15 +798,20 @@ def build_m2_router() -> APIRouter:
         import time
         import httpx
 
-        base = (payload.base_url or ctx.llm.cfg.base_url).strip().rstrip("/")
-        key = (payload.api_key or ctx.llm.cfg.api_key).strip()
+        from server.ai.llm_core import endpoint_key
+
+        cfg = ctx.llm.cfg
+        base = (payload.base_url or cfg.base_url).strip().rstrip("/")
+        key = endpoint_key(base, payload.api_key, cfg.base_url, cfg.api_key)
         if not base:
             return {"ok": False, "error": "请先选择服务商预设或填写模型接口地址。"}
         url = f"{base}/models"
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         _ch, proxy = ctx.proxy_router.resolve(url, channel="ai_proxy")
         kwargs: dict[str, Any] = {"timeout": 8.0, "trust_env": False}
-        if proxy:
+        if ctx.llm._transport is not None:
+            kwargs["transport"] = ctx.llm._transport
+        elif proxy:
             kwargs["proxy"] = proxy
         t0 = time.perf_counter()
         try:
@@ -821,9 +826,9 @@ def build_m2_router() -> APIRouter:
                 "latency_ms": latency_ms,
                 "used_proxy": bool(proxy),
             }
-        except Exception as exc:
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
             latency_ms = round((time.perf_counter() - t0) * 1000, 1)
-            return {"ok": False, "latency_ms": latency_ms, "error": f"无法连接该接口：{exc}"}
+            return {"ok": False, "latency_ms": latency_ms, "error": "无法连接该接口，请检查地址、网络或代理。"}
 
     @router.put("/llm/config")
     def llm_config_put(

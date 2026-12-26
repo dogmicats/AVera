@@ -735,20 +735,25 @@ class LLMCore:
         except Exception:
             return [], "无法连接模型列表接口，请检查网络或代理。"
 
-    def list_models(self, profile_id: str = "", draft: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Fetch live chat-capable model IDs from `{base_url}/models` for the given profile or draft."""
+    def _probe_profile(self, profile_id: str, draft: dict[str, Any] | None) -> dict[str, Any]:
+        """Use one configuration snapshot for both destination and credential."""
+        cfg = self.cfg
         draft = draft or {}
         pid = profile_id or draft.get("id")
-        saved = next((p for p in self.cfg.profiles if p.get("id") == pid), None)
-        if not pid and not draft:
-            saved = resolve_profile_for_task(self.cfg, "")
-        elif not pid and draft and not str(draft.get("api_key") or "").strip():
-            base_draft = str(draft.get("base_url") or "").strip().rstrip("/")
-            if base_draft and base_draft == self.cfg.base_url.strip().rstrip("/"):
-                saved = resolve_profile_for_task(self.cfg, "")
-        if saved and "base_url" in draft and str(draft["base_url"]).strip().rstrip("/") != saved["base_url"].rstrip("/"):
-            saved = {**saved, "api_key": ""}
-        profile = _profile(draft, saved)
+        saved = None
+        if pid:
+            saved = next((p for p in cfg.profiles if p.get("id") == pid), None)
+        elif not draft:
+            saved = resolve_profile_for_task(cfg, "")
+        elif draft.get("base_url") and _same_endpoint(draft["base_url"], cfg.base_url):
+            # The global editor tests the top-level account, even when a different
+            # task profile is the default for background work.
+            saved = {"base_url": cfg.base_url, "model": cfg.model, "api_key": cfg.api_key}
+        return _profile(draft, saved)
+
+    def list_models(self, profile_id: str = "", draft: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Fetch live chat-capable model IDs from `{base_url}/models` for the given profile or draft."""
+        profile = self._probe_profile(profile_id, draft)
         if not profile["base_url"].strip():
             return {"ok": False, "models": [], "error": "请先选择服务商或填写接口地址。"}
         models, err = self._probe_available_models(profile, limit=50)
@@ -756,15 +761,7 @@ class LLMCore:
 
     def test_profile(self, profile_id: str = "", draft: dict[str, Any] | None = None) -> dict[str, Any]:
         """Test the requested endpoint only. A draft must never change saved routes or the breaker."""
-        draft = draft or {}
-        pid = profile_id or draft.get("id")
-        saved = next((p for p in self.cfg.profiles if p.get("id") == pid), None)
-        if not pid and not draft:
-            saved = resolve_profile_for_task(self.cfg, "")
-        if saved and "base_url" in draft and str(draft["base_url"]).strip().rstrip("/") != saved["base_url"].rstrip("/"):
-            # A test draft targeting another endpoint must supply its own credentials.
-            saved = {**saved, "api_key": ""}
-        profile = _profile(draft, saved)
+        profile = self._probe_profile(profile_id, draft)
         result: dict[str, Any] = {"ok": False, "model": profile["model"], "latency_ms": 0, "error": "", "available_models": []}
         if not _valid_profile(profile):
             return {**result, "error": "请检查模型配置、接口地址和密钥。"}
