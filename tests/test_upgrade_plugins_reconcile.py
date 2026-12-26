@@ -52,7 +52,7 @@ def _make_data(root):
                 canonical_key TEXT, resource_id TEXT, uri TEXT, source_ref TEXT, origin TEXT,
                 folder_id TEXT, destination_key TEXT, checked_at INTEGER, not_before INTEGER);
             CREATE TABLE local_copy_jobs(user_id INTEGER, job_id TEXT, item_id INTEGER,
-                                         source_id INTEGER, state TEXT, manifest_json TEXT);
+                                         source_id INTEGER, state TEXT, manifest_json TEXT, failure TEXT NOT NULL DEFAULT '');
             CREATE TABLE reading_jobs(user_id INTEGER, ticket TEXT, canonical_key TEXT, state TEXT);
             CREATE TABLE plugin_registry(plugin_id TEXT PRIMARY KEY, version TEXT, slot TEXT,
                                          status TEXT, enabled INTEGER);
@@ -75,7 +75,7 @@ def _make_data(root):
         db.execute("INSERT INTO user_ratings VALUES (1,'ck1',5)")
         db.execute("INSERT INTO history VALUES (1,'ck1',10)")
         db.execute("INSERT INTO reading_jobs VALUES (1,'ticket1','ck1','done')")
-        db.execute("INSERT INTO local_copy_jobs VALUES (1,'job1',1,1,'ready','{}')")
+        db.execute("INSERT INTO local_copy_jobs VALUES (1,'job1',1,1,'ready','{}','')")
         db.commit()
     return root
 

@@ -46,7 +46,10 @@ def test_http_and_mcp_bind_the_caller_and_check_plugin_version(api):
     args = {"plugin_id": "review_sample", "action_id": "overview", "payload": {"user_id": 1}}
     response = _rpc(client, "invoke_plugin_action", args, headers)
     assert response["result"] == {"owner": 2}
-    result = _rpc(client, "test_plugin_sandbox", {**args, "action_payload": {"user_id": 1}}, headers)
+    sandbox = {**args, "action_payload": {"user_id": 1}}
+    assert "error" in _rpc(client, "test_plugin_sandbox", sandbox, headers)
+    ctx.settings.mcp_allow_plugin_write = True
+    result = _rpc(client, "test_plugin_sandbox", sandbox, headers)
     assert result["callback_output"] == {"owner": 2}
     credential = ctx.auth.create_scoped_token(2, "review", "admin")
     scoped = {"Authorization": "Bearer " + credential["token"]}

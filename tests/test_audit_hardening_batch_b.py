@@ -66,8 +66,16 @@ def api(tmp_path):
                               uid=uid, items=items, sources=sources)
 
 
+def _jpeg():
+    import io
+    from PIL import Image
+    output = io.BytesIO()
+    Image.linear_gradient("L").resize((256, 160)).save(output, format="JPEG")
+    return output.getvalue()
+
+
 def image_ctx(tmp_path, monkeypatch, handler, *, proxy=None):
-    monkeypatch.setattr(image_proxy, "configured_emby_bases", lambda ctx: [
+    monkeypatch.setattr(image_proxy, "configured_emby_bases", lambda ctx, *, allowed_library_keys=None: [] if allowed_library_keys == set() else [
         ("https://emby.local", "test-emby-secret"),
     ])
     monkeypatch.setattr(image_proxy.socket, "getaddrinfo", lambda *a, **k: [
@@ -102,12 +110,17 @@ def test_emby_credentials_stay_on_configured_origin(tmp_path, monkeypatch):
         requests.append(request)
         if request.url.host == "emby.local":
             return httpx.Response(302, headers={"Location": "https://emby.local.attacker.test/redirected"})
-        return httpx.Response(200, content=b"image" * 20)
+        return httpx.Response(200, content=_jpeg())
 
     ctx = image_ctx(tmp_path, monkeypatch, handle)
     assert image_proxy.fetch_remote_image_cached("https://emby.local.attacker.test/direct", ctx)
     assert "X-Emby-Token" not in requests[-1].headers
-    assert image_proxy.fetch_remote_image_cached("https://emby.local/cover", ctx)
+    with pytest.raises(PermissionError):
+        image_proxy.fetch_remote_image_cached("https://emby.local/cover", ctx)
+    allowed = "https://emby.local/Items/123/Images/Primary"
+    with pytest.raises(PermissionError):
+        image_proxy.fetch_remote_image_cached(allowed, ctx, allowed_library_keys=set())
+    assert image_proxy.fetch_remote_image_cached(allowed, ctx)
     assert requests[-2].headers["X-Emby-Token"] == "test-emby-secret"
     assert "X-Emby-Token" not in requests[-1].headers
     monkeypatch.setattr(image_proxy.socket, "getaddrinfo", lambda *a, **k: [
@@ -119,7 +132,7 @@ def test_emby_credentials_stay_on_configured_origin(tmp_path, monkeypatch):
 
 
 def test_image_dns_failure_requires_proxy(tmp_path, monkeypatch):
-    ctx = image_ctx(tmp_path, monkeypatch, lambda r: httpx.Response(200, content=b"image" * 20))
+    ctx = image_ctx(tmp_path, monkeypatch, lambda r: httpx.Response(200, content=_jpeg()))
 
     def fail_dns(*a, **k):
         raise socket.gaierror("unresolved")
@@ -156,7 +169,7 @@ def test_transparent_proxy_fake_ip_allowed_for_public_fqdn_only(tmp_path, monkey
 
 
 def test_image_cache_concurrent_writers_have_distinct_temp_files(tmp_path, monkeypatch):
-    ctx = image_ctx(tmp_path, monkeypatch, lambda r: httpx.Response(200, content=b"image" * 20))
+    ctx = image_ctx(tmp_path, monkeypatch, lambda r: httpx.Response(200, content=_jpeg()))
     barrier = Barrier(2)
     original_write = Path.write_bytes
 

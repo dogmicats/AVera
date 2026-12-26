@@ -140,7 +140,8 @@ def test_actor_flip_shares_still_filter_and_keeps_gallery_per_viewer(api, tmp_pa
     limited = _login(client, credentials)
     urls = [f"/api/user/actors/{aid}/contrast-box", "/api/user/ai/contrast-blindbox",
             "/api/v1/ai/contrast-blindbox?actor=Test"]
-    for url in urls:
+    assert client.get(urls[0], headers=limited).status_code == 404
+    for url in urls[1:]:
         assert not client.get(url, headers=limited).json()["items"]
     assert not ctx.vision.build_contrast_blindbox(allowed_library_keys=set())["items"]
     _source(ctx, iid, "also_visible")

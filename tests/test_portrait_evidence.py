@@ -272,6 +272,10 @@ def test_revoke_before_lookup_and_between_decode_and_store(api, tmp_path, monkey
     endpoint = f"/api/user/actors/{actor}/live-portrait"
     q = ctx.discovery.warmup
     monkeypatch.setattr(q, "start", lambda: None)
+    assert client.post(endpoint, headers=limited, json={"background": True}).status_code == 403
+    with ctx.db.user_db() as db:
+        db.execute("UPDATE users SET can_edit_meta=1 WHERE id=?", (uid,))
+    limited = _login(client, credentials)
     result = client.post(endpoint, headers=limited, json={"background": True})
     assert result.is_success and result.json()["state"] == "pending"
     assert "requester" not in result.json()
