@@ -77,6 +77,7 @@ _AD_PREFIX_RE = re.compile(
     rf"^(?:(?:\[[^\]]+\]|\([^\)]+\)|【[^】]+】)\s*|{_AD_HOST}{_AD_TLD}[@_\-\s]+)+",
     re.I,
 )
+_BRACKET_CODE_RE = re.compile(r"[\[【(]\s*([a-z0-9]{2,8}-\d{2,5})\s*[\]】)]", re.I)
 # Without a separator require a lowercase-to-uppercase boundary or an explicit code hyphen.
 _GLUED_AD_PREFIX_RE = re.compile(
     rf"^{_AD_HOST}(?:{_AD_TLD}"
@@ -100,7 +101,7 @@ def _clean_candidate(text: str) -> str:
 
 # Multi-part suffixes: explicit CD/Disc/Part takes strict priority over single-letter (-A/-B only; NEVER treat -C sub tag as CD3!)
 _EXPLICIT_PART_RE = re.compile(
-    r"(?:[-_\s\.]?(?:cd|disc|disk|part)[\s_-]?([1-9]))(?=$|[-_\s\.]|\b)",
+    r"(?<![a-z])(?:cd|disc|disk|part)[\s._-]?(0?[1-9]|[1-9]\d)(?=$|[-_\s.]|\b)",
     re.I,
 )
 _LETTER_PART_RE = re.compile(r"[-_]([abAB])(?=$|[-_\s\.]|\b)")
@@ -139,7 +140,7 @@ _VERSION_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("4K", re.compile(r"(?:\b4k\b|2160p)", re.I)),
     ("1080P", re.compile(r"\b1080p\b", re.I)),
     ("720P", re.compile(r"\b720p\b", re.I)),
-    ("HDR", re.compile(r"\bhdr(?:10)?\b", re.I)),
+    ("HDR", re.compile(r"\bhdr(?:10|(?!-\d{2,5}\b))\b", re.I)),
     ("60FPS", re.compile(r"\b60fps\b", re.I)),
 ]
 
@@ -302,6 +303,7 @@ def code_matches_text(target_code: str, text: str) -> bool:
 def extract_version_tags(text: str, *, filename: str | None = None) -> list[str]:
     text = re.sub(rf"(?i)(?<![a-z0-9])(?:www\.)?[a-z0-9-]+\.{_AD_TLD}(?=[@_\-\s]|$)", " ", text)
     tags = list(ltx_filename_tags(filename if filename is not None else text))
+    text = text.replace("_", " ")  # Video tags bounded by underscores are separate words.
     for label, pat in _VERSION_RULES:
         if pat.search(text):
             tags.append(label)
@@ -315,7 +317,7 @@ def extract_version_tags(text: str, *, filename: str | None = None) -> list[str]
 def extract_disc_part(stem: str) -> str:
     m = _EXPLICIT_PART_RE.search(stem)
     if m:
-        return f"CD{m.group(1)}"
+        return f"CD{int(m.group(1))}"
     m2 = _LETTER_PART_RE.search(stem)
     if m2:
         idx = ord(m2.group(1).upper()) - ord("A") + 1
@@ -350,6 +352,8 @@ def parse_media_identity(
     candidates = () if anime_location(str(p.parent), p.name) else (stem, parent_name)
     for candidate in candidates:
         cleaned = without_numbered_hosts(_clean_candidate(candidate))
+        # An edition label must not route unrelated works to the real code HDR-010.
+        cleaned = re.sub(r"(?<![a-z0-9])HDR10(?![a-z0-9])", " ", cleaned, flags=re.I)
         for pat in (_FC2_RE, _HEYZO_RE, _DATE_UNCENSORED_RE, _BARE_DATE_UNCENSORED_RE, _TOKYO_HOT_RE):
             if pat.search(cleaned):
                 ck = normalize_number(cleaned)
@@ -361,6 +365,12 @@ def parse_media_identity(
                         disc_part=disc_part,
                         version_tags=version_tags,
                     )
+        # An ad block may also contain a bracketed work number. Only a single
+        # explicit code is a fallback, after numbers outside the brackets.
+        if prefix := _AD_PREFIX_RE.match(candidate):
+            bracketed = _BRACKET_CODE_RE.findall(prefix[0])
+            if len(bracketed) == 1:
+                cleaned += " " + bracketed[0]
         for m in _STD_CODE_RE.finditer(cleaned):
             if m.group(1).upper() in _GENERIC_NON_CODE_WORDS:
                 continue
