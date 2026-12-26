@@ -2223,22 +2223,20 @@ def build_v1_router() -> APIRouter:
             row = playback_history.save_progress(
                 ctx.db, principal.user_id, payload.canonical_key, pos, dur, finished, payload.client_ts,
                 payload.client_ts_ms or payload.updated_ms, payload.file_key, resolve_allowed_library_keys(ctx, principal),
+                sample=lambda conn: ctx.search_stats_tier.add_play_sample(
+                    payload.canonical_key,
+                    position=pos,
+                    duration=dur,
+                    src=str(payload.src or "app"),
+                    local_date=str(payload.local_date or ""),
+                    local_hour=int(payload.local_hour),
+                    user_id=principal.user_id, conn=conn,
+                ),
             )
         except (ValueError, TypeError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail="此版本或进度无效，请重新打开影片。") from exc
         if row.get("skipped") or row.get("stale_ignored"):
             return row
-        # P0-5: Feed unified watch-stats engine from /api/v1/user/history
-        if dur > 0:
-            ctx.search_stats_tier.add_play_sample(
-                payload.canonical_key,
-                position=pos,
-                duration=dur,
-                src=str(payload.src or "app"),
-                local_date=str(payload.local_date or ""),
-                local_hour=int(payload.local_hour),
-                user_id=principal.user_id,
-            )
         return {
             "ok": True,
             "position": row["position"],

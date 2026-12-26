@@ -3860,6 +3860,10 @@ class DiscoveryDomainService:
                 "DELETE FROM history WHERE user_id = ? AND canonical_key = ?",
                 (user_id, canonical_key),
             )
+            playback_history.record_clear(uconn, user_id, canonical_key)
+            for table in ("play_progress", "stats_daily", "stats_heat"):
+                uconn.execute(f"DELETE FROM {table} WHERE user_id=? AND canonical_key=?", (user_id, canonical_key))
+            uconn.execute("DELETE FROM stats_meta WHERE user_id=?", (user_id,))
         return {"ok": True, "removed": cur.rowcount}
 
     # ------------------------------------------------------------------
@@ -3994,6 +3998,7 @@ class DiscoveryDomainService:
     def clear_history(self, *, user_id: int = 1) -> dict[str, Any]:
         with self.db.user_db() as uconn:
             removed = uconn.execute("DELETE FROM history WHERE user_id = ?", (user_id,)).rowcount
+            playback_history.record_clear(uconn, user_id)
             for table in ("history_versions", "play_progress", "stats_daily", "stats_hour", "stats_heat", "stats_meta"):
                 uconn.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
         return {"ok": True, "removed": removed}

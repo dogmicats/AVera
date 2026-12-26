@@ -14,6 +14,7 @@ import secrets
 import shutil
 import time
 import threading
+from contextlib import nullcontext
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable
@@ -818,6 +819,7 @@ class SearchStatsTierService:
         local_hour: int = -1,
         at: str = "",
         user_id: int = 1,
+        conn=None,
     ) -> dict[str, Any]:
         pos = max(0.0, float(position))
         dur = max(0.0, float(duration))
@@ -826,7 +828,7 @@ class SearchStatsTierService:
         lhour = int(local_hour) if (0 <= int(local_hour) <= 23) else now_local.hour
         at_iso = (at or "").strip() or utc_now_iso()
         trusted = 1 if (dur > 0 and pos >= 0) else 0
-        with self.db.user_db() as uconn:
+        with (nullcontext(conn) if conn is not None else self.db.user_db()) as uconn:
             cur = uconn.execute(
                 "INSERT INTO play_progress(user_id, canonical_key, at, local_date, local_hour, position, duration, src, trusted) "
                 "VALUES(?,?,?,?,?,?,?,?,?)",

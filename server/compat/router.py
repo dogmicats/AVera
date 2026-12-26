@@ -1185,22 +1185,20 @@ def build_compat_router() -> APIRouter:
             h = playback_history.save_progress(
                 ctx.db, principal.user_id, ck, pos, dur, finished, body.get("client_ts"), body.get("client_ts_ms") or body.get("updated_ms"),
                 body.get("file_key"), resolve_allowed_library_keys(ctx, principal),
+                sample=lambda conn: ctx.search_stats_tier.add_play_sample(
+                    ck,
+                    position=pos,
+                    duration=dur,
+                    src="legacy",
+                    local_date=str(body.get("local_date") or ""),
+                    local_hour=local_hour,
+                    user_id=principal.user_id, conn=conn,
+                ),
             )
         except (ValueError, TypeError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail="此版本或进度无效，请重新打开影片。") from exc
         if h.get("skipped") or h.get("stale_ignored"):
             return h
-        # Append play_progress sample for watch-stats engine compatibility
-        if dur > 0:
-            ctx.search_stats_tier.add_play_sample(
-                ck,
-                position=pos,
-                duration=dur,
-                src="legacy",
-                local_date=str(body.get("local_date") or ""),
-                local_hour=local_hour,
-                user_id=principal.user_id,
-            )
         return {
             "ok": True,
             "position": h["position"],

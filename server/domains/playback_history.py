@@ -1,6 +1,7 @@
 """Keep the most recent work and each actual edit separate, even on late delivery."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -104,7 +105,21 @@ def detail_fields(db, uid, ck, history, allowed) -> dict[str, Any]:
     return result
 
 
-def save_progress(db, uid, ck, position, duration, finished, client_ts, client_ts_ms, file_key, allowed):
+def _clear_key(uid, ck=""):
+    suffix = hashlib.sha256(ck.encode()).hexdigest() if ck else ""
+    return f"history_clear:{uid}:{suffix}"
+
+
+def record_clear(conn, uid, ck=""):
+    # Keep no title, file identity or progress. A full clear supersedes individual cutoffs.
+    if not ck:
+        conn.execute("DELETE FROM app_settings WHERE key GLOB ?", (_clear_key(uid) + "*",))
+    conn.execute("INSERT OR REPLACE INTO app_settings(key,value_json,is_secret,updated_at) VALUES(?,?,1,?)",
+                 (_clear_key(uid, ck), str(time.time()), utc_now_iso()))
+
+
+def save_progress(db, uid, ck, position, duration, finished, client_ts, client_ts_ms, file_key, allowed,
+                  *, sample=None):
     pos, dur = float(position or 0), float(duration or 0)
     ts = float(client_ts or 0)
     if client_ts_ms:
@@ -116,11 +131,20 @@ def save_progress(db, uid, ck, position, duration, finished, client_ts, client_t
     if not finished and pos < 5:
         return {"ok": True, "skipped": True}
     received_at = time.time()
-    ts = received_at if ts <= 0 or ts > received_at + 60 else ts
+    # A fast clock must not reserve the next minute. Use second precision
+    # for skewed reports so a normal second-only device can take over.
+    event_time = min(ts, received_at) if ts > 0 else received_at
+    ts = math.floor(received_at) if ts > received_at + 2 else event_time
     key, stamp = check_source(db, ck, file_key, allowed)
     now = utc_now_iso()
     with db.user_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        cutoff = conn.execute(
+            "SELECT max(CAST(value_json AS REAL)) FROM app_settings WHERE key IN (?,?)",
+            (_clear_key(uid), _clear_key(uid, ck)),
+        ).fetchone()[0]
+        if cutoff is not None and event_time <= cutoff:
+            return {"ok": True, "skipped": True, "stale_ignored": True}
         old = conn.execute(
             "SELECT * FROM history WHERE user_id=? AND canonical_key=?", (uid, ck),
         ).fetchone()
@@ -139,6 +163,8 @@ def save_progress(db, uid, ck, position, duration, finished, client_ts, client_t
                 "plays=history.plays + (CASE WHEN julianday(excluded.played_at)-julianday(history.played_at)>=0.020833 THEN 1 ELSE 0 END)",
                 (uid, ck, pos, dur, now, ts, int(finished), key, stamp),
             )
+            if sample and dur > 0:
+                sample(conn)
         if key:
             # A delayed report from A may advance A, never the newer resume point for B.
             save_version(conn, uid, ck, dict(file_key=key, source_stamp=stamp, position=pos, duration=dur,
