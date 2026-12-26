@@ -54,7 +54,7 @@ def _seed_rich_catalog(ctx: Any, tmp_path: Path) -> dict[str, int]:
     poster_a.parent.mkdir(parents=True, exist_ok=True)
     poster_a.write_bytes(_png_bytes(400, 600, (220, 100, 120)))
     poster_b.write_bytes(_png_bytes(400, 600, (90, 140, 210)))
-    wide_fanart.write_bytes(_png_bytes(960, 540, (190, 110, 90)))
+    Image.linear_gradient("L").resize((960, 540)).convert("RGB").save(wide_fanart)
 
     vid1 = media_dir / "SSIS-406-UC.mp4"
     vid2 = media_dir / "SSIS-407-C.mp4"
@@ -152,7 +152,7 @@ def _seed_rich_catalog(ctx: Any, tmp_path: Path) -> dict[str, int]:
 # ===========================================================================
 # M3.5a: Unified Query Builder, Facets, Virtual Facets, Actors, Relations & Curation
 # ===========================================================================
-def test_m35a_query_builder_facets_actors_relations_and_curation(tmp_path: Path) -> None:
+def test_m35a_query_builder_facets_actors_relations_and_curation(tmp_path: Path, monkeypatch) -> None:
     client, ctx = _make_client(tmp_path)
     hdr = _login(client)
     ids = _seed_rich_catalog(ctx, tmp_path)
@@ -247,7 +247,12 @@ def test_m35a_query_builder_facets_actors_relations_and_curation(tmp_path: Path)
 
     assert client.post("/api/user/daily", json={"preset": "explore"}, headers=hdr).json()["preset"] == "explore"
     assert client.put("/api/user/daily", json={"explore_ratio": 0.4}, headers=hdr).json()["explore_ratio"] == 0.4
+    # Home excludes the banner row. Use one deterministic daily pick in this three-title library.
+    recommend = ctx.search_curate.build_daily_recommendations
+    monkeypatch.setattr(ctx.search_curate, "build_daily_recommendations",
+                        lambda **kw: [it for it in recommend(**kw) if it["canonical_key"] == "SSIS-406"])
     ban = client.get("/api/user/banners?limit=6", headers=hdr).json()
+    assert all(it["canonical_key"] != "IPZZ-200" for it in ban["items"])
     assert len(ban["items"]) >= 1 and ban["items"][0]["banner_ok"] is True
     hm = client.get("/api/user/home?ptag=温泉&pstate=any", headers=hdr).json()
     assert hm["hero"] and hm["hero"][0]["canonical_key"] == "IPZZ-200"

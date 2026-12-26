@@ -140,7 +140,7 @@ def test_only_owned_clean_images_already_in_app_storage_can_fill_a_missing_card(
     client, ctx = api
     still = tmp_path / "assets" / "stills" / "blue.jpg"
     still.parent.mkdir(parents=True, exist_ok=True)
-    Image.effect_noise((760, 480), 64).convert("RGB").save(still)
+    Image.linear_gradient("L").resize((760, 480)).convert("RGB").save(still)
     with ctx.db.catalog_db() as c:
         _register(c)
         iid = _work(c, "LAND-32")

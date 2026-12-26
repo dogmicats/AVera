@@ -1105,8 +1105,8 @@ def test_chapter_thumbs_story_compat_and_full_library_subtitle_workbench(client,
     ctx = client.app.state.ctx
 
     # Create a real local fanart image so chapter/story frame fallback serves 200 image/jpeg
-    fanart = tmp_path / "same013_fanart.jpg"
-    Image.new("RGB", (320, 180), color=(220, 80, 130)).save(fanart, format="JPEG")
+    fanart = ctx.settings.assets_dir / "same013_fanart.jpg"
+    Image.linear_gradient("L").resize((640, 360)).convert("RGB").save(fanart, format="JPEG")
 
     with ctx.db.catalog_db() as cconn:
         iid = int(

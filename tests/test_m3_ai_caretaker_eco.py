@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
-from PIL import Image
+from PIL import Image, ImageOps
 
 from server.ai.palette import extract_oklch_palette
 from server.ai.subtitles import decode_subtitle_bytes
@@ -62,9 +62,9 @@ def _seed_sample_catalog(app, tmp_path: Path) -> None:
     p2 = assets / "poster_ipx999.webp"
     Image.new("RGB", (300, 450), (42, 96, 178)).save(p2, format="WEBP")
     s1 = assets / "still_1.webp"
-    Image.new("RGB", (640, 360), (220, 140, 90)).save(s1, format="WEBP")
+    ImageOps.colorize(Image.linear_gradient("L").resize((640, 360)), (220, 140, 90), "white").save(s1, format="WEBP")
     s2 = assets / "still_2.webp"
-    Image.new("RGB", (640, 360), (30, 50, 95)).save(s2, format="WEBP")
+    ImageOps.colorize(Image.linear_gradient("L").resize((640, 360)), (30, 50, 95), "white").save(s2, format="WEBP")
 
     now = utc_now_iso()
     with ctx.db.catalog_db() as cconn:

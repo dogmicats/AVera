@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageOps
 
 from server.media import scene_art, story_art
 from test_multi_user_rbac import _seed_two_libraries
@@ -28,7 +28,8 @@ def _book(client, tmp_path, monkeypatch):
 
 
 def _photo(file, color):
-    img = Image.new("RGB", (1200, 675), color)
+    # Keep the dominant color used to distinguish editions, but supply real luminance variation.
+    img = ImageOps.colorize(Image.linear_gradient("L").resize((1200, 675)), color, "white")
     exif = Image.Exif()
     exif[270] = "private description"
     img.save(file, "JPEG", exif=exif)
@@ -111,10 +112,12 @@ def test_no_cloud_access_misleading_fallback_or_text_bloat(client, tmp_path, mon
 def test_album_art_not_assigned_to_arbitrary_chapters(client, tmp_path, monkeypatch):
     ctx, hdrs, mid, root, url = _book(client, tmp_path, monkeypatch)
     cover = ctx.settings.assets_dir / "poster.jpg"
-    _photo(cover, "green")
+    Image.new("RGB", (1200, 675), "green").save(cover)
     with ctx.db.catalog_db() as db:
         db.execute("UPDATE catalog_items SET poster_path=? WHERE id=?", (str(cover), mid))
     monkeypatch.setattr(scene_art, "snap_local_frame", lambda *a: None)
+    assert client.get(url, headers=hdrs).status_code == 422
+    _photo(cover, "green")
     doc = client.get(url, headers=hdrs)
     assert doc.status_code == 200 and "影片配图" in doc.text and _embedded(doc.text) == [1]
     assert "<img" not in doc.text.split("<main>")[1]
