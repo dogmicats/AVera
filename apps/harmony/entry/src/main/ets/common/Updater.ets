@@ -2,7 +2,7 @@ import { request } from '@kit.BasicServicesKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs, hash, picker } from '@kit.CoreFileKit';
-import { httpGet, httpGetFresh, httpPost, httpPut } from './Http';
+import { HttpError, httpGet, httpGetFresh, httpPost, httpPut } from './Http';
 import { Store } from './Store';
 import { AppConfig } from './AppConfig';
 
@@ -155,7 +155,7 @@ export interface UpgradeStatus {
   reason: string;
   /** 服务端当前版本。 */
   current: string;
-  /** `inplace`（容器内）/ `helper`（宿主机助手）/ 空。 */
+  /** `avera`（当前只读）/ `forbidden` / `unknown` / `inplace` / `helper` / `legacy`。 */
   mode: string;
   enabled: boolean;
   /** idle / downloading / verifying / switching / restarting / done / failed。 */
@@ -282,8 +282,24 @@ export class Updater {
   static async upgradeStatus(): Promise<UpgradeStatus> {
     const out: UpgradeStatus = {
       supported: false, canApply: false, persistent: false, reason: '', current: '',
-      mode: '', enabled: false, state: '', message: '', from: '', to: '', at: ''
+      mode: 'unknown', enabled: false, state: '', message: '', from: '', to: '', at: ''
     };
+    try {
+      const raw: string = await httpGet(`${Store.I.user}/api/v1/update/server`, Store.I.token);
+      const o = JSON.parse(raw) as Record<string, Object>;
+      out.current = str(o, 'current');
+      out.reason = str(o, 'reason');
+      out.message = str(o, 'message');
+      out.mode = 'avera';
+      return out;
+    } catch (err) {
+      if (!(err instanceof HttpError && (err.code === 404 || err.code === 405))) {
+        out.mode = err instanceof HttpError && (err.code === 403 || err.code === 401) ? 'forbidden' : 'unknown';
+        const code: number = err instanceof HttpError ? err.code : (err as BusinessError).code;
+        console.info(`[amane] upgrade status: ${code}`);
+        return out;
+      }
+    }
     try {
       const raw: string = await httpGet(`${Store.I.user}/api/user/upgrade/status`, Store.I.token);
       const o = JSON.parse(raw) as Record<string, Object>;
@@ -292,7 +308,8 @@ export class Updater {
       out.persistent = `${o['persistent']}` === 'true';
       out.reason = str(o, 'reason');
       out.current = str(o, 'current');
-      out.mode = str(o, 'mode');
+      const legacyMode: string = str(o, 'mode');
+      out.mode = legacyMode.length > 0 ? legacyMode : 'legacy';
       out.enabled = `${o['enabled']}` === 'true';
       out.state = str(o, 'state');
       out.message = str(o, 'message');
@@ -300,8 +317,8 @@ export class Updater {
       out.to = str(o, 'to');
       out.at = str(o, 'at');
     } catch (err) {
-      const e = err as BusinessError;
-      console.info(`[amane] upgrade status: ${e.code} ${e.message}`);
+      const code: number = err instanceof HttpError ? err.code : (err as BusinessError).code;
+      console.info(`[amane] upgrade status: ${code}`);
     }
     return out;
   }

@@ -122,6 +122,7 @@ struct UpdatePage {
   @State upCurrent: string = '';
   @State upEnabled: boolean = false;
   @State upState: string = '';
+  @State upMode: string = '';
   @State upMessage: string = '';
   @State upAt: string = '';
   @State upBusy: boolean = false;
@@ -154,6 +155,7 @@ struct UpdatePage {
     this.upCurrent = s.current.length > 0 ? s.current : this.serverNow;
     this.upEnabled = s.enabled;
     this.upState = s.state;
+    this.upMode = s.mode;
     this.upMessage = s.message;
     this.upAt = s.at;
     // 上次没走完（状态停在中间态）：接着盯，别让用户以为卡死
@@ -665,7 +667,17 @@ struct UpdatePage {
   @Builder
   ServerCard() {
     Column({ space: 8 }) {
-      if (this.upCanApply) {
+      if (this.upMode === 'avera') {
+        Text(`当前版本：${this.upCurrent.length > 0 ? this.upCurrent : '未知'}`).fontSize(13).fontColor(Theme.TEXT_DIM).width('100%')
+        if (this.upMessage.trim().length > 0) {
+          Text(this.upMessage.trim()).fontSize(12).fontColor(Theme.TEXT_DIM).width('100%')
+        }
+        Text('请到 Web 管理端查看并执行服务端升级。').fontSize(12).fontColor(Theme.TEXT_DIM).width('100%')
+      } else if (this.upMode === 'forbidden') {
+        Text('当前账号无权限查看服务端升级状态，请使用管理员账号到 Web 管理端查看。').fontSize(12).fontColor(Theme.TEXT_DIM).width('100%')
+      } else if (this.upMode === '' || this.upMode === 'unknown') {
+        Text('暂未读到服务端升级状态，请稍后重试或到 Web 管理端查看。').fontSize(12).fontColor(Theme.TEXT_DIM).width('100%')
+      } else if (this.upCanApply) {
         // 容器内半自动升级：服务端自己换 /app 再重启，App 只点一下 + 盯状态
         Row({ space: 8 }) {
           Column({ space: 3 }) {
