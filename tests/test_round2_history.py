@@ -23,7 +23,10 @@ def test_cleared_progress_and_device_takeover(api):
     assert report(40, now - 30000)["stale_ignored"]
     assert report(11, int(time.time() * 1000))["position"] == 11
     for path in (f"{route}/{iid}", route):
+        future = int(time.time() * 1000) + 50000
+        assert report(15, future)["position"] == 15
         assert client.delete(path).json()["removed"] == 1
+        assert report(15, future)["stale_ignored"]
         assert report(40, now - 30000)["stale_ignored"]
         assert not client.get(route).json()["items"]
         with ctx.db.user_db() as db:
@@ -31,3 +34,27 @@ def test_cleared_progress_and_device_takeover(api):
                 assert db.execute(f"SELECT count(*) FROM {table} WHERE user_id=1").fetchone()[0] == 0
         assert save_progress(ctx.db, 2, key, 90, 300, False, now / 1000, 0, fk, None)["position"] == 90
         assert report(6, 0)["position"] == 6
+        assert report(15, future)["stale_ignored"]
+        assert report(16, future + 5000)["position"] == 16
+
+
+def test_fast_replay_after_clock_catches_up_and_normal_report_across_second(api, monkeypatch):
+    from types import SimpleNamespace
+    from server.domains import playback_history
+
+    _, ctx = api
+    key = "HIST-101"
+    iid = _catalog(ctx, key)
+    fk = f"f{_source(ctx, iid, 'second')}"
+    clock = [1001.025]
+    monkeypatch.setattr(playback_history, "time", SimpleNamespace(time=lambda: clock[0]))
+
+    def report(pos, stamp):
+        return save_progress(ctx.db, 1, key, pos, 300, False, 0, stamp, fk, None)
+
+    assert report(15, 1050939)["position"] == 15
+    assert report(214, 1000939)["position"] == 214
+    ctx.discovery.clear_history(user_id=1)
+    clock[0] = 1061
+    assert report(15, 1050939)["stale_ignored"]
+    assert report(16, 1061000)["position"] == 16

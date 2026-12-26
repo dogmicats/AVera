@@ -118,6 +118,24 @@ def record_clear(conn, uid, ck=""):
                  (_clear_key(uid, ck), str(time.time()), utc_now_iso()))
 
 
+def _first_receipt(conn, uid, reported, payload, received_at):
+    # Only fast clocks need a replay hint. Keep a bounded per-account list of
+    # fingerprints and first receipt times, with no recoverable playback fields.
+    key = f"history_fast:{uid}"
+    row = conn.execute("SELECT value_json FROM app_settings WHERE key=?", (key,)).fetchone()
+    recent = json.loads(row[0]) if row else {}
+    if not recent and reported <= received_at:
+        return received_at
+    fingerprint = hashlib.sha256(json.dumps((reported, *payload)).encode()).hexdigest()
+    if fingerprint in recent:
+        return recent[fingerprint]
+    if reported > received_at:
+        recent[fingerprint] = received_at
+        conn.execute("INSERT OR REPLACE INTO app_settings(key,value_json,is_secret,updated_at) VALUES(?,?,1,?)",
+                     (key, json.dumps(dict(list(recent.items())[-128:])), utc_now_iso()))
+    return received_at
+
+
 def save_progress(db, uid, ck, position, duration, finished, client_ts, client_ts_ms, file_key, allowed,
                   *, sample=None):
     pos, dur = float(position or 0), float(duration or 0)
@@ -131,10 +149,11 @@ def save_progress(db, uid, ck, position, duration, finished, client_ts, client_t
     if not finished and pos < 5:
         return {"ok": True, "skipped": True}
     received_at = time.time()
-    # A fast clock must not reserve the next minute. Use second precision
-    # for skewed reports so a normal second-only device can take over.
+    # Leave one second of resolution for a normal second-only device even
+    # when the fast device's request crosses a whole-second boundary.
+    reported = ts
     event_time = min(ts, received_at) if ts > 0 else received_at
-    ts = math.floor(received_at) if ts > received_at + 2 else event_time
+    ts = math.floor(received_at) - 1 if ts > received_at + 2 else event_time
     key, stamp = check_source(db, ck, file_key, allowed)
     now = utc_now_iso()
     with db.user_db() as conn:
@@ -143,11 +162,17 @@ def save_progress(db, uid, ck, position, duration, finished, client_ts, client_t
             "SELECT max(CAST(value_json AS REAL)) FROM app_settings WHERE key IN (?,?)",
             (_clear_key(uid), _clear_key(uid, ck)),
         ).fetchone()[0]
+        if reported > received_at or (cutoff is not None and reported > cutoff):
+            first = _first_receipt(conn, uid, reported, (ck, key, pos, dur, bool(finished)), received_at)
+            event_time = min(event_time, first)
         if cutoff is not None and event_time <= cutoff:
             return {"ok": True, "skipped": True, "stale_ignored": True}
         old = conn.execute(
             "SELECT * FROM history WHERE user_id=? AND canonical_key=?", (uid, ck),
         ).fetchone()
+        if old and reported > received_at + 2:
+            # Backdating a skewed report must not reject a genuine new seek.
+            ts = max(ts, min(float(old["client_ts"]), received_at))
         stale = old is not None and float(old["client_ts"]) > ts
         if not stale:
             if old and not old["file_key"] and key:
