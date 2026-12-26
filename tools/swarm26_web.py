@@ -98,6 +98,9 @@ def draft_checks(page, client, ctx, base, password):
     observed.clear()
     with page.expect_response(lambda r: "test-profile" in r.url or r.url.endswith("/llm/test")):
         click(page, "测试连通")
+    # A successful probe also fetches /models. Attribute that request to the
+    # current draft before clearing the observations for the next provider.
+    expect(page.get_by_text("连通成功", exact=False).first).to_be_visible()
     assert observed and set(observed) == {("one.invalid", "draft")}
     url.fill(b)
     assert not key.input_value(), "The draft followed a provider switch"
@@ -105,6 +108,7 @@ def draft_checks(page, client, ctx, base, password):
     observed.clear()
     with page.expect_response(lambda r: "test-profile" in r.url or r.url.endswith("/llm/test")):
         click(page, "测试连通")
+    expect(page.get_by_text("连接失败", exact=False).first).to_be_visible()
     assert not observed, "An unconfigured provider received a probe"
     assert client.get(path).json()["config"]["base_url"] == a
     body = page.locator("body").inner_text()
