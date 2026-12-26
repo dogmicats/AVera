@@ -1585,16 +1585,34 @@ class LegacyMigrationEngine:
                             return f"f{sid}"
                     return None
 
+                # Reuse the original favorites ledger, separating other categories by
+                # origin namespace. Only store digests of stable keys, never note text.
+                uconn.execute(
+                    "CREATE TABLE IF NOT EXISTS legacy_favorite_baseline ("
+                    "user_id INTEGER NOT NULL, origin TEXT NOT NULL, canonical_key TEXT NOT NULL, "
+                    "PRIMARY KEY(user_id, origin, canonical_key))"
+                )
+                source_origin = hashlib.sha256(str(paths["user_db"].resolve()).encode("utf-8")).hexdigest()
+                omitted: dict[str, int] = {}
+
+                def removed(table, identity, predicate="", values=()):
+                    digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+                    inserted = uconn.execute(
+                        "INSERT OR IGNORE INTO legacy_favorite_baseline VALUES(?,?,?)",
+                        (user_id, source_origin + ":" + table, digest),
+                    ).rowcount
+                    if inserted or not incremental:
+                        return False
+                    # Mutable rows still participate in the existing timestamp merge.
+                    if predicate and uconn.execute(
+                        f"SELECT 1 FROM {table} WHERE user_id=? AND {predicate}", (user_id, *values)
+                    ).fetchone():
+                        return False
+                    omitted[table] = omitted.get(table, 0) + 1
+                    return True
+
                 if "favorites" in tbls:
-                    # A removed favorite has no row in the destination. Record which
-                    # source rows were already imported so a later catch-up cannot
-                    # mistake an intentional removal for an unimported favorite.
-                    uconn.execute(
-                        "CREATE TABLE IF NOT EXISTS legacy_favorite_baseline ("
-                        "user_id INTEGER NOT NULL, origin TEXT NOT NULL, canonical_key TEXT NOT NULL, "
-                        "PRIMARY KEY(user_id, origin, canonical_key))"
-                    )
-                    origin = hashlib.sha256(str(paths["user_db"].resolve()).encode("utf-8")).hexdigest()
+                    origin = source_origin
                     has_baseline = bool(uconn.execute(
                         "SELECT 1 FROM legacy_favorite_baseline WHERE user_id=? AND origin=? AND canonical_key=''",
                         (user_id, origin),
@@ -1639,6 +1657,8 @@ class LegacyMigrationEngine:
                     for r in rows:
                         ck, is_g = resolve_ck(r["metadata_id"])
                         ghosts += int(is_g)
+                        if removed("history", ck, "canonical_key=?", (ck,)):
+                            continue
                         plays = int(r["plays"] or 1) if "plays" in cols else 1
                         raw_key = str(r["file_key"] or "") if "file_key" in cols else ""
                         if not raw_key and "file_id" in cols and r["file_id"]:
@@ -1648,7 +1668,8 @@ class LegacyMigrationEngine:
                             "position": r["position"], "duration": r["duration"], "played_at": r["played_at"],
                             "finished": r["finished"], "plays": plays, "file_key": file_key,
                         }, now=now)
-                    rec("history", len(rows), len(rows), ghosts)
+                    skipped = omitted.get("history", 0)
+                    rec("history", len(rows), len(rows) - skipped, ghosts, skipped)
 
                 if "play_progress" in tbls:
                     rows = lconn.execute("SELECT * FROM play_progress").fetchall()
@@ -1662,6 +1683,8 @@ class LegacyMigrationEngine:
                         ck, is_g = resolve_ck(r["metadata_id"])
                         ghosts += int(is_g)
                         key = (ck, str(r["at"] or ""))
+                        if removed("play_progress", key):
+                            continue
                         if key in existing_keys:
                             continue
                         existing_keys.add(key)
@@ -1684,11 +1707,14 @@ class LegacyMigrationEngine:
                     for r in rows:
                         ck, is_g = resolve_ck(r["metadata_id"])
                         ghosts += int(is_g)
+                        if removed("watch_later", ck):
+                            continue
                         uconn.execute(
                             "INSERT OR IGNORE INTO watch_later(user_id, canonical_key, created_at) VALUES(?,?,?)",
                             (user_id, ck, str(r["created_at"] or now)),
                         )
-                    rec("watch_later", len(rows), len(rows), ghosts)
+                    skipped = omitted.get("watch_later", 0)
+                    rec("watch_later", len(rows), len(rows) - skipped, ghosts, skipped)
 
                 if "user_ratings" in tbls:
                     rows = lconn.execute("SELECT metadata_id, score, updated_at FROM user_ratings").fetchall()
@@ -1696,6 +1722,8 @@ class LegacyMigrationEngine:
                     for r in rows:
                         ck, is_g = resolve_ck(r["metadata_id"])
                         ghosts += int(is_g)
+                        if removed("user_ratings", ck, "canonical_key=?", (ck,)):
+                            continue
                         uconn.execute(
                             "INSERT INTO user_ratings(user_id, canonical_key, score, updated_at) VALUES(?,?,?,?) "
                             "ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
@@ -1703,7 +1731,8 @@ class LegacyMigrationEngine:
                             "updated_at=MAX(user_ratings.updated_at, excluded.updated_at)",
                             (user_id, ck, int(r["score"] or 0), str(r["updated_at"] or now)),
                         )
-                    rec("user_ratings", len(rows), len(rows), ghosts)
+                    skipped = omitted.get("user_ratings", 0)
+                    rec("user_ratings", len(rows), len(rows) - skipped, ghosts, skipped)
 
                 if "user_comments" in tbls:
                     columns = {r[1] for r in lconn.execute("PRAGMA table_info(user_comments)")}
@@ -1719,6 +1748,8 @@ class LegacyMigrationEngine:
                         body, created = str(r["body"] or ""), str(r["created_at"] or now)
                         updated = str(r["updated_at"] or created)
                         ref = f"legacy:{origin}:note:{int(r['legacy_id'])}"
+                        if removed("user_comments", (ck, ref), "canonical_key=? AND client_id=?", (ck, ref)):
+                            continue
                         # Claim one exact pre-v16 match. Equal text can be two
                         # separately authored notes. A later edit on this side
                         # must not cause the original text to be inserted again.
@@ -1755,6 +1786,8 @@ class LegacyMigrationEngine:
                         ghosts += int(is_g)
                         row_id = r["id"] if "id" in cols and r["id"] is not None else r["rowid"]
                         source_uid = f"legacy:{source_db_fp}:ann:{row_id}"
+                        if removed("annotations", source_uid, "source_uid=?", (source_uid,)):
+                            continue
                         raw_fk = str(r["file_key"] or "").strip()[:64]
                         resolved = map_file_key(ck, raw_fk)
                         # Old and current file IDs live in different namespaces. Even
@@ -1799,6 +1832,8 @@ class LegacyMigrationEngine:
                         cname = str(r["name"] or "").strip()
                         if not cname:
                             continue
+                        if removed("collections", r["id"], "name=?", (cname,)):
+                            continue
                         uconn.execute(
                             "INSERT OR IGNORE INTO collections(user_id, name, created_at) VALUES(?,?,?)",
                             (user_id, cname, str(r["created_at"] or now)),
@@ -1808,7 +1843,7 @@ class LegacyMigrationEngine:
                         ).fetchone()
                         if nrow:
                             old_cid_to_new[int(r["id"])] = int(nrow["id"])
-                    rec("collections", len(crows), len(old_cid_to_new))
+                    rec("collections", len(crows), len(old_cid_to_new), 0, len(crows) - len(old_cid_to_new))
 
                     if "collection_items" in tbls:
                         columns = {col[1] for col in lconn.execute("PRAGMA table_info(collection_items)")}
@@ -1822,6 +1857,8 @@ class LegacyMigrationEngine:
                         ghosts = 0
                         mig = 0
                         for r in ci_rows:
+                            if removed("collection_items", (r["collection_id"], r["metadata_id"], r["start_ms"] or 0)):
+                                continue
                             new_cid = old_cid_to_new.get(int(r["collection_id"]))
                             if not new_cid:
                                 continue
@@ -2059,11 +2096,14 @@ class LegacyMigrationEngine:
                     rows = lconn.execute("SELECT actor_id, created_at FROM actor_favorites").fetchall()
                     for r in rows:
                         akey = actor_id_to_name.get(int(r["actor_id"]), f"actor:{r['actor_id']}")
+                        if removed("actor_favorites", akey):
+                            continue
                         uconn.execute(
                             "INSERT OR IGNORE INTO actor_favorites(user_id, actor_key, created_at) VALUES(?,?,?)",
                             (user_id, akey, str(r["created_at"] or now)),
                         )
-                    rec("actor_favorites", len(rows), len(rows))
+                    skipped = omitted.get("actor_favorites", 0)
+                    rec("actor_favorites", len(rows), len(rows) - skipped, 0, skipped)
 
                 if "actor_gallery" in tbls:
                     rows = lconn.execute("SELECT actor_id, url, created_at FROM actor_gallery").fetchall()
@@ -2127,13 +2167,16 @@ class LegacyMigrationEngine:
                     for r in rows:
                         ck, is_g = resolve_ck(r["item_id"])
                         ghosts += int(is_g)
+                        if removed("subtitle_choice", ck, "canonical_key=?", (ck,)):
+                            continue
                         uconn.execute(
                             "INSERT INTO subtitle_choice(user_id, canonical_key, subtitle_id, updated_at) VALUES(?,?,?,?) "
                             "ON CONFLICT(user_id,canonical_key) DO UPDATE SET subtitle_id=excluded.subtitle_id, updated_at=excluded.updated_at "
                             "WHERE subtitle_choice.subtitle_id != '' AND excluded.updated_at > subtitle_choice.updated_at",
                             (user_id, ck, str(r["subtitle_id"]), str(r["updated_at"] or now)),
                         )
-                    rec("subtitle_choice", len(rows), len(rows), ghosts)
+                    skipped = omitted.get("subtitle_choice", 0)
+                    rec("subtitle_choice", len(rows), len(rows) - skipped, ghosts, skipped)
 
                 self._migrate_subtitle_tables(lconn, uconn, tbls, resolve_ck, rec, now)
 
@@ -2250,6 +2293,8 @@ class LegacyMigrationEngine:
                                     if str(r["name"] or "").strip()
                                 ]
                                 for anm in afavs:
+                                    if removed("actor_favorites", anm):
+                                        continue
                                     uconn.execute(
                                         "INSERT OR IGNORE INTO actor_favorites(user_id, actor_key, created_at) VALUES(?,?,?)",
                                         (user_id, anm, now),
