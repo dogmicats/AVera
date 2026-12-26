@@ -194,12 +194,41 @@ class LLMProfile:
     supports_vision: bool = False
 
 
+def _provided_key(value: Any) -> str:
+    key = str(value or "").strip()
+    return "" if any(marker in key for marker in ("***", "...", "…", "•••")) else key
+
+
+def _same_endpoint(left: str, right: str) -> bool:
+    """Match the HTTP destination including any case-sensitive API path."""
+    def endpoint(base):
+        url = httpx.URL(str(base or "").strip().rstrip("/"))
+        default = {"http": 80, "https": 443}.get(url.scheme)
+        if not default or not url.host:
+            raise ValueError("Missing HTTP endpoint")
+        return url.copy_with(port=None) if url.port == default else url
+
+    if left == right:
+        return True
+    try:
+        return endpoint(left) == endpoint(right)
+    except (ValueError, httpx.InvalidURL):
+        return False
+
+
+def endpoint_key(base, supplied, saved_base, saved_key):
+    key = _provided_key(supplied)
+    if key or not _same_endpoint(base, saved_base):
+        return key
+    return _provided_key(saved_key)
+
+
 def _profile(data: dict[str, Any], previous: dict[str, Any] | None = None) -> dict[str, Any]:
     fields = LLMProfile.__dataclass_fields__
     values = {k: v for src in (previous or {}, data) for k, v in src.items() if k in fields and v is not None}
-    key = str(values.get("api_key") or "").strip()
-    if not key or "***" in key or "..." in key or "…" in key:
-        values["api_key"] = (previous or {}).get("api_key", "")
+    saved = previous or {}
+    values["api_key"] = endpoint_key(values.get("base_url"), data.get("api_key"),
+                                     saved.get("base_url"), saved.get("api_key"))
     for k in ("id", "name", "base_url", "api_key", "model"):
         values[k] = str(values.get(k) or "").strip()
     return asdict(LLMProfile(**values))
@@ -342,6 +371,7 @@ class LLMCore:
             return LLMConfig()
         try:
             d = json.loads(row["value_json"])
+            d["api_key"] = _provided_key(d.get("api_key"))
             return LLMConfig(**{k: v for k, v in d.items() if k in LLMConfig.__dataclass_fields__})
         except Exception:
             return LLMConfig()
@@ -370,13 +400,11 @@ class LLMCore:
         return ready
 
     def update_config(self, patch: dict[str, Any]) -> LLMConfig:
-        values = asdict(self.cfg)
-        for key, value in patch.items():
-            if key not in values or value is None:
-                continue
-            if key == "api_key" and (not str(value).strip() or any(m in str(value) for m in ("***", "...", "…"))):
-                continue
-            values[key] = value
+        current = self.cfg
+        values = asdict(current)
+        values.update({k: v for k, v in patch.items() if k in values and v is not None})
+        values["base_url"] = values["base_url"].strip()
+        values["api_key"] = endpoint_key(values["base_url"], patch.get("api_key"), current.base_url, current.api_key)
         return self.save_config(LLMConfig(**values))
 
     def save_config(self, cfg: LLMConfig | dict[str, Any]) -> LLMConfig:
@@ -415,8 +443,6 @@ class LLMCore:
 
     def list_profiles(self) -> list[dict[str, Any]]:
         """List saved LLM provider profiles (with masked API keys, P0-9)."""
-        from server.config import mask_secret
-
         with self.db.user_db() as conn:
             row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'llm_profiles'").fetchone()
         raw = json.loads(row["value_json"] or "{}") if row else {}
@@ -424,15 +450,16 @@ class LLMCore:
         for name, p in sorted(raw.items()):
             if not isinstance(p, dict):
                 continue
+            secret = _provided_key(p.get("api_key"))
             out.append({
                 "name": name,
                 "base_url": str(p.get("base_url") or ""),
                 "model": str(p.get("model") or ""),
-                "api_key_masked": mask_secret(str(p.get("api_key") or "")),
-                "has_api_key": bool(str(p.get("api_key") or "").strip()),
+                "api_key_masked": mask_secret(secret),
+                "has_api_key": bool(secret),
                 "disable_thinking": bool(p.get("disable_thinking", True)),
                 "active": (
-                    str(p.get("base_url") or "").rstrip("/") == self.cfg.base_url.rstrip("/")
+                    _same_endpoint(p.get("base_url", ""), self.cfg.base_url)
                     and str(p.get("model") or "") == self.cfg.model
                 ),
             })
@@ -451,9 +478,11 @@ class LLMCore:
                 if fk in ("profiles", "default_profile_id", "task_routes"):
                     continue
                 if fk in profile and profile[fk] is not None:
-                    if fk == "api_key" and not str(profile[fk]).strip():
-                        continue
                     merged[fk] = profile[fk]
+            if "base_url" not in merged and _provided_key(profile.get("api_key")):
+                merged["base_url"] = self.cfg.base_url
+            merged["api_key"] = endpoint_key(merged.get("base_url"), profile.get("api_key"),
+                                              prev.get("base_url"), prev.get("api_key"))
             raw[key] = merged
             conn.execute(
                 "INSERT OR REPLACE INTO app_settings(key, value_json, is_secret, updated_at) "
@@ -472,13 +501,10 @@ class LLMCore:
         prof = raw.get(key)
         if not isinstance(prof, dict):
             raise FileNotFoundError(f"未找到名为 {key} 的 LLM Profile")
-        cur = {k: getattr(self.cfg, k) for k in LLMConfig.__dataclass_fields__}
-        for fk, fv in prof.items():
-            if fk in cur and fv is not None:
-                if fk == "api_key" and not str(fv).strip():
-                    continue
-                cur[fk] = fv
-        self.save_config(LLMConfig(**cur))
+        # Legacy model-only snapshots do not establish a destination for a secret.
+        if not prof.get("base_url"):
+            prof.pop("api_key", None)
+        self.update_config(prof)
         self.reset_breaker()
         return {"ok": True, "active": key, "items": self.list_profiles()}
 
