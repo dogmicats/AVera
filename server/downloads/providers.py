@@ -420,6 +420,29 @@ class InteractiveServices:
             active["folders"].clear()
             return dict(state=state)
 
+    def _folder_page(self, uid, provider, entry, ref, parent, seen):
+        """Read the current writable children without changing what the user has seen."""
+        if parent != "0" and seen.get(parent, (None,))[0] != ref:
+            raise ValueError("请重新打开目录列表。")
+        reply = call(entry, "folders", uid, parent_id=parent, account_ref=ref)
+        self._unchanged(provider, entry)
+        items = reply.get("items")
+        if (reply["state"] != "ready" or reply.get("account_ref", ref) != ref
+                or not isinstance(items, list) or len(items) > 2000):
+            raise Unavailable
+        fresh = {}
+        for item in items:
+            if not isinstance(item, dict):
+                raise Unavailable
+            key, name = _folder(item.get("id")), q.safe_text(item.get("name"), 128)
+            if (not name or key in ("0", parent) or item.get("read_only") is True
+                    or any(flag in item and item[flag] is not True for flag in ("writable", "can_write"))):
+                continue
+            if key in fresh and fresh[key] != name:
+                raise Unavailable
+            fresh[key] = name
+        return fresh
+
     def folders(self, uid, provider, session, parent):
         with self.guard(uid, provider):
             entry, bound = self._entry(uid, provider)
@@ -428,25 +451,7 @@ class InteractiveServices:
             active = self._session(uid, provider, session, entry)
             ref = bound["account_ref"]
             seen = active["folders"]
-            if parent != "0" and seen.get(parent, (None,))[0] != ref:
-                raise ValueError("请重新打开目录列表。")
-            reply = call(entry, "folders", uid, parent_id=parent, account_ref=ref)
-            self._unchanged(provider, entry)
-            items = reply.get("items")
-            if (reply["state"] != "ready" or reply.get("account_ref", ref) != ref
-                    or not isinstance(items, list) or len(items) > 2000):
-                raise Unavailable
-            fresh = {}
-            for item in items:
-                if not isinstance(item, dict):
-                    raise Unavailable
-                key, name = _folder(item.get("id")), q.safe_text(item.get("name"), 128)
-                if (not name or key in ("0", parent) or item.get("read_only") is True
-                        or any(flag in item and item[flag] is not True for flag in ("writable", "can_write"))):
-                    continue
-                if key in fresh and fresh[key] != name:
-                    raise Unavailable
-                fresh[key] = name
+            fresh = self._folder_page(uid, provider, entry, ref, parent, seen)
             if len(seen) + len(fresh) > 4096:
                 seen.clear()
             for key, evidence in list(seen.items()):
@@ -483,12 +488,19 @@ class InteractiveServices:
     def bind_folder(self, uid, provider, session, key, folder_id, *, waiting_revision=None):
         with self.guard(uid, provider):
             entry, bound = self._entry(uid, provider)
-            folder = self._session(uid, provider, session, entry)["folders"].get(folder_id)
+            seen = self._session(uid, provider, session, entry)["folders"]
+            folder = seen.get(folder_id)
             if not folder or not bound or folder[0] != bound["account_ref"] or bound["state"] not in BOUND:
                 raise ValueError("目录已过期，请重新选择。")
+            ref, name, parent = folder
+            if self._folder_page(uid, provider, entry, ref, parent, seen).get(folder_id) != name:
+                raise ValueError("目录已变化，请重新选择。")
             with self.db.user_db() as c:
                 c.execute("BEGIN IMMEDIATE")
                 q.check_user(c, uid)
+                current = account(c, uid, provider)
+                if current.get("account_ref") != ref or current.get("state") not in BOUND:
+                    raise Unavailable
                 offered = self.describe(c, uid, provider, entry, private=True)["destinations"]
                 displayed = next((d for d in offered if d["key"] == key and not d.get("custom")), None)
                 if not displayed or waiting_revision is not None and displayed.get("waiting_revision") != waiting_revision:
@@ -497,7 +509,7 @@ class InteractiveServices:
                     "INSERT INTO download_destinations(user_id,provider,account_ref,destination_key,folder_id,name)"
                     " VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,provider,account_ref,destination_key) DO UPDATE SET "
                     "folder_id=excluded.folder_id,name=excluded.name",
-                    (uid, provider, folder[0], key, folder_id, folder[1]),
+                    (uid, provider, ref, key, folder_id, name),
                 )
                 q.ready_after_change(c, uid, provider, key, restricted=bool(self.upgrades and self.upgrades.center.dispatch.upgrades_only))
                 return self.describe(c, uid, provider, entry, private=True)
