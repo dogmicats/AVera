@@ -66,6 +66,14 @@ def test_mobile_ai_write_read_pause_and_profile_switch(api):
     headers = {"Authorization": "Bearer " + token}
     assert c.put(path, json={"model": "blocked"}, headers=headers).status_code == 403
     assert c.get(path).json()["config"]["model"] == fields["model"]
+    assert not c.get(path).json()["config"]["paused"]
+    assert c.post("/api/v1/llm/pause", params={"paused": True}, headers=headers).status_code == 403
+    estimate = "/api/user/chapters/backfill/estimate"
+    assert c.get(estimate, params={"limit": 7}, headers=headers).status_code == 403
+    assert c.get(estimate, params={"limit": 201}).status_code == 422
+    result = c.get(estimate, params={"limit": 7}).json()
+    assert result["ok"] and result["batch_count"] == min(7, result["pending_total"])
+    assert "est_tokens" in result and "est_cny" in result
     for paused in (True, False):
         assert c.post("/api/v1/llm/pause", params={"paused": paused}).json()["paused"] is paused
         assert c.get(path).json()["config"]["paused"] is paused
