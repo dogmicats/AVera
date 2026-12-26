@@ -735,7 +735,10 @@ class Jav321Adapter(BaseScraperAdapter):
             return None
         html = self._page_text(resp)
         code_m = re.search(r"<b>\s*(?:品番|商品番号)\s*</b>\s*[:：]\s*([^<\s]+)", html, re.I)
-        found_code = code_m.group(1) if code_m else str(resp.url).split("/video/", 1)[-1].split("?", 1)[0].strip("/")
+        # Archived vendor URLs can prefix the numeric maker ID with h_.
+        # Keep the explicit catalogue number authoritative and match the entire remainder.
+        slug = resp.url.path.split("/video/", 1)[-1].strip("/")
+        found_code = code_m.group(1) if code_m else re.sub(r"^h_(?=[0-9])", "", slug, flags=re.I)
         if not _matches_canonical_code(found_code, canonical_key):
             return None
         h3_m = re.search(r"<h3[^>]*>([\s\S]*?)</h3>", html, re.I)

@@ -99,6 +99,7 @@ def test_javbus_and_jav321_retry_alternate_padding_preserving_canonical_key(tmp_
     assert "历史归档剧情简介" in rec_321.plot
     assert rec_321.verified_synopsis and "推荐区域" not in rec_321.plot
     assert len(j321_seen) == 2
+    assert j321.fetch("SPSA-02") is None
 
 
 def test_javdb_avbase_r18dev_match_alternate_padding(tmp_path: Path) -> None:
