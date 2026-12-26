@@ -31719,6 +31719,50 @@
         }
       }
     },
+    "/api/user/palette/{item_id}": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Item Palette",
+        "operationId": "compat_item_palette_api_user_palette__item_id__get",
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Item Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Compat Item Palette Api User Palette  Item Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/user/chapters/{item_id}": {
       "get": {
         "tags": [

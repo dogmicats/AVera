@@ -517,6 +517,25 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         cid, ck = resolve_ck_by_id(ctx, item_id)
         return _chapter_frame_response(ctx, cid, ck, idx, principal, reader, rev, t, slot)
 
+    @router.get("/palette/{item_id}")
+    def compat_item_palette(item_id: int, response: Response, principal: AuthPrincipal = Depends(require_user),
+                            ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "private, no-store"
+        if not 0 < item_id < 2**63:
+            raise HTTPException(404, "未找到这部作品。")
+        cid, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
+        # A missing legacy ID can resolve to a synthetic key that still has cached data.
+        with ctx.db.catalog_for_user(principal.user_id) as db:
+            if not db.execute("SELECT 1 FROM catalog_items WHERE id=? AND canonical_key=?", (cid, ck)).fetchone():
+                raise HTTPException(404, "未找到这部作品。")
+        assert_item_allowed(ctx, principal, canonical_key=ck)
+        palette = ctx.palettes.get_or_extract(ck)
+        # A cache miss with no local artwork returns an undated service default.
+        if not (palette.get("cached") or palette.get("updated_at")) or not re.fullmatch(
+                r"#[0-9a-fA-F]{6}", palette.get("dominant") or ""):
+            return {"palette": None}
+        return {"palette": palette}
+
     @router.get("/chapters/{item_id}")
     def compat_get_chapters(
         item_id: int,
