@@ -2,6 +2,7 @@
 import json
 from collections import Counter
 
+from server.domains import query_builder
 from server.domains.file_facts import Evidence
 from test_catalog_visibility import apply
 from test_source_clues import viewer
@@ -27,6 +28,25 @@ def test_folded_web_measures_only_representatives_on_page(api, monkeypatch):
     assert ids == list(range(121, 113, -1))
     # 122 is folded into 121. Only 120 has a second file on these pages.
     assert Counter(measured) == Counter(ids + [120])
+
+
+def test_search_and_tag_do_not_expand_stats_on_unreturned_items(api, monkeypatch):
+    client, ctx = api
+    seed(ctx.db, 122)
+    with ctx.db.catalog_db() as conn:
+        conn.execute("""UPDATE catalog_items SET scores_json='{"avg":8.5}'""")
+    scored = []
+    original = query_builder._best_score_of
+
+    def count(raw):
+        scored.append(raw)
+        return original(raw)
+
+    monkeypatch.setattr(query_builder, "_best_score_of", count)
+    for params, expected in (({"tag": "晨光"}, 121), ({"q": "雪桥"}, 101), ({}, 122)):
+        card, = client.get(V1, params=dict(params, limit=1)).json()["items"]
+        assert card["id"] == expected and card["score"] == 8.5 and card["cast_total"] == 1
+    assert len(scored) == 3
 
 
 def test_folding_filters_and_owner_metadata_match_full_snapshot(api):

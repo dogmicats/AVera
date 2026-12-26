@@ -163,9 +163,13 @@ def _cast_stats(actors, release, actor_by_name):
     return male, {gender: tuple(values) for gender, values in ages.items()}
 
 
+def _effective_tags(row, fields):
+    tags = fields.get("tags")
+    return tags if isinstance(tags, list) and tags else row["_tags"]
+
+
 def _cast_and_tags(row, fields, actor_by_name):
-    actors, tags = fields.get("actors"), fields.get("tags")
-    tags = tags if isinstance(tags, list) and tags else row["_tags"]
+    actors, tags = fields.get("actors"), _effective_tags(row, fields)
     if isinstance(actors, list) and actors:
         # Never cache an account's edits on the shared catalog row.
         release = str(fields.get("release") or row["release_date"] or "")
@@ -452,13 +456,7 @@ class UnifiedQueryBuilder:
 
         hydration_lock = threading.RLock()
 
-        def hydrate_row(r):
-            with hydration_lock:
-                _hydrate_row(r)
-
-        def _hydrate_row(r):
-            if "_actors" in r:
-                return
+        def _hydrate_names(r):
             for field in ("actors", "tags"):
                 try:
                     values = json.loads(r.pop(field + "_json") or "[]")
@@ -470,14 +468,21 @@ class UnifiedQueryBuilder:
             # Keep the same cast visible in actor detail as in the directory,
             # without rewriting the user's denormalized metadata.
             if not actors and int(r["id"]) in item_actor_ids:
-                actors = r["_actors"] = tuple(dict.fromkeys(
+                r["_actors"] = tuple(dict.fromkeys(
                     actor_by_id[aid]["canonical_name"] for aid in item_actor_ids[int(r["id"])]
                     if aid in actor_by_id and actor_by_id[aid]["canonical_name"]
                 ))
-            r["_flags"] = detail_flags(r)
-            r["_score"] = _best_score_of(r["scores_json"] or "{}")
-            r["_directors"] = tuple(part.strip() for part in re.split(r"[/,、]", r["director"] or ""))
-            r["_male"], r["_ages"] = _cast_stats(actors, r["release_date"] or "", actor_by_name)
+
+        def hydrate_row(r, *, names_only=False):
+            with hydration_lock:
+                if "_actors" not in r:
+                    _hydrate_names(r)
+                if names_only or "_flags" in r:
+                    return
+                r["_flags"] = detail_flags(r)
+                r["_score"] = _best_score_of(r["scores_json"] or "{}")
+                r["_directors"] = tuple(part.strip() for part in re.split(r"[/,、]", r["director"] or ""))
+                r["_male"], r["_ages"] = _cast_stats(r["_actors"], r["release_date"] or "", actor_by_name)
 
         if not lazy:
             for r in rows:
@@ -1308,12 +1313,10 @@ class UnifiedQueryBuilder:
                 if req_lib_keys and not all(lk in sinfo["libs"] for lk in req_lib_keys):
                     continue
 
-                if lazy:
-                    if not (tokens or tag_filter):
-                        # Sort and fold visible candidates before expanding just the requested page.
-                        matched.append({"row": r, "sinfo": sinfo, "my_rating": user_ratings_map.get(ck, 0)})
-                        continue
-                    snap["hydrate_row"](r)
+                if lazy and (tokens or tag_filter):
+                    snap["hydrate_row"](r, names_only=True)
+                if tag_filter and tag_filter not in _effective_tags(r, user_override_fields.get(ck, {})):
+                    continue
 
                 rel_rank, reasons = 4, ()
                 if tokens:
@@ -1327,6 +1330,12 @@ class UnifiedQueryBuilder:
                     if match is None:
                         continue
                     rel_rank, reasons = match
+
+                if lazy:
+                    # Sort and fold visible candidates before expanding just the requested page.
+                    matched.append({"row": r, "sinfo": sinfo, "my_rating": user_ratings_map.get(ck, 0),
+                                    "rel_rank": rel_rank, "match_reasons": reasons})
+                    continue
 
                 # Relative Folder Scopes (OR across scopes — immune to mount path moves)
                 if folder_scopes_parsed:
@@ -1444,8 +1453,6 @@ class UnifiedQueryBuilder:
                 if (actor_filter and (bool(fields.get("actors")) or linked_filter.isdisjoint(item_actor_ids.get(iid, ())))
                         and not any(actor_filter.lower() in str(a).lower() for a in actors)):
                     continue
-                if tag_filter and tag_filter not in tags:
-                    continue
                 if exclude_actor_ids.intersection(item_actor_ids.get(iid, ())):
                     continue
                 if exclude_tag_names.intersection(str(t).casefold() for t in tags):
@@ -1522,7 +1529,7 @@ class UnifiedQueryBuilder:
                     if not any(lo_a <= a <= hi_a for a in ages_gender):
                         continue
 
-                selected = None if lazy else file_facts.choose(
+                selected = file_facts.choose(
                     sinfo, facts_limits, "file_duration" if sort_key == "length" else sort_key,
                     marks=req_marks_filter, sub=sub_raw, stock=stock,
                     online=online_only, libs=req_lib_keys, folders=folder_scopes_parsed,
