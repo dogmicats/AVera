@@ -3,7 +3,7 @@ import { setPageFullScreen } from '../common/PageFullscreen';
 import { Theme } from '../common/Theme';
 import { GlassBack, PageTitle } from '../view/GlassKit';
 import {
-  AiConfigData, AiConfigPatch, AiModelsResp, AiPriceHintResp, AiTestReq, AiTestResp, LlmProfileItem,
+  AiConfigData, AiConfigPatch, AiModelsResp, AiPriceHintResp, AiProviderPreset, AiTestReq, AiTestResp, LlmProfileItem,
   activateAiProfile, deleteAiProfile, fetchAiConfig, fetchAiModels, fetchAiPriceHint, saveAiConfig, testAiConnection
 } from '../common/ChaptersApi';
 
@@ -75,6 +75,10 @@ struct AiApiConfigPage {
 
   @State configured: boolean = false;
   @State paused: boolean = false;
+  @State isV1: boolean = false;
+  @State serverPresets: AiProviderPreset[] = [];
+  @State savedBaseUrl: string = '';
+  @State activeProfileName: string = '';
   @State baseUrl: string = '';
   @State apiKeyInput: string = '';
   @State apiKeyHint: string = '';
@@ -120,15 +124,42 @@ struct AiApiConfigPage {
     }, 2400);
   }
 
+  private trimUrl(u: string): string {
+    return u.trim().replace(/\/+$/, '');
+  }
+
+  private hasSavedKeyForCurrentUrl(): boolean {
+    return this.apiKeyHint.length > 0 && !this.creatingNewProfile &&
+      (!this.isV1 || this.trimUrl(this.baseUrl) === this.trimUrl(this.savedBaseUrl));
+  }
+
+  private activeProviderPresets(): ProviderPreset[] {
+    if (!this.isV1 || this.serverPresets.length === 0) {
+      return PROVIDER_PRESETS;
+    }
+    const list: ProviderPreset[] = [];
+    for (let i = 0; i < this.serverPresets.length; i++) {
+      const p: AiProviderPreset = this.serverPresets[i];
+      list.push({
+        id: `srv-${i}`, name: p.name.length > 0 ? p.name : p.base_url, baseUrl: p.base_url, models: p.models,
+        priceIn: p.price_in_per_m !== undefined ? p.price_in_per_m.toFixed(2) : '',
+        priceOut: p.price_out_per_m !== undefined ? p.price_out_per_m.toFixed(2) : ''
+      });
+    }
+    list.push({ id: 'custom', name: '自定义 OpenAI 兼容接口', baseUrl: '', models: [], priceIn: '', priceOut: '' });
+    return list;
+  }
+
   private matchedProvider(): ProviderPreset {
-    const cur: string = this.baseUrl.trim().replace(/\/+$/, '');
-    for (let i = 0; i < PROVIDER_PRESETS.length; i++) {
-      const p = PROVIDER_PRESETS[i];
-      if (p.baseUrl.length > 0 && p.baseUrl === cur) {
+    const presets: ProviderPreset[] = this.activeProviderPresets();
+    const cur: string = this.trimUrl(this.baseUrl);
+    for (let i = 0; i < presets.length; i++) {
+      const p: ProviderPreset = presets[i];
+      if (p.baseUrl.length > 0 && this.trimUrl(p.baseUrl) === cur) {
         return p;
       }
     }
-    return PROVIDER_PRESETS[PROVIDER_PRESETS.length - 1];
+    return presets[presets.length - 1];
   }
 
   private allModelCandidates(): string[] {
@@ -147,7 +178,7 @@ struct AiApiConfigPage {
         out.push(this.remoteModels[i]);
       }
     }
-    if (out.length === 0) {
+    if (out.length === 0 && !this.isV1) {
       out.push('deepseek-chat', 'gpt-4o-mini', 'qwen-plus', 'glm-4-flash', 'gemini-2.5-flash');
     }
     const kw: string = this.modelFilter.trim().toLowerCase();
@@ -163,22 +194,55 @@ struct AiApiConfigPage {
     return filtered;
   }
 
+  private isActiveProfile(pr: LlmProfileItem): boolean {
+    if (this.creatingNewProfile) {
+      return false;
+    }
+    return this.isV1
+      ? (this.activeProfileName.length > 0 && pr.name === this.activeProfileName)
+      : (this.activeProfileId === pr.id);
+  }
+
+  private onBaseUrlChange(v: string): void {
+    const prev: string = this.trimUrl(this.baseUrl);
+    const next: string = this.trimUrl(v);
+    this.baseUrl = v;
+    if (prev !== next) {
+      if (prev.length > 0) {
+        this.apiKeyInput = '';
+      }
+      this.remoteModels = [];
+      this.testOk = 0;
+      this.testMsg = '';
+    }
+  }
+
   private pickProvider(p: ProviderPreset): void {
     if (p.baseUrl.length > 0) {
+      const prev: string = this.trimUrl(this.baseUrl);
+      const next: string = this.trimUrl(p.baseUrl);
       this.baseUrl = p.baseUrl;
-      this.priceIn = p.priceIn;
-      this.priceOut = p.priceOut;
+      if (prev !== next) {
+        if (prev.length > 0) {
+          this.apiKeyInput = '';
+        }
+        this.remoteModels = [];
+        this.testOk = 0;
+        this.testMsg = '';
+      }
+      if (p.priceIn.length > 0) this.priceIn = p.priceIn;
+      if (p.priceOut.length > 0) this.priceOut = p.priceOut;
       if (p.models.length > 0) {
         this.model = p.models[0];
       }
     }
-    this.remoteModels = [];
-    this.testOk = 0;
-    this.testMsg = '';
     this.showProviderSheet = false;
   }
 
   private applyConfigToForm(cfg: AiConfigData): void {
+    this.isV1 = cfg.is_v1 === true;
+    this.serverPresets = Array.isArray(cfg.presets) ? cfg.presets : [];
+    this.savedBaseUrl = cfg.llm_base_url;
     this.configured = cfg.llm_configured === true;
     this.paused = cfg.paused === true;
     this.baseUrl = cfg.llm_base_url;
@@ -187,16 +251,22 @@ struct AiApiConfigPage {
     this.model = cfg.llm_model;
     this.priceIn = `${cfg.llm_price_in}`;
     this.priceOut = `${cfg.llm_price_out}`;
-    this.profiles = Array.isArray(cfg.profiles) ? cfg.profiles : [];
-    this.activeProfileId = cfg.active_profile_id !== undefined ? cfg.active_profile_id : 0;
     this.creatingNewProfile = false;
     this.confirmClearKey = false;
-    this.profileName = '';
-    for (let i = 0; i < this.profiles.length; i++) {
-      if (this.profiles[i].id === this.activeProfileId) {
-        this.profileName = this.profiles[i].name;
-        break;
+    if (cfg.profiles !== undefined) {
+      this.profiles = cfg.profiles;
+      this.activeProfileId = cfg.active_profile_id !== undefined ? cfg.active_profile_id : 0;
+      this.profileName = cfg.active_profile_name !== undefined ? cfg.active_profile_name : '';
+      for (let i = 0; i < this.profiles.length; i++) {
+        if (this.profiles[i].id === this.activeProfileId) {
+          this.profileName = this.profiles[i].name;
+          break;
+        }
       }
+      this.activeProfileName = this.profileName;
+    } else if (cfg.active_profile_name !== undefined && cfg.active_profile_name.length > 0) {
+      this.profileName = cfg.active_profile_name;
+      this.activeProfileName = cfg.active_profile_name;
     }
   }
 
@@ -205,8 +275,8 @@ struct AiApiConfigPage {
     try {
       const cfg: AiConfigData = await fetchAiConfig();
       this.applyConfigToForm(cfg);
-    } catch (_e) {
-      this.flash('读取 AI 接口配置失败，请检查服务端连接');
+    } catch (e) {
+      this.flash(e instanceof Error && e.message.length > 0 ? e.message : '读取 AI 接口配置失败，请检查服务端连接');
     }
     this.loading = false;
   }
@@ -220,9 +290,14 @@ struct AiApiConfigPage {
       this.testMsg = '请先从下拉菜单选择或填写 Base URL';
       return;
     }
-    if (this.apiKeyInput.trim().length === 0 && this.apiKeyHint.length === 0) {
+    if (!this.isV1 && this.apiKeyInput.trim().length === 0 && !this.hasSavedKeyForCurrentUrl()) {
       this.testOk = -1;
       this.testMsg = '请先填写 API Key';
+      return;
+    }
+    if (this.isV1 && this.model.trim().length === 0) {
+      this.testOk = -1;
+      this.testMsg = '请先填写或选择模型名称';
       return;
     }
     this.testing = true;
@@ -247,9 +322,9 @@ struct AiApiConfigPage {
         this.testOk = -1;
         this.testMsg = res.error !== undefined && res.error.length > 0 ? res.error : '连接失败，请检查地址与密钥';
       }
-    } catch (_e) {
+    } catch (e) {
       this.testOk = -1;
-      this.testMsg = '请求测试接口失败，请确认服务端在线';
+      this.testMsg = e instanceof Error && e.message.length > 0 ? e.message : '请求测试接口失败，请确认服务端在线';
     }
     this.testing = false;
   }
@@ -265,14 +340,16 @@ struct AiApiConfigPage {
     this.modelsLoading = true;
     try {
       const res: AiModelsResp = await fetchAiModels(this.baseUrl.trim(), this.apiKeyInput.trim());
-      if (res.models.length > 0) {
+      if (!res.ok) {
+        this.flash(res.error !== undefined && res.error.length > 0 ? `拉取失败：${res.error}` : '拉取模型列表失败');
+      } else if (res.models.length > 0) {
         this.remoteModels = res.models;
         this.flash(`已从服务商拉取 ${res.models.length} 个模型`);
       } else {
-        this.flash(res.error !== undefined && res.error.length > 0 ? `拉取失败：${res.error}` : '未返回模型列表，可使用预设或手动输入');
+        this.flash('未返回模型列表，可使用预设或手动输入');
       }
-    } catch (_e) {
-      this.flash('拉取模型列表失败');
+    } catch (e) {
+      this.flash(e instanceof Error && e.message.length > 0 ? e.message : '拉取模型列表失败');
     }
     this.modelsLoading = false;
   }
@@ -283,26 +360,37 @@ struct AiApiConfigPage {
     }
     this.switchingProfileId = p.id;
     try {
-      const cfg: AiConfigData = await activateAiProfile(p.id);
+      const cfg: AiConfigData = await activateAiProfile(p.id, p.name);
       this.applyConfigToForm(cfg);
       this.remoteModels = [];
       this.testOk = 0;
       this.testMsg = '';
       this.flash(`已切换到「${p.name}」`);
-    } catch (_e) {
-      this.flash('切换配置失败');
+    } catch (e) {
+      this.flash(e instanceof Error && e.message.length > 0 ? e.message : '切换配置失败');
     }
     this.switchingProfileId = 0;
   }
 
   private async removeProfile(p: LlmProfileItem): Promise<void> {
     try {
-      await deleteAiProfile(p.id);
-      const cfg: AiConfigData = await fetchAiConfig();
-      this.applyConfigToForm(cfg);
+      await deleteAiProfile(p.id, p.name);
       this.flash(`已删除配置「${p.name}」`);
-    } catch (_e) {
-      this.flash('删除配置失败');
+      try {
+        const cfg: AiConfigData = await fetchAiConfig();
+        this.applyConfigToForm(cfg);
+      } catch (_e2) {
+        const rest: LlmProfileItem[] = [];
+        for (let i = 0; i < this.profiles.length; i++) {
+          const it: LlmProfileItem = this.profiles[i];
+          if (this.isV1 ? it.name !== p.name : it.id !== p.id) {
+            rest.push(it);
+          }
+        }
+        this.profiles = rest;
+      }
+    } catch (e) {
+      this.flash(e instanceof Error && e.message.length > 0 ? e.message : '删除配置失败');
     }
   }
 
@@ -313,9 +401,9 @@ struct AiApiConfigPage {
     this.baseUrl = '';
     this.apiKeyInput = '';
     this.apiKeyHint = '';
-    this.model = 'deepseek-chat';
-    this.priceIn = '1.00';
-    this.priceOut = '2.00';
+    this.model = this.isV1 ? '' : 'deepseek-chat';
+    this.priceIn = this.isV1 ? '' : '1.00';
+    this.priceOut = this.isV1 ? '' : '2.00';
     this.remoteModels = [];
     this.testOk = 0;
     this.testMsg = '';
@@ -323,6 +411,10 @@ struct AiApiConfigPage {
   }
 
   private async clearActiveKey(): Promise<void> {
+    if (this.isV1) {
+      this.flash('当前服务端不支持清空已保存密钥');
+      return;
+    }
     if (!this.confirmClearKey) {
       this.confirmClearKey = true;
       if (this.clearKeyTimer >= 0) {
@@ -345,8 +437,8 @@ struct AiApiConfigPage {
       this.testOk = 0;
       this.testMsg = '';
       this.flash('已清空当前 API Key，搜索将自动回落为基础搜索');
-    } catch (_e) {
-      this.flash('清空失败');
+    } catch (e) {
+      this.flash(e instanceof Error && e.message.length > 0 ? e.message : '清空失败');
     }
   }
 
@@ -356,15 +448,18 @@ struct AiApiConfigPage {
     }
     this.saving = true;
     try {
+      const trimmedName: string = this.profileName.trim();
+      const saveNew: boolean = this.creatingNewProfile ||
+        (this.isV1 && trimmedName.length > 0 && trimmedName !== this.activeProfileName);
       const patch: AiConfigPatch = {
         llm_base_url: this.baseUrl.trim(),
         llm_model: this.model.trim(),
         llm_price_in: this.priceIn.trim(),
         llm_price_out: this.priceOut.trim(),
-        profile_name: this.profileName.trim(),
-        save_as_new: this.creatingNewProfile
+        profile_name: trimmedName,
+        save_as_new: saveNew
       };
-      if (!this.creatingNewProfile && this.activeProfileId > 0) {
+      if (!saveNew && this.activeProfileId > 0) {
         patch.profile_id = this.activeProfileId;
       }
       if (this.apiKeyInput.trim().length > 0) {
@@ -373,8 +468,8 @@ struct AiApiConfigPage {
       const cfg: AiConfigData = await saveAiConfig(patch);
       this.applyConfigToForm(cfg);
       this.flash(patch.save_as_new ? '已新增并启用该 AI 接口配置' : 'AI 接口配置已保存');
-    } catch (_e) {
-      this.flash('保存失败');
+    } catch (e) {
+      this.flash(e instanceof Error && e.message.length > 0 ? e.message : '保存失败');
     }
     this.saving = false;
   }
@@ -504,11 +599,11 @@ struct AiApiConfigPage {
                             Text(pr.name.length > 0 ? pr.name : pr.model)
                               .fontSize(12.5)
                               .fontWeight(FontWeight.Medium)
-                              .fontColor(this.activeProfileId === pr.id && !this.creatingNewProfile
+                              .fontColor(this.isActiveProfile(pr)
                                 ? Theme.ACCENT_INK : Theme.TEXT)
                               .maxLines(1)
                               .textOverflow({ overflow: TextOverflow.Ellipsis })
-                            if (this.activeProfileId === pr.id && !this.creatingNewProfile) {
+                            if (this.isActiveProfile(pr)) {
                               Text('当前')
                                 .fontSize(9)
                                 .fontWeight(FontWeight.Medium)
@@ -541,20 +636,20 @@ struct AiApiConfigPage {
                       }
                       .width('100%')
                       .padding({ left: 11, right: 10, top: 8, bottom: 8 })
-                      .backgroundColor(this.activeProfileId === pr.id && !this.creatingNewProfile
+                      .backgroundColor(this.isActiveProfile(pr)
                         ? Theme.accentAlpha(0.16) : Theme.BG_RAISED)
                       .border({
                         width: 0.7,
-                        color: this.activeProfileId === pr.id && !this.creatingNewProfile
+                        color: this.isActiveProfile(pr)
                           ? Theme.inkAlpha(0.45) : '#18FFFFFF'
                       })
                       .borderRadius(10)
                       .onClick(() => {
-                        if (this.activeProfileId !== pr.id || this.creatingNewProfile) {
+                        if (!this.isActiveProfile(pr)) {
                           this.switchProfile(pr);
                         }
                       })
-                    }, (pr: LlmProfileItem) => `ap-${pr.id}-${this.activeProfileId}-${this.creatingNewProfile}-${pr.name}-${pr.model}`)
+                    }, (pr: LlmProfileItem) => `ap-${pr.id}-${this.activeProfileId}-${this.activeProfileName}-${this.creatingNewProfile}-${pr.name}-${pr.model}`)
                   }
                   .width('100%')
                 }
@@ -592,14 +687,14 @@ struct AiApiConfigPage {
                   .fontColor(Theme.TEXT)
                   .backgroundColor(Theme.BG_RAISED)
                   .borderRadius(10)
-                  .onChange((v: string) => { this.baseUrl = v; })
+                  .onChange((v: string) => { this.onBaseUrlChange(v); })
 
                 Row({ space: 8 }) {
-                  Text(`API Key${this.apiKeyHint.length > 0 ? `（已保存：${this.apiKeyHint}）` : ''}`)
+                  Text(`API Key${this.hasSavedKeyForCurrentUrl() ? `（已保存：${this.apiKeyHint}）` : ''}`)
                     .fontSize(11)
                     .fontColor(Theme.TEXT_DIM)
                     .layoutWeight(1)
-                  if (this.apiKeyHint.length > 0 && !this.creatingNewProfile) {
+                  if (!this.isV1 && this.apiKeyHint.length > 0 && !this.creatingNewProfile) {
                     Text(this.confirmClearKey ? '再点一次清空' : '清空密钥')
                       .fontSize(10.5)
                       .fontColor(this.confirmClearKey ? '#FF7875' : Theme.TEXT_FAINT)
@@ -611,7 +706,7 @@ struct AiApiConfigPage {
                 .width('100%')
                 .margin({ top: 6, bottom: 2 })
 
-                TextInput({ text: this.apiKeyInput, placeholder: this.apiKeyHint.length > 0 ? '留空保持已保存密钥' : 'sk-...' })
+                TextInput({ text: this.apiKeyInput, placeholder: this.hasSavedKeyForCurrentUrl() ? '留空保持已保存密钥' : 'sk-...' })
                   .type(InputType.Password)
                   .fontSize(12.5)
                   .fontColor(Theme.TEXT)
@@ -646,7 +741,7 @@ struct AiApiConfigPage {
 
                 Row({ space: 10 }) {
                   Column({ space: 2 }) {
-                    this.FieldLabel('输入单价（¥/百万 tok）')
+                    this.FieldLabel(this.isV1 ? '输入单价（$/百万 tok）' : '输入单价（¥/百万 tok）')
                     TextInput({ text: this.priceIn })
                       .fontSize(12.5)
                       .fontColor(Theme.TEXT)
@@ -656,7 +751,7 @@ struct AiApiConfigPage {
                   }.layoutWeight(1).alignItems(HorizontalAlign.Start)
 
                   Column({ space: 2 }) {
-                    this.FieldLabel('输出单价（¥/百万 tok）')
+                    this.FieldLabel(this.isV1 ? '输出单价（$/百万 tok）' : '输出单价（¥/百万 tok）')
                     TextInput({ text: this.priceOut })
                       .fontSize(12.5)
                       .fontColor(Theme.TEXT)
@@ -667,7 +762,9 @@ struct AiApiConfigPage {
                 }.width('100%')
 
                 Row({ space: 8 }) {
-                  Text('单位：人民币 元 / 百万字（DeepSeek 官方自动按夜间半价与缓存折扣折算）')
+                  Text(this.isV1
+                    ? '单位：美元（USD）/ 百万 token'
+                    : '单位：人民币 元 / 百万字（DeepSeek 官方自动按夜间半价与缓存折扣折算）')
                     .fontSize(10)
                     .fontColor(Theme.TEXT_FAINT)
                     .layoutWeight(1)
@@ -683,13 +780,20 @@ struct AiApiConfigPage {
                       fetchAiPriceHint(this.model.trim(), this.baseUrl.trim())
                         .then((h: AiPriceHintResp) => {
                           if (h.ok) {
+                            const sym: string = (h.currency === 'USD' || this.isV1) ? '$' : '¥';
                             this.priceIn = h.price_in.toFixed(2);
                             this.priceOut = h.price_out.toFixed(2);
-                            this.testMsg = `${h.note}：输入 ¥${this.priceIn} / 输出 ¥${this.priceOut} 每百万 tok`;
+                            this.testMsg = `${h.note}：输入 ${sym}${this.priceIn} / 输出 ${sym}${this.priceOut} 每百万 tok`;
                             this.testOk = 1;
+                          } else {
+                            this.testOk = -1;
+                            this.testMsg = h.note.length > 0 ? h.note : '当前服务与模型无预设单价';
                           }
                         })
-                        .catch(() => {});
+                        .catch((e: Error) => {
+                          this.testOk = -1;
+                          this.testMsg = e !== undefined && e !== null && e.message.length > 0 ? e.message : '获取参考单价失败';
+                        });
                     })
                 }
                 .width('100%')
@@ -810,7 +914,7 @@ struct AiApiConfigPage {
 
             Scroll() {
               Column({ space: 6 }) {
-                ForEach(PROVIDER_PRESETS, (p: ProviderPreset) => {
+                ForEach(this.activeProviderPresets(), (p: ProviderPreset) => {
                   Row({ space: 10 }) {
                     Column({ space: 2 }) {
                       Text(p.name)

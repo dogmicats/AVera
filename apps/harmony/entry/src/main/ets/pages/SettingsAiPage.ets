@@ -100,6 +100,10 @@ struct SettingsAiPage {
   @State toast: string = '';
 
   @State apiConfigured: boolean = false;
+  @State isV1: boolean = false;
+  @State windowStartHour: number = 0;
+  @State windowEndHour: number = 24;
+  @State customWindowActive: boolean = false;
   @State copyHostVisible: boolean = false;
   @State activeModel: string = '';
   @State activeProfileName: string = '';
@@ -260,10 +264,7 @@ struct SettingsAiPage {
 
   private async refreshUsageLive(): Promise<void> {
     try {
-      const u: LlmUsageResp = await fetchLlmUsage();
-      this.usage = u;
-      this.paused = u.paused === true;
-      this.pauseReason = u.pause_reason || '';
+      this.applyUsage(await fetchLlmUsage());
     } catch (_e) {
       // ignore
     }
@@ -279,9 +280,11 @@ struct SettingsAiPage {
       if (res.ok) {
         await this.refreshUsageLive();
         this.flash(`已按当前人民币单价重算 ${res.updated_rows} 条记录（累计 ¥${res.total_cost.toFixed(2)}）`);
+      } else {
+        this.flash(res.error !== undefined && res.error.length > 0 ? res.error : '当前服务端不支持重算历史价格');
       }
-    } catch (_e) {
-      this.flash('重算账本失败');
+    } catch (e) {
+      this.flash(e instanceof Error && e.message.length > 0 ? e.message : '重算账本失败');
     } finally {
       this.recalcBusy = false;
     }
@@ -298,20 +301,58 @@ struct SettingsAiPage {
     return `${v}`;
   }
 
-  private fmtCny(c: number): string {
+  private fmtCost(c: number, currency?: string): string {
+    const sym: string = currency === 'USD' ? '$' : (currency === 'CNY' ? '¥' : (this.isV1 ? '$' : '¥'));
     const v: number = Math.max(0, Number(c || 0));
-    if (v >= 10) {
-      return `¥${v.toFixed(2)}`;
+    return v >= 10 ? `${sym}${v.toFixed(2)}` : (v >= 0.1 ? `${sym}${v.toFixed(3)}` : `${sym}${v.toFixed(4)}`);
+  }
+
+  private fmtCny(c: number): string {
+    return this.fmtCost(c, 'CNY');
+  }
+
+  private isV1Usage(): boolean {
+    return this.usage !== undefined && this.usage.is_v1 === true &&
+      this.usage.today_backfill_pool !== undefined && this.usage.today_light_pool !== undefined;
+  }
+
+  private usageCardVal(idx: number): string {
+    if (this.usage === undefined) return '';
+    if (this.isV1Usage()) {
+      const bp = this.usage.today_backfill_pool;
+      const lp = this.usage.today_light_pool;
+      if (idx === 0 && bp !== undefined) return this.fmtCost(bp.cost_usd, 'USD');
+      if (idx === 1 && lp !== undefined) return this.fmtCost(lp.cost_usd, 'USD');
+      return this.fmtCost(this.usage.today.cost, 'USD');
     }
-    if (v >= 0.1) {
-      return `¥${v.toFixed(3)}`;
+    if (idx === 0) return this.fmtCny(this.usage.today.cost);
+    if (idx === 1) return this.fmtCny(this.usage.month30.cost);
+    return this.fmtCny(this.usage.all_time !== undefined ? this.usage.all_time.cost : this.usage.month30.cost);
+  }
+
+  private usageCardSub(idx: number): string {
+    if (this.usage === undefined) return '';
+    if (this.isV1Usage()) {
+      const bp = this.usage.today_backfill_pool;
+      const lp = this.usage.today_light_pool;
+      if (idx === 0 && bp !== undefined) {
+        return bp.item_limit > 0
+          ? `${bp.items_count}/${bp.item_limit} 部 · ${this.fmtTok(bp.tokens)}`
+          : `${bp.calls} 次 · ${this.fmtTok(bp.tokens)}`;
+      }
+      if (idx === 1 && lp !== undefined) return `${lp.calls} 次 · ${this.fmtTok(lp.tokens)}`;
+      return `${this.usage.today.calls !== undefined ? this.usage.today.calls : 0} 次 · ${this.fmtTok(this.usage.today.tokens)}`;
     }
-    return `¥${v.toFixed(4)}`;
+    if (idx === 0) return `${this.usage.today.calls !== undefined ? this.usage.today.calls : this.usage.today.films} 次 · ${this.fmtTok(this.usage.today.tokens)}`;
+    if (idx === 1) return `${this.usage.month30.calls !== undefined ? this.usage.month30.calls : this.usage.month30.films} 次 · ${this.fmtTok(this.usage.month30.tokens)}`;
+    return `已拆解 ${this.usage.analyzed_total} 部`;
   }
 
   private budgetRatio(): number {
-    if (this.usage === undefined) {
-      return 0;
+    if (this.usage === undefined) return 0;
+    if (this.usage.is_v1 === true && this.usage.today_backfill_pool !== undefined) {
+      const limV1: number = Number(this.usage.today_backfill_pool.token_limit || 0);
+      return limV1 <= 0 ? 0 : Math.min(1, Math.max(0, Number(this.usage.today_backfill_pool.tokens || 0) / limV1));
     }
     const lim: number = Math.max(1, Number(this.usage.limits.daily_max_tokens || 200000));
     return Math.min(1, Math.max(0, Number(this.usage.today.tokens || 0) / lim));
@@ -340,9 +381,23 @@ struct SettingsAiPage {
     if (this.usage === undefined) {
       return [];
     }
+    if (this.usage.is_v1 === true) {
+      return Array.isArray(this.usage.by_task_all_time) ? this.usage.by_task_all_time : [];
+    }
     const arr: UsageFeatureBucket[] | undefined = this.ledgerScope === 'today'
       ? this.usage.by_feature_today : this.usage.by_feature_30d;
     return Array.isArray(arr) ? arr : [];
+  }
+
+  private estimateSummary(est: BackfillEstimateResp): string {
+    if (est.pending_total !== undefined || est.batch_count !== undefined || est.est_cny !== undefined) {
+      const pending: number = est.pending_total !== undefined ? est.pending_total : 0;
+      const batch: number = est.batch_count !== undefined ? est.batch_count : 0;
+      const cny: number = est.est_cny !== undefined ? est.est_cny : 0;
+      const cnyStr: string = cny >= 10 ? `¥${cny.toFixed(2)}` : (cny >= 0.01 ? `¥${cny.toFixed(3)}` : `¥${cny.toFixed(4)}`);
+      return `待分析 ${pending} 部 · 本批 ${batch} 部 · 约 ${this.fmtTok(est.est_tokens)} tokens · 本批预估 ${cnyStr}`;
+    }
+    return `待分析候选 ${est.candidate_films} 部 · 约 ${Math.round(est.est_tokens / 1000)}k tokens · 预估 ${this.fmtCost(est.est_cost_usd, est.currency)}`;
   }
 
   private async refreshApiSummary(): Promise<void> {
@@ -624,6 +679,10 @@ struct SettingsAiPage {
   private applyUsage(next: LlmUsageResp): void {
     const prevDone: number = this.bfDone;
     this.usage = next;
+    this.paused = next.paused === true;
+    if (next.pause_reason.length > 0 || !this.paused) {
+      this.pauseReason = next.pause_reason;
+    }
     const bf: BackfillState = next.backfill;
     const isRunning: boolean = bf.status === 'running' || bf.running === true;
     this.bfRunning = isRunning;
@@ -734,21 +793,36 @@ struct SettingsAiPage {
   }
 
   private applyConfigToForm(cfg: AiConfigData): void {
+    this.isV1 = cfg.is_v1 === true;
     this.apiConfigured = cfg.llm_configured === true;
     this.activeModel = cfg.llm_model;
-    this.activeProfileName = '';
-    if (Array.isArray(cfg.profiles) && cfg.active_profile_id !== undefined) {
-      for (let i = 0; i < cfg.profiles.length; i++) {
-        if (cfg.profiles[i].id === cfg.active_profile_id) {
-          this.activeProfileName = cfg.profiles[i].name;
-          break;
+    if (cfg.profiles !== undefined) {
+      this.activeProfileName = cfg.active_profile_name !== undefined ? cfg.active_profile_name : '';
+      if (cfg.active_profile_id !== undefined) {
+        for (let i = 0; i < cfg.profiles.length; i++) {
+          if (cfg.profiles[i].id === cfg.active_profile_id) {
+            this.activeProfileName = cfg.profiles[i].name;
+            break;
+          }
         }
       }
+    } else if (cfg.active_profile_name !== undefined && cfg.active_profile_name.length > 0) {
+      this.activeProfileName = cfg.active_profile_name;
     }
     this.dailyFilms = `${cfg.daily_max_films}`;
     this.dailyTokens = `${cfg.daily_max_tokens}`;
     this.warmMode = cfg.warm_mode;
-    this.backfillOffpeakOnly = cfg.backfill_offpeak_only === true;
+    if (this.isV1) {
+      const ws: number = cfg.window_start_hour !== undefined ? cfg.window_start_hour : 0;
+      const we: number = cfg.window_end_hour !== undefined ? cfg.window_end_hour : 24;
+      this.windowStartHour = ws;
+      this.windowEndHour = we;
+      this.customWindowActive = !((ws === 0 && we === 24) || (ws === 1 && we === 7));
+      this.backfillOffpeakOnly = ws === 1 && we === 7;
+    } else {
+      this.customWindowActive = false;
+      this.backfillOffpeakOnly = cfg.backfill_offpeak_only === true;
+    }
     this.paused = cfg.paused;
     this.pauseReason = cfg.pause_reason;
     this.asrUrl = cfg.asr_base_url;
@@ -763,8 +837,13 @@ struct SettingsAiPage {
     try {
       const cfg: AiConfigData = await fetchAiConfig();
       this.applyConfigToForm(cfg);
-      this.applyUsage(await fetchLlmUsage());
-      this.syncBackfillPolling();
+      try {
+        this.applyUsage(await fetchLlmUsage());
+        this.syncBackfillPolling();
+      } catch (eUsage) {
+        this.usage = undefined;
+        this.flash(eUsage instanceof Error && eUsage.message.length > 0 ? eUsage.message : '读取用量失败');
+      }
       try {
         const res: AnalyzedFilmsResp = await fetchAnalyzedFilmsPage(10, 0);
         this.analyzedFilms = res.items;
@@ -774,7 +853,7 @@ struct SettingsAiPage {
         this.analyzedTotal = 0;
       }
     } catch (e) {
-      this.flash('读取 AI 配置失败，请检查服务端是否已升级 3.0');
+      this.flash(e instanceof Error && e.message.length > 0 ? e.message : '读取 AI 配置失败，请检查服务端连接');
     }
     this.loading = false;
   }
@@ -785,60 +864,81 @@ struct SettingsAiPage {
     }
     this.saving = true;
     try {
-      const patch: AiConfigPatch = {
-        daily_max_films: this.dailyFilms.trim(),
-        daily_max_tokens: this.dailyTokens.trim(),
-        warm_mode: this.warmMode,
-        backfill_offpeak_only: this.backfillOffpeakOnly,
-        asr_base_url: this.asrUrl.trim(),
-        asr_model: this.asrModel.trim(),
-        ml_endpoint: this.mlEndpoint.trim(),
-        radar_proxy: this.radarProxy.trim()
-      };
-      if (this.asrKeyInput.trim().length > 0) {
-        patch.asr_api_key = this.asrKeyInput.trim();
+      let patch: AiConfigPatch;
+      if (this.isV1) {
+        patch = {
+          daily_max_films: this.dailyFilms.trim(),
+          daily_max_tokens: this.dailyTokens.trim()
+        };
+      } else {
+        patch = {
+          daily_max_films: this.dailyFilms.trim(),
+          daily_max_tokens: this.dailyTokens.trim(),
+          warm_mode: this.warmMode,
+          backfill_offpeak_only: this.backfillOffpeakOnly,
+          asr_base_url: this.asrUrl.trim(),
+          asr_model: this.asrModel.trim(),
+          ml_endpoint: this.mlEndpoint.trim(),
+          radar_proxy: this.radarProxy.trim()
+        };
+        if (this.asrKeyInput.trim().length > 0) {
+          patch.asr_api_key = this.asrKeyInput.trim();
+        }
       }
       const cfg = await saveAiConfig(patch);
       this.applyConfigToForm(cfg);
-      if (this.warmMode === 'backfill' || this.warmMode === 'new_only') {
+      if (!this.isV1 && (this.warmMode === 'backfill' || this.warmMode === 'new_only')) {
         this.bfGraceUntil = Date.now() + 8000;
         this.ensureBackfillPolling();
       }
-      const savedMsg: string = this.warmMode === 'backfill' ? '已保存 · 后台分批回填已唤醒' : 'AI 功能设置已保存';
+      const savedMsg: string = this.isV1
+        ? '回填池预算设置已保存'
+        : (this.warmMode === 'backfill' ? '已保存 · 后台分批回填已唤醒' : 'AI 功能设置已保存');
       this.flash(savedMsg);
-      this.applyUsage(await fetchLlmUsage());
-      this.syncBackfillPolling();
+      try {
+        this.applyUsage(await fetchLlmUsage());
+        this.syncBackfillPolling();
+      } catch (_eUsage) {
+        // ignore refresh failure after save succeeded
+      }
       try {
         const res: AnalyzedFilmsResp = await fetchAnalyzedFilmsPage(10, 0);
         this.analyzedFilms = res.items;
         this.analyzedTotal = res.total;
       } catch (e2) {
-        this.analyzedFilms = [];
-        this.analyzedTotal = 0;
+        // ignore refresh failure
       }
     } catch (e) {
-      this.flash('保存失败');
+      this.flash(e instanceof Error && e.message.length > 0 ? e.message : '保存失败');
     }
     this.saving = false;
   }
 
   private async switchOffpeakMode(offpeakOnly: boolean): Promise<void> {
-    if (this.offpeakBusy || this.backfillOffpeakOnly === offpeakOnly) {
+    if (this.offpeakBusy || (!this.customWindowActive && this.backfillOffpeakOnly === offpeakOnly)) {
       return;
     }
+    const prevOffpeak: boolean = this.backfillOffpeakOnly;
+    const prevCustom: boolean = this.customWindowActive;
     this.offpeakBusy = true;
     this.backfillOffpeakOnly = offpeakOnly;
+    this.customWindowActive = false;
     try {
       const cfg = await saveAiConfig({ backfill_offpeak_only: offpeakOnly });
       this.applyConfigToForm(cfg);
-      this.flash(offpeakOnly
-        ? '已切换为「仅闲时（5折）执行」后台回填'
-        : '已切换为「全时执行」后台回填');
-      this.applyUsage(await fetchLlmUsage());
-      this.syncBackfillPolling();
-    } catch (_e) {
-      this.backfillOffpeakOnly = !offpeakOnly;
-      this.flash('切换执行时段失败');
+      this.flash(this.isV1
+        ? (offpeakOnly ? '已切换为「夜间窗口（1:00–7:00）」后台回填' : '已切换为「全时执行（0:00–24:00）」后台回填')
+        : (offpeakOnly ? '已切换为「仅闲时（5折）执行」后台回填' : '已切换为「全时执行」后台回填'));
+      try {
+        this.applyUsage(await fetchLlmUsage());
+        this.syncBackfillPolling();
+      } catch (_eUsage) {
+        // ignore refresh failure after switch succeeded
+      }
+    } catch (e) {
+      this.backfillOffpeakOnly = prevOffpeak;
+      this.customWindowActive = prevCustom;
+      this.flash(e instanceof Error && e.message.length > 0 ? e.message : '切换执行时段失败');
     }
     this.offpeakBusy = false;
   }
@@ -859,22 +959,25 @@ struct SettingsAiPage {
   private async flipPause(): Promise<void> {
     try {
       const next: boolean = !this.paused;
-      await toggleLlmPause(next);
-      this.paused = next;
-      this.pauseReason = next ? '用户手动暂停' : '';
-      this.flash(next ? '已紧急暂停所有 LLM 任务' : '已恢复 LLM 任务');
-      this.applyUsage(await fetchLlmUsage());
-      this.syncBackfillPolling();
+      const actual: boolean = await toggleLlmPause(next);
+      this.paused = actual;
+      this.pauseReason = actual ? '用户手动暂停' : '';
+      this.flash(actual ? '已紧急暂停所有 LLM 任务' : '已恢复 LLM 任务');
+      try {
+        this.applyUsage(await fetchLlmUsage());
+        this.syncBackfillPolling();
+      } catch (_eUsage) {
+        // ignore refresh failure after pause toggle succeeded
+      }
       try {
         const res: AnalyzedFilmsResp = await fetchAnalyzedFilmsPage(10, 0);
         this.analyzedFilms = res.items;
         this.analyzedTotal = res.total;
       } catch (e2) {
-        this.analyzedFilms = [];
-        this.analyzedTotal = 0;
+        // ignore refresh failure
       }
     } catch (e) {
-      this.flash('操作失败');
+      this.flash(e instanceof Error && e.message.length > 0 ? e.message : '操作失败');
     }
   }
 
@@ -882,7 +985,8 @@ struct SettingsAiPage {
     try {
       this.est = await estimateBackfill(this.backfillBatch);
     } catch (e) {
-      this.flash('估算失败');
+      this.est = undefined;
+      this.flash(e instanceof Error && e.message.length > 0 ? e.message : '估算失败');
     }
   }
 
@@ -1335,15 +1439,15 @@ struct SettingsAiPage {
                 if (this.usage !== undefined) {
                   Row({ space: 8 }) {
                     Column({ space: 3 }) {
-                      Text('今日总花费')
+                      Text(this.isV1Usage() ? '今日回填池' : '今日总花费')
                         .fontSize(10)
                         .fontColor(Theme.TEXT_FAINT)
-                      Text(this.fmtCny(this.usage.today.cost))
+                      Text(this.usageCardVal(0))
                         .fontSize(15)
                         .fontWeight(FontWeight.Bold)
                         .fontColor(Theme.ACCENT_INK)
                         .fontFeature('"tnum" 1')
-                      Text(`${this.usage.today.calls !== undefined ? this.usage.today.calls : this.usage.today.films} 次 · ${this.fmtTok(this.usage.today.tokens)}`)
+                      Text(this.usageCardSub(0))
                         .fontSize(9.5)
                         .fontColor(Theme.TEXT_DIM)
                         .fontFeature('"tnum" 1')
@@ -1356,15 +1460,15 @@ struct SettingsAiPage {
                     .alignItems(HorizontalAlign.Start)
 
                     Column({ space: 3 }) {
-                      Text('近 30 天')
+                      Text(this.isV1Usage() ? '今日轻量池' : '近 30 天')
                         .fontSize(10)
                         .fontColor(Theme.TEXT_FAINT)
-                      Text(this.fmtCny(this.usage.month30.cost))
+                      Text(this.usageCardVal(1))
                         .fontSize(15)
                         .fontWeight(FontWeight.Bold)
                         .fontColor(Theme.GOLD)
                         .fontFeature('"tnum" 1')
-                      Text(`${this.usage.month30.calls !== undefined ? this.usage.month30.calls : this.usage.month30.films} 次 · ${this.fmtTok(this.usage.month30.tokens)}`)
+                      Text(this.usageCardSub(1))
                         .fontSize(9.5)
                         .fontColor(Theme.TEXT_DIM)
                         .fontFeature('"tnum" 1')
@@ -1377,15 +1481,15 @@ struct SettingsAiPage {
                     .alignItems(HorizontalAlign.Start)
 
                     Column({ space: 3 }) {
-                      Text('历史累计')
+                      Text(this.isV1Usage() ? '今日合计' : '历史累计')
                         .fontSize(10)
                         .fontColor(Theme.TEXT_FAINT)
-                      Text(this.fmtCny(this.usage.all_time !== undefined ? this.usage.all_time.cost : this.usage.month30.cost))
+                      Text(this.usageCardVal(2))
                         .fontSize(15)
                         .fontWeight(FontWeight.Bold)
                         .fontColor(Theme.TEXT)
                         .fontFeature('"tnum" 1')
-                      Text(`已拆解 ${this.usage.analyzed_total} 部`)
+                      Text(this.usageCardSub(2))
                         .fontSize(9.5)
                         .fontColor(Theme.TEXT_DIM)
                         .fontFeature('"tnum" 1')
@@ -1402,7 +1506,9 @@ struct SettingsAiPage {
                   // 今日预算燃烧条 + 生效单价说明（全功能统一实时计账）
                   Column({ space: 5 }) {
                     Row() {
-                      Text(`今日 Token 预算：${this.fmtTok(this.usage.today.tokens)} / ${this.fmtTok(this.usage.limits.daily_max_tokens)}`)
+                      Text(this.isV1Usage() && this.usage.today_backfill_pool !== undefined
+                        ? `今日回填池 Token：${this.fmtTok(this.usage.today_backfill_pool.tokens)} / ${this.fmtTok(this.usage.today_backfill_pool.token_limit)}`
+                        : `今日 Token 预算：${this.fmtTok(this.usage.today.tokens)} / ${this.fmtTok(this.usage.limits.daily_max_tokens)}`)
                         .fontSize(10)
                         .fontColor(Theme.TEXT_DIM)
                         .fontFeature('"tnum" 1')
@@ -1430,7 +1536,12 @@ struct SettingsAiPage {
                     .width('100%')
                     .height(4)
 
-                    if (this.usage.pricing !== undefined) {
+                    if (this.isV1Usage() && this.usage.today_light_pool !== undefined) {
+                      Text(`轻量池今日：${this.fmtTok(this.usage.today_light_pool.tokens)} / ${this.fmtTok(this.usage.today_light_pool.token_limit)}${this.usage.in_time_window === false ? ' · 当前不在回填时段' : ''}${this.usage.circuit_tripped === true ? ` · 已熔断${(this.usage.trip_reason || '').length > 0 ? `：${this.usage.trip_reason}` : ''}` : ''}`)
+                        .fontSize(9.5)
+                        .fontColor(this.usage.circuit_tripped === true ? Theme.DANGER : Theme.TEXT_FAINT)
+                        .width('100%')
+                    } else if (this.usage.pricing !== undefined) {
                       Text((this.usage.pricing.supports_offpeak === true
                         ? `${this.usage.pricing.is_offpeak_now === true ? '当前闲时（5折）' : '当前高峰'}：输入 ¥${(this.usage.pricing.eff_price_in !== undefined ? this.usage.pricing.eff_price_in : this.usage.pricing.price_in).toFixed(2)} / 输出 ¥${(this.usage.pricing.eff_price_out !== undefined ? this.usage.pricing.eff_price_out : this.usage.pricing.price_out).toFixed(2)} 每百万 tok · 缓存 ${(this.usage.pricing.cache_discount * 100).toFixed(0)}%`
                         : `现行单价（RMB）：输入 ¥${this.usage.pricing.price_in.toFixed(2)} / 输出 ¥${this.usage.pricing.price_out.toFixed(2)} 每百万 tok · 缓存 ${(this.usage.pricing.cache_discount * 100).toFixed(0)}%`) + this.todayCacheHitPct())
@@ -1508,7 +1619,7 @@ struct SettingsAiPage {
 
                 Row({ space: 10 }) {
                   Column({ space: 2 }) {
-                    this.FieldLabel('每日上限（部）')
+                    this.FieldLabel(this.isV1 ? '每日回填上限（部）' : '每日上限（部）')
                     TextInput({ text: this.dailyFilms })
                       .type(InputType.Number)
                       .fontSize(12.5)
@@ -1519,7 +1630,7 @@ struct SettingsAiPage {
                   }.layoutWeight(1).alignItems(HorizontalAlign.Start)
 
                   Column({ space: 2 }) {
-                    this.FieldLabel('每日 Token 上限')
+                    this.FieldLabel(this.isV1 ? '每日回填 Token 上限' : '每日 Token 上限')
                     TextInput({ text: this.dailyTokens })
                       .type(InputType.Number)
                       .fontSize(12.5)
@@ -1530,19 +1641,26 @@ struct SettingsAiPage {
                   }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                 }.width('100%')
 
-                this.FieldLabel('剧情拆解触发模式')
+                this.FieldLabel(this.isV1 ? '剧情拆解触发模式（当前服务端暂不支持）' : '剧情拆解触发模式')
                 Row({ space: 8 }) {
                   ForEach(['on_demand', 'new_only', 'backfill'], (m: string) => {
                     Text(m === 'on_demand' ? '按需点开' : (m === 'new_only' ? '仅新入库' : '分批回填'))
                       .fontSize(11.5)
-                      .fontColor(this.warmMode === m ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+                      .fontColor(!this.isV1 && this.warmMode === m ? Theme.ON_ACCENT : Theme.TEXT_DIM)
                       .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-                      .backgroundColor(this.warmMode === m ? Theme.ACCENT : Theme.BG_RAISED)
+                      .backgroundColor(!this.isV1 && this.warmMode === m ? Theme.ACCENT : Theme.BG_RAISED)
                       .borderRadius(12)
-                      .onClick(() => { this.warmMode = m; })
-                  }, (m: string) => `wm-${m}-${this.warmMode}`)
+                      .opacity(this.isV1 ? 0.45 : 1)
+                      .onClick(() => {
+                        if (this.isV1) {
+                          this.flash('当前服务端暂不支持配置触发模式');
+                        } else {
+                          this.warmMode = m;
+                        }
+                      })
+                  }, (m: string) => `wm-${m}-${this.warmMode}-${this.isV1 ? 1 : 0}`)
                 }.width('100%').margin({ top: 4 })
-                Text(this.warmModeHint())
+                Text(this.isV1 ? '当前服务端暂不支持配置触发模式，保存时仅更新回填池预算上限' : this.warmModeHint())
                   .fontSize(10.5)
                   .fontColor(Theme.TEXT_FAINT)
                   .lineHeight(15)
@@ -1551,28 +1669,32 @@ struct SettingsAiPage {
                 // 后台回填执行时段可选项：着急选全时，省钱选仅闲时（5折）；单部拆解/搜索/小说不受限
                 this.FieldLabel('后台回填执行时段')
                 Row({ space: 8 }) {
-                  Text('全时执行（着急用）')
+                  Text(this.isV1 ? '全时执行（0:00–24:00）' : '全时执行（着急用）')
                     .fontSize(11.5)
-                    .fontColor(!this.backfillOffpeakOnly ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+                    .fontColor(!this.customWindowActive && !this.backfillOffpeakOnly ? Theme.ON_ACCENT : Theme.TEXT_DIM)
                     .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-                    .backgroundColor(!this.backfillOffpeakOnly ? Theme.ACCENT : Theme.BG_RAISED)
+                    .backgroundColor(!this.customWindowActive && !this.backfillOffpeakOnly ? Theme.ACCENT : Theme.BG_RAISED)
                     .borderRadius(12)
                     .opacity(this.offpeakBusy ? 0.65 : 1)
                     .onClick(() => { this.switchOffpeakMode(false); })
-                  Text('仅闲时 5 折（省一半）')
+                  Text(this.isV1 ? '夜间窗口（1:00–7:00）' : '仅闲时 5 折（省一半）')
                     .fontSize(11.5)
-                    .fontColor(this.backfillOffpeakOnly ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+                    .fontColor(!this.customWindowActive && this.backfillOffpeakOnly ? Theme.ON_ACCENT : Theme.TEXT_DIM)
                     .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-                    .backgroundColor(this.backfillOffpeakOnly ? Theme.ACCENT : Theme.BG_RAISED)
+                    .backgroundColor(!this.customWindowActive && this.backfillOffpeakOnly ? Theme.ACCENT : Theme.BG_RAISED)
                     .borderRadius(12)
                     .opacity(this.offpeakBusy ? 0.65 : 1)
                     .onClick(() => { this.switchOffpeakMode(true); })
                 }.width('100%').margin({ top: 4 })
-                Text(this.backfillOffpeakOnly
-                  ? (this.usage !== undefined && this.usage.backfill.waiting_offpeak === true && (this.usage.backfill.wait_note || '').length > 0
-                    ? `${this.usage.backfill.wait_note}；手动单部拆解、AI 搜索与小说生成不受限`
-                    : '后台回填仅在工作日 12:00–14:00、18:00–次日 09:00 及周末全天（5折）运行；单部拆解/搜索/小说不受限')
-                  : '后台回填全时段立即运行；若不着急完成，可切至「仅闲时 5 折」直接省一半费用')
+                Text(this.isV1
+                  ? (this.customWindowActive
+                    ? `当前为服务端自定义时段（${this.windowStartHour}:00–${this.windowEndHour}:00）；未切换上方按钮时保存将保留原时段`
+                    : (this.backfillOffpeakOnly ? '后台回填仅在夜间 1:00–7:00 运行' : '后台回填全时段（0:00–24:00）运行'))
+                  : (this.backfillOffpeakOnly
+                    ? (this.usage !== undefined && this.usage.backfill.waiting_offpeak === true && (this.usage.backfill.wait_note || '').length > 0
+                      ? `${this.usage.backfill.wait_note}；手动单部拆解、AI 搜索与小说生成不受限`
+                      : '后台回填仅在工作日 12:00–14:00、18:00–次日 09:00 及周末全天（5折）运行；单部拆解/搜索/小说不受限')
+                    : '后台回填全时段立即运行；若不着急完成，可切至「仅闲时 5 折」直接省一半费用'))
                   .fontSize(10.5)
                   .fontColor(this.backfillOffpeakOnly && this.usage !== undefined && this.usage.backfill.waiting_offpeak === true
                     ? '#FFB74D' : Theme.TEXT_FAINT)
@@ -1812,7 +1934,7 @@ struct SettingsAiPage {
                 }
 
                 if (this.est !== undefined) {
-                  Text(`待分析候选 ${this.est.candidate_films} 部 · 约 ${Math.round(this.est.est_tokens / 1000)}k tokens · 预估 ¥${this.est.est_cost_usd.toFixed(4)}`)
+                  Text(this.estimateSummary(this.est))
                     .fontSize(11.5)
                     .fontColor(Theme.GOLD)
                 }
@@ -1836,8 +1958,15 @@ struct SettingsAiPage {
                   .fontSize(13)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(Theme.TEXT)
+                if (this.isV1) {
+                  Text('当前服务端暂不支持在此配置外接 ASR 与雷达代理')
+                    .fontSize(10.5)
+                    .fontColor(Theme.TEXT_FAINT)
+                }
                 this.FieldLabel('可选语音转写 ASR Endpoint（OpenAI Whisper 兼容）')
                 TextInput({ text: this.asrUrl, placeholder: '留空仅使用本地/内封字幕' })
+                  .enabled(!this.isV1)
+                  .opacity(this.isV1 ? 0.5 : 1)
                   .fontSize(12)
                   .fontColor(Theme.TEXT)
                   .backgroundColor(Theme.BG_RAISED)
@@ -1846,6 +1975,8 @@ struct SettingsAiPage {
 
                 this.FieldLabel('可选发售雷达代理（如 http://192.168.1.10:7890）')
                 TextInput({ text: this.radarProxy, placeholder: '留空直连多源故障转移' })
+                  .enabled(!this.isV1)
+                  .opacity(this.isV1 ? 0.5 : 1)
                   .fontSize(12)
                   .fontColor(Theme.TEXT)
                   .backgroundColor(Theme.BG_RAISED)
@@ -2013,31 +2144,40 @@ struct SettingsAiPage {
                       .fontWeight(FontWeight.Bold)
                       .fontColor(Theme.TEXT)
                     Blank()
-                    Row({ space: 2 }) {
-                      ForEach(['30d', 'today'], (sc: string) => {
-                        Text(sc === '30d' ? '30天' : '今日')
-                          .fontSize(10)
-                          .fontWeight(this.ledgerScope === sc ? FontWeight.Bold : FontWeight.Normal)
-                          .fontColor(this.ledgerScope === sc ? '#FFFFFF' : Theme.TEXT_DIM)
-                          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                          .backgroundColor(this.ledgerScope === sc ? Theme.accentAlpha(0.32) : Color.Transparent)
-                          .borderRadius(8)
-                          .onClick(() => { this.ledgerScope = sc; })
-                      }, (sc: string) => `lsc-${sc}-${this.ledgerScope}`)
-                    }
-                    .padding(2)
-                    .backgroundColor(Theme.BG_RAISED)
-                    .borderRadius(10)
+                    if (this.usage.is_v1 === true) {
+                      Text('累计 · USD')
+                        .fontSize(10)
+                        .fontColor(Theme.TEXT_DIM)
+                        .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                        .backgroundColor(Theme.BG_RAISED)
+                        .borderRadius(8)
+                    } else {
+                      Row({ space: 2 }) {
+                        ForEach(['30d', 'today'], (sc: string) => {
+                          Text(sc === '30d' ? '30天' : '今日')
+                            .fontSize(10)
+                            .fontWeight(this.ledgerScope === sc ? FontWeight.Bold : FontWeight.Normal)
+                            .fontColor(this.ledgerScope === sc ? '#FFFFFF' : Theme.TEXT_DIM)
+                            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                            .backgroundColor(this.ledgerScope === sc ? Theme.accentAlpha(0.32) : Color.Transparent)
+                            .borderRadius(8)
+                            .onClick(() => { this.ledgerScope = sc; })
+                        }, (sc: string) => `lsc-${sc}-${this.ledgerScope}`)
+                      }
+                      .padding(2)
+                      .backgroundColor(Theme.BG_RAISED)
+                      .borderRadius(10)
 
-                    Text(this.recalcBusy ? '重算中…' : '按现价重算')
-                      .fontSize(10)
-                      .fontColor(Theme.ACCENT_INK)
-                      .padding({ left: 7, right: 7, top: 4, bottom: 4 })
-                      .backgroundColor(Theme.accentAlpha(0.14))
-                      .borderRadius(8)
-                      .onClick(() => {
-                        this.runRecalcLedger();
-                      })
+                      Text(this.recalcBusy ? '重算中…' : '按现价重算')
+                        .fontSize(10)
+                        .fontColor(Theme.ACCENT_INK)
+                        .padding({ left: 7, right: 7, top: 4, bottom: 4 })
+                        .backgroundColor(Theme.accentAlpha(0.14))
+                        .borderRadius(8)
+                        .onClick(() => {
+                          this.runRecalcLedger();
+                        })
+                    }
                   }
                   .width('100%')
                   .alignItems(VerticalAlign.Center)
@@ -2062,7 +2202,7 @@ struct SettingsAiPage {
                               .fontColor(Theme.TEXT_FAINT)
                               .fontFeature('"tnum" 1')
                             Blank()
-                            Text(this.fmtCny(fb.cost))
+                            Text(this.fmtCost(fb.cost, this.usage !== undefined ? this.usage.currency : undefined))
                               .fontSize(11.5)
                               .fontWeight(FontWeight.Bold)
                               .fontColor(Theme.GOLD)
