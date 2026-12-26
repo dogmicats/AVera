@@ -22,6 +22,8 @@ _PERSONAL = {
     # Partial exports predate the complete user schema. Compare available
     # rows there too, and require these journals in a full installation.
     "user_comments": (23, "id", "user_id canonical_key body created_at updated_at"),
+    "history_versions": (12, "user_id canonical_key file_key",
+                         "source_stamp position duration played_at client_ts finished"),
     "story_scripts": (23, "canonical_key style", "pages_json updated_at"),
     "subtitle_choice": (23, "user_id canonical_key", "subtitle_id updated_at"),
     "subtitle_item": (23, "subtitle_id canonical_key", "created_at"),
@@ -88,6 +90,8 @@ _PERSONAL = {
     "subtitle_sidecars": (42, "subtitle_id canonical_key source_id filename", "library_key path_tag"),
     "gallery_runs": (43, "owner", "mode allow_new generation reason due stats epoch spent work_seconds analyzed"),
     "gallery_links": (43, "owner item work ref", "stamp source model digest data evidence checked"),
+    "user_satisfactions": (46, "id", "user_id canonical_key marked_date local_hour position_sec "
+                                    "duration_sec source_id note created_at"),
 }
 
 
@@ -204,6 +208,11 @@ def personal_journal(c, version):
     result["playback_sources"] = _digest(c.execute(
         "SELECT user_id,canonical_key,position,duration,played_at,client_ts,finished,plays,file_key,"
         "source_stamp FROM history ORDER BY user_id,canonical_key") if version >= 12 else ())
+    # A cleared history may have no rows left. Keep its cutoff and fast-clock
+    # receipts, without making unrelated application preferences immutable.
+    result["playback_receipts"] = _digest(c.execute(
+        "SELECT key,value_json,is_secret FROM app_settings WHERE key GLOB 'history_clear:*' "
+        "OR key GLOB 'history_fast:*' ORDER BY key") if version >= 12 else ())
     # Before v28 a local save had no method column. Its migration default is
     # the empty string, including for existing paused jobs.
     method = "method" if version >= 28 else "''"

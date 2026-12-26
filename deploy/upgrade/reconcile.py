@@ -44,6 +44,17 @@ def _select(db: sqlite3.Connection, table: str, columns: tuple[str, ...], statem
     return [tuple(row) for row in db.execute(statement)]
 
 
+def _personal_rows(db, table, fields, timestamp):
+    # Incremental imports use edit times to protect manual changes. Partial
+    # early exports still need their original projection if no date exists.
+    existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+    if not set(fields) <= existing:
+        return []
+    if timestamp in existing:
+        fields = (*fields, timestamp)
+    return list(db.execute(f"SELECT {','.join(fields)} FROM {table} ORDER BY 1, 2"))
+
+
 def _open(path: Path) -> sqlite3.Connection:
     regular(path)
     conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
@@ -93,10 +104,8 @@ def capture_basis(data_root: Path, *, plugin_snapshot: PluginSnapshot | None = N
 
             users = _select(user, "users", ("id", "role", "is_disabled"),
                             "SELECT id, role, is_disabled FROM users ORDER BY id")
-            favorites = _select(user, "favorites", ("user_id", "canonical_key"),
-                                "SELECT user_id, canonical_key FROM favorites ORDER BY 1, 2")
-            ratings = _select(user, "user_ratings", ("user_id", "canonical_key", "score"),
-                              "SELECT user_id, canonical_key, score FROM user_ratings ORDER BY 1, 2")
+            favorites = _personal_rows(user, "favorites", ("user_id", "canonical_key"), "created_at")
+            ratings = _personal_rows(user, "user_ratings", ("user_id", "canonical_key", "score"), "updated_at")
             history = _select(user, "history", ("user_id", "canonical_key", "position"),
                               "SELECT user_id, canonical_key, position FROM history ORDER BY 1, 2")
             tasks = _select(user, "download_tasks",
