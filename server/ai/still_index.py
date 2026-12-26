@@ -15,6 +15,7 @@ from server.media.image_proxy import b64url_decode
 _OLD_KEY = re.compile(r"([0-9]+)_([0-9a-f]{12})")
 _RESOURCE = re.compile(r"(?:^|/)resources/[0-9a-f]{2}/([0-9a-f]{16})\.(?:webp|jpe?g|png|avif)$", re.I)
 _TAGS = {"warm": "暖色调", "cool": "冷色调", "neon": "霓虹夜景", "dark": "暗调", "bright": "明亮", "vivid": "高饱和"}
+_MAX_ALBUM_CACHE_BYTES = 192 * 1024**2
 
 
 def picture_labels(data: dict) -> list[str]:
@@ -269,7 +270,7 @@ def _relative(matrix, transform):
 
 
 def _album(db, refs, model, dim):
-    """Cache at most 32 MiB of packed vectors. A larger library is streamed, never truncated."""
+    """Cache packed vectors up to the limit. A larger library is streamed, never truncated."""
     sample = {}
     blocks = []
     size = 0
@@ -284,7 +285,7 @@ def _album(db, refs, model, dim):
                 break
             continue
         size += len(rows) * dim * (2 if model == MODEL else 4)
-        if size > 32 * 1024**2 or np is None:
+        if size > _MAX_ALBUM_CACHE_BYTES or np is None:
             blocks = None
             if np is None:
                 break

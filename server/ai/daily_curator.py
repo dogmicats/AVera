@@ -240,7 +240,8 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
         if len(by_actor) >= 4:
             showcases.append((min(len(by_actor), 12), weights[term], term, list(by_actor.values())[:12]))
     for _, weight, term, rows in sorted(showcases, key=lambda x: (-x[0], -x[1], x[2]))[:4]:
-        title = f"把「{TERMS[term].name}」穿出灵魂的 {len(rows)} 位代表女优"
+        verb = "穿出灵魂" if TERMS[term].group == "outfit" else "演绎到极致"
+        title = f"把「{TERMS[term].name}」{verb}的 {len(rows)} 位代表女优"
         if add("style_showcase", title, rows, "dynamic", {"visual_terms": [term], "unwatched": True},
                [TERMS[term].name, "\u7fa4\u50cf", "\u672a\u770b"]):
             results[-1]["badge"] = "一人一作"

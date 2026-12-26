@@ -161,13 +161,30 @@ function cleanReleaseSnippet(raw: string): string {
     .trim();
 }
 
+const PLATFORM_TAG_STOPWORDS = new Set([
+  'onlyfans',
+  'fansly',
+  'fantia',
+  'twitter',
+  'x',
+  'fansone',
+  'swag',
+  'jvid',
+  'candfans',
+  'manyvids',
+  'patreon',
+  'myfans',
+  'pornhub',
+]);
+
 function parseTrendBadge(raw?: string): { rank: number | null; metricLine: string } {
   const s = String(raw || '').trim();
   if (!s) return { rank: null, metricLine: '' };
   const rankMatch = s.match(/#\s*(\d+)/);
   const rank = rankMatch ? Number(rankMatch[1]) : null;
   const cleaned = s
-    .replace(/^热榜\s*#\s*\d+\s*[·•|/-]*\s*/i, '')
+    .replace(/^(?:热榜|发布热度|实时热度)\s*#\s*\d+\s*[·•|/-]*\s*/i, '')
+    .replace(/(\d+\s*部)近期资源/g, '$1新作')
     .replace(/新发布/g, '新作')
     .trim();
   return { rank: Number.isFinite(rank) && rank && rank > 0 ? rank : null, metricLine: cleaned };
@@ -564,7 +581,7 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
   ];
   const tasteSet = useMemo(() => new Set(data?.user_taste_tags ?? []), [data?.user_taste_tags]);
   const orderedStyles = useMemo(() => {
-    const raw = data?.styles ?? [];
+    const raw = (data?.styles ?? []).filter((s) => !PLATFORM_TAG_STOPWORDS.has(normalizeCompare(s)));
     const liked = raw.filter((s) => tasteSet.has(s));
     const rest = raw.filter((s) => !tasteSet.has(s));
     return [...liked, ...rest].slice(0, 14);
@@ -602,7 +619,19 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
     const trimmed = String(c.avatar_url || '').trim();
     if (!trimmed) return '';
     const resolved = transport.resolveMediaUrl(trimmed);
-    return resolved && !failedUrls.has(resolved) ? resolved : '';
+    if (!resolved || failedUrls.has(resolved)) return '';
+    // c4 assets are work preview contact-sheets/screenshots, not face portraits:
+    // if duplicated in preview_images, keep it exclusively as a full-bleed 16:10 hero cover.
+    const isWorkPreviewAsset =
+      /\/creators\/discover\/asset\/c4/i.test(trimmed) && !/\/creators\/discover\/asset\/c5/i.test(trimmed);
+    if (isWorkPreviewAsset) {
+      const inPreviews = (c.preview_images || []).some((raw) => {
+        const p = String(raw || '').trim();
+        return p === trimmed || (p && transport.resolveMediaUrl(p) === resolved);
+      });
+      if (inPreviews) return '';
+    }
+    return resolved;
   };
 
   const resolveWorkPreviews = (c: CreatorDiscoverProfile, avatarUrl = ''): string[] => {
@@ -1077,10 +1106,11 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
       ) : (
         <>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-            {items.map((c) => {
+            {items.map((c, idx) => {
               const cardKey = c.canonical_key || c.canonical_name;
               const isOwned = c.owned_count > 0;
               const isLive = c.source_kind === 'live_trend' || c.source === 'live_trend' || c.source === 'plugin';
+              const displayRank = activeMode === 'hot' ? idx + 1 : null;
               const avatarUrl = resolveAvatarUrl(c);
               const previews = resolveWorkPreviews(c, avatarUrl);
               const activePreviewIdx = previews.length > 0 ? (cardPreviewIdx[cardKey] ?? 0) % previews.length : 0;
@@ -1099,7 +1129,14 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
                   const tg = String(rawTag || '').trim();
                   if (!tg) continue;
                   const normTg = normalizeCompare(tg);
-                  if (!normTg || (normPlatform && normTg === normPlatform) || seen.has(normTg)) continue;
+                  if (
+                    !normTg ||
+                    PLATFORM_TAG_STOPWORDS.has(normTg) ||
+                    (normPlatform && normTg === normPlatform) ||
+                    seen.has(normTg)
+                  ) {
+                    continue;
+                  }
                   seen.add(normTg);
                   out.push(tg);
                   if (out.length >= 3) break;
@@ -1219,21 +1256,21 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
 
                     <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/65 via-transparent to-black/15" />
 
-                    {/* 左上角标：已入库 / Top 排名 / 实时热榜 */}
+                    {/* 左上角标：已入库 / 实时飙升连续排位 / 实时热榜 */}
                     <div className="absolute top-2.5 left-2.5 z-10 flex items-center gap-1.5">
                       {isOwned ? (
                         <span className="px-2 py-0.5 rounded-full text-[10.5px] font-bold bg-emerald-500/90 text-slate-950 shadow inline-flex items-center gap-1 tabular-nums">
                           <CheckCircle2 className="w-3 h-3 shrink-0" /> 已入库 · {c.owned_count} 部
                         </span>
-                      ) : trend.rank !== null ? (
+                      ) : displayRank !== null ? (
                         <span
                           className={`px-2 py-0.5 rounded-full text-[10.5px] shadow inline-flex items-center gap-1 tabular-nums ${
-                            trend.rank <= 3
+                            displayRank <= 3
                               ? 'bg-gradient-to-r from-amber-300 via-rose-300 to-pink-400 text-slate-950 font-extrabold'
                               : 'bg-black/70 text-white/95 border border-white/15 backdrop-blur-md font-semibold'
                           }`}
                         >
-                          <Flame className="w-3 h-3 shrink-0" /> #{trend.rank}
+                          <Flame className="w-3 h-3 shrink-0" /> #{displayRank}
                         </span>
                       ) : isLive ? (
                         <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-gradient-to-r from-rose-500/90 to-amber-500/90 text-white shadow inline-flex items-center gap-1">
