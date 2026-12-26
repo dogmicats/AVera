@@ -1175,18 +1175,19 @@ class VisionIntelligenceService:
 
     def list_visual_channels(self, *, user_id: int | None = None, with_previews: bool = True,
                              allowed_library_keys: set[str] | None = None,
-                             group_item_ids: set[int] | None = None) -> list[dict[str, Any]]:
+                             group_item_ids: set[int] | None = None,
+                             include_hidden: bool = False) -> list[dict[str, Any]]:
         key = (user_id, None if allowed_library_keys is None else tuple(sorted(allowed_library_keys)),
-               None if group_item_ids is None else tuple(sorted(group_item_ids)), with_previews)
-        version = self.db.version("visual_channels", "catalog_items", "catalog_sources", "still_attrs",
+               None if group_item_ids is None else tuple(sorted(group_item_ids)), with_previews, include_hidden)
+        version = self.db.version("visual_channels", "facet_hidden", "catalog_items", "catalog_sources", "still_attrs",
                                   "media_palettes", "personal_hidden_metadata", "smart_groups", "group_members",
                                   "personal_works")
         return self._vc_summary_cache.get_or_create(
             key, lambda: self._load_visual_channels(user_id=user_id, with_previews=with_previews,
                                                     allowed_library_keys=allowed_library_keys,
-                                                    group_item_ids=group_item_ids), version=version)
+                                                    group_item_ids=group_item_ids, include_hidden=include_hidden), version=version)
 
-    def _load_visual_channels(self, *, user_id, with_previews, allowed_library_keys, group_item_ids):
+    def _load_visual_channels(self, *, user_id, with_previews, allowed_library_keys, group_item_ids, include_hidden):
         scope, owner = self._channel_scope(user_id)
         preset_by_slug = {c["id"]: c for c in PRESET_VISUAL_CHANNELS}
         with self.db.user_db() as uconn:
@@ -1194,6 +1195,9 @@ class VisionIntelligenceService:
                 "SELECT id, slug, name, prompt_text AS prompt, is_preset, created_at FROM visual_channels "
                 f"WHERE {scope} ORDER BY is_preset DESC, id ASC", owner
             ).fetchall()
+            hidden_slugs = {r[0] for r in uconn.execute(
+                "SELECT facet_key FROM facet_hidden WHERE user_id=? AND kind='visual_channel'", (user_id,)
+            )}
             attr_cnt = int(uconn.execute("SELECT COUNT(*) FROM still_attrs WHERE canonical_key != '_dims' "
                 "AND (NOT json_valid(attrs_json) OR json_extract(attrs_json,'$.fetch_failed_at') IS NULL "
                 "OR json_remove(attrs_json,'$.fetch_failed_at','$.fetch_fail_count') != '{}')").fetchone()[0])
@@ -1221,6 +1225,10 @@ class VisionIntelligenceService:
                 if identity in imported:
                     continue
                 imported.add(identity)
+            # Filter after grouping so a hidden imported template cannot reappear under its duplicate ID.
+            d["hidden"] = bool(d["is_preset"] and slug in hidden_slugs)
+            if d["hidden"] and not include_hidden:
+                continue
             color_hint = (preset or {}).get("color") or "#D95382"
             d["prompt_text"] = str(d.get("prompt") or "")
             d["color_hint"] = color_hint
@@ -1362,16 +1370,54 @@ class VisionIntelligenceService:
         pr = (prompt_text or query_text or "").strip()
         return self.create_custom_channel(name=name, prompt=pr, color_hint=color_hint, user_id=user_id)
 
-    def delete_visual_channel(self, channel_id: int | str, *, user_id: int) -> dict[str, Any]:
+    def _channel_for_change(self, uconn, channel_id, user_id):
         ref = str(channel_id or "").strip()
         field = "id" if ref.isascii() and ref.isdigit() else "slug"
         scope, owner = self._channel_scope(user_id)
+        row = uconn.execute(f"SELECT id,slug,is_preset FROM visual_channels WHERE {field}=? AND {scope}",
+                            (ref, *owner)).fetchone()
+        if not row:
+            raise FileNotFoundError("视觉频道不存在")
+        return row
+
+    def update_visual_channel(self, channel_id: int | str, *, user_id: int, name: str = "",
+                              prompt_text: str = "", hidden: bool | None = None) -> dict[str, Any]:
         with self.db.user_db() as uconn:
             uconn.execute("BEGIN IMMEDIATE")
-            row = uconn.execute(f"SELECT id,is_preset FROM visual_channels WHERE {field}=? AND {scope}",
-                                (ref, *owner)).fetchone()
-            if not row:
-                raise FileNotFoundError("视觉频道不存在")
+            row = self._channel_for_change(uconn, channel_id, user_id)
+            cid = int(row["id"])
+            if row["is_preset"]:
+                if hidden is None:
+                    raise ValueError("内置视觉频道只可隐藏或恢复")
+                key = (user_id, row["slug"])
+                if hidden:
+                    uconn.execute("INSERT OR IGNORE INTO facet_hidden(user_id,kind,facet_key,created_at) "
+                                  "VALUES(?,'visual_channel',?,?)", (*key, utc_now_iso()))
+                else:
+                    uconn.execute("DELETE FROM facet_hidden WHERE user_id=? AND kind='visual_channel' AND facet_key=?", key)
+                saved = uconn.execute("SELECT 1 FROM facet_hidden WHERE user_id=? AND kind='visual_channel' AND facet_key=?",
+                                      key).fetchone() is not None
+                if saved != hidden:
+                    raise ValueError("频道显示状态未保存，请刷新后重试")
+                return {"ok": True, "id": cid, "hidden": saved}
+
+            if hidden is not None:
+                raise ValueError("自定义视觉频道不支持隐藏")
+            name, prompt_text = name.strip(), prompt_text.strip()
+            if not name or not prompt_text:
+                raise ValueError("请填写视觉频道名称与描述词")
+            uconn.execute("UPDATE visual_channels SET name=?,prompt_text=? WHERE id=? AND user_id=? AND is_preset=0",
+                          (name, prompt_text, cid, user_id))
+            updated = uconn.execute("SELECT name,prompt_text FROM visual_channels WHERE id=? AND user_id=? AND is_preset=0",
+                                    (cid, user_id)).fetchone()
+            if not updated or tuple(updated) != (name, prompt_text):
+                raise ValueError("频道修改未保存，请刷新后重试")
+            return {"ok": True, "id": cid, **dict(updated)}
+
+    def delete_visual_channel(self, channel_id: int | str, *, user_id: int) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            uconn.execute("BEGIN IMMEDIATE")
+            row = self._channel_for_change(uconn, channel_id, user_id)
             if row["is_preset"]:
                 raise ValueError("内置视觉频道不可删除")
             uconn.execute("DELETE FROM visual_channels WHERE id=? AND user_id=? AND is_preset=0",

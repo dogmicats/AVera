@@ -24,6 +24,7 @@ from urllib.parse import parse_qsl, unquote, urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
+from pydantic import BaseModel, StrictBool
 
 from server.api.v1.m3_router import RadarSyncPayload, mount_ai_routes
 from server.api.v1.router import get_ctx, require_admin, require_user
@@ -41,6 +42,15 @@ from server.media.cloud_guard import get_cloud_mount_scope, is_library_cloud_mou
 from server.media.streaming import direct_play_response
 from server.api.v1.personal_memory import EditNote, EditStars, NoteBaseline, personal_picture, require_pick, preview_picture
 from server.rbac import assert_can_cast, assert_can_download, assert_can_edit_meta, assert_can_use_ai, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
+
+
+class VisualChannelEdit(BaseModel, extra="forbid"):
+    name: str
+    prompt_text: str
+
+
+class VisualChannelVisibility(BaseModel, extra="forbid"):
+    hidden: StrictBool
 
 
 def _sign_fn(ctx: AppContext):
@@ -3387,7 +3397,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         )
 
     @router.get("/visual-channels")
-    def compat_visual_channels_list(response: Response, group_key: str = "", _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_visual_channels_list(response: Response, group_key: str = "", include_hidden: bool = False,
+                                    _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         response.headers["Cache-Control"] = "private, no-store"
         allowed = resolve_allowed_library_keys(ctx, _u)
         from server.domains.group_scope import resolve_group_scope
@@ -3401,7 +3412,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             st = {**st, "indexed_movies": movies, "indexed_attrs": attrs, "indexed_embeddings": embeddings}
         return {
             "ok": True,
-            "items": ctx.vision.list_visual_channels(user_id=_u.user_id, with_previews=True, allowed_library_keys=allowed, group_item_ids=group_ids),
+            "items": ctx.vision.list_visual_channels(user_id=_u.user_id, with_previews=True, allowed_library_keys=allowed,
+                                                     group_item_ids=group_ids, include_hidden=include_hidden),
             "indexed_movies": int(st.get("indexed_movies") or 0),
             "indexed_attrs": int(st.get("indexed_attrs") or 0),
             "indexed_embeddings": int(st.get("indexed_embeddings") or 0),
@@ -3420,6 +3432,16 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 color_hint=str((body or {}).get("color_hint") or "#D95382").strip(),
                 seed_still_urls=list((body or {}).get("seed_still_urls") or []),
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.put("/visual-channels/{channel_id}")
+    def compat_visual_channels_update(channel_id: str, body: VisualChannelEdit | VisualChannelVisibility,
+                                      _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.vision.update_visual_channel(channel_id, user_id=_u.user_id, **body.model_dump())
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

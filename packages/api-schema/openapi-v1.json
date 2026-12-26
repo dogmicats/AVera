@@ -42117,6 +42117,16 @@
               "default": "",
               "title": "Group Key"
             }
+          },
+          {
+            "name": "include_hidden",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Hidden"
+            }
           }
         ],
         "responses": {
@@ -42167,6 +42177,66 @@
       }
     },
     "/api/user/visual-channels/{channel_id}": {
+      "put": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Visual Channels Update",
+        "operationId": "compat_visual_channels_update_api_user_visual_channels__channel_id__put",
+        "parameters": [
+          {
+            "name": "channel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Channel Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/VisualChannelEdit"
+                  },
+                  {
+                    "$ref": "#/components/schemas/VisualChannelVisibility"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Compat Visual Channels Update Api User Visual Channels  Channel Id  Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
       "delete": {
         "tags": [
           "compat-legacy"
@@ -50187,6 +50257,39 @@
           "prompt"
         ],
         "title": "VisualChannelCreatePayload"
+      },
+      "VisualChannelEdit": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "prompt_text": {
+            "type": "string",
+            "title": "Prompt Text"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name",
+          "prompt_text"
+        ],
+        "title": "VisualChannelEdit"
+      },
+      "VisualChannelVisibility": {
+        "properties": {
+          "hidden": {
+            "type": "boolean",
+            "title": "Hidden"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "hidden"
+        ],
+        "title": "VisualChannelVisibility"
       },
       "WaitTarget": {
         "properties": {
