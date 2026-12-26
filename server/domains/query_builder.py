@@ -120,12 +120,6 @@ def _parse_str_csv(raw: str, *, max_items: int = 20) -> list[str]:
     return out
 
 
-def _cast_and_tags(row, fields):
-    actors, tags = fields.get("actors"), fields.get("tags")
-    return (actors if isinstance(actors, list) and actors else row["_actors"],
-            tags if isinstance(tags, list) and tags else row["_tags"])
-
-
 def _best_score_of(scores_json: str) -> float:
     try:
         scores = json.loads(scores_json or "{}")
@@ -153,6 +147,31 @@ def _age_at_release(release: str, birthday: str) -> int:
         return 0
     age = ry - by - (1 if (rm, rd) < (bm, bd) else 0)
     return age if 18 <= age <= 90 else 0
+
+
+def _cast_stats(actors, release, actor_by_name):
+    male = 0
+    ages = {"female": [], "male": []}
+    for name in actors:
+        meta = actor_by_name.get(str(name))
+        if meta:
+            gender = (meta["gender"] or "female").lower()
+            male += gender == "male"
+            age = _age_at_release(release, meta["birthday"] or "")
+            if age and gender in ages:
+                ages[gender].append(age)
+    return male, {gender: tuple(values) for gender, values in ages.items()}
+
+
+def _cast_and_tags(row, fields, actor_by_name):
+    actors, tags = fields.get("actors"), fields.get("tags")
+    tags = tags if isinstance(tags, list) and tags else row["_tags"]
+    if isinstance(actors, list) and actors:
+        # Never cache an account's edits on the shared catalog row.
+        release = str(fields.get("release") or row["release_date"] or "")
+        male, ages = _cast_stats(actors, release, actor_by_name)
+        return actors, tags, male, ages
+    return row["_actors"], tags, row["_male"], row["_ages"]
 
 
 def _norm_folder_prefix(raw: str) -> str:
@@ -458,18 +477,7 @@ class UnifiedQueryBuilder:
             r["_flags"] = detail_flags(r)
             r["_score"] = _best_score_of(r["scores_json"] or "{}")
             r["_directors"] = tuple(part.strip() for part in re.split(r"[/,、]", r["director"] or ""))
-            male = 0
-            ages = {"female": [], "male": []}
-            for name in actors:
-                meta = actor_by_name.get(str(name))
-                if meta:
-                    gender = (meta["gender"] or "female").lower()
-                    male += gender == "male"
-                    age = _age_at_release(r["release_date"] or "", meta["birthday"] or "")
-                    if age and gender in ages:
-                        ages[gender].append(age)
-            r["_male"] = male
-            r["_ages"] = {gender: tuple(values) for gender, values in ages.items()}
+            r["_male"], r["_ages"] = _cast_stats(actors, r["release_date"] or "", actor_by_name)
 
         if not lazy:
             for r in rows:
@@ -1391,7 +1399,7 @@ class UnifiedQueryBuilder:
                         continue
 
                 fields = user_override_fields.get(ck, {})
-                actors, tags = _cast_and_tags(r, fields)
+                actors, tags, m_cnt, ages = _cast_and_tags(r, fields, snap["actor_by_name"])
                 score_val = r["_score"]
                 studio = fields.get("studio") or r["studio"] or ""
                 series = fields.get("series") or r["series"] or ""
@@ -1489,9 +1497,8 @@ class UnifiedQueryBuilder:
                     continue
 
                 total_cast = len(actors)
-                m_cnt = r["_male"]
                 f_cnt = total_cast - m_cnt
-                ages_gender = r["_ages"][cast_age_gender]
+                ages_gender = ages[cast_age_gender]
 
                 if female_n and f_cnt not in female_n:
                     continue
@@ -1708,9 +1715,9 @@ class UnifiedQueryBuilder:
                 r, sinfo = e["row"], e["sinfo"]
                 snap["hydrate_row"](r)
                 snap["hydrate_sources"](sinfo)
-                e["actors"], e["tags"] = _cast_and_tags(r, user_override_fields.get(r["canonical_key"], {}))
+                e["actors"], e["tags"], e["male_count"], _ = _cast_and_tags(
+                    r, user_override_fields.get(r["canonical_key"], {}), snap["actor_by_name"])
                 e["score"] = r["_score"]
-                e["male_count"] = r["_male"]
                 e["cast_total"] = len(e["actors"])
                 e["female_count"] = e["cast_total"] - e["male_count"]
                 e["fact"] = file_facts.choose(sinfo, facts_limits, sort_key, marks=req_marks_filter,

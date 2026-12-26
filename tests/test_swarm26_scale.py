@@ -63,3 +63,27 @@ def test_folding_filters_and_owner_metadata_match_full_snapshot(api):
     assert mine["id"] == 120 and mine["cast_total"] == 2 and mine["actors"] == ["甲", "乙"]
     plain = client.get(V1, params={"limit": 4}).json()["items"][2]
     assert plain["id"] == 120 and plain["cast_total"] == 2 and plain["actors"] == ["甲", "乙"]
+
+
+def test_actor_filters_follow_personal_cast_without_changing_other_accounts(api):
+    client, ctx = api
+    other = viewer(client)
+    seed(ctx.db, 4)
+    with ctx.db.catalog_db() as conn:
+        conn.executemany("INSERT INTO actors(canonical_name,gender,birthday,updated_at) VALUES(?,?,?,'now')",
+                         [("甲", "male", "1999-01-01"), ("乙", "male", "1998-01-01"),
+                          ("丙", "female", "1994-01-01")])
+        conn.execute("""UPDATE catalog_items SET actors_json='["甲","乙"]' WHERE id=4""")
+    with ctx.db.user_db() as conn:
+        conn.executemany("INSERT INTO meta_override(user_id,canonical_key,fields_json,updated_at) VALUES(1,?,?,'now')",
+                         [("SCL-000004", json.dumps({"actors": ["丙"]})),
+                          ("SCL-000003", json.dumps({"actors": ["甲", "丙"]}))])
+
+    age = {"cast_age_gender": "male", "cast_age_min": 25, "cast_age_max": 25}
+    for path, params in ((V1, {}), (WEB, DEFAULT), (WEB, {"file_min_bytes": 1})):
+        cards = client.get(path, params=params).json()["items"]
+        assert [(r["id"], r["male_count"], r["female_count"], r["cast_total"])
+                for r in cards[:2]] == [(4, 0, 1, 1), (3, 1, 1, 2)]
+    for params in (age, {"male_n": 1}):
+        assert [r["id"] for r in client.get(WEB, params=params).json()["items"]] == [3]
+    assert [r["id"] for r in client.get(WEB, params=age, headers=other).json()["items"]] == [4]
