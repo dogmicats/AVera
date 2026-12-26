@@ -1740,10 +1740,10 @@ export interface WantedDispatchReadyResult {
   message?: string;
 }
 
-export function dispatchReadyWantedPool(limit = 50): Promise<WantedDispatchReadyResult> {
+export function dispatchReadyWantedPool(itemIds: number[], limit = 50): Promise<WantedDispatchReadyResult> {
   return transport.request<WantedDispatchReadyResult>('/api/v1/pool/wanted/dispatch-ready', {
     method: 'POST',
-    body: JSON.stringify({ limit }),
+    body: JSON.stringify({ limit, item_ids: itemIds }),
     timeoutMs: 60000,
   });
 }

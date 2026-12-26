@@ -2524,18 +2524,21 @@ export const RadarPage: React.FC = () => {
     }
   };
 
-  const handleDispatchReadyWanted = async () => {
-    if (dispatchingReadyWanted || busy || transport.isDemoMode() || bossMode) return;
+  const handleDispatchReadyWanted = async (itemIds: number[]) => {
+    if (dispatchingReadyWanted || busy || transport.isDemoMode() || bossMode || itemIds.length === 0) return;
     setDispatchingReadyWanted(true);
     try {
-      const res = await dispatchReadyWantedPool(50);
+      const res = await dispatchReadyWantedPool(itemIds, 50);
       transfersChanged();
       const parts = [
-        res.dispatched > 0 ? `已将 ${res.dispatched} 部可用想看发往云盘` : (res.message || '暂无可立即发往云盘的想看项'),
+        res.dispatched > 0 ? `当前页已新入队 ${res.dispatched} 部发往云盘` : '',
         res.skipped > 0 ? `跳过 ${res.skipped} 部（已在队列或待条件）` : '',
         res.failed > 0 ? `${res.failed} 部提交失败` : '',
       ].filter(Boolean);
-      pushToast(parts.join('，'), res.dispatched > 0 ? 'accent' : res.failed > 0 ? 'danger' : 'info');
+      const summary = parts.length > 0
+        ? (res.dispatched > 0 ? parts.join('，') : `当前页未新入队，${parts.join('，')}`)
+        : (res.message || '当前页暂无可立即发往云盘的想看项');
+      pushToast(summary, res.dispatched > 0 ? 'accent' : res.failed > 0 ? 'danger' : 'info');
       await refreshPoolAndRadar();
     } catch (e) {
       pushToast(`批量发往云盘失败，${radarError(e)}`, 'danger');
@@ -4352,7 +4355,7 @@ export const RadarPage: React.FC = () => {
                 );
               })}
             </div>
-            <div className="flex shrink-0 items-center justify-between gap-1.5 md:justify-end">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center justify-between gap-1.5 md:shrink-0 md:flex-nowrap md:justify-end">
               <div role="group" aria-label="浏览方式" className="glass-bar inline-flex items-center gap-0.5 rounded-full p-0.5 text-xs">
                 <button
                   type="button"
@@ -4375,7 +4378,7 @@ export const RadarPage: React.FC = () => {
                   <GalleryHorizontalEnd className="size-3.5" /> 滑卡
                 </button>
               </div>
-              <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 md:shrink-0 md:flex-nowrap">
                 {stateFilter === 'wanted' && !transport.isDemoMode() && !bossMode && (
                   <GlassCapsule
                     size="sm"
@@ -4403,7 +4406,7 @@ export const RadarPage: React.FC = () => {
                       setBatchMode(true);
                     }
                   }}>批量</GlassCapsule>
-                <GlassIconButton round className="!w-8 !h-8" title="刷新列表" aria-label="刷新列表" disabled={refreshingPool || transport.isDemoMode() || bossMode}
+                <GlassIconButton round className="!w-8 !h-8 shrink-0" title="刷新列表" aria-label="刷新列表" disabled={refreshingPool || transport.isDemoMode() || bossMode}
                   onClick={() => {
                     setReviewedIds([]);
                     void Promise.all([refetchPool(), refetchChannels()]);
@@ -4415,27 +4418,27 @@ export const RadarPage: React.FC = () => {
           </div>
 
           {stateFilter === 'wanted' && canDownloadAccess && !transport.isDemoMode() && !bossMode && (() => {
-            const readyWantedCount = poolItems.filter((it) => {
+            const readyWantedIds = poolItems.filter((it) => {
               if (it.delivery && it.delivery.state !== 'failed') return false;
               const links = resolveCardResources(it);
               return links.length > 0 || (it.work?.resource_count ?? 0) > 0;
-            }).length;
-            if (readyWantedCount <= 0) return null;
+            }).map((it) => it.id);
+            if (readyWantedIds.length <= 0) return null;
             return (
               <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[rgba(245,196,105,0.38)] bg-[rgba(245,196,105,0.09)] px-3.5 py-2.5 text-xs">
                 <div className="flex items-center gap-2 text-white">
                   <Zap className="size-4 shrink-0 text-[var(--gold)]" />
                   <span>
-                    当前页发现 <strong className="text-[var(--gold)] tabular-nums">{readyWantedCount}</strong> 部已有可用资源但尚未下载的想看影片，可直接一键全部发往云盘（自动去重，不重复入队）。
+                    当前页发现 <strong className="text-[var(--gold)] tabular-nums">{readyWantedIds.length}</strong> 部已有可用资源但尚未下载的想看影片，可直接一键将当前页发往云盘（自动去重，不重复入队）。
                   </span>
                 </div>
                 <PrimaryCta
                   size="sm"
                   disabled={dispatchingReadyWanted || busy}
-                  onClick={() => void handleDispatchReadyWanted()}
+                  onClick={() => void handleDispatchReadyWanted(readyWantedIds)}
                 >
                   <Download className="size-3.5" />
-                  {dispatchingReadyWanted ? '正在发往云盘…' : '一键全部发往云盘'}
+                  {dispatchingReadyWanted ? '正在发往云盘…' : '当前页一键发往云盘'}
                 </PrimaryCta>
               </div>
             );
