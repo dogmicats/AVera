@@ -367,13 +367,14 @@ class Dispatch:
             return rows[0][0]
         return None
 
-    def _validate_reservation(self, task):
+    def _validate_reservation(self, task, entry):
         """Refuse a stale reservation after waiting for a plugin reload.
 
         The grant, source proof, receiver or library may have changed since
         the request was reserved. Never hold the database lock during I/O.
         """
         uid = task["user_id"]
+        latest = self.center.plugins.download_providers().get(task["provider"])
         with self.db.user_db() as c:
             c.execute("BEGIN IMMEDIATE")
             current = q.get_task(c, uid, task["task_id"])
@@ -381,9 +382,24 @@ class Dispatch:
                     or current["request_id"] != task["request_id"] or current["migration_hold"]):
                 return current
             ref, provider = current["account_ref"], current["provider"]
-            if (account(c, uid, provider).get("account_ref") != ref or not ref
-                    or task_destination(c, current, ref) != current["folder_id"]):
+            try:
+                q.check_user(c, uid)
+            except PermissionError:
+                issue = "upgrade_permission" if current["target_mark"] else "selection_permission"
+                return _delay(c, current, 0, state="failed", issue=issue)
+            if entry.get("authorization") == "account" and not c.execute(
+                    "SELECT 1 FROM users WHERE id=? AND role='admin'", (uid,)).fetchone():
+                return _delay(c, current, 300, state="queued", issue="access")
+            bound = account(c, uid, provider)
+            if (not latest or latest["handler"] is not entry["handler"]
+                    or q.receiver_changed(c, current, latest) or not q.matches(c, uid, provider, latest)):
+                return _delay(c, current, 300, state="queued", issue="receiver_changed")
+            if not ref or bound.get("account_ref") != ref or bound.get("state") not in BOUND:
+                return _delay(c, current, 300, state="waiting_login", issue="")
+            if task_destination(c, current, ref) != current["folder_id"]:
                 return _delay(c, current, 300, state="waiting_destination", issue="folder_changed")
+            if bound["state"] != "ready":
+                return _delay(c, current, 300, state=bound["state"], issue="")
             if not current["target_mark"]:
                 issue = "selection_permission"
                 if self._can_send(current, c):
@@ -584,8 +600,8 @@ class Dispatch:
             try:
                 try:
                     access._unchanged(provider, entry)
-                    if (upgrade or scoped_selection or intent) and not query:
-                        stopped = self._validate_reservation(task)
+                    if not query:
+                        stopped = self._validate_reservation(task, entry)
                         if stopped is not None:
                             return stopped
                     if query:
