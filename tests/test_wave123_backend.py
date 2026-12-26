@@ -941,7 +941,9 @@ def test_javdb_resilience_avbase_and_rule_migration(client):
     assert rec.release_date == "2021-02-18" and rec.runtime_sec == 8820
     assert rec.actors == ["Actor"] and rec.tags == ["Drama"]
     assert (rec.studio, rec.publisher, rec.series, rec.director) == ("Studio", "Label", "Series", "Director")
-    assert rec.poster_url == product["thumbnail_url"] and rec.fanart_url == product["image_url"]
+    assert rec.poster_url == rec.fanart_url == product["image_url"]
+    thumbnail = AVBaseAdapter.from_work(key, dict(work, products=[dict(product, image_url="")]))
+    assert thumbnail.poster_url == thumbnail.fanart_url == product["thumbnail_url"]
     assert rec.extrafanart == [f"https://img.test/{n}.jpg" for n in (1, 2, 3)]
     assert rec.trailer_urls == [product["sample_movie_url"]]
     avbase = AVBaseAdapter(rules, ctx.proxy_router, transport=transport)
@@ -1031,7 +1033,7 @@ def test_javdb_resilience_avbase_and_rule_migration(client):
     ctx.scraper.breaker.record_failure("r18dev", "stale", immediate_trip=True)
     upgraded = RulePackManager(ctx.db)
     pack = upgraded.active
-    assert pack["version"] == upgraded.list_history()[0]["version"] == "2026.12.23.1"
+    assert pack["version"] == upgraded.list_history()[0]["version"] == upgraded._load_builtin()["version"]
     assert pack["sources"]["avbase"]["tier"] == 0 and pack["sources"]["avbase"]["enabled"]
     assert pack["sources"]["javdb"] == old["sources"]["javdb"]
     assert pack["field_priority"] == {
@@ -1470,7 +1472,8 @@ def test_legacy_sns_wardrobe_portrait_radar_and_deep_cloud_adaptive_watch(client
 
     # 3. 1:1 Legacy Radar: noise funnel + full bucketed response + actor state endpoint
     assert "前缀" in detect_noise("OFJE-456", "Best Collection", runtime=240)
-    assert "超长" in detect_noise("IPX-999", "Normal Title", runtime=240)
+    assert not detect_noise("IPX-999", "Normal Title", runtime=240)
+    assert "超长" in detect_noise("IPX-999", "Normal Title", runtime=241)
     assert detect_noise("IPX-999", "单人正片", runtime=120) == ""
 
     ctx.search_curate.follow_actor("明里つむぎ")
@@ -2102,14 +2105,21 @@ def test_xunlei_variant_limits_and_javzimu_captcha_compat(client, monkeypatch):
     admin = login(client, "admin")
     prov = client.app.state.ctx.subtitles.javzimu_provider()
     monkeypatch.setattr(prov, "_last_captcha_id", "last")
-    monkeypatch.setattr(prov, "verify_captcha", lambda cid, answer: {"id": cid, "answer": answer})
+    sent = []
+
+    def verify(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"success": False})
+
+    monkeypatch.setattr(prov, "_transport", httpx.MockTransport(verify))
     for payload, expected in [
         ({"captchaId": " A ", "answer": " 123 "}, "A"),
         ({"captcha_id": " B ", "code": " 123 "}, "B"),
         ({"code": 123}, "last"),
     ]:
         response = client.post("/api/user/subtitles/captcha", headers=admin, json=payload)
-        assert response.json() == {"id": expected, "answer": "123"}
+        assert sent.pop() == {"captchaId": expected, "answer": "123"}
+        assert response.json()["ok"] is False
 
 
 def test_scrape_translation_persist_cache_and_failure(client, monkeypatch):
@@ -3008,6 +3018,13 @@ def test_ingest_reuses_existing_metadata_and_batch_retries_same_error(client, mo
             "('OTHER-1', 'lib-5', '/media/破解/OTHER-1.mp4', 0, 0, 1, 'failed', '{}', 1, '其他独立错误', '2026-12-14', '2026-12-14', '')"
         )
 
+    from server.providers.base import upsert_catalog_source
+    hidden = client.get("/api/v1/ingest/pipeline/status", params={"state": "failed"}, headers=admin).json()
+    assert not any(r["canonical_key"] == "STAR-862" for r in hidden["recent_jobs"])
+    with ctx.db.catalog_db() as db:
+        iid = db.execute("SELECT id FROM catalog_items WHERE canonical_key='STAR-862'").fetchone()[0]
+        upsert_catalog_source(db, item_id=iid, provider="local", library_key="lib-5",
+                              file_path="/media/破解/STAR-862.mp4", is_online=True)
     st_res = client.get("/api/v1/ingest/pipeline/status", params={"state": "failed", "limit": 20}, headers=admin).json()
     by_ck = {r["canonical_key"]: r for r in st_res["recent_jobs"]}
     assert by_ck["STAR-862"]["error_group"] == "网盘挂载连接断开"
