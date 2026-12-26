@@ -301,7 +301,7 @@ class Upgrades:
         with self.db.catalog_db() as c:
             rows = c.execute(
                 "SELECT ci.id,ci.canonical_key,ci.number,cs.provider,cs.file_path,cs.is_online,"
-                "cs.version_tags_json,cs.has_external_sub FROM catalog_items ci "
+                "cs.version_tags_json,cs.has_external_sub,cs.media_info_json FROM catalog_items ci "
                 "JOIN catalog_sources cs ON ci.id=cs.item_id "
                 "WHERE (ci.canonical_key=? OR (ci.number=? AND ci.number<>'')) AND " + visible +
                 " AND lower(cs.file_path) NOT GLOB '*.part' AND lower(cs.file_path) NOT GLOB '*.tmp' "

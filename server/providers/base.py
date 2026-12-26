@@ -58,7 +58,7 @@ def compute_marks(version_tags: list[str] | set[str], has_external_sub: bool = F
             normalized.add("破解")
         elif t in ("流出", "无码流出", "LEAKED"):
             normalized.add("流出")
-        elif t in ("中字", "SUB"):
+        elif t.upper() in ("中字", "SUB", "CHS", "CHT"):
             normalized.add("中字")
         elif t.upper() == "4K":
             normalized.add("4K")
