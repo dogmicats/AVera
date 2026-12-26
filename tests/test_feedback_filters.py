@@ -15,8 +15,8 @@ def test_library_group_filters_preserve_missing_offline_remote_and_multi(api):
     c, ctx = api
     a, b, d, e, f = [_catalog(ctx, "FEST-" + str(i)) for i in range(210, 215)]
     _source(ctx, b, "one", online=False, library="west")
-    _source(ctx, d, "two", library="west")
-    _source(ctx, e, "three", sub=True, library="east")
+    _source(ctx, d, "two", tags=["EN"], sub=True, library="west")
+    _source(ctx, e, "three", tags=["CHS"], sub=True, library="east")
     _source(ctx, e, "four", library="west")
     with ctx.db.catalog_db() as db:
         upsert_catalog_source(db, item_id=f, provider="local", library_key="east", file_path="/t/v.strm",
@@ -31,7 +31,7 @@ def test_library_group_filters_preserve_missing_offline_remote_and_multi(api):
         ({"stock": "missing"}, {a}), ({"stock": "owned"}, {b, d, e, f}),
         ({"stock": "online"}, {d, e, f}), ({"stock": "offline"}, {b}),
         ({"stock": "strm"}, {f}), ({"stock": "remote"}, {f}), ({"stock": "local"}, {b, d, e}),
-        ({"stock": "local", "online_only": "1"}, {d, e}), ({"sub": "1"}, {e}),
+        ({"stock": "local", "online_only": "1"}, {d, e}), ({"sub": "1"}, {e}), ({"sub": "zh"}, {e}),
         ({"libs": "west,east"}, {e}), ({"multi": "1"}, {e}),
         ({"has_metadata": "0"}, {b, d, f}), ({"has_metadata": "1", "stock": "missing"}, {a}),
         ({"director": "星海", "has_plot": "1", "year_from": "2017", "year_to": "2019", "stock": "owned"}, {e}),
