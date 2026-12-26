@@ -380,39 +380,20 @@
         }
       }
 
-      // 一键建档刮削入库（全新番号秒建档案，已有则直达）
+      // 已有直达 AVera 详情，未入库跳转片库预填建档
       const quickAddBtn = document.createElement("button");
       quickAddBtn.className = "avera-us-btn";
-      quickAddBtn.textContent = existingItemId > 0 ? `▶ 直开 AVera 详情 (${detailCode})` : `+ 刮削入库 (${detailCode})`;
-      quickAddBtn.addEventListener("click", async () => {
+      quickAddBtn.textContent = existingItemId > 0 ? `▶ 直开 AVera 详情 (${detailCode})` : `+ 去片库建档 (${detailCode})`;
+      quickAddBtn.addEventListener("click", () => {
         if (existingItemId > 0) {
-          window.open(`${getBase()}/item/${existingItemId}`, "_blank");
+          window.open(`${getBase()}/#/item/${existingItemId}`, "_blank", "noopener,noreferrer");
           return;
         }
         if (!getToken()) {
           openSettingsPanel();
           return;
         }
-        quickAddBtn.disabled = true;
-        quickAddBtn.textContent = "建档刮削中…";
-        try {
-          const r = await averaPost("/catalog/quick-add", {
-            number: detailCode,
-            scrape_now: true,
-            add_wanted: false,
-          });
-          const item = (r.items || [])[0];
-          if (item && item.item_id) {
-            existingItemId = Number(item.item_id);
-            quickAddBtn.textContent = `✓ 已入库 · 打开详情 (${detailCode})`;
-          } else {
-            quickAddBtn.textContent = `✓ 已入库 (${detailCode})`;
-          }
-        } catch (err) {
-          quickAddBtn.textContent = `失败: ${err.message}`;
-        } finally {
-          quickAddBtn.disabled = false;
-        }
+        window.open(`${getBase()}/#/library?q=${encodeURIComponent(detailCode)}`, "_blank", "noopener,noreferrer");
       });
       bar.appendChild(quickAddBtn);
 
