@@ -1232,8 +1232,8 @@ def build_compat_router() -> APIRouter:
             raise HTTPException(status_code=400, detail="请求体不是合法 JSON")
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail="请求体必须为 JSON 对象")
-        raw_tables = body.get("tables")
-        want = set(raw_tables) if isinstance(raw_tables, list) and raw_tables else ({k.strip() for k in kinds.split(",") if k.strip()} or {"all"})
+        raw_tables = body.get("tables", body.get("kinds"))
+        want = set(raw_tables) if isinstance(raw_tables, list) else ({k.strip() for k in kinds.split(",") if k.strip()} or {"all"})
         return await asyncio.to_thread(
             ctx.backup.import_portable,
             body,

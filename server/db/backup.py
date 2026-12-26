@@ -190,16 +190,39 @@ class BackupManager:
         for path in obsolete:
             path.unlink()
             removed += 1
-        for pattern in ("pre_import_*.json", "pre_upgrade_*.db"):
-            files = sorted(
-                self.backups_dir.glob(pattern),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            for old in files[self.retention:]:
+        if not linked(self.backups_dir):
+            upgrades = sorted((p for p in self.backups_dir.glob("pre_upgrade_*.db") if not linked(p)),
+                              key=lambda p: p.stat().st_mtime, reverse=True)
+            for old in upgrades[self.retention:]:
                 old.unlink(missing_ok=True)
                 removed += 1
         return removed
+
+    def _prune_imports(self, user_id: int) -> None:
+        if linked(self.backups_dir):
+            return
+        prefix = f"pre_import_u{int(user_id)}_"
+        with self.db.user_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            names = {row[0] for row in conn.execute(
+                "SELECT snapshot FROM backup_import_journal WHERE user_id=?", (user_id,)
+            )}
+            paths = sorted((p for p in self.backups_dir.glob(prefix + "*.json") if not linked(p)),
+                           key=lambda p: p.name, reverse=True)
+            for old in paths[self.retention:]:
+                try:
+                    old.unlink()
+                except OSError:
+                    continue  # Keep the journal until a subsequent rotation succeeds.
+            for name in names:
+                if not re.fullmatch(prefix + r"[0-9]+T[0-9]+Z(?:_[a-f0-9]+)?\.json", name):
+                    continue
+                try:
+                    (self.backups_dir / name).lstat()
+                except FileNotFoundError:
+                    conn.execute("DELETE FROM backup_import_journal WHERE snapshot=? AND user_id=?", (name, user_id))
+                except OSError:
+                    continue
 
     def list_backups(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -503,25 +526,27 @@ class BackupManager:
         snap["taken_at"] = utc_now_iso()
         fname = f"pre_import_u{int(user_id)}_{stamp}.json"
         (self.backups_dir / fname).write_text(json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8")
-        self.prune_hot_backups()
         return fname
 
     def latest_rollback_info(self, user_id: int = 1) -> dict[str, Any]:
-        candidates = list(self.backups_dir.glob(f"pre_import_u{int(user_id)}_*.json"))
-        if user_id == 1:
-            # Unattributed old archives are only safe on the original single-user instance.
-            with self.db.user_db() as conn:
-                if not conn.execute("SELECT 1 FROM users WHERE id<>1 LIMIT 1").fetchone():
-                    candidates.extend(self.backups_dir.glob("pre_import_[0-9]*.json"))
-        files = sorted(
-            candidates,
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if not files:
-            return {"available": False, "file": "", "taken_at": "", "counts": {}}
-        latest = files[0]
-        data = json.loads(latest.read_text(encoding="utf-8"))
+        unavailable = {"available": False, "file": "", "taken_at": "", "counts": {}}
+        latest = max(self.backups_dir.glob(f"pre_import_u{int(user_id)}_*.json"), default=None)
+        if latest is None or linked(latest) or linked(self.backups_dir):
+            return unavailable
+        # Never silently fall back to undoing a different import.
+        with self.db.user_db() as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='backup_import_journal'").fetchone():
+                return unavailable
+            journal = conn.execute("SELECT changes_json FROM backup_import_journal WHERE snapshot=? AND user_id=?",
+                                   (latest.name, user_id)).fetchone()
+        try:
+            if not journal or not any(json.loads(journal[0]).values()):
+                return unavailable
+            data = json.loads(latest.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("format") != PORTABLE_BACKUP_FORMAT or not isinstance(data.get("items"), list):
+                return unavailable
+        except (OSError, ValueError, AttributeError):
+            return unavailable
         return {
             "available": True,
             "file": latest.name,
@@ -544,7 +569,7 @@ class BackupManager:
 
         items = payload.get("items") or []
         mode = mode if mode in ("merge", "replace") else "merge"
-        want = kinds or {"all"}
+        want = {"all"} if kinds is None else kinds
         do_all = "all" in want
 
         def on(k: str) -> bool:
@@ -556,10 +581,9 @@ class BackupManager:
             "frame_picks": 0, "ai_chapters": 0, "smart_collections": 0, "moment_playlists": 0,
             "radar_follows": 0, "meta_overrides": 0, "subtitle_choices": 0, "personal_tags": 0,
         }
-        skipped = {"ai_chapters": 0, "meta_overrides": 0, "subtitle_choices": 0, "personal_tags": 0}
+        deleted = {}
+        skipped = {"ratings": 0, "smart_collections": 0, "ai_chapters": 0, "meta_overrides": 0, "subtitle_choices": 0, "personal_tags": 0}
         snap_name = ""
-        if not dry_run and save_snapshot:
-            snap_name = self._save_pre_import_snapshot(user_id=user_id)
 
         now = utc_now_iso()
         matched = 0
@@ -610,16 +634,18 @@ class BackupManager:
                     "CREATE TABLE IF NOT EXISTS backup_import_journal "
                     "(snapshot TEXT PRIMARY KEY, user_id INTEGER NOT NULL, changes_json TEXT NOT NULL)"
                 )
+                snap_name = self._save_pre_import_snapshot(user_id=user_id)
                 journal_before = _journal_state(uconn, user_id)
-            if mode == "replace" and not dry_run:
+            if mode == "replace":
                 # Strictly clear ONLY the kinds selected by the user (never wipe unchecked tables!)
                 kind_table_map = [
                     ("favorites", "favorites"),
                     ("ratings", "user_ratings"),
-                    ("history", "history"),
                     ("history", "history_versions"),
+                    ("history", "history"),
                     ("watch_later", "watch_later"),
                     ("collections", "collection_items"),
+                    ("collections", "collections"),
                     ("tombstones", "tombstone_ledger"),
                     ("tier_snapshots", "tier_snapshot"),
                     ("annotations", "annotations"),
@@ -630,18 +656,24 @@ class BackupManager:
                     ("radar_follows", "radar_follows"),
                     ("meta_overrides", "meta_override"),
                 ]
+                # Existing preference records have their own newer-edit protection,
+                # even in replace mode. Only an explicit empty list clears them.
+                for field, table in (("personal_tags", "personal_tags"), ("subtitle_choices", "subtitle_choice")):
+                    if payload.get(field) == []:
+                        kind_table_map.append((field, table))
                 item_kinds = {"favorites", "ratings", "history", "watch_later", "collections"}
-                for kname, tbl in kind_table_map:
-                    present = ("items" in payload or (kname == "collections" and "collection_definitions" in payload)) if kname in item_kinds else kname in payload
-                    if kname == "meta_overrides":
-                        present = "meta_overrides" in payload
-                    if on(kname) and present:
-                        uconn.execute(f"DELETE FROM {tbl} WHERE user_id = ?", (user_id,))
-                # Chapters are shared across users; a personal import cannot clear them.
-                if on("collections") and ("items" in payload or "collection_definitions" in payload):
-                    uconn.execute("DELETE FROM collections WHERE user_id = ?", (user_id,))
                 if on("meta_overrides") and isinstance(payload.get("cover_overrides"), list):
-                    uconn.execute("DELETE FROM cover_override WHERE user_id = ?", (user_id,))
+                    kind_table_map.append(("cover_overrides", "cover_override"))
+                for kname, tbl in kind_table_map:
+                    field = "items" if kname in item_kinds else kname
+                    present = isinstance(payload.get(field), list)
+                    if kname == "collections":
+                        present |= isinstance(payload.get("collection_definitions"), list)
+                    if present and (on(kname) or kname == "cover_overrides"):
+                        count = uconn.execute(f"SELECT COUNT(*) FROM {tbl} WHERE user_id=?", (user_id,)).fetchone()[0]
+                        deleted[kname] = deleted.get(kname, 0) + count
+                        if not dry_run:
+                            uconn.execute(f"DELETE FROM {tbl} WHERE user_id=?", (user_id,))
 
             if on("personal_tags"):
                 for tag in payload.get("personal_tags") or []:
@@ -712,13 +744,25 @@ class BackupManager:
 
                 score = int(it.get("rating") or 0)
                 if on("ratings") and score > 0:
-                    if not dry_run:
-                        uconn.execute(
-                            "INSERT INTO user_ratings(user_id, canonical_key, score, updated_at) VALUES(?,?,?,?) "
-                            "ON CONFLICT(user_id, canonical_key) DO UPDATE SET score=excluded.score, updated_at=excluded.updated_at",
-                            (user_id, ck, score, str(it.get("rating_at") or now)),
-                        )
-                    applied["ratings"] += 1
+                    stamp = str(it.get("rating_at") or "").strip()
+                    try:
+                        dt.datetime.fromisoformat(stamp)
+                    except ValueError:
+                        stamp = ""
+                    existing = uconn.execute(
+                        "SELECT julianday(?) > julianday(updated_at) FROM user_ratings "
+                        "WHERE user_id=? AND canonical_key=?", (stamp, user_id, ck),
+                    ).fetchone() if mode == "merge" else None
+                    if existing and not existing[0]:
+                        skipped["ratings"] += 1
+                    else:
+                        if not dry_run:
+                            uconn.execute(
+                                "INSERT INTO user_ratings(user_id, canonical_key, score, updated_at) VALUES(?,?,?,?) "
+                                "ON CONFLICT(user_id, canonical_key) DO UPDATE SET score=excluded.score, updated_at=excluded.updated_at",
+                                (user_id, ck, score, stamp or now),
+                            )
+                        applied["ratings"] += 1
 
                 if on("watch_later") and str(it.get("watch_later_at") or ""):
                     if not dry_run:
@@ -896,13 +940,13 @@ class BackupManager:
                     proof, current = refs.get((ck, raw_key), ("", ""))
                     same = bool(proof and proof == fp.get("source_ref"))
                     revision = str(fp.get("file_revision") or "") if same else ""
-                    matched = mapped["file_key"]
+                    matched_key = mapped["file_key"]
                     if raw_id > 0 and same and revision and not current:
                         # The scan had not reached this source at export time. Recheck
                         # the physical revision and bytes again before any jump.
-                        matched = raw_key
-                    if re.fullmatch(r"f[1-9][0-9]*", matched):
-                        sid = int(matched[1:])
+                        matched_key = raw_key
+                    if re.fullmatch(r"f[1-9][0-9]*", matched_key):
+                        sid = int(matched_key[1:])
                     else:
                         sid = -abs(raw_id)
                     if not dry_run:
@@ -947,14 +991,31 @@ class BackupManager:
                     applied["ai_chapters"] += 1
 
             if on("smart_collections"):
+                def smart_key(name, description, rules):
+                    try:
+                        rules = json.dumps(json.loads(rules), sort_keys=True, ensure_ascii=False)
+                    except ValueError:
+                        pass
+                    return name, description, rules
+
+                seen_rules = {smart_key(*r) for r in uconn.execute(
+                    "SELECT name,description,rules_json FROM smart_collections WHERE user_id=?", (user_id,)
+                )} if mode == "merge" else set()
                 for sc in payload.get("smart_collections") or []:
                     nm = str(sc.get("name") or "").strip()
                     if not nm:
                         continue
+                    description = str(sc.get("description") or "")
+                    rules = str(sc.get("rules_json") or "{}")
+                    identity = smart_key(nm, description, rules)
+                    if mode == "merge" and identity in seen_rules:
+                        skipped["smart_collections"] += 1
+                        continue
+                    seen_rules.add(identity)
                     if not dry_run:
                         uconn.execute(
                             "INSERT INTO smart_collections(user_id, name, description, rules_json, created_at, updated_at) VALUES(?,?,?,?,?,?)",
-                            (user_id, nm, str(sc.get("description") or ""), str(sc.get("rules_json") or "{}"), str(sc.get("created_at") or now), str(sc.get("updated_at") or now)),
+                            (user_id, nm, description, rules, str(sc.get("created_at") or now), str(sc.get("updated_at") or now)),
                         )
                     applied["smart_collections"] += 1
 
@@ -1065,6 +1126,9 @@ class BackupManager:
                 uconn.execute("INSERT INTO backup_import_journal(snapshot,user_id,changes_json) VALUES(?,?,?)",
                               (snap_name, user_id, json.dumps(changes, ensure_ascii=False)))
 
+        if snap_name:
+            self._prune_imports(user_id)
+
         return {
             "ok": True,
             "mode": mode,
@@ -1072,6 +1136,7 @@ class BackupManager:
             "scope_manifest": _import_scope(payload, on),
             "warnings": (["External video, subtitle files and image caches are not included."] + ([f"Skipped {sum(skipped.values())} older or equal records."] if sum(skipped.values()) else [])) if dry_run else [],
             "applied": applied,
+            "deleted": deleted,
             "skipped": skipped,
             "matched": matched,
             "ghost_retained": ghost_retained,
@@ -1136,7 +1201,7 @@ class BackupManager:
                         conn.execute("ROLLBACK TO undo_row")
                         conn.execute("RELEASE undo_row")
                         skipped += 1
-            if not skipped:
-                conn.execute("DELETE FROM backup_import_journal WHERE snapshot=? AND user_id=?", (info["file"], user_id))
+            # A completed attempt consumes this undo, including protected conflicts.
+            conn.execute("DELETE FROM backup_import_journal WHERE snapshot=? AND user_id=?", (info["file"], user_id))
             return {"ok": skipped == 0, "restored_from": info["file"], "taken_at": info["taken_at"],
                     "restored": restored, "skipped": skipped}

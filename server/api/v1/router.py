@@ -445,7 +445,9 @@ class CastLinkPayload(BaseModel):
 
 
 class BackupImportPayload(BaseModel):
-    items: list[dict[str, Any]]
+    items: list[dict[str, Any]] = Field(default_factory=list)
+    subtitle_choices: list[dict[str, Any]] = Field(default_factory=list)
+    personal_tags: list[dict[str, Any]] = Field(default_factory=list)
     tombstones: list[dict[str, Any]] = Field(default_factory=list)
     tier_snapshots: list[dict[str, Any]] = Field(default_factory=list)
     annotations: list[dict[str, Any]] = Field(default_factory=list)
@@ -3114,22 +3116,8 @@ def build_v1_router() -> APIRouter:
         admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        portable_doc = {
-            "items": payload.items,
-            "tombstones": payload.tombstones,
-            "tier_snapshots": payload.tier_snapshots,
-            "annotations": payload.annotations,
-            "user_comments": payload.user_comments,
-            "frame_picks": payload.frame_picks,
-            "ai_chapters": payload.ai_chapters,
-            "smart_collections": payload.smart_collections,
-            "moment_playlists": payload.moment_playlists,
-            "radar_follows": payload.radar_follows,
-            "meta_overrides": payload.meta_overrides,
-            "cover_overrides": payload.cover_overrides,
-            "collection_definitions": payload.collection_definitions,
-        }
-        kinds_set = set(payload.tables) if payload.tables else set(payload.kinds)
+        portable_doc = payload.model_dump(exclude_unset=True, exclude={"mode", "dry_run", "tables", "kinds"})
+        kinds_set = set(payload.tables if payload.tables is not None else payload.kinds)
         return ctx.backup.import_portable(
             portable_doc,
             mode=payload.mode,
