@@ -4,7 +4,7 @@ import threading
 import httpx
 import pytest
 
-from server.ai.llm_core import LLMConfig, LLMCore, LLMFuseTrippedError
+from server.ai.llm_core import LLMConfig, LLMCore, LLMFuseTrippedError, LLMRefusalError
 from server.domains.creators import ingest_creator_trends
 from test_subscription_inventory import api
 
@@ -66,3 +66,59 @@ def test_pause_before_compatibility_retry(api):
     assert not client.post("/api/v1/llm/pause?paused=false").json()["paused"]
     core.chat_complete("a", "b")
     assert len(sent) == 2 and core.today_usage()["calls"] == 1
+
+
+@pytest.mark.parametrize("choice", [
+    {"finish_reason": "content_filter"},
+    {"finish_reason": "stop", "message": {"refusal": True, "content": "hidden"}},
+])
+def test_reported_refusal_exhausts_light_budget_without_counting_a_success(api, choice):
+    client, ctx = api
+    core = ctx.llm
+    core.cfg = LLMConfig(base_url="https://fixture.invalid/v1", model="test", daily_light_token_limit=100,
+                         price_in_per_m=1, price_out_per_m=2)
+    sent = []
+
+    def respond(req):
+        sent.append(req)
+        return httpx.Response(200, json={"choices": [choice], "usage": {"prompt_tokens": 16, "completion_tokens": 84}})
+
+    core._transport = httpx.MockTransport(respond)
+    with pytest.raises(LLMRefusalError) as refusal:
+        core.chat_complete("summary", "record", task_type="story_plan", pool="light", item_key="one")
+    assert "hidden" not in str(refusal.value)
+    with pytest.raises(LLMFuseTrippedError, match="触顶"):
+        core.chat_complete("summary", "record", task_type="story_plan", pool="light", user_id=2)
+    assert len(sent) == 1
+    with ctx.db.user_db() as db:
+        assert [tuple(r) for r in db.execute("SELECT user_id,status,tok_in,tok_out,cost FROM llm_usage_log")] == [
+            (1, "error", 16, 84, 0.000184)]
+    usage = client.get("/api/v1/llm/usage").json()
+    assert usage["today_light_pool"]["tok_total"] == 100
+    assert usage["today_light_pool"]["items_count"] == 0
+    assert usage["today_backfill_pool"]["tok_total"] == 0
+
+
+def test_reported_zero_and_missing_counts_are_distinct_for_refusals_and_success(api):
+    _, ctx = api
+    core = ctx.llm
+    core.cfg = LLMConfig(base_url="https://fixture.invalid/v1", model="test")
+    reports = iter([None, {"prompt_tokens": 0, "completion_tokens": 0}, {"total_tokens": 25, "completion_tokens": 8},
+                    {"total_tokens": 20}, {"prompt_tokens": None, "completion_tokens": "9"},
+                    {"prompt_tokens": 0, "completion_tokens": 0}])
+
+    def respond(req):
+        choice = {"finish_reason": "safety"} if blocked else {"message": {"content": "visible"}}
+        return httpx.Response(200, json={"choices": [choice], "usage": next(reports)})
+
+    core._transport = httpx.MockTransport(respond)
+    blocked = True
+    for _ in range(5):
+        with pytest.raises(LLMRefusalError):
+            core.chat_complete("summary", "record", task_type="story_plan", pool="light")
+    blocked = False
+    result = core.chat_complete("summary", "record", task_type="story_plan", pool="light")
+    assert result["text"] == "visible" and result["tok_in"] == result["tok_out"] == 0
+    with ctx.db.user_db() as db:
+        assert [tuple(r) for r in db.execute("SELECT tok_in,tok_out FROM llm_usage_log ORDER BY id")] == [
+            (7, 0), (0, 0), (17, 8), (7, 13), (7, 9), (0, 0)]

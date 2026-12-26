@@ -327,6 +327,32 @@ def estimate_tokens(text: str) -> int:
     return max(1, int(len(text) * 0.65))
 
 
+def _response_tokens(usage, est_in: int, text: str) -> tuple[int, int]:
+    """Keep reported zeroes. Some compatible endpoints only supply a total."""
+    def count(field):
+        value = usage.get(field) if isinstance(usage, dict) else None
+        if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+            return None
+        try:
+            tokens = int(value)
+        except (TypeError, ValueError):
+            return None
+        return tokens if tokens >= 0 else None
+
+    tok_in, tok_out = count("prompt_tokens"), count("completion_tokens")
+    total = count("total_tokens")
+    if tok_in is None:
+        tok_in = est_in
+        if total is not None:
+            if tok_out is None:
+                tok_in = min(est_in, total)
+            elif total >= tok_out:
+                tok_in = total - tok_out
+    if tok_out is None:
+        tok_out = total - tok_in if total is not None and total >= tok_in else estimate_tokens(text)
+    return tok_in, tok_out
+
+
 def in_time_window(cfg: LLMConfig, now: dt.datetime | None = None) -> bool:
     cur = now or dt.datetime.now()
     if cfg.window_start_hour == cfg.window_end_hour:
@@ -917,16 +943,14 @@ class LLMCore:
                 self._handle_transient_error(task_type, est_in, "malformed response", user_id=user_id, profile=profile, pool=pool)
                 raise LLMFuseTrippedError("模型返回格式异常，请在 AI 模型设置里核对接口兼容性。") from exc
 
+            clean_text = THINK_TAG_RE.sub("", raw_text).strip()
+            tok_in, tok_out = _response_tokens(data.get("usage"), est_in, clean_text)
             if blocked:
-                self._log_usage(task_type, est_in, 0, "error", finish, user_id=user_id, profile=profile, pool=pool)
+                self._log_usage(task_type, tok_in, tok_out, "error", finish, user_id=user_id, profile=profile, pool=pool)
                 reason = ("模型明确拒绝了这次请求，未说明可确认的原因。" if finish == "refusal"
                           else "服务商返回了内容安全策略拦截标记。")
                 raise LLMRefusalError(f"{_request_phase(task_type)}未完成。{reason}可以继续查看原有资料。")
 
-            clean_text = THINK_TAG_RE.sub("", raw_text).strip()
-            u = data.get("usage") or {}
-            tok_in = int(u.get("prompt_tokens") or est_in)
-            tok_out = int(u.get("completion_tokens") or estimate_tokens(clean_text))
             self._consecutive_errors = 0
             note_tag = f"ck:{item_key}" if item_key else ""
             cost = self._log_usage(task_type, tok_in, tok_out, "ok", note_tag, user_id=user_id, profile=profile, pool=pool)
