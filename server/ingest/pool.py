@@ -49,12 +49,22 @@ def _wanted_rows(db, user_id, item_ids):
 
 
 def dispatch_ready_wanted_items(ctx, user_id: int, *, item_ids: list[int] | None = None,
-                                only_auto_download: bool = False, limit: int = 50) -> dict[str, Any]:
+                                only_auto_download: bool = False, limit: int = 50,
+                                provider: str = "") -> dict[str, Any]:
     """Reserve new wanted downloads through the ordinary selection transaction."""
+    from collections import Counter
     from server.downloads import queue
     from server.ingest.work_cards import listing, link_matches_wait_target
 
-    limit = max(1, min(100, int(limit)))
+    limit = max(1, min(500, int(limit)))
+    explicit = provider.strip()
+    if explicit and only_auto_download:
+        raise ValueError("自动派发不支持手动覆盖目标云盘。")
+    choices = ctx.downloads.choices(user_id)
+    services = choices.get('services') or []
+    if explicit and explicit not in {s['id'] for s in services}:
+        raise ValueError("所选云盘服务不可用，请刷新后重试。")
+
     def already_queued(key):
         with ctx.db.user_db() as conn:
             return conn.execute(
@@ -63,9 +73,11 @@ def dispatch_ready_wanted_items(ctx, user_id: int, *, item_ids: list[int] | None
             ).fetchone() is not None
 
     dispatched = skipped = failed = examined = 0
+    reasons = Counter()
+    missing_protos = set()
+    first_preview_note = ""
+    has_more = False
     for row in _wanted_rows(ctx.db, user_id, item_ids):
-        if dispatched >= limit:
-            break
         try:
             meta = json.loads(row['meta_json'] or '{}')
             if not isinstance(meta, dict):
@@ -74,51 +86,74 @@ def dispatch_ready_wanted_items(ctx, user_id: int, *, item_ids: list[int] | None
             continue
         if only_auto_download and meta.get('auto_download') is not True:
             continue
+        if dispatched >= limit:
+            has_more = True
+            break
         examined += 1
         try:
-            if already_queued(row['canonical_key']):
-                skipped += 1
-                continue
-            choices = ctx.downloads.choices(user_id)
-            # Restricted grants authorize explicit one-link confirmations, not automation.
             if choices.get('restricted'):
-                skipped += 1
-                continue
-            links = listing(ctx.pool, user_id, '', '', 1, 0, '', reveal=row['id']).get('items') or []
-            selected = False
-            for link in links:
-                uri = link.get('uri') or ''
-                proto = str(link.get('protocol') or '').lower()
-                provider = (choices.get('routes') or {}).get(proto)
-                if not uri or not provider or not link_matches_wait_target(link.get('marks') or [], meta.get('wait_target')):
-                    continue
-                pick = dict(item_id=row['id'], selected_uri=uri, provider=provider, use_route=True)
-                preview = ctx.downloads.planning.preview(user_id, [pick]).get('items') or []
-                if not preview or not preview[0].get('can_confirm') or preview[0].get('existing'):
-                    continue
-                try:
-                    result = ctx.downloads.planning.select(user_id, plan_revision=preview[0]['revision'],
-                                                           _wanted_auto=only_auto_download, **pick)
-                except ValueError:
-                    # A different request can reserve this work after our preview.
-                    if not already_queued(row['canonical_key']):
-                        raise
-                    skipped += 1
-                    selected = True
+                reasons['restricted'] += 1
+            elif already_queued(row['canonical_key']):
+                reasons['already_queued'] += 1
+            else:
+                links = listing(ctx.pool, user_id, '', '', 1, 0, '', reveal=row['id']).get('items') or []
+                matching = [link for link in links if link.get('uri') and
+                            link_matches_wait_target(link.get('marks') or [], meta.get('wait_target'))]
+                reason = 'no_links' if not links else 'wait_target_unmet' if not matching else ''
+                for link in matching:
+                    proto = str(link.get('protocol') or '').lower()
+                    route = (choices.get('routes') or {}).get(proto)
+                    selected_provider = explicit or route
+                    use_route = bool(route and not explicit)
+                    if not selected_provider and not only_auto_download and len(services) == 1:
+                        selected_provider = services[0]['id']
+                        use_route = False
+                    if not selected_provider:
+                        missing_protos.add(proto)
+                        reason = reason or 'no_route'
+                        continue
+                    pick = dict(item_id=row['id'], selected_uri=link['uri'], provider=selected_provider,
+                                use_route=use_route)
+                    preview = ctx.downloads.planning.preview(user_id, [pick]).get('items') or []
+                    if preview and preview[0].get('existing'):
+                        reason = 'already_queued'
+                        break
+                    if not preview or not preview[0].get('can_confirm'):
+                        reason = 'preview_blocked'
+                        if preview and not first_preview_note:
+                            first_preview_note = preview[0].get('note') or ''
+                        continue
+                    try:
+                        result = ctx.downloads.planning.select(user_id, plan_revision=preview[0]['revision'],
+                                                               _wanted_auto=only_auto_download, **pick)
+                    except ValueError:
+                        if not already_queued(row['canonical_key']):
+                            raise
+                        reason = 'already_queued'
+                        break
+                    if result.get('created'):
+                        dispatched += 1
+                        reason = ''
+                    else:
+                        reason = 'already_queued'
                     break
-                dispatched += int(bool(result.get('created')))
-                skipped += int(not result.get('created'))
-                selected = True
-                break
-            if not selected:
-                skipped += 1
+                if reason:
+                    reasons[reason] += 1
+                else:
+                    continue
+            skipped += 1
         except (ValueError, LookupError, PermissionError, sqlite3.Error):
             failed += 1
         except Exception:
-            # A receiver or its preview can be offline; never retry an uncertain submission.
+            # Never retry an uncertain submission.
             failed += 1
+    message = '已检查想看资源和目标下载去向。'
+    if not dispatched and reasons.get('no_route', 0) and reasons['no_route'] == max(reasons.values()):
+        message = '尚未设置磁力/ED2K 默认去向云盘，请先选择目标云盘，或在下载中心设置默认去向。'
     return {'ok': True, 'dispatched': dispatched, 'skipped': skipped, 'failed': failed,
-            'total_candidates': examined, 'message': '已检查想看资源和默认下载去向。'}
+            'total_candidates': examined, 'has_more': has_more, 'skip_reasons': dict(reasons),
+            'missing_route_protocols': sorted(missing_protos), 'preview_note': first_preview_note,
+            'message': message}
 
 
 def apply_radar_choice(conn, user_id: int, ck: str, state: str, now: str) -> None:

@@ -353,8 +353,25 @@ def listing(pool, uid, channel, state, limit, offset, search, *, reveal=None, on
             "(SELECT value FROM json_each(?))", args)}
         keys = [e.key for e in page]
         origins, resources, jobs, sniff_checks = _work_data(c, uid, keys)
+        if state == "wanted" and reveal is None and not only:
+            # The banner describes the whole account, independent of page and filters.
+            wanted = [g for g in idx.groups.values() if g.state == "wanted" and not g.history]
+            wanted_rows = list(idx.rows(c, uid, wanted))
+            wanted_keys = [g.key for g in wanted]
+            wanted_origins, wanted_resources, wanted_jobs, _ = _work_data(c, uid, wanted_keys)
         can_write = can_archive(account(c, uid))
     inv = pool._inventory_snapshot(uid, set(keys))
+    if state == "wanted" and reveal is None and not only:
+        all_inv = pool._inventory_snapshot(uid, set(wanted_keys))
+        ready_wanted_count = 0
+        for group, rows in wanted_rows:
+            metas = [loads(r["meta_json"]) for r in rows]
+            head = next((m for m, r in zip(metas, rows) if r["id"] == group.lead), metas[0])
+            if wanted_jobs[group.key] or pool._availability(all_inv.get(group.key), head)["target_met"]:
+                continue
+            links = _links(group.key, metas, wanted_origins[group.key], wanted_resources[group.key])
+            if any(link_matches_wait_target(link.get("marks") or [], head.get("wait_target")) for link in links):
+                ready_wanted_count += 1
     items = []
     metadata = {}
     for group, rows in groups:
@@ -370,6 +387,8 @@ def listing(pool, uid, channel, state, limit, offset, search, *, reveal=None, on
                   counts=counts, counts_by_state=counts, issues=idx.issues, selected_source=selected_source,
                   scope=scope, source_counts=badges,
                   legacy_sources={"matched": len(idx.archive.rss), "unconfirmed": len(idx.archive.uncertain)})
+    if state == "wanted" and reveal is None and not only:
+        result["ready_wanted_count"] = ready_wanted_count
     if pool.reviews:
         result["review_settings"] = pool.reviews.populate(uid, items, metadata, can_write)
     return result

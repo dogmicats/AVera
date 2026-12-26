@@ -209,6 +209,7 @@ def _dump_wait_target(target: WaitTarget | None) -> dict[str, Any] | None:
 
 class WantedDispatchPayload(BaseModel):
     limit: Any = 50
+    provider: str = Field(default="", max_length=64)
     item_ids: list[Annotated[int, Field(strict=True, gt=0, le=9223372036854775807)]] = Field(
         default_factory=list, description="Omit for all wanted items. An empty list selects none."
     )
@@ -2027,8 +2028,12 @@ def build_m3_router() -> APIRouter:
         response.headers["Cache-Control"] = "private, no-store"
         item_ids = body.item_ids if body and "item_ids" in body.model_fields_set else None
         value = body.limit if body else 50
-        limit = max(1, min(100, value)) if type(value) is int else 50
-        return dispatch_ready_wanted_items(ctx, principal.user_id, item_ids=item_ids, limit=limit)
+        limit = max(1, min(500, value)) if type(value) is int else 50
+        try:
+            return dispatch_ready_wanted_items(ctx, principal.user_id, item_ids=item_ids, limit=limit,
+                                               provider=body.provider if body else "")
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @router.post("/pool/wanted/recheck")
     def recheck_wanted_pool(

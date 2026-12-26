@@ -1737,14 +1737,27 @@ export interface WantedDispatchReadyResult {
   skipped: number;
   failed: number;
   total_candidates: number;
+  has_more?: boolean;
+  skip_reasons?: Record<string, number>;
+  missing_route_protocols?: string[];
+  preview_note?: string;
   message?: string;
 }
 
-export function dispatchReadyWantedPool(itemIds: number[], limit = 50): Promise<WantedDispatchReadyResult> {
+export function dispatchReadyWantedPool(options: {
+  itemIds?: number[];
+  limit?: number;
+  provider?: string;
+} = {}): Promise<WantedDispatchReadyResult> {
+  const payload: Record<string, unknown> = {
+    limit: options.limit ?? 50,
+  };
+  if (options.itemIds !== undefined) payload.item_ids = options.itemIds;
+  if (options.provider) payload.provider = options.provider;
   return transport.request<WantedDispatchReadyResult>('/api/v1/pool/wanted/dispatch-ready', {
     method: 'POST',
-    body: JSON.stringify({ limit, item_ids: itemIds }),
-    timeoutMs: 60000,
+    body: JSON.stringify(payload),
+    timeoutMs: 120000,
   });
 }
 
@@ -1820,6 +1833,7 @@ export async function fetchPoolItems(params: {
   search?: string;
   actor_id?: number;
 } = {}): Promise<{ items: PoolItem[]; total: number; counts: Record<string, number>;
+  ready_wanted_count?: number;
   source_counts?: Record<string, number>;
   scope?: { actor: string; total: number; visible: number; folded: number; excluded: number } | null;
   legacy_sources?: { matched: number; unconfirmed: number }; has_more: boolean }> {

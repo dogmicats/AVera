@@ -1718,7 +1718,8 @@ export const RadarPage: React.FC = () => {
   const [quickPick, setQuickPick] = useState<{ itemId: number; options: QuickVersionOption[] } | null>(null);
   const [sniffedEmptyKeys, setSniffedEmptyKeys] = useState<Record<string, boolean>>({});
   const [recheckingWanted, setRecheckingWanted] = useState(false);
-  const [dispatchingReadyWanted, setDispatchingReadyWanted] = useState(false);
+  const [dispatchingReadyWanted, setDispatchingReadyWanted] = useState<'' | 'page' | 'all'>('');
+  const [batchDispatchProvider, setBatchDispatchProvider] = useState('');
   const [actorStripExpanded, setActorStripExpanded] = useState(false);
   const [syncingFeedKey, setSyncingFeedKey] = useState('');
   const [checkingFeedStatus, setCheckingFeedStatus] = useState(false);
@@ -2524,26 +2525,50 @@ export const RadarPage: React.FC = () => {
     }
   };
 
-  const handleDispatchReadyWanted = async (itemIds: number[]) => {
-    if (dispatchingReadyWanted || busy || transport.isDemoMode() || bossMode || itemIds.length === 0) return;
-    setDispatchingReadyWanted(true);
+  const handleDispatchReadyWanted = async (scope: 'page' | 'all', itemIds?: number[]) => {
+    if (dispatchingReadyWanted || busy || transport.isDemoMode() || bossMode) return;
+    if (scope === 'page' && (!itemIds || itemIds.length === 0)) return;
+    const services = liveChoices?.services ?? [];
+    const effectiveProvider = batchDispatchProvider.trim();
+    if (!effectiveProvider && !defaultRouteSummary.ready && services.length > 1) {
+      pushToast('请先在左侧选择要发往的目标云盘，或点击「设置默认去向」为磁力/ED2K 指定默认云盘', 'info');
+      return;
+    }
+    setDispatchingReadyWanted(scope);
     try {
-      const res = await dispatchReadyWantedPool(itemIds, 50);
+      const res = await dispatchReadyWantedPool({
+        ...(scope === 'page' ? { itemIds, limit: Math.max(50, itemIds?.length ?? 50) } : { limit: 500 }),
+        ...(effectiveProvider ? { provider: effectiveProvider } : {}),
+      });
       transfersChanged();
+      const scopeLabel = scope === 'all' ? '全部想看页' : '当前页';
+      const skipLabels: Record<string, string> = {
+        no_route: '未指定目标云盘/默认去向',
+        already_queued: '已在下载队列',
+        wait_target_unmet: '暂未达到所选版本条件',
+        no_links: '暂无可用链接',
+        preview_blocked: res.preview_note ? `云盘目录/状态受限：${res.preview_note}` : '云盘未就绪或目录未配置',
+        restricted: '受限模式不支持批量派发',
+      };
+      const reasonEntries = Object.entries(res.skip_reasons ?? {}).filter(([, cnt]) => cnt > 0);
+      const skipDetail = reasonEntries.length > 0
+        ? reasonEntries.map(([k, cnt]) => `${skipLabels[k] || k} ${cnt} 部`).join('、')
+        : '已在队列或暂不满足条件';
       const parts = [
-        res.dispatched > 0 ? `当前页已新入队 ${res.dispatched} 部发往云盘` : '',
-        res.skipped > 0 ? `跳过 ${res.skipped} 部（已在队列或待条件）` : '',
+        res.dispatched > 0 ? `${scopeLabel}已新入队 ${res.dispatched} 部发往云盘` : '',
+        res.skipped > 0 ? `跳过 ${res.skipped} 部（${skipDetail}）` : '',
         res.failed > 0 ? `${res.failed} 部提交失败` : '',
+        res.has_more ? '仍有剩余影片待发，可再次点击继续' : '',
       ].filter(Boolean);
       const summary = parts.length > 0
-        ? (res.dispatched > 0 ? parts.join('，') : `当前页未新入队，${parts.join('，')}`)
-        : (res.message || '当前页暂无可立即发往云盘的想看项');
+        ? (res.dispatched > 0 ? parts.join('，') : `${scopeLabel}未新入队，${parts.join('，')}`)
+        : (res.message || `${scopeLabel}暂无可立即发往云盘的想看项`);
       pushToast(summary, res.dispatched > 0 ? 'accent' : res.failed > 0 ? 'danger' : 'info');
       await refreshPoolAndRadar();
     } catch (e) {
       pushToast(`批量发往云盘失败，${radarError(e)}`, 'danger');
     } finally {
-      setDispatchingReadyWanted(false);
+      setDispatchingReadyWanted('');
     }
   };
 
@@ -4427,23 +4452,96 @@ export const RadarPage: React.FC = () => {
               const links = resolveCardResources(it);
               return links.length > 0 || (it.work?.resource_count ?? 0) > 0;
             }).map((it) => it.id);
-            if (readyWantedIds.length <= 0) return null;
+            const allReadyCount = Math.max(readyWantedIds.length, poolRes?.ready_wanted_count ?? 0);
+            if (allReadyCount <= 0) return null;
+            const services = liveChoices?.services ?? [];
+            const needPickProvider = !defaultRouteSummary.ready && services.length > 1;
+            const showAllBtn = allReadyCount > readyWantedIds.length;
             return (
               <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[rgba(245,196,105,0.38)] bg-[rgba(245,196,105,0.09)] px-3.5 py-2.5 text-xs">
                 <div className="flex items-center gap-2 text-white">
                   <Zap className="size-4 shrink-0 text-[var(--gold)]" />
                   <span>
-                    当前页发现 <strong className="text-[var(--gold)] tabular-nums">{readyWantedIds.length}</strong> 部已有可用资源但尚未下载的想看影片，可直接一键将当前页发往云盘（自动去重，不重复入队）。
+                    {readyWantedIds.length > 0 && showAllBtn ? (
+                      <>
+                        当前页发现 <strong className="text-[var(--gold)] tabular-nums">{readyWantedIds.length}</strong> 部（全部想看共{' '}
+                        <strong className="text-[var(--gold)] tabular-nums">{allReadyCount}</strong> 部）已有可用资源但尚未下载的想看影片，可一键发往云盘（自动去重）。
+                      </>
+                    ) : readyWantedIds.length === 0 ? (
+                      <>
+                        全部想看中共有 <strong className="text-[var(--gold)] tabular-nums">{allReadyCount}</strong> 部已有可用资源但尚未下载的影片，可直接一键全部发往云盘（自动去重）。
+                      </>
+                    ) : (
+                      <>
+                        当前页发现 <strong className="text-[var(--gold)] tabular-nums">{readyWantedIds.length}</strong> 部已有可用资源但尚未下载的想看影片，可直接一键发往云盘（自动去重）。
+                      </>
+                    )}
+                    {needPickProvider && !batchDispatchProvider && (
+                      <span className="ml-1.5 text-[var(--gold)]">
+                        未设默认去向，请先在右侧选择云盘或{' '}
+                        <button
+                          type="button"
+                          onClick={() => navigate('/downloads?settings=1')}
+                          className="cursor-pointer underline hover:text-white"
+                        >
+                          设置默认去向
+                        </button>
+                      </span>
+                    )}
                   </span>
                 </div>
-                <PrimaryCta
-                  size="sm"
-                  disabled={dispatchingReadyWanted || busy}
-                  onClick={() => void handleDispatchReadyWanted(readyWantedIds)}
-                >
-                  <Download className="size-3.5" />
-                  {dispatchingReadyWanted ? '正在发往云盘…' : '当前页一键发往云盘'}
-                </PrimaryCta>
+                <div className="flex flex-wrap items-center gap-2">
+                  {services.length > 1 && (
+                    <select
+                      aria-label="选择批量发往的目标云盘"
+                      value={batchDispatchProvider}
+                      onChange={(e) => setBatchDispatchProvider(e.target.value)}
+                      className={`h-8 rounded-full border px-3 text-xs text-white outline-none transition ${
+                        needPickProvider && !batchDispatchProvider
+                          ? 'border-[rgba(245,196,105,0.72)] bg-[rgba(245,196,105,0.16)]'
+                          : 'border-[var(--stroke)] bg-[var(--bg-root)]'
+                      }`}
+                    >
+                      <option value="">
+                        {defaultRouteSummary.ready ? `按默认去向（${defaultRouteSummary.summary}）` : '选择目标云盘…'}
+                      </option>
+                      {services.map((svc) => (
+                        <option key={svc.id} value={svc.id}>
+                          发往 {svc.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  {readyWantedIds.length > 0 && showAllBtn && (
+                    <GlassCapsule
+                      size="sm"
+                      disabled={Boolean(dispatchingReadyWanted) || busy}
+                      onClick={() => void handleDispatchReadyWanted('page', readyWantedIds)}
+                    >
+                      <Download className="size-3.5" />
+                      {dispatchingReadyWanted === 'page' ? '正在发送当前页…' : `仅当前页（${readyWantedIds.length} 部）`}
+                    </GlassCapsule>
+                  )}
+                  <PrimaryCta
+                    size="sm"
+                    disabled={Boolean(dispatchingReadyWanted) || busy}
+                    onClick={() =>
+                      void handleDispatchReadyWanted(
+                        showAllBtn || readyWantedIds.length === 0 ? 'all' : 'page',
+                        showAllBtn || readyWantedIds.length === 0 ? undefined : readyWantedIds,
+                      )
+                    }
+                  >
+                    <Download className="size-3.5" />
+                    {dispatchingReadyWanted === 'all'
+                      ? '正在发送全部页…'
+                      : dispatchingReadyWanted === 'page'
+                        ? '正在发往云盘…'
+                        : showAllBtn || readyWantedIds.length === 0
+                          ? `全部页一键发往云盘（${allReadyCount} 部）`
+                          : `一键发往云盘（${readyWantedIds.length} 部）`}
+                  </PrimaryCta>
+                </div>
               </div>
             );
           })()}
