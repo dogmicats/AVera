@@ -183,6 +183,8 @@ class _SubtitleWorkbenchPageState extends State<SubtitleWorkbenchPage> {
 class OfflinePage extends StatelessWidget {
   const OfflinePage({super.key});
 
+  static const _statusText = {'done': '已完成', 'run': '下载中', 'pause': '已暂停', 'fail': '下载失败'};
+
   @override
   Widget build(BuildContext context) {
     final app = AveraAppScope.of(context);
@@ -252,64 +254,74 @@ class OfflinePage extends StatelessWidget {
                     )
                   else
                     for (final t in app.offlineTasks)
-                      Container(
-                        margin: const EdgeInsets.only(bottom: 10),
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: pal.card,
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: AveraTokens.stroke),
-                        ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    '${t.number} · ${t.title}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary),
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    '状态：${t.status} · ${sizeText(t.doneBytes)}${t.totalBytes > 0 ? " / ${sizeText(t.totalBytes)}" : ""}',
-                                    style: const TextStyle(fontSize: 11, color: AveraTokens.textDim),
-                                  ),
-                                  if (t.status == 'run') ...[
-                                    const SizedBox(height: 6),
-                                    LinearProgressIndicator(value: t.ratio, color: pal.accent, backgroundColor: pal.cardHi),
-                                  ],
-                                ],
-                              ),
+                      Builder(
+                        builder: (context) {
+                          final playable = app.hasValidOfflineFile(t);
+                          final err = app.offlineTaskError(t);
+                          final showErr = t.status == 'fail' || (t.status == 'done' && !playable);
+                          final label = t.status == 'done' && !playable ? '文件失效' : (_statusText[t.status] ?? '等待中');
+                          return Container(
+                            margin: const EdgeInsets.only(bottom: 10),
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: pal.card,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: AveraTokens.stroke),
                             ),
-                            if (t.status == 'done' && t.localPath.isNotEmpty)
-                              IconButton(
-                                icon: Icon(Icons.play_circle_fill_rounded, color: pal.accent),
-                                onPressed: () => Navigator.of(context).push(
-                                  MaterialPageRoute(
-                                    builder: (_) => AveraPlayerPage(
-                                      canonicalKey: t.canonicalKey,
-                                      number: t.number,
-                                      title: t.title,
-                                      streamUrl: t.localPath,
-                                      fileKey: t.fileKey,
-                                    ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text('${t.number} · ${t.title}', maxLines: 1, overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary)),
+                                      const SizedBox(height: 4),
+                                      Text('状态：$label · ${sizeText(t.doneBytes)}${t.totalBytes > 0 ? " / ${sizeText(t.totalBytes)}" : ""}',
+                                          style: const TextStyle(fontSize: 11, color: AveraTokens.textDim)),
+                                      if (showErr) ...[
+                                        const SizedBox(height: 3),
+                                        Text(err.isNotEmpty ? err : (t.status == 'done' ? '本地文件已丢失或无效，请重新下载' : '下载未完成，请点击重试'),
+                                            maxLines: 2, overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(fontSize: 11, color: AveraTokens.danger)),
+                                      ],
+                                      if (t.status == 'run') ...[
+                                        const SizedBox(height: 6),
+                                        LinearProgressIndicator(value: t.totalBytes > 0 ? t.ratio : null, color: pal.accent, backgroundColor: pal.cardHi),
+                                      ],
+                                    ],
                                   ),
                                 ),
-                              )
-                            else if (t.status == 'run')
-                              IconButton(
-                                icon: const Icon(Icons.pause_rounded, color: AveraTokens.textDim),
-                                onPressed: () => app.pauseOfflineTask(t),
-                              ),
-                            IconButton(
-                              icon: const Icon(Icons.delete_outline_rounded, color: AveraTokens.danger),
-                              onPressed: () => app.removeOfflineTask(t),
+                                if (playable)
+                                  IconButton(
+                                    icon: Icon(Icons.play_circle_fill_rounded, color: pal.accent),
+                                    onPressed: () => Navigator.of(context).push(
+                                      MaterialPageRoute(
+                                        builder: (_) => AveraPlayerPage(
+                                          canonicalKey: t.canonicalKey, number: t.number, title: t.title, streamUrl: t.localPath, fileKey: t.fileKey,
+                                        ),
+                                      ),
+                                    ),
+                                  )
+                                else if (t.status == 'run')
+                                  IconButton(icon: const Icon(Icons.pause_rounded, color: AveraTokens.textDim), onPressed: () => app.pauseOfflineTask(t))
+                                else
+                                  IconButton(
+                                    icon: Icon(t.status == 'pause' ? Icons.play_arrow_rounded : Icons.refresh_rounded, color: pal.accent),
+                                    onPressed: () async {
+                                      final msg = await app.enqueueOfflineDownload(
+                                        canonicalKey: t.canonicalKey, fileKey: t.fileKey, number: t.number, title: t.title, streamUrl: t.url, poster: t.poster,
+                                      );
+                                      if (context.mounted && msg.isNotEmpty) {
+                                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+                                      }
+                                    },
+                                  ),
+                                IconButton(icon: const Icon(Icons.delete_outline_rounded, color: AveraTokens.danger), onPressed: () => app.removeOfflineTask(t)),
+                              ],
                             ),
-                          ],
-                        ),
+                          );
+                        },
                       ),
                 ],
               ),

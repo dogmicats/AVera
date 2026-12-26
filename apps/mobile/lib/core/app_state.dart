@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
@@ -71,6 +72,11 @@ class AveraAppState extends ChangeNotifier {
   int offlineMaxGb = 8;
   List<OfflineTask> offlineTasks = const [];
   final Map<String, bool> _cancelDownloads = <String, bool>{};
+  final Map<String, int> _runningBytes = <String, int>{};
+  final Map<String, String> _offlineErrors = <String, String>{};
+  int _sessionGen = 0;
+  String _localScope = '';
+  String get localScope => _localScope;
 
   // Global refresh epoch so tabs re-fetch after edits/favorites
   int refreshEpoch = 0;
@@ -108,12 +114,11 @@ class AveraAppState extends ChangeNotifier {
     playerBgPlay = storage.playerBgPlay;
     shortsPosterBg = storage.shortsPosterBg;
     subStyle = storage.subStyle;
-    shortsLikes
-      ..clear()
-      ..addAll(storage.shortsLikes);
     offlineWifiOnly = storage.offlineWifiOnly;
     offlineMaxGb = storage.offlineMaxGb;
-    offlineTasks = storage.readOfflineTasks();
+    if (api.hasAuth || username.isNotEmpty) {
+      _applyScope(storage.localScope.isNotEmpty ? storage.localScope : _deriveFallbackScope(), bumpGen: false);
+    }
 
     initialized = true;
     notifyListeners();
@@ -137,10 +142,7 @@ class AveraAppState extends ChangeNotifier {
           await _syncAfterLogin();
         } on ApiException catch (e) {
           if (e.statusCode == 401 || e.statusCode == 403) {
-            connected = false;
-            api.token = '';
-            currentUser = const UserAccount();
-            await storage.clearAuth();
+            await _clearLocalSession();
             if (e.statusCode == 403) {
               connectionError = e.message;
             }
@@ -150,6 +152,9 @@ class AveraAppState extends ChangeNotifier {
         }
       } else {
         connected = false;
+        if (username.isEmpty && _localScope.isNotEmpty) {
+          _applyScope('');
+        }
       }
       // Record permanent server_id silently for future LAN IP-change self-healing
       unawaited(_captureServerId());
@@ -198,6 +203,13 @@ class AveraAppState extends ChangeNotifier {
           connecting = false;
           notifyListeners();
           return connected;
+        } on ApiException catch (e2) {
+          if (e2.statusCode == 401 || e2.statusCode == 403) {
+            await _clearLocalSession();
+            if (e2.statusCode == 403) connectionError = e2.message;
+          } else {
+            connectionError = '无法连接服务器（已尝试局域网与公网地址）：$e2';
+          }
         } catch (e2) {
           connectionError = '无法连接服务器（已尝试局域网与公网地址）：$e2';
         }
@@ -222,22 +234,80 @@ class AveraAppState extends ChangeNotifier {
     } catch (_) {}
   }
 
+  String _taskKey(String ck, String fk) => '$ck::$fk';
+  String _encodeScope(String raw) =>
+      raw.trim().isEmpty ? '' : base64Url.encode(utf8.encode(raw.trim())).replaceAll('=', '');
+
+  String _deriveFallbackScope() {
+    final raw = api.activeBase.isNotEmpty
+        ? api.activeBase
+        : (api.mode == 'wan'
+            ? (api.wanUrl.isNotEmpty ? api.wanUrl : api.lanUrl)
+            : (api.lanUrl.isNotEmpty ? api.lanUrl : api.wanUrl));
+    final base = raw.trim().replaceAll(RegExp(r'/+$'), '').toLowerCase();
+    final uname = (currentUser.username.isNotEmpty ? currentUser.username : username).trim().toLowerCase();
+    if (base.isEmpty || (currentUser.id <= 0 && uname.isEmpty)) return '';
+    final libs = currentUser.allowedLibraryIds == null
+        ? '*'
+        : (List<String>.from(currentUser.allowedLibraryIds!)..sort()).join(',');
+    return _encodeScope('fb|$base|${currentUser.id}|$uname|$libs');
+  }
+
+  bool _isCurrentSession(int gen, String scope, String account) =>
+      gen == _sessionGen && scope == _localScope && account == username;
+
+  void _resetScopedState({bool clearSession = false}) {
+    _cancelDownloads.updateAll((_, _) => true);
+    _runningBytes.clear();
+    _offlineErrors.clear();
+    _localScope = '';
+    prefetchedShorts = const [];
+    shortsFetchedAt = null;
+    shortsLikes.clear();
+    offlineTasks = const [];
+    if (clearSession) {
+      libraries = const [];
+      favoriteKeys.clear();
+    }
+  }
+
+  void _applyScope(String nextScope, {bool bumpGen = true}) {
+    if (nextScope == _localScope) return;
+    if (bumpGen && _localScope.isNotEmpty) _sessionGen++;
+    _resetScopedState();
+    _localScope = nextScope;
+    unawaited(storage.setLocalScope(nextScope));
+    if (nextScope.isEmpty) return;
+    shortsLikes.addAll(storage.readShortsLikes(scope: nextScope));
+    offlineTasks = storage
+        .readOfflineTasks(scope: nextScope)
+        .map((t) => t.status == 'run' ? t.copyWith(status: 'pause') : t)
+        .toList();
+  }
+
   Future<void> refreshMe() async {
+    final gen = _sessionGen;
     final meRes = await api.me();
+    if (gen != _sessionGen) return;
     final u = (meRes['user'] as Map<String, dynamic>?) ?? meRes;
     currentUser = UserAccount.fromJson(u);
     username = currentUser.username.isNotEmpty ? currentUser.username : username;
     role = currentUser.role;
+    final rawScope = meRes['local_scope'] is String ? (meRes['local_scope'] as String).trim() : '';
+    _applyScope(rawScope.isNotEmpty ? _encodeScope('s|$rawScope') : _deriveFallbackScope());
     unawaited(storage.writeUserMeta(username, role));
     notifyListeners();
   }
 
   Future<void> _syncAfterLogin() async {
+    final gen = _sessionGen;
+    final scope = _localScope;
     try {
       final results = await Future.wait([
         api.listLibraries(),
         api.getPreferences(),
       ]);
+      if (gen != _sessionGen || scope != _localScope) return;
       libraries = results[0] as List<LibraryInfo>;
       final cloudPrefs = results[1] as UserPreferences;
       preferences = cloudPrefs;
@@ -249,6 +319,7 @@ class AveraAppState extends ChangeNotifier {
       await storage.setCardTitleSeparator(cloudPrefs.cardTitleSeparator);
       await storage.setHomeModules(cloudPrefs.homeModules);
     } catch (_) {}
+    if (gen != _sessionGen || scope != _localScope) return;
     // Warm shorts feed in background for 0ms entry
     unawaited(prefetchShorts());
   }
@@ -260,10 +331,10 @@ class AveraAppState extends ChangeNotifier {
     String? serverId,
   }) async {
     String clean(String url) => url.trim().replaceAll(RegExp(r'/+$'), '');
-    if (api.hasAuth && (clean(lanUrl) != clean(api.lanUrl) ||
-        clean(wanUrl) != clean(api.wanUrl))) {
-      await _clearLocalSession();
-    }
+    final serverChanged = clean(lanUrl) != clean(api.lanUrl) ||
+        clean(wanUrl) != clean(api.wanUrl) ||
+        (serverId != null && serverId.isNotEmpty && lastServerId.isNotEmpty && serverId != lastServerId);
+    if (serverChanged) await _clearLocalSession();
     await storage.saveConnection(lanUrl: lanUrl, wanUrl: wanUrl, mode: mode, serverId: serverId);
     api.lanUrl = storage.lanUrl;
     api.wanUrl = storage.wanUrl;
@@ -302,15 +373,24 @@ class AveraAppState extends ChangeNotifier {
     String user = '',
     String userRole = 'admin',
   }) async {
+    _sessionGen++;
+    _resetScopedState(clearSession: true);
+    if (user.isEmpty || currentUser.username != user) {
+      currentUser = UserAccount(username: user, role: userRole);
+    }
     api.token = bearerToken;
     username = user;
     role = userRole;
+    await storage.setLocalScope('');
     await storage.writeToken(bearerToken);
     await storage.writeUserMeta(username, role);
     connected = true;
+    final gen = _sessionGen;
     try {
       await refreshMe();
     } catch (_) {}
+    if (gen != _sessionGen) return;
+    if (_localScope.isEmpty) _applyScope(_deriveFallbackScope(), bumpGen: false);
     await _syncAfterLogin();
     unawaited(_captureServerId());
     bumpRefresh();
@@ -325,6 +405,8 @@ class AveraAppState extends ChangeNotifier {
   }
 
   Future<void> _clearLocalSession() async {
+    _sessionGen++;
+    _resetScopedState(clearSession: true);
     api.token = '';
     connected = false;
     username = '';
@@ -444,25 +526,30 @@ class AveraAppState extends ChangeNotifier {
   }
 
   Future<void> toggleShortsLike(String canonicalKey) async {
+    if (_localScope.isEmpty) return;
     if (shortsLikes.contains(canonicalKey)) {
       shortsLikes.remove(canonicalKey);
     } else {
       shortsLikes.add(canonicalKey);
     }
-    await storage.setShortsLikes(shortsLikes.toList());
+    await storage.setShortsLikes(shortsLikes.toList(), scope: _localScope);
     notifyListeners();
   }
 
   Future<void> prefetchShorts({bool force = false}) async {
-    if (!isLoggedIn) return;
+    if (!isLoggedIn || _localScope.isEmpty) return;
     if (!force &&
         prefetchedShorts.isNotEmpty &&
         shortsFetchedAt != null &&
         DateTime.now().difference(shortsFetchedAt!).inSeconds < 120) {
       return;
     }
+    final gen = _sessionGen;
+    final scope = _localScope;
     try {
-      prefetchedShorts = await api.getShortsFeed(limit: 16);
+      final clips = await api.getShortsFeed(limit: 16);
+      if (gen != _sessionGen || scope != _localScope || !isLoggedIn) return;
+      prefetchedShorts = clips;
       shortsFetchedAt = DateTime.now();
     } catch (_) {}
   }
@@ -481,14 +568,28 @@ class AveraAppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  int get offlineTotalBytes =>
-      offlineTasks.fold<int>(0, (acc, t) => acc + (t.status == 'done' ? t.totalBytes : t.doneBytes));
+  int get _offlineQuotaBytes => offlineMaxGb <= 0 ? 0 : offlineMaxGb * 1024 * 1024 * 1024;
+  int _taskFootprint(OfflineTask t) =>
+      _runningBytes['$_sessionGen::${_taskKey(t.canonicalKey, t.fileKey)}'] ??
+      (t.status == 'done' ? t.totalBytes : t.doneBytes);
+  int get offlineTotalBytes => offlineTasks.fold<int>(0, (acc, t) => acc + _taskFootprint(t));
+  int _quotaUsedExcluding(String key) => offlineTasks.fold<int>(
+      0, (acc, t) => _taskKey(t.canonicalKey, t.fileKey) == key ? acc : acc + _taskFootprint(t));
+  String offlineTaskError(OfflineTask task) => _offlineErrors[_taskKey(task.canonicalKey, task.fileKey)] ?? '';
+
+  bool hasValidOfflineFile(OfflineTask t) {
+    if (t.status != 'done' || t.localPath.isEmpty || t.doneBytes <= 0) return false;
+    try {
+      final f = File(t.localPath);
+      return f.existsSync() && f.lengthSync() > 0;
+    } catch (_) {
+      return false;
+    }
+  }
 
   OfflineTask? findOfflineTask(String canonicalKey, [String? fileKey]) {
     for (final t in offlineTasks) {
-      if (t.canonicalKey == canonicalKey && (fileKey == null || t.fileKey == fileKey)) {
-        return t;
-      }
+      if (t.canonicalKey == canonicalKey && (fileKey == null || t.fileKey == fileKey)) return t;
     }
     return null;
   }
@@ -501,19 +602,22 @@ class AveraAppState extends ChangeNotifier {
     required String streamUrl,
     String poster = '',
   }) async {
-    if (offlineWifiOnly) {
-      final onWifi = await PlaybackPlatformBridge.instance.isOnWifi();
-      if (!onWifi) {
-        return '已开启「仅 Wi-Fi 下载」，请连接 Wi-Fi 后再试';
-      }
+    final gen = _sessionGen, scope = _localScope;
+    if (scope.isEmpty) return '请先登录账号后再下载';
+    if (offlineWifiOnly && !await PlaybackPlatformBridge.instance.isOnWifi()) {
+      return '已开启「仅 Wi-Fi 下载」，请连接 Wi-Fi 后再试';
     }
-    if (offlineMaxGb > 0 && offlineTotalBytes > offlineMaxGb * 1024 * 1024 * 1024) {
+    if (_sessionGen != gen || _localScope != scope) return '账号状态已变更，请重试';
+    final existing = findOfflineTask(canonicalKey, fileKey);
+    if (existing != null) {
+      if (existing.status == 'run') return '正在下载中';
+      if (existing.status == 'done' && hasValidOfflineFile(existing)) return '该版本已缓存到本机';
+    }
+    final limit = _offlineQuotaBytes;
+    if (limit > 0 && offlineTotalBytes >= limit) {
       return '离线空间已达配额上限（$offlineMaxGb GB），请先清理旧缓存';
     }
-    final existing = findOfflineTask(canonicalKey, fileKey);
-    if (existing != null && (existing.status == 'done' || existing.status == 'run')) {
-      return existing.status == 'done' ? '该版本已缓存到本机' : '正在下载中';
-    }
+    final keep = existing != null && existing.status != 'done';
     final task = OfflineTask(
       canonicalKey: canonicalKey,
       fileKey: fileKey,
@@ -521,88 +625,206 @@ class AveraAppState extends ChangeNotifier {
       number: number,
       url: api.resolveUrl(streamUrl),
       poster: poster,
+      localPath: keep ? existing.localPath : '',
       status: 'run',
+      doneBytes: keep ? existing.doneBytes : 0,
+      totalBytes: keep ? existing.totalBytes : 0,
     );
-    offlineTasks = [
-      ...offlineTasks.where((t) => !(t.canonicalKey == canonicalKey && t.fileKey == fileKey)),
-      task,
-    ];
-    await storage.saveOfflineTasks(offlineTasks);
+    _offlineErrors.remove(_taskKey(canonicalKey, fileKey));
+    offlineTasks = [...offlineTasks.where((t) => !(t.canonicalKey == canonicalKey && t.fileKey == fileKey)), task];
+    await storage.saveOfflineTasks(offlineTasks, scope: scope);
+    if (_sessionGen != gen || _localScope != scope) return '账号状态已变更，请重试';
+    if (!offlineTasks.any((t) => identical(t, task))) return '下载任务已取消';
     notifyListeners();
     unawaited(_runOfflineDownload(task));
     return '已加入离线下载队列';
   }
 
+  bool _looksLikeNonMedia(List<int> b) {
+    int i = (b.length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) ? 3 : 0;
+    while (i < b.length && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13)) i++;
+    if (i >= b.length) return false;
+    final h = String.fromCharCodes(b.sublist(i, i + 24 < b.length ? i + 24 : b.length)).toLowerCase();
+    return h.startsWith('<!doctype') || h.startsWith('<html') || h.startsWith('<head') ||
+        h.startsWith('<body') || h.startsWith('<?xml') ||
+        (h.startsWith('{') && (h.contains('"error"') || h.contains('"detail"')));
+  }
+
   Future<void> _runOfflineDownload(OfflineTask task) async {
-    final key = '${task.canonicalKey}::${task.fileKey}';
-    _cancelDownloads[key] = false;
+    final gen = _sessionGen, scope = _localScope, account = username, token = api.token;
+    if (scope.isEmpty) return;
+    final taskKey = _taskKey(task.canonicalKey, task.fileKey), runId = '$gen::$taskKey';
+    final client = http.Client();
+    IOSink? sink;
+    bool sinkOpened = false;
+    int startByte = 0, received = 0, total = 0;
+    String filePath = '';
+
+    Future<void> stop(String st, int bytes, {int? tot, String? err}) async {
+      final s = sink;
+      sink = null;
+      var diskErr = false;
+      if (s != null) {
+        try { await s.flush(); } catch (_) { diskErr = true; }
+        try { await s.close(); } catch (_) { diskErr = true; }
+      }
+      if (diskErr || st == 'done') {
+        var actual = 0;
+        try { final f = filePath.isEmpty ? null : File(filePath); if (f != null && await f.exists()) actual = await f.length(); } catch (_) { diskErr = true; }
+        if (diskErr || (st == 'done' && (actual != bytes || actual <= 0))) { st = 'fail'; err = '本地写入失败，请检查存储空间后重试'; bytes = actual; tot = total; }
+      }
+      if (!_isCurrentSession(gen, scope, account)) return;
+      _runningBytes.remove(runId);
+      if (err != null) {
+        _offlineErrors[taskKey] = err;
+      } else if (st != 'fail') {
+        _offlineErrors.remove(taskKey);
+      }
+      _updateTask(task.canonicalKey, task.fileKey,
+          (t) => t.copyWith(status: st, doneBytes: bytes, totalBytes: tot ?? total, localPath: bytes > 0 ? filePath : ''),
+          gen, scope, account);
+    }
+
+    _cancelDownloads[runId] = false;
     try {
       final dir = await getApplicationDocumentsDirectory();
-      final dlDir = Directory('${dir.path}/avera_offline');
+      final dlDir = Directory('${dir.path}/avera_offline/$scope');
       if (!await dlDir.exists()) await dlDir.create(recursive: true);
       final safeName = '${task.canonicalKey}_${task.fileKey}'.replaceAll(RegExp(r'[^A-Za-z0-9_\-]'), '_');
       final file = File('${dlDir.path}/$safeName.mp4');
-      int startByte = await file.exists() ? await file.length() : 0;
+      filePath = file.path;
+      startByte = await file.exists() ? await file.length() : 0;
+      if (!_isCurrentSession(gen, scope, account)) return;
+      _runningBytes[runId] = startByte;
 
       final req = http.Request('GET', Uri.parse(task.url));
-      if (api.token.isNotEmpty) {
-        req.headers['Authorization'] = 'Bearer ${api.token}';
-      }
-      if (startByte > 0) {
-        req.headers['Range'] = 'bytes=$startByte-';
-      }
-      final resp = await http.Client().send(req);
-      final contentLen = resp.contentLength ?? 0;
-      final total = resp.statusCode == 206 ? startByte + contentLen : contentLen;
-      final sink = file.openWrite(mode: resp.statusCode == 206 ? FileMode.append : FileMode.write);
-      int received = resp.statusCode == 206 ? startByte : 0;
-      DateTime lastNotify = DateTime.now();
+      if (token.isNotEmpty) req.headers['Authorization'] = 'Bearer $token';
+      if (startByte > 0) req.headers['Range'] = 'bytes=$startByte-';
+      final resp = await client.send(req);
+      if (!_isCurrentSession(gen, scope, account)) return;
+      if (_cancelDownloads[runId] == true) { await stop('pause', startByte); return; }
 
-      await for (final chunk in resp.stream) {
-        if (_cancelDownloads[key] == true) {
-          await sink.close();
-          _updateTask(task.canonicalKey, task.fileKey, (t) => t.copyWith(status: 'pause', doneBytes: received, totalBytes: total));
+      final code = resp.statusCode;
+      if (code != 200 && code != 206) {
+        final msg = (code == 401 || code == 403) ? '登录已失效或无下载权限（HTTP $code）'
+            : code == 404 ? '片源不存在（HTTP 404）' : code == 503 ? '服务暂不可用（HTTP 503）'
+            : code == 416 ? '断点区间无效（HTTP 416）' : '下载失败（HTTP $code）';
+        await stop('fail', startByte, err: msg);
+        return;
+      }
+      final ct = (resp.headers['content-type'] ?? '').toLowerCase().split(';').first.trim();
+      if (ct.startsWith('text/') || ct == 'application/json' || ct.endsWith('+json') ||
+          ct == 'application/xml' || ct == 'application/xhtml+xml') {
+        await stop('fail', startByte, err: '服务端返回非媒体内容，请检查登录后重试');
+        return;
+      }
+
+      final bool isAppend;
+      int? expectedBodyLen;
+      if (code == 206) {
+        final m = RegExp(r'^bytes\s+(\d+)-(\d+)/(\d+)$', caseSensitive: false)
+            .firstMatch((resp.headers['content-range'] ?? '').trim());
+        if (m == null) { await stop('fail', startByte, err: '服务端返回无效断点区间，请重试'); return; }
+        final rStart = int.parse(m.group(1)!), rEnd = int.parse(m.group(2)!), rTotal = int.parse(m.group(3)!);
+        expectedBodyLen = rEnd - rStart + 1;
+        if (rStart != startByte || rEnd < rStart || rEnd + 1 != rTotal ||
+            (resp.contentLength != null && resp.contentLength != expectedBodyLen)) {
+          await stop('fail', startByte, err: '断点区间校验失败，请重试');
           return;
         }
-        sink.add(chunk);
-        received += chunk.length;
+        isAppend = true; total = rTotal; received = startByte;
+      } else {
+        if (resp.contentLength == 0) { await stop('fail', startByte, err: '下载响应为空，请重试'); return; }
+        isAppend = false;
+        expectedBodyLen = (resp.contentLength != null && resp.contentLength! > 0) ? resp.contentLength : null;
+        total = expectedBodyLen ?? 0; received = 0;
+      }
+
+      final initLimit = _offlineQuotaBytes;
+      if (initLimit > 0 && total > 0 && _quotaUsedExcluding(taskKey) + total > initLimit) {
+        await stop('fail', startByte, err: '超出离线空间配额（$offlineMaxGb GB），请先清理旧缓存');
+        return;
+      }
+      if (total > 0) _runningBytes[runId] = total;
+
+      int bodyReceived = 0;
+      DateTime lastNotify = DateTime.now();
+      await for (final chunk in resp.stream) {
+        if (!_isCurrentSession(gen, scope, account)) return;
+        if (_cancelDownloads[runId] == true) { await stop('pause', sinkOpened ? received : startByte); return; }
+        if (chunk.isEmpty) continue;
+        if (sink == null && _looksLikeNonMedia(chunk)) {
+          await stop('fail', startByte, err: '服务端返回登录页或错误内容，请重试');
+          return;
+        }
+        if (expectedBodyLen != null && bodyReceived + chunk.length > expectedBodyLen) {
+          await stop('fail', sinkOpened ? received : startByte, err: '响应长度异常，请重试');
+          return;
+        }
+        final nextReceived = received + chunk.length;
+        final curLimit = _offlineQuotaBytes;
+        if (curLimit > 0 && _quotaUsedExcluding(taskKey) + nextReceived > curLimit) {
+          await stop('fail', sinkOpened ? received : startByte, err: '超出离线空间配额（$offlineMaxGb GB），请先清理旧缓存');
+          return;
+        }
+        final activeSink = sink ??= file.openWrite(mode: isAppend ? FileMode.append : FileMode.write);
+        sinkOpened = true;
+        received = nextReceived;
+        bodyReceived += chunk.length;
+        if (total == 0 || received > total) _runningBytes[runId] = received;
+        activeSink.add(chunk);
         if (DateTime.now().difference(lastNotify).inMilliseconds > 350) {
           lastNotify = DateTime.now();
-          _updateTask(
-            task.canonicalKey,
-            task.fileKey,
-            (t) => t.copyWith(status: 'run', doneBytes: received, totalBytes: total, localPath: file.path),
-          );
+          _updateTask(task.canonicalKey, task.fileKey,
+              (t) => t.copyWith(status: 'run', doneBytes: received, totalBytes: total, localPath: filePath),
+              gen, scope, account);
         }
       }
-      await sink.close();
-      _updateTask(
-        task.canonicalKey,
-        task.fileKey,
-        (t) => t.copyWith(status: 'done', doneBytes: received, totalBytes: received, localPath: file.path),
-      );
+
+      if (!_isCurrentSession(gen, scope, account)) return;
+      if (bodyReceived <= 0) { await stop('fail', startByte, err: '下载响应为空，请重试'); return; }
+      if ((expectedBodyLen != null && bodyReceived != expectedBodyLen) || (total > 0 && received != total)) {
+        await stop('fail', received, err: '下载未完整结束，请重试');
+        return;
+      }
+      await stop('done', received, tot: received);
     } catch (_) {
-      _updateTask(task.canonicalKey, task.fileKey, (t) => t.copyWith(status: 'fail'));
+      final saved = sinkOpened ? received : startByte;
+      await stop(_cancelDownloads[runId] == true ? 'pause' : 'fail', saved,
+          err: _cancelDownloads[runId] == true ? null : '网络中断或下载失败，请重试');
+    } finally {
+      final s = sink; sink = null;
+      if (s != null) {
+        try { await s.flush(); } catch (_) {}
+        try { await s.close(); } catch (_) {}
+      }
+      client.close();
+      _runningBytes.remove(runId);
+      _cancelDownloads.remove(runId);
     }
   }
 
   void pauseOfflineTask(OfflineTask task) {
-    _cancelDownloads['${task.canonicalKey}::${task.fileKey}'] = true;
+    _cancelDownloads['$_sessionGen::${_taskKey(task.canonicalKey, task.fileKey)}'] = true;
   }
 
   Future<void> removeOfflineTask(OfflineTask task) async {
-    _cancelDownloads['${task.canonicalKey}::${task.fileKey}'] = true;
+    final gen = _sessionGen, scope = _localScope, idx = offlineTasks.indexWhere((t) => identical(t, task));
+    if (scope.isEmpty || idx < 0) return;
+    final taskKey = _taskKey(task.canonicalKey, task.fileKey);
+    final runId = '$gen::$taskKey';
+    _cancelDownloads[runId] = true;
+    _runningBytes.remove(runId);
+    _offlineErrors.remove(taskKey);
+    final nextTasks = [...offlineTasks]..removeAt(idx);
+    offlineTasks = nextTasks; notifyListeners();
+    await storage.saveOfflineTasks(nextTasks, scope: scope);
     if (task.localPath.isNotEmpty) {
       try {
         final f = File(task.localPath);
         if (await f.exists()) await f.delete();
       } catch (_) {}
     }
-    offlineTasks = offlineTasks
-        .where((t) => !(t.canonicalKey == task.canonicalKey && t.fileKey == task.fileKey))
-        .toList();
-    await storage.saveOfflineTasks(offlineTasks);
-    notifyListeners();
   }
 
   Future<void> clearAllOfflineTasks() async {
@@ -611,11 +833,13 @@ class AveraAppState extends ChangeNotifier {
     }
   }
 
-  void _updateTask(String ck, String fk, OfflineTask Function(OfflineTask) fn) {
+  void _updateTask(String ck, String fk, OfflineTask Function(OfflineTask) fn,
+      int gen, String scope, String account) {
+    if (!_isCurrentSession(gen, scope, account)) return;
     offlineTasks = offlineTasks
         .map((t) => (t.canonicalKey == ck && t.fileKey == fk) ? fn(t) : t)
         .toList();
-    unawaited(storage.saveOfflineTasks(offlineTasks));
+    unawaited(storage.saveOfflineTasks(offlineTasks, scope: scope));
     notifyListeners();
   }
 

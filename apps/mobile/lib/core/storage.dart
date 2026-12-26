@@ -27,6 +27,7 @@ class AveraStorage {
   static const _kWanUrl = 'net_wan_url';
   static const _kNetMode = 'net_mode'; // auto | lan | wan
   static const _kServerId = 'net_server_id';
+  static const _kLocalScope = 'auth_local_scope';
   static const _kTheme = 'ui_theme_key';
   static const _kGridCols = 'ui_grid_cols';
   static const _kStillCols = 'ui_still_cols';
@@ -102,7 +103,15 @@ class AveraStorage {
       await _secure.delete(key: _kUsername);
       await _secure.delete(key: _kRole);
     } catch (_) {}
+    await _prefs?.remove(_kLocalScope);
   }
+
+  String get localScope => _prefs?.getString(_kLocalScope) ?? '';
+  Future<void> setLocalScope(String v) async {
+    await (v.isEmpty ? _prefs?.remove(_kLocalScope) : _prefs?.setString(_kLocalScope, v));
+  }
+
+  String _scopedKey(String base, String? scope) => scope == null ? base : '${base}_$scope';
 
   // --- Connection ---
 
@@ -177,8 +186,15 @@ class AveraStorage {
       _prefs?.setBool(_kShortsPosterBg, v);
 
   List<String> get shortsLikes => _prefs?.getStringList(_kShortsLikes) ?? const [];
-  Future<void> setShortsLikes(List<String> keys) async =>
-      _prefs?.setStringList(_kShortsLikes, keys);
+  List<String> readShortsLikes({String? scope}) =>
+      scope != null && scope.isEmpty
+          ? const []
+          : (_prefs?.getStringList(_scopedKey(_kShortsLikes, scope)) ?? const []);
+
+  Future<void> setShortsLikes(List<String> keys, {String? scope}) async {
+    if (scope != null && scope.isEmpty) return;
+    await _prefs?.setStringList(_scopedKey(_kShortsLikes, scope), keys);
+  }
 
   // --- Subtitle Style (amane-hap SubStyle.ets 1:1) ---
 
@@ -204,23 +220,22 @@ class AveraStorage {
   int get offlineMaxGb => _prefs?.getInt(_kMaxGb) ?? 8;
   Future<void> setOfflineMaxGb(int v) async => _prefs?.setInt(_kMaxGb, v);
 
-  List<OfflineTask> readOfflineTasks() {
-    final raw = _prefs?.getString(_kOfflineTasks);
+  List<OfflineTask> readOfflineTasks({String? scope}) {
+    if (scope != null && scope.isEmpty) return const [];
+    final raw = _prefs?.getString(_scopedKey(_kOfflineTasks, scope));
     if (raw == null || raw.isEmpty) return const [];
     try {
       final list = jsonDecode(raw) as List;
-      return list
-          .whereType<Map<String, dynamic>>()
-          .map(OfflineTask.fromJson)
-          .toList();
+      return list.whereType<Map<String, dynamic>>().map(OfflineTask.fromJson).toList();
     } catch (_) {
       return const [];
     }
   }
 
-  Future<void> saveOfflineTasks(List<OfflineTask> tasks) async {
+  Future<void> saveOfflineTasks(List<OfflineTask> tasks, {String? scope}) async {
+    if (scope != null && scope.isEmpty) return;
     await _prefs?.setString(
-      _kOfflineTasks,
+      _scopedKey(_kOfflineTasks, scope),
       jsonEncode(tasks.map((t) => t.toJson()).toList()),
     );
   }
