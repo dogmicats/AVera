@@ -1101,9 +1101,54 @@ def test_p1_active_sniffer_and_userscript_enhancements(tmp_path: Path) -> None:
         assert act["ok"] is True and act["saved"] == 1 and hits["n"] >= 1
         assert "aaaa" in act["top_resources"][0]["uri"]
 
-        # 3. Userscript includes multi-page gentle importer & direct film detail deep-link!
-        us = client.get("/userscript/avera-companion.user.js").text
-        assert "温和翻页导入多页" in us and "findNextPageUrl" in us and ("/#/library?q=" in us or "/#/?q=" in us)
+        # 3. Exercise the served userscript on a synthetic two-page site.
+        script = client.get("/userscript/avera-companion.user.js")
+        assert script.is_success
+        body = _companion_import(script.text)
+        assert body["source_channel"] == "userscript_import"
+        assert [(it["number"], it["state"]) for it in body["items"]] == [
+            ("DOC-101", "wanted"), ("DOC-102", "wanted"), ("DOC-103", "wanted")]
+        token = app.state.ctx.auth.create_scoped_token(1, "userscript", "userscript")["token"]
+        imported = client.post("/api/v1/pool/import-batch", json=body,
+                               headers={"Authorization": "Bearer " + token})
+        assert imported.is_success and imported.json()["inserted_new"] == 3
+        with app.state.ctx.db.user_db() as db:
+            assert not db.execute("SELECT 1 FROM download_tasks").fetchone()
+
+
+def _companion_import(script):
+    import re
+    from playwright.sync_api import sync_playwright
+
+    def listing(*codes):
+        return "".join(f'<a class="movie-box"><date>{code}</date></a>' for code in codes)
+
+    first = listing("DOC-101", "DOC-102") + '<a id="next" href="/second">Next</a>'
+    second = listing("DOC-102", "DOC-103")
+    with sync_playwright() as pw:
+        options = {} if Path(pw.chromium.executable_path).is_file() else {"channel": "msedge"}
+        browser = pw.chromium.launch(headless=True, **options)
+        page = browser.new_page()
+        page.set_default_timeout(6000)
+        page.route("**/*", lambda route: route.abort())
+        page.route("https://fixture.invalid/first", lambda r: r.fulfill(content_type="text/html", body=first))
+        page.route("https://fixture.invalid/second", lambda r: r.fulfill(content_type="text/html", body=second))
+        page.goto("https://fixture.invalid/first")
+        page.evaluate("""() => {
+            window.GM_getValue = (k, d) => k === "avera_token" ? "fixture" : d;
+            window.GM_registerMenuCommand = () => {};
+            window.GM_xmlhttpRequest = req => {
+                if (req.url.endsWith("/pool/import-batch")) window.batch = JSON.parse(req.data);
+                req.onload({status: 200, responseText: "{}"});
+            };
+            window.prompt = () => "2";
+        }""")
+        page.add_script_tag(content=script)
+        page.get_by_role("button", name=re.compile("翻页导入")).click()
+        page.wait_for_function("!!window.batch")
+        body = page.evaluate("window.batch")
+        browser.close()
+        return body
 
 
 def test_cloud_mount_anti_ban_warmup_and_4m_block_cache_playback(tmp_path: Path, monkeypatch) -> None:
