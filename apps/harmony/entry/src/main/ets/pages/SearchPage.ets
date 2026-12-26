@@ -1,7 +1,7 @@
 import { router, promptAction } from '@kit.ArkUI';
 import { setPageFullScreen } from '../common/PageFullscreen';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { httpDelete, httpGet, httpPost } from '../common/Http';
+import { HttpError, httpDelete, httpGet, httpPost } from '../common/Http';
 import { Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 import { Personalize } from '../common/Personalize';
@@ -225,6 +225,7 @@ interface SearchRecItem {
   hits: number;
 }
 
+interface SearchRecV1Item { query?: string; kind?: string; reason?: string; }
 interface SearchRecResp {
   ok: boolean;
   mode?: string;
@@ -232,6 +233,7 @@ interface SearchRecResp {
   placeholders?: string[];
   featured?: SearchRecItem[];
   pills?: SearchRecItem[];
+  items?: SearchRecV1Item[];
 }
 
 /** 「1.3.47」→ [1,3,47]；非法段按 0 算（服务端可能回 `dev` 之类）。 */
@@ -427,6 +429,8 @@ struct SearchPage {
   @State recPills: SearchRecItem[] = [];
   @State recLoading: boolean = false;
   private seq: number = 0;
+  private recLegacyApi: boolean = false;
+  private recCursor: number = 0;
   private sugSeq: number = 0;
   private sugTimer: number = -1;
   private clearTimer: number = -1;
@@ -873,11 +877,36 @@ struct SearchPage {
     }, 5500);
   }
 
-  private applyRecPayload(raw: string): void {
+  private applyRecPayload(raw: string, excl: string[] = []): number {
     try {
       const obj = JSON.parse(raw) as SearchRecResp;
       if (obj === undefined || obj === null || obj.ok !== true) {
-        return;
+        return 0;
+      }
+      if (Array.isArray(obj.items)) {
+        const all: SearchRecItem[] = [];
+        const seen: string[] = [];
+        for (let i = 0; i < obj.items.length; i++) {
+          const it: SearchRecV1Item = obj.items[i];
+          const q: string = it !== undefined && it !== null && typeof it.query === 'string' ? it.query.trim() : '';
+          if (q.length > 0 && seen.indexOf(q) < 0) {
+            seen.push(q);
+            const item: SearchRecItem = { query: q, label: q, reason: typeof it.reason === 'string' ? it.reason.trim() : '', bucket: typeof it.kind === 'string' ? it.kind.trim() : '', hits: 0 };
+            all.push(item);
+          }
+        }
+        const n: number = all.length;
+        const start: number = n > 0 && excl.length > 0 ? (this.recCursor % n) : 0;
+        const rot: SearchRecItem[] = start > 0 ? all.slice(start).concat(all.slice(0, start)) : all;
+        const ordered: SearchRecItem[] = excl.length > 0
+          ? rot.filter((x: SearchRecItem): boolean => excl.indexOf(x.query) < 0).concat(rot.filter((x: SearchRecItem): boolean => excl.indexOf(x.query) >= 0)) : rot;
+        this.recFeatured = ordered.slice(0, 4);
+        this.recPills = ordered.slice(4, 12);
+        this.recCursor = n > 0 ? (start + (n > 12 ? 12 : 4)) % n : 0;
+        this.recPlaceholders = ordered.slice(0, 8).map((x: SearchRecItem): string => x.query);
+        this.recPhIdx = 0;
+        if (this.recPlaceholders.length > 0) { this.startPlaceholderRotation(); }
+        return 1;
       }
       if (Array.isArray(obj.placeholders) && obj.placeholders.length > 0) {
         const phs: string[] = [];
@@ -899,8 +928,9 @@ struct SearchPage {
       if (Array.isArray(obj.pills)) {
         this.recPills = obj.pills.slice(0, 8);
       }
+      return (Array.isArray(obj.placeholders) || Array.isArray(obj.featured) || Array.isArray(obj.pills)) ? 2 : 0;
     } catch (_e) {
-      // ignore malformed payload
+      return 0;
     }
   }
 
@@ -920,11 +950,22 @@ struct SearchPage {
           exclList.push(this.recPills[i].query);
         }
       }
+      try {
+        const v1Raw: string = await httpGet(`${Store.I.user}/api/v1/search/recommendations?limit=30`, Store.I.token, 10000);
+        if (this.applyRecPayload(v1Raw, exclList) === 1) {
+          this.recLegacyApi = false;
+          AppStorage.setOrCreate<string>('amaneSearchRecJson', v1Raw);
+        }
+        return;
+      } catch (err) {
+        if (!(err instanceof HttpError && (err.code === 404 || err.code === 405))) { return; }
+      }
       const exclQs: string = exclList.length > 0
         ? `&exclude=${encodeURIComponent(exclList.slice(0, 16).join('|'))}` : '';
       const url: string = `${Store.I.user}/api/user/search/recommendations?mode=${mode}&refresh=${isRefresh ? 1 : 0}${exclQs}`;
       const raw: string = await httpGet(url, Store.I.token, 10000);
-      this.applyRecPayload(raw);
+      if (this.applyRecPayload(raw) !== 2) { return; }
+      this.recLegacyApi = true;
       AppStorage.setOrCreate<string>('amaneSearchRecJson', raw);
     } catch (_err) {
       // 静默容错，保留已有缓存或默认占位提示
@@ -1347,7 +1388,7 @@ struct SearchPage {
 
   private reportSmartFeedback(mid: number): void {
     const q: string = this.keyword.trim();
-    if (q.length === 0 || mid <= 0) {
+    if (!this.recLegacyApi || q.length === 0 || mid <= 0) {
       return;
     }
     httpPost(`${Store.I.user}/api/user/search/feedback`, Store.I.token,
