@@ -42316,6 +42316,16 @@
               "default": "",
               "title": "Group Key"
             }
+          },
+          {
+            "name": "shuffle",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Shuffle"
+            }
           }
         ],
         "responses": {

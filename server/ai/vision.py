@@ -32,6 +32,7 @@ from server.ai.siglip_models import ModelStore
 from server.media.image_proxy import ALLOWED_IMAGE_EXTS, is_safe_public_url, referer_for_url
 
 from pathlib import Path
+from random import shuffle as _shuffle_stills
 from typing import Any, Callable
 
 import httpx
@@ -1465,6 +1466,7 @@ class VisionIntelligenceService:
     def query_visual_channel(
         self, prompt_or_channel: str, *, limit: int = 24, allowed_library_keys: set[str] | None = None,
         user_id: int | None = None, require_channel: bool = False, group_item_ids: set[int] | None = None,
+        shuffle: bool = False,
     ) -> dict[str, Any]:
         """Visual channel recall: fuses per-still visual style tags/features, ML cosine (when enabled), and film cues."""
         ch_name, keywords, target_mood, target_vtags, target_styles = self._resolve_channel_spec(
@@ -1507,7 +1509,7 @@ class VisionIntelligenceService:
         if user_id is not None:
             hidden = self.hidden_gallery_items(user_id)
             items = [r for r in items if r["id"] not in hidden]
-        scored: list[tuple[float, dict[str, Any]]] = []
+        scored: list[tuple[float, str, dict[str, Any]]] = []
         norm_kws = [norm_query(kw) for kw in keywords if kw.strip()]
         low_kws = tuple(dict.fromkeys(kw.strip().lower() for kw in keywords if kw.strip()))
         references = {r["canonical_key"]: set(_parse_json_list_str(r["extrafanart_json"])) for r in items}
@@ -1590,7 +1592,7 @@ class VisionIntelligenceService:
             if score > 0.0:
                 pub_still = self._pub_url(best_still) if best_still else ""
                 scored.append((
-                    score,
+                    score, best_still,
                     {
                         "id": int(r["id"]),
                         "metadata_id": int(r["id"]),
@@ -1609,13 +1611,21 @@ class VisionIntelligenceService:
                     },
                 ))
 
-        scored.sort(key=lambda x: -x[0])
+        if shuffle:
+            _shuffle_stills(scored)
+        else:
+            scored.sort(key=lambda x: -x[0])
+        page = []
+        for _, raw_ref, row in scored[:limit]:
+            if require_channel and raw_ref:
+                row["still_key"] = _still_key(row["metadata_id"], raw_ref)
+            page.append(row)
         return {
             "ok": True,
             "mode": "ml_embeddings" if used_ml else "keyword_deterministic",
             "channel": ch_name,
             "keywords": keywords,
-            "items": [x[1] for x in scored[:limit]],
+            "items": page,
             "total": len(scored),
         }
 

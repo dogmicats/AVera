@@ -3455,13 +3455,15 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/visual-channels/{channel_id}/stills")
-    def compat_visual_channel_stills(response: Response, channel_id: str, limit: int = 36, group_key: str = "", _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_visual_channel_stills(response: Response, channel_id: str, limit: int = 36, group_key: str = "",
+                                     shuffle: bool = False, _u: AuthPrincipal = Depends(require_user),
+                                     ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         response.headers["Cache-Control"] = "private, no-store"
         from server.domains.group_scope import resolve_group_scope
         group_ids, _ = resolve_group_scope(ctx, _u, group_key)
         try:
             return ctx.vision.query_visual_channel(
-                channel_id, limit=limit, user_id=_u.user_id, require_channel=True,
+                channel_id, limit=limit, user_id=_u.user_id, require_channel=True, shuffle=shuffle,
                 allowed_library_keys=resolve_allowed_library_keys(ctx, _u), group_item_ids=group_ids)
         except FileNotFoundError as exc:
             raise HTTPException(404, "视觉频道不存在") from exc
