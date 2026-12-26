@@ -3715,12 +3715,16 @@ class DiscoveryDomainService:
                 "SELECT collection_id FROM collection_items WHERE user_id=? AND canonical_key=? AND start_ms=0 AND end_ms=0",
                 (user_id, canonical_key),
             )} & valid
-            desired = {int(x) for x in ids} & valid
+            desired = {int(x) for x in ids}
             # An older client supplies the complete selection. With a snapshot,
             # apply only explicit toggles, preserving changes made on another device.
-            before = current if previous_ids is None else {int(x) for x in previous_ids} & valid
-            removed = before - desired
-            chosen = sorted((current - removed) | (desired - before))
+            before = current if previous_ids is None else {int(x) for x in previous_ids}
+            added = desired - before
+            if added - valid:
+                # A move to a just-deleted list must not remove the original placement.
+                raise ConcurrentMemoryEdit("目标清单已变更，请重新打开归类后再试。")
+            removed = (before - desired) & valid
+            chosen = sorted((current - removed) | added)
             uconn.executemany(
                 "DELETE FROM collection_items WHERE user_id=? AND canonical_key=? AND collection_id=? AND start_ms=0 AND end_ms=0",
                 ((user_id, canonical_key, cid) for cid in removed),

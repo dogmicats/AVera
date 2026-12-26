@@ -525,9 +525,12 @@ def build_m35_router() -> APIRouter:
         return ctx.discovery.get_item_collections(canonical_key, user_id=principal.user_id)
 
     @router.put("/collections/of/{canonical_key}")
-    async def v1_set_item_collections(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        body = await request.json()
-        return ctx.discovery.set_item_collections(canonical_key, list(body.get("ids") or []), user_id=principal.user_id)
+    def v1_set_item_collections(canonical_key: str, body: dict[str, Any], principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        ids, previous = body.get("ids"), body.get("previous_ids")
+        if any(not isinstance(group, list) or not all(str(v).isdecimal() for v in group)
+               for group in ([ids] if previous is None else [ids, previous])):
+            raise HTTPException(400, "没能读取清单选择，请重新打开后再试。")
+        return ctx.discovery.set_item_collections(canonical_key, ids, user_id=principal.user_id, previous_ids=previous)
 
     @router.get("/watch-later")
     def v1_watch_later(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
