@@ -12,6 +12,7 @@ Usage (CLI):
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -1717,22 +1718,28 @@ class LegacyMigrationEngine:
                     rec("watch_later", len(rows), len(rows) - skipped, ghosts, skipped)
 
                 if "user_ratings" in tbls:
-                    rows = lconn.execute("SELECT metadata_id, score, updated_at FROM user_ratings").fetchall()
-                    ghosts = 0
+                    rows = lconn.execute("SELECT * FROM user_ratings").fetchall()
+                    ghosts = migrated = 0
                     for r in rows:
                         ck, is_g = resolve_ck(r["metadata_id"])
                         ghosts += int(is_g)
                         if removed("user_ratings", ck, "canonical_key=?", (ck,)):
                             continue
-                        uconn.execute(
+                        stamp = str(r["updated_at"] or "").strip() if "updated_at" in r.keys() else ""
+                        try:
+                            dt.datetime.fromisoformat(stamp)
+                        except ValueError:
+                            stamp = ""
+                        # As in portable merge, only an actual, later source instant
+                        # can replace an existing score. Import time is for inserts only.
+                        migrated += uconn.execute(
                             "INSERT INTO user_ratings(user_id, canonical_key, score, updated_at) VALUES(?,?,?,?) "
                             "ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
-                            "score=CASE WHEN excluded.updated_at >= user_ratings.updated_at THEN excluded.score ELSE user_ratings.score END, "
-                            "updated_at=MAX(user_ratings.updated_at, excluded.updated_at)",
-                            (user_id, ck, int(r["score"] or 0), str(r["updated_at"] or now)),
-                        )
-                    skipped = omitted.get("user_ratings", 0)
-                    rec("user_ratings", len(rows), len(rows) - skipped, ghosts, skipped)
+                            "score=excluded.score, updated_at=excluded.updated_at "
+                            "WHERE julianday(?) > julianday(user_ratings.updated_at)",
+                            (user_id, ck, int(r["score"] or 0), stamp or now, stamp),
+                        ).rowcount
+                    rec("user_ratings", len(rows), migrated, ghosts, len(rows) - migrated)
 
                 if "user_comments" in tbls:
                     columns = {r[1] for r in lconn.execute("PRAGMA table_info(user_comments)")}
