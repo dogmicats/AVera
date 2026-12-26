@@ -1,10 +1,12 @@
-# AVera 展示升级 · 内容核对与功能导览拍摄提案
+# AVera 展示升级 · 内容核对与功能导览实拍
 
-**功能导览已接入 [80 支实拍](FEATURE_STORYBOARDS.md#pilots)。** [联合筛选](../showcase/features.html#advanced-filters)、[多版本](../showcase/features.html#wait)和[对白跳播](../showcase/features.html#dialogue)均可点播。第二批补上[接入目录](../showcase/features.html#import)、[先加番号](../showcase/features.html#add-number)和[只补发行日期](../showcase/features.html#refresh-fields)。第三批展示[旧作补全](../showcase/features.html#follow)、[系列订阅](../showcase/features.html#series-follow)和[整段导入](../showcase/features.html#paste-numbers)。第四批展示[等待目标版](../showcase/features.html#wait-version)、[链接收藏](../showcase/features.html#downloads)和[整理预览](../showcase/features.html#maintenance)。完整计划按官网 17 节编排，每节一支主片，另有 63 支按具体问题选看的短片。
+**功能导览已接入 [80 支实拍](FEATURE_STORYBOARDS.md#pilots)。** 在[本地导览](../showcase/features.html)的 17 个栏目里，34 支随正文展示，46 支展开对应问题后可看。全部为 1080p、30 帧，合计 24 分 07.3 秒。可以从[联合筛选](../showcase/features.html#advanced-filters)、[对白跳播](../showcase/features.html#dialogue)或[请助手建片单](../showcase/features.html#demo-55)开始。
 
 [完整分镜 · 80 支 / 269 镜](FEATURE_STORYBOARDS.md#contents) · [新旧功能核对](FEATURE_STORYBOARDS.md#changes) · [按素材排拍摄](FEATURE_STORYBOARDS.md#schedule) · [各节怎么放](#treatments) · [试拍](#scripts) · [画面与验收](#craft) · [本地官网](../showcase/index.html)
 
-**范围**　上一轮制作了首页和 README 的视频入口。README 原有长文已经恢复，只校准了过时细节。本次补全导览分镜和取景依据，同步更新[功能导览](../showcase/features.html)里的文字、按钮名和入口。首页、README、长短片与现有导览布局均沿用原版。下面保留前一轮网站核对记录，最新的分镜、入口及拍摄前提见[分镜册](FEATURE_STORYBOARDS.md)。未拍导览短片，未发布。
+**范围**　保留前 45 支，本轮补拍 35 支。首页、README、长短宣传片与导览布局保持不变。成片已接入本地网站，尚未对外发布。下文保留早期内容核对和拍摄方案，实际入口、时长与操作结果见[成片索引](FEATURE_STORYBOARDS.md#pilots)。
+
+**实拍边界**　演示库没有已完成的网盘任务。[14](../showcase/features.html#demo-14) 从本机只读挂载目录保存到独立片库，[12](../showcase/features.html#demo-12) 接着从「已就绪」记录播放本地版。网盘任务配对保留文字步骤。[57](../showcase/features.html#demo-57) 演示插件开发指南和权限区别，未写入或运行插件。[34](../showcase/features.html#demo-34) 拍到私密保存回执，但「我的 → 片单」未列出该片单。[70](../showcase/features.html#demo-70) 拍到暂停播放后后台恢复处理，这次任务最终没有生成可用肖像。
 
 ## 读者打开三处入口时分别想知道什么
 
@@ -53,11 +55,11 @@
 <a name="treatments"></a>
 ## 现有导览与拍摄位置
 
-官网保留 17 个主题锚点和 47 处可放大实拍。新加的[手动建档](../showcase/features.html#add-number)、[复查想看](../showcase/features.html#wanted-review)和[刷片范围](../showcase/features.html#shorts)都能直接定位。更多界面变动按[18 组新旧入口](FEATURE_STORYBOARDS.md#changes)查找，每组都能跳到具体分镜。
+官网保留 17 个主题锚点，现有 93 处图片可放大。[手动建档](../showcase/features.html#add-number)、[复查想看](../showcase/features.html#wanted-review)和[刷片范围](../showcase/features.html#shorts)都能直接定位。更多界面变动按[18 组新旧入口](FEATURE_STORYBOARDS.md#changes)查找，每组都能跳到具体分镜。
 
 **原位点播。** 保留当前目录、步骤说明与全部深链接。点图放大，点「看操作」播放，关闭后回到原处。选看短片跟着各自的小标题走，同一动作多处用到时只拍一次。参数、权限与风险提示始终能停下来读。
 
-**本地检查**　Chrome 以 1440、390、320 像素宽分别检查。正文没有横向溢出，改动的站内链接可达，实拍可放大并按 Esc 关闭。390 像素宽时整页约 35,331 像素高，主片和选看短片适合按需加载。窄屏为浏览器模拟。
+**本地检查**　80 支视频的编码、时长和配图已逐项核对。Chrome 分批在 1440 和 390 像素宽下逐支点播，关闭后焦点回到原按钮。最后在 1440、390 和 320 像素宽下打开本地文件，核对全部索引，并分别从 55、57、12 的链接进入播放。页面没有横向溢出，点击前没有请求视频。窄屏为浏览器模拟。
 
 | 现有位置 | 每节主片，点片名看分镜 | 选看编号 | 仍然保留的说明 |
 | --- | --- | --- | --- |
@@ -99,11 +101,11 @@
 
 **让后续更新只动一个镜头。** 以导览锚点命名目录。分别保存原始录屏、动作时间、桌面与竖屏取景、静帧和可读字幕。标出界面版本、演示账号角色、脱敏范围及失效条件。产品改了一处按钮，只重录受影响的起落和点击。导出只包含获准的成品。真实媒体保持只读，演示收藏、评分与片单只写隔离库。
 
-## 试片怎么判断值不值得继续
+## 初期试片的评估方案
 
 1. 先用「穿搭和剧情一起选」比较现有静图和拟拍的 12 秒版本。关声音，只看一遍。请第一次使用的人指出点了哪两项、为什么结果变少、下次到哪里打开。能认出同一张海报，也能说清保存的是作品片单，才值得采用这种拍法。
 2. 台词片随机停在选版和开播两处，核对作品、字幕和落点。对不上时重录那一段。首尾是不同作品、同一个演员换了片、造型和剧情仅在同库出现，都不能剪成一条因果链。
 3. 桌面、手机各走一次点击、暂停、重看和缩放。检查字幕遮挡、深链接、离开视口、禁用脚本与断网回退。用网络记录确认打开页面不会请求所有影片。
-4. 建议先交可替换的 1080p 样片和窄屏取景对照。先看动作是否读得懂，再安排后面的取景顺序。眼下不制作导览影片。
+4. 先对照 1080p 样片和窄屏取景，检查操作是否看得清，再安排后续取景。
 
 **范围说明**　已有视频与页面均属本地预览。展示材料使用范围和线上验收见[上线核对](LAUNCH.md)与[素材记录](ART.md)。本轮核对基于本机实屏、历史实拍与当前代码，未开展新用户试验或跨端正式验收。
