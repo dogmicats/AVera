@@ -4,6 +4,7 @@ import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { connection } from '@kit.NetworkKit';
 import { promptAction } from '@kit.ArkUI';
+import { util } from '@kit.ArkTS';
 import { httpGet } from './Http';
 import { AccountSession, Store } from './Store';
 
@@ -16,6 +17,7 @@ export interface OfflineTask {
   name: string;
   /** 沙箱里的绝对路径；拿到它才算「可离线播放」。 */
   path: string;
+  fileTag?: string;
   total: number;
   done: number;
   /** waiting（排队中）/ run / pause / done / fail */
@@ -76,6 +78,7 @@ export class Downloader {
   private static seq: number = 1;
   /** 防止 pump 重入（它里面有 await）。 */
   private static pumping: boolean = false;
+  private static pumpAgain: boolean = false;
   /** 上次写偏好的时间，进度事件很密，落盘要节流。 */
   private static lastPersist: number = 0;
   /** 网络：1 = WiFi/以太网，0 = 移动网络，-1 = 还没问过（默认按允许处理）。 */
@@ -125,8 +128,13 @@ export class Downloader {
       && b.scopeEpoch === Downloader.scopeEpoch && Store.I.isSessionCurrent(b.session);
   }
 
-  private static aliveTask(b: DownloadBind, mid: number, key: string): OfflineTask | undefined {
-    return Downloader.isBindAlive(b) ? Downloader.find(mid, key) : undefined;
+  private static aliveTask(b: DownloadBind, mid: number, key: string,
+    expected?: OfflineTask, agent?: request.agent.Task): OfflineTask | undefined {
+    if (!Downloader.isBindAlive(b)) { return undefined; }
+    const cur = Downloader.find(mid, key);
+    if (cur === undefined || (expected !== undefined && cur !== expected)) { return undefined; }
+    if (agent !== undefined && Downloader.live.get(`${mid}_${key}`) !== agent) { return undefined; }
+    return cur;
   }
 
   static isScopedPath(p: string, scope: string = Downloader.scope): boolean {
@@ -162,7 +170,8 @@ export class Downloader {
       return '';
     }
     const base: string = t.number !== undefined && t.number.length > 0 ? t.number : `${t.mid}`;
-    const safe: string = `${base}_${t.key}`.replace(/[^\w.-]/g, '_');
+    const tag: string = t.fileTag !== undefined && t.fileTag.length > 0 ? `_${t.fileTag}` : '';
+    const safe: string = `${base}_${t.key}${tag}`.replace(/[^\w.-]/g, '_');
     return `${d}/${safe}.mp4`;
   }
 
@@ -352,7 +361,16 @@ export class Downloader {
     let changed: boolean = false;
     for (let i = 0; i < Downloader.tasks.length; i++) {
       const t = Downloader.tasks[i];
-      if (t.path.length === 0 || t.status === 'run') {
+      if (t.status === 'run') { continue; }
+      if (t.path.length === 0) {
+        const target: string = Downloader.computedPath(t);
+        if (t.status !== 'done' && t.total > 0 && target.length > 0 && Downloader.isScopedPath(target)) {
+          try {
+            if (fs.statSync(target).size === t.total) {
+              t.path = target; t.status = 'done'; t.done = t.total; changed = true;
+            }
+          } catch (err) {}
+        }
         continue;
       }
       if (!Downloader.isScopedPath(t.path)) {
@@ -376,9 +394,9 @@ export class Downloader {
         }
         continue;
       }
-      const need: number = t.total > 0 ? t.total : size;
-      if (size >= need) {
-        if (t.status !== 'done' || t.done !== size) {
+      const need: number = t.total > 0 ? t.total : (t.status === 'done' ? size : -1);
+      if (need > 0 && size === need) {
+        if (t.status !== 'done' || t.done !== size || t.total !== size) {
           t.status = 'done';
           t.done = size;
           t.total = size;
@@ -502,8 +520,11 @@ export class Downloader {
       return '';
     }
     try {
-      if (fs.accessSync(t.path)) {
-        return t.path;
+      if (Downloader.isScopedPath(t.path)) {
+        const size: number = fs.statSync(t.path).size;
+        if (size > 0 && (t.total <= 0 || size === t.total)) {
+          return t.path;
+        }
       }
     } catch (err) {
       // 文件被系统清了：把记录标回 fail，让它能重下
@@ -732,6 +753,7 @@ export class Downloader {
       updated: Date.now(), order: Downloader.nextOrder(),
       lastOpen: old === undefined ? 0 : old.lastOpen
     };
+    task.fileTag = old !== undefined ? old.fileTag : util.generateRandomUUID().replace(/-/g, '').slice(0, 16);
     if (old !== undefined) {
       task.total = old.total;
       task.done = old.done;
@@ -744,10 +766,13 @@ export class Downloader {
   /** 按 order 出队，同时最多 MAX_RUN 个在跑。切网/限流/空间满时只停止出队，不打断在跑的。 */
   static async pump(): Promise<void> {
     const b: DownloadBind = Downloader.bindCurrent();
-    if (b.scope.length === 0 || Downloader.pumping) {
+    if (b.scope.length === 0) { return; }
+    if (Downloader.pumping) {
+      Downloader.pumpAgain = true;
       return;
     }
     Downloader.pumping = true;
+    Downloader.pumpAgain = false;
     try {
       let running: number = Downloader.runningCount();
       const waits: OfflineTask[] = Downloader.waitingSorted();
@@ -768,11 +793,15 @@ export class Downloader {
           return;
         }
         await Downloader.runNow(waits[i], b);
-        running++;
+        if (waits[i].status === 'run') { running++; }
       }
     } finally {
       if (Downloader.scopeEpoch === b.scopeEpoch) {
         Downloader.pumping = false;
+        if (Downloader.pumpAgain) {
+          Downloader.pumpAgain = false;
+          Downloader.pump();
+        }
       }
     }
   }
@@ -787,17 +816,19 @@ export class Downloader {
     const key: string = t.key;
     const base: string = t.number !== undefined && t.number.length > 0 ? t.number : `${mid}`;
     const safe: string = `${base}_${key}`.replace(/[^\w.-]/g, '_');
+    if (Downloader.aliveTask(b, mid, key, t) === undefined || t.status !== 'waiting') { return; }
     const savePath: string = Downloader.computedPath(t);
     if (savePath.length === 0) {
       return;
     }
     const url: string = await Store.I.resolveSignedPlayUrl(mid, key);
-    const active = url.length > 0 ? Downloader.aliveTask(b, mid, key) : undefined;
-    if (active === undefined) {
+    const active = url.length > 0 ? Downloader.aliveTask(b, mid, key, t) : undefined;
+    if (active === undefined || active.status !== 'waiting') {
       return;
     }
     active.status = 'run';
     active.path = '';
+    let agent: request.agent.Task | undefined = undefined;
     active.updated = Date.now();
     Downloader.persist();
 
@@ -812,25 +843,29 @@ export class Downloader {
         mode: request.agent.Mode.BACKGROUND
       };
       const task: request.agent.Task = await request.agent.create(ctx, config);
-      const cur = Downloader.aliveTask(b, mid, key);
-      if (cur === undefined) {
+      const cur = Downloader.aliveTask(b, mid, key, t);
+      if (cur === undefined || cur.status !== 'run' || Downloader.live.has(`${mid}_${key}`)) {
         return;
       }
+      agent = task;
       Downloader.live.set(`${mid}_${key}`, task);
       cur.taskId = `${task.tid}`;
       Downloader.persist();
 
       task.on('progress', (p: request.agent.Progress) => {
-        const now = Downloader.aliveTask(b, mid, key);
+        const now = Downloader.aliveTask(b, mid, key, t, task);
         if (now === undefined) {
           return;
         }
+        const prevTotal: number = now.total;
         now.done = p.processed;
-        now.total = p.sizes[0] === undefined ? now.total : p.sizes[0];
+        if (p.sizes[0] !== undefined && p.sizes[0] > 0) {
+          now.total = p.sizes[0];
+        }
         now.status = 'run';
         now.updated = Date.now();
-        // 进度事件很密（几百毫秒一次），页面要动但不必每次都写盘
-        if (Date.now() - Downloader.lastPersist >= 1200) {
+        // 进度事件很密（几百毫秒一次），页面要动但不必每次都写盘；首次拿到总长立即落盘以便切号后对账
+        if ((prevTotal <= 0 && now.total > 0) || Date.now() - Downloader.lastPersist >= 1200) {
           Downloader.persist();
         } else {
           Downloader.notify();
@@ -838,25 +873,34 @@ export class Downloader {
       });
 
       task.on('completed', () => {
-        const now = Downloader.aliveTask(b, mid, key);
+        const now = Downloader.aliveTask(b, mid, key, t, task);
         if (now === undefined) {
           return;
         }
         Downloader.live.delete(`${mid}_${key}`);
-        now.status = 'done';
-        now.path = savePath;
-        now.done = now.total;
+        let size: number = -1;
+        if (Downloader.isScopedPath(savePath)) {
+          try { size = fs.statSync(savePath).size; } catch (err) { size = -1; }
+        }
+        if (size > 0 && (now.total <= 0 || size === now.total)) {
+          now.status = 'done'; now.path = savePath;
+          now.done = size; now.total = size;
+        } else {
+          now.status = 'fail'; now.path = ''; now.done = 0;
+        }
         now.taskId = '';
         now.updated = Date.now();
         Downloader.persist();
-        Downloader.notifyDone(now);
-        // 字幕跟着视频一起落地（失败不影响视频）
-        Downloader.cacheSubtitles(mid, safe, b);
+        if (now.status === 'done') {
+          Downloader.notifyDone(now);
+          // 字幕跟着视频一起落地（失败不影响视频）
+          Downloader.cacheSubtitles(mid, safe, b);
+        }
         Downloader.pump();
       });
 
       task.on('failed', () => {
-        const now = Downloader.aliveTask(b, mid, key);
+        const now = Downloader.aliveTask(b, mid, key, t, task);
         if (now === undefined) {
           return;
         }
@@ -872,9 +916,11 @@ export class Downloader {
     } catch (err) {
       const e = err as BusinessError;
       console.info(`[amane] offline start: ${e.code} ${e.message}`);
-      const now = Downloader.aliveTask(b, mid, key);
-      if (now !== undefined) {
-        Downloader.live.delete(`${mid}_${key}`);
+      const now = Downloader.aliveTask(b, mid, key, t, agent);
+      if (now !== undefined && (agent !== undefined || !Downloader.live.has(`${mid}_${key}`))) {
+        if (agent !== undefined) {
+          Downloader.live.delete(`${mid}_${key}`);
+        }
         now.status = 'fail';
         now.taskId = '';
         Downloader.persist();
@@ -993,7 +1039,7 @@ export class Downloader {
         const e = err as BusinessError;
         console.info(`[amane] offline pause: ${e.code} ${e.message}`);
       }
-      const cur = Downloader.aliveTask(b, mid, key);
+      const cur = Downloader.aliveTask(b, mid, key, t, task);
       if (cur === undefined) {
         return;
       }
@@ -1035,6 +1081,7 @@ export class Downloader {
     if (Downloader.scope.length === 0) {
       return;
     }
+    const hadLive: boolean = t !== undefined && Downloader.live.delete(`${mid}_${key}`);
     if (t !== undefined) {
       // 只认 t.path 会漏：下载中途 path 被清空过，文件其实按命名规则躺在盘上
       Downloader.unlinkAll([t.path, Downloader.computedPath(t)]);
@@ -1048,6 +1095,9 @@ export class Downloader {
     }
     Downloader.tasks = next;
     Downloader.persist();
+    if (hadLive || (t !== undefined && t.status === 'run')) {
+      Downloader.pump();
+    }
   }
 
   static clearAll(): void {
@@ -1055,6 +1105,7 @@ export class Downloader {
     if (Downloader.scope.length === 0) {
       return;
     }
+    Downloader.live.clear();
     for (let i = 0; i < Downloader.tasks.length; i++) {
       const t = Downloader.tasks[i];
       // 同 remove()：path 可能为空，按命名规则再算一遍
