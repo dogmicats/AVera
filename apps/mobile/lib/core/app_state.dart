@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show ChangeNotifier;
+import 'package:flutter/widgets.dart' show BuildContext, InheritedNotifier;
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import '../theme/avera_theme.dart';
@@ -642,7 +643,9 @@ class AveraAppState extends ChangeNotifier {
 
   bool _looksLikeNonMedia(List<int> b) {
     int i = (b.length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) ? 3 : 0;
-    while (i < b.length && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13)) i++;
+    while (i < b.length && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13)) {
+      i++;
+    }
     if (i >= b.length) return false;
     final h = String.fromCharCodes(b.sublist(i, i + 24 < b.length ? i + 24 : b.length)).toLowerCase();
     return h.startsWith('<!doctype') || h.startsWith('<html') || h.startsWith('<head') ||
