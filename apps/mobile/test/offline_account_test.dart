@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:avera/core/api_client.dart';
 import 'package:avera/core/app_state.dart';
 import 'package:avera/core/models.dart';
@@ -9,6 +10,8 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+// ignore: depend_on_referenced_packages
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 http.Response _json(Map<String, dynamic> body, {int status = 200}) =>
@@ -16,6 +19,247 @@ http.Response _json(Map<String, dynamic> body, {int status = 200}) =>
 
 http.Response _shorts(int id, String key, String title) =>
     _json({'items': [{'id': id, 'canonical_key': key, 'number': key, 'title': title}]});
+
+class _TempPathProvider extends PathProviderPlatform {
+  _TempPathProvider(this._docsPath);
+
+  final String _docsPath;
+
+  @override
+  Future<String?> getApplicationDocumentsPath() async => _docsPath;
+}
+
+class _StubHttpClient extends http.BaseClient {
+  _StubHttpClient(this._onSend, {this.onClose});
+
+  final Future<http.StreamedResponse> Function(http.BaseRequest request) _onSend;
+  final void Function()? onClose;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) => _onSend(request);
+
+  @override
+  void close() {
+    onClose?.call();
+    super.close();
+  }
+}
+
+class _OfflineHarness {
+  _OfflineHarness({required this.app, required this.tempDir, required this.base});
+
+  final AveraAppState app;
+  final Directory tempDir;
+  final String base;
+}
+
+List<int> _mp4Bytes(int fillByte, int totalLength) {
+  const header = <int>[
+    0x00, 0x00, 0x00, 0x18, // box size
+    0x66, 0x74, 0x79, 0x70, // ftyp
+    0x69, 0x73, 0x6F, 0x6D, // isom
+    0x00, 0x00, 0x02, 0x00, // minor_version
+    0x69, 0x73, 0x6F, 0x6D, // isom
+    0x6D, 0x70, 0x34, 0x31, // mp41
+  ];
+  final padLen = totalLength > header.length ? totalLength - header.length : 0;
+  return <int>[...header, ...List<int>.filled(padLen, fillByte)];
+}
+
+Future<_OfflineHarness> _createOfflineHarness() async {
+  const base = 'http://127.0.0.1:18080';
+  final prevPathProvider = PathProviderPlatform.instance;
+  final tempDir = await Directory.systemTemp.createTemp('avera_b10_offline_');
+  PathProviderPlatform.instance = _TempPathProvider(tempDir.path);
+  addTearDown(() async {
+    PathProviderPlatform.instance = prevPathProvider;
+    if (await tempDir.exists()) {
+      await tempDir.delete(recursive: true);
+    }
+  });
+
+  SharedPreferences.setMockInitialValues(<String, Object>{});
+  FlutterSecureStorage.setMockInitialValues(<String, String>{});
+
+  final api = AveraApiClient(
+    httpClient: MockClient((r) async {
+      if (r.url.path.endsWith('/me')) {
+        return _json({
+          'local_scope': 'scope-b10',
+          'user': {'id': 1, 'username': 'u1', 'role': 'viewer', 'can_download': true},
+        });
+      }
+      return _json(const <String, dynamic>{});
+    }),
+  )
+    ..lanUrl = base
+    ..activeBase = base;
+
+  final store = AveraStorage();
+  await store.init();
+  final theme = AveraThemeController(initialKey: 'rose');
+  final app = AveraAppState(storage: store, api: api, theme: theme)..initialized = true;
+  addTearDown(() async {
+    await Future<void>.delayed(Duration.zero);
+    app.dispose();
+    theme.dispose();
+  });
+
+  await app.completeTokenLogin(bearerToken: 'tok-b10', user: 'u1', userRole: 'viewer');
+  app.offlineWifiOnly = false;
+  return _OfflineHarness(app: app, tempDir: tempDir, base: base);
+}
+
+Future<OfflineTask> _waitForTask(
+  AveraAppState app,
+  String canonicalKey,
+  String fileKey,
+  bool Function(OfflineTask task) predicate,
+) async {
+  final current = app.findOfflineTask(canonicalKey, fileKey);
+  if (current != null && predicate(current)) return current;
+  final completer = Completer<OfflineTask>();
+  void listener() {
+    final task = app.findOfflineTask(canonicalKey, fileKey);
+    if (task != null && predicate(task) && !completer.isCompleted) {
+      completer.complete(task);
+    }
+  }
+
+  app.addListener(listener);
+  try {
+    return await completer.future.timeout(const Duration(seconds: 5));
+  } finally {
+    app.removeListener(listener);
+  }
+}
+
+Future<void> _verifyLateStaleResponse({required int lateStatus}) async {
+  final harness = await _createOfflineHarness();
+  final app = harness.app;
+  final tempDir = harness.tempDir;
+  const canonicalKey = 'B10-KEY';
+  const fileKey = 'f1';
+  final streamUrl = '${harness.base}/media/b10_$lateStatus.mp4';
+  final staleBytes = _mp4Bytes(0x11, 96);
+  final freshBytes = _mp4Bytes(0x22, 128);
+
+  final staleStarted = Completer<void>();
+  final releaseStale = Completer<http.StreamedResponse>();
+  final staleClosed = Completer<void>();
+  addTearDown(() async {
+    if (!releaseStale.isCompleted) {
+      releaseStale.complete(
+        http.StreamedResponse(const Stream<List<int>>.empty(), 503),
+      );
+    }
+    if (staleStarted.isCompleted && !staleClosed.isCompleted) {
+      try {
+        await staleClosed.future.timeout(const Duration(seconds: 2));
+      } catch (_) {}
+    }
+  });
+
+  final firstMsg = await http.runWithClient(
+    () => app.enqueueOfflineDownload(
+      canonicalKey: canonicalKey,
+      fileKey: fileKey,
+      number: 'B10-001',
+      title: 'B10 Stale $lateStatus',
+      streamUrl: streamUrl,
+    ),
+    () => _StubHttpClient(
+      (_) {
+        if (!staleStarted.isCompleted) staleStarted.complete();
+        return releaseStale.future;
+      },
+      onClose: () {
+        if (!staleClosed.isCompleted) staleClosed.complete();
+      },
+    ),
+  );
+  expect(firstMsg, '已加入离线下载队列');
+
+  await staleStarted.future.timeout(const Duration(seconds: 5));
+  final initialTask = app.findOfflineTask(canonicalKey, fileKey);
+  expect(initialTask, isNotNull);
+
+  await app.removeOfflineTask(initialTask!);
+  expect(app.offlineTasks, isEmpty);
+
+  final freshClosed = Completer<void>();
+  final secondMsg = await http.runWithClient(
+    () => app.enqueueOfflineDownload(
+      canonicalKey: canonicalKey,
+      fileKey: fileKey,
+      number: 'B10-001',
+      title: 'B10 Fresh $lateStatus',
+      streamUrl: streamUrl,
+    ),
+    () => _StubHttpClient(
+      (_) async => http.StreamedResponse(
+        Stream<List<int>>.value(freshBytes),
+        200,
+        contentLength: freshBytes.length,
+        headers: const {'content-type': 'video/mp4'},
+      ),
+      onClose: () {
+        if (!freshClosed.isCompleted) freshClosed.complete();
+      },
+    ),
+  );
+  expect(secondMsg, '已加入离线下载队列');
+
+  final doneTask = await _waitForTask(
+    app,
+    canonicalKey,
+    fileKey,
+    (t) => t.status == 'done',
+  );
+  await freshClosed.future.timeout(const Duration(seconds: 5));
+  expect(app.hasValidOfflineFile(doneTask), isTrue);
+
+  releaseStale.complete(
+    lateStatus == 200
+        ? http.StreamedResponse(
+            Stream<List<int>>.value(staleBytes),
+            200,
+            contentLength: staleBytes.length,
+            headers: const {'content-type': 'video/mp4'},
+          )
+        : http.StreamedResponse(
+            const Stream<List<int>>.empty(),
+            lateStatus,
+            headers: const {'content-type': 'text/plain'},
+          ),
+  );
+  await staleClosed.future.timeout(const Duration(seconds: 5));
+  await Future<void>.delayed(const Duration(milliseconds: 20));
+
+  expect(app.offlineTasks, hasLength(1));
+  final settled = app.findOfflineTask(canonicalKey, fileKey);
+  expect(settled, isNotNull);
+  expect(settled!.status, 'done');
+  expect(app.hasValidOfflineFile(settled), isTrue);
+  expect(app.offlineTaskError(settled), isEmpty);
+  expect(settled.doneBytes, freshBytes.length);
+  expect(settled.totalBytes, freshBytes.length);
+  expect(app.offlineTotalBytes, freshBytes.length);
+
+  final savedFile = File(settled.localPath);
+  expect(await savedFile.exists(), isTrue);
+  expect(await savedFile.readAsBytes(), orderedEquals(freshBytes));
+  final remainingFiles = tempDir.listSync(recursive: true).whereType<File>().toList();
+  expect(remainingFiles, hasLength(1));
+  expect(remainingFiles.single.resolveSymbolicLinksSync(), savedFile.resolveSymbolicLinksSync());
+
+  await app.removeOfflineTask(settled);
+  expect(app.offlineTasks, isEmpty);
+  expect(app.offlineTotalBytes, 0);
+  expect(app.hasValidOfflineFile(settled), isFalse);
+  expect(await savedFile.exists(), isFalse);
+  expect(tempDir.listSync(recursive: true).whereType<File>(), isEmpty);
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -118,5 +362,64 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     app.dispose();
     theme.dispose();
+  });
+
+  test('re-downloaded offline task stays done when stale 503 arrives late', () async {
+    await _verifyLateStaleResponse(lateStatus: 503);
+  });
+
+  test('re-downloaded offline task stays done when stale 200 arrives late', () async {
+    await _verifyLateStaleResponse(lateStatus: 200);
+  });
+
+  test('truncated offline download cannot become done and removes cleanly', () async {
+    final harness = await _createOfflineHarness();
+    final app = harness.app;
+    final tempDir = harness.tempDir;
+    const canonicalKey = 'B10-TRUNC';
+    const fileKey = 'f1';
+    final partialBytes = _mp4Bytes(0x33, 40);
+    const declaredLength = 128;
+
+    final closed = Completer<void>();
+    final msg = await http.runWithClient(
+      () => app.enqueueOfflineDownload(
+        canonicalKey: canonicalKey,
+        fileKey: fileKey,
+        number: 'B10-002',
+        title: 'B10 Truncated',
+        streamUrl: '${harness.base}/media/b10_trunc.mp4',
+      ),
+      () => _StubHttpClient(
+        (_) async => http.StreamedResponse(
+          Stream<List<int>>.value(partialBytes),
+          200,
+          contentLength: declaredLength,
+          headers: const {'content-type': 'video/mp4'},
+        ),
+        onClose: () {
+          if (!closed.isCompleted) closed.complete();
+        },
+      ),
+    );
+    expect(msg, '已加入离线下载队列');
+
+    final failedTask = await _waitForTask(
+      app,
+      canonicalKey,
+      fileKey,
+      (t) => t.status != 'run',
+    );
+    await closed.future.timeout(const Duration(seconds: 5));
+    expect(failedTask.status, 'fail');
+    expect(app.hasValidOfflineFile(failedTask), isFalse);
+    expect(app.offlineTaskError(failedTask), isNotEmpty);
+    expect(failedTask.doneBytes, partialBytes.length);
+    expect(failedTask.totalBytes, declaredLength);
+
+    await app.removeOfflineTask(failedTask);
+    expect(app.offlineTasks, isEmpty);
+    expect(app.offlineTotalBytes, 0);
+    expect(tempDir.listSync(recursive: true).whereType<File>(), isEmpty);
   });
 }
