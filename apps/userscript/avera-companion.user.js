@@ -4,7 +4,7 @@
 // @version      1.0.0
 // @description  在 JavDB / JavBus / AVBase / JavLibrary / DMM / MissAV 实时叠加 AVera 库内状态与统一画质徽章（已在库 / 可洗版 / 订阅池 / 已忽略），支持动态懒加载补徽章、隐藏已有、可视化连接配置、单片一键建档刮削入库、直达 AVera 详情与多页温和导入。
 // @author       AVera Contributors
-// @license      MIT
+// @license      PolyForm-Noncommercial-1.0.0
 // @updateURL    https://raw.githubusercontent.com/dogmicats/AVera/main/apps/userscript/avera-companion.user.js
 // @downloadURL  https://raw.githubusercontent.com/dogmicats/AVera/main/apps/userscript/avera-companion.user.js
 // @match        https://javdb.com/*

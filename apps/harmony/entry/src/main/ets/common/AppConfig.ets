@@ -1,5 +1,5 @@
 /**
- * AVera 单轨 MIT 运行配置与服务端能力发现（取代旧版双轨 BuildConfig.ets）。
+ * AVera 单轨运行配置与服务端能力发现（取代旧版双轨 BuildConfig.ets）。PolyForm Noncommercial 1.0.0 仅适用于 AVera 自有代码，第三方各循原许可。
  *
  * - 零内置凭据、零内网硬编码地址：由用户通过扫码登录或在连接设置中填入服务器地址；
  * - 全部扩展/能力开关由 `GET /api/v1/capabilities` 动态驱动，服务端未启用则自动隐藏入口。

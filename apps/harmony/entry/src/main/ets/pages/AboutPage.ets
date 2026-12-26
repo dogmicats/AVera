@@ -362,7 +362,7 @@ struct AboutPage {
             // 致谢
             this.Section('开源与致谢')
             Column({ space: 8 }) {
-              Text('界面与播放基于 HarmonyOS ArkUI 与 libmpv，配合自托管 AVera 媒体库服务端使用；AVera 自有代码以 MIT 协议发布。')
+              Text('界面与播放基于 HarmonyOS ArkUI 与 libmpv，配合自托管 AVera 媒体库服务端使用。PolyForm Noncommercial 1.0.0 仅适用于 AVera 自有代码，第三方组件各循原许可。')
                 .fontSize(11)
                 .fontColor(Theme.TEXT_DIM)
                 .lineHeight(17)

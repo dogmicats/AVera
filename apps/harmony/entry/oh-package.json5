@@ -4,7 +4,7 @@
   "description": "AVera HarmonyOS entry module",
   "main": "",
   "author": "",
-  "license": "MIT",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "dependencies": {
     "@mpv-ohos/mpv-arkts": "^1.0.0"
   },
