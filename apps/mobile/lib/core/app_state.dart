@@ -74,6 +74,9 @@ class AveraAppState extends ChangeNotifier {
   List<OfflineTask> offlineTasks = const [];
   final Map<String, bool> _cancelDownloads = <String, bool>{};
   final Map<String, int> _runningBytes = <String, int>{};
+  final Map<String, String> _activeRuns = <String, String>{};
+  final Set<String> _removedRuns = <String>{};
+  int _downloadRunSeq = 0;
   final Map<String, String> _offlineErrors = <String, String>{};
   int _sessionGen = 0;
   String _localScope = '';
@@ -259,6 +262,7 @@ class AveraAppState extends ChangeNotifier {
 
   void _resetScopedState({bool clearSession = false}) {
     _cancelDownloads.updateAll((_, _) => true);
+    _activeRuns.clear();
     _runningBytes.clear();
     _offlineErrors.clear();
     _localScope = '';
@@ -570,9 +574,10 @@ class AveraAppState extends ChangeNotifier {
   }
 
   int get _offlineQuotaBytes => offlineMaxGb <= 0 ? 0 : offlineMaxGb * 1024 * 1024 * 1024;
-  int _taskFootprint(OfflineTask t) =>
-      _runningBytes['$_sessionGen::${_taskKey(t.canonicalKey, t.fileKey)}'] ??
-      (t.status == 'done' ? t.totalBytes : t.doneBytes);
+  int _taskFootprint(OfflineTask t) {
+    final runId = _activeRuns['$_sessionGen::${_taskKey(t.canonicalKey, t.fileKey)}'];
+    return (runId != null ? _runningBytes[runId] : null) ?? (t.status == 'done' ? t.totalBytes : t.doneBytes);
+  }
   int get offlineTotalBytes => offlineTasks.fold<int>(0, (acc, t) => acc + _taskFootprint(t));
   int _quotaUsedExcluding(String key) => offlineTasks.fold<int>(
       0, (acc, t) => _taskKey(t.canonicalKey, t.fileKey) == key ? acc : acc + _taskFootprint(t));
@@ -656,7 +661,9 @@ class AveraAppState extends ChangeNotifier {
   Future<void> _runOfflineDownload(OfflineTask task) async {
     final gen = _sessionGen, scope = _localScope, account = username, token = api.token;
     if (scope.isEmpty) return;
-    final taskKey = _taskKey(task.canonicalKey, task.fileKey), runId = '$gen::$taskKey';
+    final taskKey = _taskKey(task.canonicalKey, task.fileKey), slotKey = '$gen::$taskKey';
+    final runSeq = ++_downloadRunSeq, runId = '$slotKey::$runSeq';
+    bool isActive() => _isCurrentSession(gen, scope, account) && _activeRuns[slotKey] == runId;
     final client = http.Client();
     IOSink? sink;
     bool sinkOpened = false;
@@ -676,7 +683,8 @@ class AveraAppState extends ChangeNotifier {
         try { final f = filePath.isEmpty ? null : File(filePath); if (f != null && await f.exists()) actual = await f.length(); } catch (_) { diskErr = true; }
         if (diskErr || (st == 'done' && (actual != bytes || actual <= 0))) { st = 'fail'; err = '本地写入失败，请检查存储空间后重试'; bytes = actual; tot = total; }
       }
-      if (!_isCurrentSession(gen, scope, account)) return;
+      if (!isActive()) return;
+      _activeRuns.remove(slotKey);
       _runningBytes.remove(runId);
       if (err != null) {
         _offlineErrors[taskKey] = err;
@@ -688,23 +696,33 @@ class AveraAppState extends ChangeNotifier {
           gen, scope, account);
     }
 
+    final prevRunId = _activeRuns[slotKey];
+    if (prevRunId != null) {
+      _cancelDownloads[prevRunId] = true;
+      _runningBytes.remove(prevRunId);
+      _removedRuns.add(prevRunId);
+    }
+    _activeRuns[slotKey] = runId;
     _cancelDownloads[runId] = false;
     try {
       final dir = await getApplicationDocumentsDirectory();
       final dlDir = Directory('${dir.path}/avera_offline/$scope');
       if (!await dlDir.exists()) await dlDir.create(recursive: true);
       final safeName = '${task.canonicalKey}_${task.fileKey}'.replaceAll(RegExp(r'[^A-Za-z0-9_\-]'), '_');
-      final file = File('${dlDir.path}/$safeName.mp4');
+      final file = task.localPath.isNotEmpty
+          ? File(task.localPath)
+          : File('${dlDir.path}/${safeName}_${DateTime.now().microsecondsSinceEpoch}_$runSeq.mp4');
       filePath = file.path;
       startByte = await file.exists() ? await file.length() : 0;
-      if (!_isCurrentSession(gen, scope, account)) return;
+      if (!isActive()) return;
+      if (_cancelDownloads[runId] == true) { await stop('pause', startByte); return; }
       _runningBytes[runId] = startByte;
 
       final req = http.Request('GET', Uri.parse(task.url));
       if (token.isNotEmpty) req.headers['Authorization'] = 'Bearer $token';
       if (startByte > 0) req.headers['Range'] = 'bytes=$startByte-';
       final resp = await client.send(req);
-      if (!_isCurrentSession(gen, scope, account)) return;
+      if (!isActive()) return;
       if (_cancelDownloads[runId] == true) { await stop('pause', startByte); return; }
 
       final code = resp.statusCode;
@@ -748,12 +766,13 @@ class AveraAppState extends ChangeNotifier {
         await stop('fail', startByte, err: '超出离线空间配额（$offlineMaxGb GB），请先清理旧缓存');
         return;
       }
+      if (!isActive()) return;
       if (total > 0) _runningBytes[runId] = total;
 
       int bodyReceived = 0;
       DateTime lastNotify = DateTime.now();
       await for (final chunk in resp.stream) {
-        if (!_isCurrentSession(gen, scope, account)) return;
+        if (!isActive()) return;
         if (_cancelDownloads[runId] == true) { await stop('pause', sinkOpened ? received : startByte); return; }
         if (chunk.isEmpty) continue;
         if (sink == null && _looksLikeNonMedia(chunk)) {
@@ -770,6 +789,7 @@ class AveraAppState extends ChangeNotifier {
           await stop('fail', sinkOpened ? received : startByte, err: '超出离线空间配额（$offlineMaxGb GB），请先清理旧缓存');
           return;
         }
+        if (!isActive()) return;
         final activeSink = sink ??= file.openWrite(mode: isAppend ? FileMode.append : FileMode.write);
         sinkOpened = true;
         received = nextReceived;
@@ -784,7 +804,7 @@ class AveraAppState extends ChangeNotifier {
         }
       }
 
-      if (!_isCurrentSession(gen, scope, account)) return;
+      if (!isActive()) return;
       if (bodyReceived <= 0) { await stop('fail', startByte, err: '下载响应为空，请重试'); return; }
       if ((expectedBodyLen != null && bodyReceived != expectedBodyLen) || (total > 0 && received != total)) {
         await stop('fail', received, err: '下载未完整结束，请重试');
@@ -802,27 +822,40 @@ class AveraAppState extends ChangeNotifier {
         try { await s.close(); } catch (_) {}
       }
       client.close();
+      if (_activeRuns[slotKey] == runId) _activeRuns.remove(slotKey);
       _runningBytes.remove(runId);
       _cancelDownloads.remove(runId);
+      if (_removedRuns.remove(runId) &&
+          filePath.isNotEmpty &&
+          !offlineTasks.any((t) => t.localPath == filePath)) {
+        try {
+          final f = File(filePath);
+          if (await f.exists()) await f.delete();
+        } catch (_) {}
+      }
     }
   }
 
   void pauseOfflineTask(OfflineTask task) {
-    _cancelDownloads['$_sessionGen::${_taskKey(task.canonicalKey, task.fileKey)}'] = true;
+    final runId = _activeRuns['$_sessionGen::${_taskKey(task.canonicalKey, task.fileKey)}'];
+    if (runId != null) _cancelDownloads[runId] = true;
   }
 
   Future<void> removeOfflineTask(OfflineTask task) async {
     final gen = _sessionGen, scope = _localScope, idx = offlineTasks.indexWhere((t) => identical(t, task));
     if (scope.isEmpty || idx < 0) return;
     final taskKey = _taskKey(task.canonicalKey, task.fileKey);
-    final runId = '$gen::$taskKey';
-    _cancelDownloads[runId] = true;
-    _runningBytes.remove(runId);
+    final activeRunId = _activeRuns.remove('$gen::$taskKey');
+    if (activeRunId != null) {
+      _cancelDownloads[activeRunId] = true;
+      _runningBytes.remove(activeRunId);
+      _removedRuns.add(activeRunId);
+    }
     _offlineErrors.remove(taskKey);
     final nextTasks = [...offlineTasks]..removeAt(idx);
     offlineTasks = nextTasks; notifyListeners();
     await storage.saveOfflineTasks(nextTasks, scope: scope);
-    if (task.localPath.isNotEmpty) {
+    if (task.localPath.isNotEmpty && !offlineTasks.any((t) => t.localPath == task.localPath)) {
       try {
         final f = File(task.localPath);
         if (await f.exists()) await f.delete();
