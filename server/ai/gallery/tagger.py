@@ -46,7 +46,7 @@ _BARE_CONFLICT = frozenset({
     "miniskirt", "suit", "bathrobe", "cosplay", "battlesuit", "unbuttoned",
 })
 GROUP_CAPS = {"scene": 2, "outfit": 4, "look": 3, "state": 2, "action": 3, "angle": 3}
-_FAMILIES = frozenset({"scene_place", "hair_style", "dress_state", "headcount", "framing", "pose"})
+_FAMILIES = frozenset({"scene_place", "hair_style", "hair_color", "dress_state", "headcount", "framing", "pose"})
 _TEXT_CHUNK = 48
 _TEXT_CACHE_LIMIT = 8
 _NOT_READY = "本地视觉模型未就绪"
@@ -63,6 +63,14 @@ class Concept:
 
 
 CONCEPTS: dict[str, Concept] = {
+    "black-hair": Concept("black-hair", ("a woman with dark black hair", "natural jet black hair on her head"), ("bright blonde yellow hair", "light brown or dyed pink hair"), 0.060, 0.013, "hair_color"),
+    "brown-hair": Concept("brown-hair", ("warm brown chestnut hair", "a woman with brown colored hair"), ("jet black hair", "platinum blonde yellow hair"), 0.060, 0.013, "hair_color"),
+    "blonde": Concept("blonde", ("bright blonde golden hair", "a woman with blonde hair"), ("dark black hair", "dark brown hair"), 0.064, 0.014, "hair_color"),
+    "curly-hair": Concept("curly-hair", ("wavy curly perm hair", "a woman with curly wavy hair"), ("pin straight sleek hair", "a shaved bald head"), 0.060, 0.013),
+    "bangs": Concept("bangs", ("hair bangs fringe across the forehead", "a woman with front bangs covering her forehead"), ("forehead completely exposed with hair swept back", "center parted hair with bare forehead"), 0.060, 0.013),
+    "bust": Concept("bust", ("a busty woman with large full breasts and cleavage", "prominent cleavage and full bust"), ("a flat chested petite torso", "an empty room without people"), 0.062, 0.013),
+    "long-legs": Concept("long-legs", ("long slender legs from thighs to ankles", "full view of a woman showing long legs"), ("a tight face portrait showing only the head", "legs hidden under a table or blanket"), 0.058, 0.012),
+    "tan": Concept("tan", ("tanned sun-kissed bronze skin with tan lines", "visible swimsuit tan lines on tanned skin"), ("pale porcelain fair white skin", "a person fully covered in winter coat"), 0.064, 0.015),
     # scene ---------------------------------------------------------------
     "office": Concept(
         "office",
@@ -615,6 +623,26 @@ def baseline(engine, space, rows):
     return stats
 
 
+def _db_reference_baseline(db, engine, space):
+    sample = []
+    with db.user_db() as conn:
+        if conn.execute("SELECT count(*) FROM still_embeddings WHERE model=?", (space,)).fetchone()[0] < _DEBIAS_MIN_BATCH:
+            return {}
+        rows = conn.execute(
+            "SELECT e.canonical_key,e.still_ref,e.vector_blob,a.attrs_json FROM still_embeddings e JOIN still_attrs a "
+            "USING(canonical_key,still_ref) WHERE e.model=? ORDER BY e.canonical_key,e.still_ref LIMIT 4096", (space,))
+        for _, _, blob, raw in rows:
+            try:
+                vec = reference_vector(space, blob, json.loads(raw))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if vec is not None:
+                sample.append(vec)
+            if len(sample) >= 1536:
+                break
+    return baseline(engine, space, sample)
+
+
 def _score(engine: Any, active_space: str, vectors: list[Any], reference=None) -> list[list[str]] | None:
     if not len(vectors):
         return []
@@ -727,7 +755,8 @@ def _first_verified(previous: Any) -> int:
 
 def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
                         assets_dir: Any = None, limit: int = 500, force: bool = False,
-                        stop_event: threading.Event | None = None, review: bool = False, owner: Any = None) -> dict[str, Any]:
+                        stop_event: threading.Event | None = None, review: bool = False, owner: Any = None,
+                        canonical_keys: list[str] | set[str] | None = None) -> dict[str, Any]:
     """Tag existing stills from already stored vectors without encoding any image."""
     if ctx is not None:
         if db is None:
@@ -758,7 +787,10 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
                 current.setdefault(photo.key, set()).add(photo.original)
     else:
         with db.user_db() as conn:
-            keys = [str(row[0]) for row in conn.execute("SELECT DISTINCT canonical_key FROM still_embeddings")]
+            keys = [str(row[0]) for row in conn.execute(
+                "SELECT DISTINCT canonical_key FROM still_embeddings" +
+                (" WHERE canonical_key IN (SELECT value FROM json_each(?))" if canonical_keys is not None else ""),
+                (json.dumps(list(canonical_keys)),) if canonical_keys is not None else ())]
         with db.catalog_db() as conn:
             for key, raw in conn.execute(
                     "SELECT canonical_key, extrafanart_json FROM catalog_items "
@@ -791,10 +823,12 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
             "SELECT e.canonical_key, e.still_ref, e.model, e.vector_blob, e.updated_at, a.attrs_json "
             "FROM still_embeddings e LEFT JOIN still_attrs a "
             "ON a.canonical_key=e.canonical_key AND a.still_ref=e.still_ref "
+            + ("WHERE e.canonical_key IN (SELECT value FROM json_each(?)) " if not review and canonical_keys is not None else "")
             + ("ORDER BY (json_extract(CASE WHEN json_valid(a.attrs_json) THEN a.attrs_json ELSE '{}' END,"
                "'$.gallery_v1.method') IS NOT NULL),"
                "row_number() OVER (PARTITION BY e.canonical_key ORDER BY e.still_ref),"
-               "e.canonical_key, e.still_ref" if review else "ORDER BY e.canonical_key, e.still_ref")
+               "e.canonical_key, e.still_ref" if review else "ORDER BY e.canonical_key, e.still_ref"),
+            (json.dumps(list(canonical_keys)),) if not review and canonical_keys is not None else ()
         )
         while True:
             if stop_event is not None and stop_event.is_set():
@@ -893,7 +927,9 @@ def tag_existing_stills(ctx: Any = None, *, db: Any = None, vision: Any = None,
     tagged = labeled = 0
     if pending:
         vectors = [item["vector"] for item in pending]
+        reference = {} if review else _db_reference_baseline(db, engine, active_space)
         scored = (review_scores(db, engine, active_space, vectors, visible) if review
+                  else _score(engine, active_space, vectors, reference=reference) if reference
                   else _score(engine, active_space, vectors))
         if scored is None or len(scored) != len(pending) or (review and _active_engine(vision)[1] != active_space):
             return _result(False, active_space, scanned=scanned, skipped=skipped,

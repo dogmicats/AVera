@@ -39,6 +39,7 @@ import {
   updateActorGallery,
   type GalleryPhoto,
   type NormalizedWardrobeItem,
+  type WardrobeDimensionKey,
   fetchActorDetail,
   fetchActorSns,
   fetchActorWardrobeFull,
@@ -117,16 +118,44 @@ function ActorSocials({ id, links }: { id: number; links: NonNullable<ActorDetai
   </>;
 }
 
-const WARDROBE_DIM_META: Array<{ key: 'outfit' | 'look' | 'state'; label: string; peerTitle: string }> = [
+const WARDROBE_DIM_META: Array<{ key: WardrobeDimensionKey; label: string; peerTitle: string }> = [
   { key: 'outfit', label: '穿搭', peerTitle: '还有谁也这么穿' },
   { key: 'look', label: '外观', peerTitle: '还有谁也有这造型' },
-  { key: 'state', label: '状态', peerTitle: '还有谁也有这氛围' },
+  { key: 'state', label: '状态', peerTitle: '还有谁也有这状态' },
+  { key: 'scene', label: '场景', peerTitle: '还有谁也拍过这场景' },
+  { key: 'angle', label: '视角', peerTitle: '还有谁也有这类镜头' },
 ];
+
+function parseWardrobeDim(raw: string | null): WardrobeDimensionKey {
+  return raw === 'outfit' || raw === 'look' || raw === 'state' || raw === 'scene' || raw === 'angle'
+    ? raw
+    : 'outfit';
+}
+
+function getWardrobeCandidateUrls(o: NormalizedWardrobeItem): string[] {
+  const raw = [
+    o.cover,
+    ...(o.stills || []).flatMap((s) => [s.portrait_url, s.url]),
+    ...(o.preview_urls || []),
+    o.sample_url,
+  ];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const u of raw) {
+    const trimmed = typeof u === 'string' ? u.trim() : '';
+    if (!trimmed) continue;
+    const resolved = transport.resolveMediaUrl(trimmed)?.trim() || '';
+    if (!resolved || seen.has(resolved)) continue;
+    seen.add(resolved);
+    out.push(resolved);
+  }
+  return out;
+}
 
 function OutfitAlbum({ outfit, actor, dimension, onClose }: {
   outfit: NormalizedWardrobeItem;
   actor: ActorDetail;
-  dimension: 'outfit' | 'look' | 'state';
+  dimension: WardrobeDimensionKey;
   media?: MediaItem[];
   onClose: () => void;
 }) {
@@ -164,6 +193,10 @@ function OutfitAlbum({ outfit, actor, dimension, onClose }: {
   const markPeerUrlBroken = React.useCallback((url: string) => {
     setBrokenPeerUrls((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
   }, []);
+  const [brokenStillImgUrls, setBrokenStillImgUrls] = useState<Record<string, boolean>>({});
+  const markStillImgBroken = React.useCallback((url: string) => {
+    setBrokenStillImgUrls((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  }, []);
 
   const openStyleWall = () => {
     const sp = new URLSearchParams({ tab: 'gallery', gv: dimension, gmode: 'actors', glabel: outfit.name });
@@ -179,8 +212,10 @@ function OutfitAlbum({ outfit, actor, dimension, onClose }: {
       <div className="space-y-6">
         <div className={grid}>
           {items.map((st, i) => {
-            const stillSrc = st.url || st.portrait_url || '';
-            const thumbSrc = st.portrait_url || st.url || '';
+            const stillCandidates = [st.portrait_url, st.url]
+              .map((u) => (typeof u === 'string' && u.trim() ? transport.resolveMediaUrl(u.trim())?.trim() || '' : ''))
+              .filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
+            const activeSrc = stillCandidates.find((u) => !brokenStillImgUrls[u]) || '';
             return (
               <div
                 key={st.still_key || `${st.metadata_id}-${i}`}
@@ -201,19 +236,33 @@ function OutfitAlbum({ outfit, actor, dimension, onClose }: {
                     )
                   }
                 >
-                  {thumbSrc ? (
+                  {activeSrc ? (
                     <img
+                      key={activeSrc}
+                      ref={(img) => {
+                        if (img && img.complete && img.naturalWidth === 0) {
+                          queueMicrotask(() => markStillImgBroken(activeSrc));
+                        }
+                      }}
                       loading="lazy"
-                      src={transport.resolveMediaUrl(thumbSrc)}
+                      src={activeSrc}
                       alt={st.title || title}
                       className="size-full object-cover object-top transition-transform duration-500 group-hover:scale-105"
-                      onError={(e) => {
-                        if (stillSrc && e.currentTarget.getAttribute('src') !== transport.resolveMediaUrl(stillSrc)) {
-                          e.currentTarget.src = transport.resolveMediaUrl(stillSrc);
-                        } else e.currentTarget.hidden = true;
+                      onLoad={(e) => {
+                        if (e.currentTarget.naturalWidth === 0) markStillImgBroken(activeSrc);
                       }}
+                      onError={() => markStillImgBroken(activeSrc)}
                     />
-                  ) : null}
+                  ) : (
+                    <div
+                      aria-hidden="true"
+                      className="size-full flex flex-col items-center justify-center gap-2 pb-6 bg-gradient-to-br from-[rgba(var(--accent-rgb),0.22)] via-[#1B1624] to-[rgba(var(--ink-rgb),0.12)]"
+                    >
+                      <div className="w-11 h-11 rounded-2xl bg-white/[0.06] border border-white/[0.12] flex items-center justify-center text-[var(--ink)] shadow-inner">
+                        <Sparkles className="w-5 h-5" />
+                      </div>
+                    </div>
+                  )}
                   <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
                   <span className="absolute bottom-2 left-2.5 text-[11px] font-bold text-white pill-shadow-text tabular-nums">
                     {st.number || outfit.name}
@@ -264,7 +313,7 @@ function OutfitAlbum({ outfit, actor, dimension, onClose }: {
               ) : null}
             </div>
             {peers.length > 0 ? (
-              <div className="flex gap-3 overflow-x-auto pb-2">
+              <HorizontalScrollRail ariaLabel={peerTitle} trackClassName="flex gap-3 pb-2">
                 {peers.map((peer) => {
                   const coverCandidates = [peer.cover, peer.avatar]
                     .map((u) => (u?.trim() ? transport.resolveMediaUrl(u.trim()) : ''))
@@ -318,7 +367,7 @@ function OutfitAlbum({ outfit, actor, dimension, onClose }: {
                     </button>
                   );
                 })}
-              </div>
+              </HorizontalScrollRail>
             ) : null}
           </div>
         ) : null}
@@ -724,11 +773,8 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
   const authScopeKey = `${authUser?.local_scope ?? authUser?.id ?? authUser?.user_id ?? authUser?.username ?? 'guest'}:${authUser?.role ?? ''}:${Boolean(authUser?.can_edit_meta)}`;
   const portraitScopeKey = `${authScopeKey}:${actorId}`;
   const [searchParams, setSearchParams] = useSearchParams();
-  const initialWardrobeDim = (() => {
-    const d = searchParams.get('wdim');
-    return d === 'look' || d === 'state' ? d : 'outfit';
-  })();
-  const [wardrobeDim, setWardrobeDim] = useState<'outfit' | 'look' | 'state'>(initialWardrobeDim);
+  const initialWardrobeDim = parseWardrobeDim(searchParams.get('wdim'));
+  const [wardrobeDim, setWardrobeDim] = useState<WardrobeDimensionKey>(initialWardrobeDim);
   const [outfit, setOutfit] = useState(() => searchParams.get('wardrobe') || '');
   const [aliasesExpanded, setAliasesExpanded] = useState(false);
   const nav = useNavigationType();
@@ -773,11 +819,18 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
   const markCoActorUrlBroken = React.useCallback((url: string) => {
     setBrokenCoActorUrls((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
   }, []);
+  const [brokenWardrobeImgUrls, setBrokenWardrobeImgUrls] = useState<Record<string, boolean>>({});
+  const markWardrobeImgBroken = React.useCallback((url: string) => {
+    setBrokenWardrobeImgUrls((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  }, []);
+  React.useEffect(() => {
+    setBrokenWardrobeImgUrls({});
+  }, [actorId]);
   React.useEffect(() => {
     const nextOutfit = searchParams.get('wardrobe') || '';
     const nextDim = searchParams.get('wdim');
     setOutfit(nextOutfit);
-    setWardrobeDim(nextDim === 'look' || nextDim === 'state' ? nextDim : 'outfit');
+    setWardrobeDim(parseWardrobeDim(nextDim));
     setAliasesExpanded(false);
     setBrokenAvatarKey(null);
     setBrokenLiveKey(null);
@@ -1040,15 +1093,39 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
     queryFn: () => fetchActorWardrobeFull(actorId),
     enabled: actorId > 0 && showGallery,
   });
-  const wardrobeDims = wardrobeBundle?.dimensions ?? { outfit: [], look: [], state: [] };
-  const availableWardrobeDims = useMemo(
-    () => WARDROBE_DIM_META.filter((d) => (wardrobeDims[d.key]?.length ?? 0) > 0),
+  const wardrobeDims = useMemo(
+    () => wardrobeBundle?.dimensions ?? { outfit: [], look: [], state: [], scene: [], angle: [] },
+    [wardrobeBundle],
+  );
+  const visibleWardrobeByDim = useMemo(
+    () => ({
+      outfit: wardrobeDims.outfit
+        .map((o) => ({ item: o, candidates: getWardrobeCandidateUrls(o) }))
+        .filter((entry) => entry.candidates.length > 0),
+      look: wardrobeDims.look
+        .map((o) => ({ item: o, candidates: getWardrobeCandidateUrls(o) }))
+        .filter((entry) => entry.candidates.length > 0),
+      state: wardrobeDims.state
+        .map((o) => ({ item: o, candidates: getWardrobeCandidateUrls(o) }))
+        .filter((entry) => entry.candidates.length > 0),
+      scene: wardrobeDims.scene
+        .map((o) => ({ item: o, candidates: getWardrobeCandidateUrls(o) }))
+        .filter((entry) => entry.candidates.length > 0),
+      angle: wardrobeDims.angle
+        .map((o) => ({ item: o, candidates: getWardrobeCandidateUrls(o) }))
+        .filter((entry) => entry.candidates.length > 0),
+    }),
     [wardrobeDims],
   );
-  const activeWardrobeDim: 'outfit' | 'look' | 'state' = availableWardrobeDims.some((d) => d.key === wardrobeDim)
+  const availableWardrobeDims = useMemo(
+    () => WARDROBE_DIM_META.filter((d) => visibleWardrobeByDim[d.key].length > 0),
+    [visibleWardrobeByDim],
+  );
+  const activeWardrobeDim: WardrobeDimensionKey = availableWardrobeDims.some((d) => d.key === wardrobeDim)
     ? wardrobeDim
     : (availableWardrobeDims[0]?.key ?? 'outfit');
   const wardrobe = wardrobeDims[activeWardrobeDim] ?? [];
+  const visibleWardrobe = visibleWardrobeByDim[activeWardrobeDim];
 
   const { data: actorPlotTags = [] } = useQuery({
     queryKey: ['actor-plot-tags', actorId],
@@ -1571,22 +1648,22 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
 
       {showGallery && <ActorGallery key={actorId} id={actorId} name={actor.name} avatars={actor.avatars} activeLivePortrait={showLiveHero ? livePortrait : ''} />}
 
-      {showGallery && wardrobeError && <GlassCapsule onClick={() => void reloadWardrobe()}>人设衣橱加载失败，点击重试</GlassCapsule>}
+      {showGallery && wardrobeError && <GlassCapsule onClick={() => void reloadWardrobe()}>人设与视觉档案加载失败，点击重试</GlassCapsule>}
       {showGallery && availableWardrobeDims.length > 0 && (
         <section className="space-y-3">
           <SectionHeader
-            title="人设衣橱"
-            badge={`${wardrobe.length} 种`}
+            title="人设与视觉档案"
+            badge={`${visibleWardrobe.length} 种`}
             action={
               availableWardrobeDims.length > 1 ? (
                 <div
                   role="tablist"
-                  aria-label="衣橱维度切换"
-                  className="inline-flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle edge-light"
+                  aria-label="视觉档案维度切换"
+                  className="inline-flex flex-wrap items-center gap-1 p-1 rounded-2xl sm:rounded-full max-w-full glass-bar edge-light-subtle edge-light"
                 >
                   {availableWardrobeDims.map((dim) => {
                     const active = activeWardrobeDim === dim.key;
-                    const cnt = wardrobeDims[dim.key]?.length ?? 0;
+                    const cnt = visibleWardrobeByDim[dim.key].length;
                     return (
                       <button
                         key={dim.key}
@@ -1597,7 +1674,7 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
                           setWardrobeDim(dim.key);
                           setOutfit('');
                         }}
-                        className={`px-3 py-1 rounded-full text-xs font-medium transition-all duration-200 cursor-pointer ${
+                        className={`px-2.5 sm:px-3 py-1 rounded-full text-xs font-medium whitespace-nowrap transition-all duration-200 cursor-pointer ${
                           active
                             ? 'bg-[rgba(var(--accent-rgb),0.28)] text-white border border-[rgba(var(--ink-rgb),0.48)] shadow-[0_2px_12px_rgba(var(--accent-rgb),0.25)]'
                             : 'text-[var(--text-dim)] hover:text-white border border-transparent'
@@ -1614,41 +1691,54 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
           />
           <HorizontalScrollRail
             key={`wardrobe-grid-${activeWardrobeDim}`}
-            ariaLabel="人设衣橱列表"
+            ariaLabel="人设与视觉档案列表"
             trackClassName="flex gap-3 pb-2"
           >
-            {wardrobe
-              .filter((o) => Boolean(o.cover || o.stills?.[0]?.portrait_url || o.stills?.[0]?.url))
-              .map(o => {
-                const primaryCover = o.cover || o.stills?.[0]?.portrait_url || o.stills?.[0]?.url || '';
-                const fallbackCover = o.stills?.[0]?.url || '';
-                return (
-                  <button key={`${activeWardrobeDim}-${o.name}`} aria-haspopup="dialog" onClick={() => setOutfit(o.name)}
-                    className="w-[136px] sm:w-[148px] aspect-[3/4] rounded-2xl overflow-hidden border border-white/15 hover:border-[rgba(var(--ink-rgb),0.55)] relative group cursor-pointer shrink-0 shadow-lg bg-[#16131C] text-left transition-all duration-200">
+            {visibleWardrobe.map(({ item: o, candidates }) => {
+              const activeImgUrl = candidates.find((u) => !brokenWardrobeImgUrls[u]) || '';
+              return (
+                <button
+                  key={`${activeWardrobeDim}-${o.name}`}
+                  aria-haspopup="dialog"
+                  onClick={() => setOutfit(o.name)}
+                  className="w-[136px] sm:w-[148px] aspect-[3/4] rounded-2xl overflow-hidden border border-white/15 hover:border-[rgba(var(--ink-rgb),0.55)] relative group cursor-pointer shrink-0 shadow-lg bg-[#16131C] text-left transition-all duration-200"
+                >
+                  {activeImgUrl ? (
                     <img
-                      loading="lazy"
-                      alt=""
-                      src={transport.resolveMediaUrl(primaryCover)}
-                      onError={(e) => {
-                        const img = e.currentTarget;
-                        if (fallbackCover && img.dataset.fallbackApplied !== '1') {
-                          img.dataset.fallbackApplied = '1';
-                          img.src = transport.resolveMediaUrl(fallbackCover);
-                        } else {
-                          img.hidden = true;
+                      key={activeImgUrl}
+                      ref={(img) => {
+                        if (img && img.complete && img.naturalWidth === 0) {
+                          queueMicrotask(() => markWardrobeImgBroken(activeImgUrl));
                         }
                       }}
+                      loading="lazy"
+                      alt=""
+                      src={activeImgUrl}
+                      onLoad={(e) => {
+                        if (e.currentTarget.naturalWidth === 0) markWardrobeImgBroken(activeImgUrl);
+                      }}
+                      onError={() => markWardrobeImgBroken(activeImgUrl)}
                       className="relative object-cover object-[50%_18%] size-full transition-transform duration-300 group-hover:scale-105"
                     />
-                    <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#0B0B0F]/92 via-[#0B0B0F]/35 to-transparent px-3 pb-3 pt-12">
-                      <strong className="block truncate text-white text-sm">{o.name}</strong>
-                      <span className="block mt-0.5 text-xs font-semibold text-[var(--ink)] tabular-nums">
-                        {o.film_count > 0 ? `${o.film_count} 部作品` : `${o.count} 张写真`}
-                      </span>
+                  ) : (
+                    <div
+                      aria-hidden="true"
+                      className="size-full flex flex-col items-center justify-center gap-2 pb-12 bg-gradient-to-br from-[rgba(var(--accent-rgb),0.22)] via-[#1B1624] to-[rgba(var(--ink-rgb),0.12)]"
+                    >
+                      <div className="w-11 h-11 rounded-2xl bg-white/[0.06] border border-white/[0.12] flex items-center justify-center text-[var(--ink)] shadow-inner">
+                        <Sparkles className="w-5 h-5" />
+                      </div>
+                    </div>
+                  )}
+                  <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#0B0B0F]/92 via-[#0B0B0F]/35 to-transparent px-3 pb-3 pt-12">
+                    <strong className="block truncate text-white text-sm">{o.name}</strong>
+                    <span className="block mt-0.5 text-xs font-semibold text-[var(--ink)] tabular-nums">
+                      {o.film_count > 0 ? `${o.film_count} 部作品` : `${o.count} 张写真`}
                     </span>
-                  </button>
-                );
-              })}
+                  </span>
+                </button>
+              );
+            })}
           </HorizontalScrollRail>
           {selected && (
             <OutfitAlbum
@@ -1707,7 +1797,10 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
             badge={`${careerBars[0].year} – ${careerBars[careerBars.length - 1].year}`}
             subtitle="按发行年份统计库内作品密度（含当年出演年龄标注）"
           />
-          <div className="flex items-end gap-2.5 overflow-x-auto pb-1 h-32 pt-3">
+          <HorizontalScrollRail
+            ariaLabel="生涯出品曲线"
+            trackClassName="flex items-end gap-2.5 pb-1 h-32 pt-3"
+          >
             {careerBars.map((b) => (
               <button
                 key={b.year}
@@ -1721,7 +1814,7 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
                   )
                 }
                 title={`${b.year} 年${b.age ? `（${b.age} 岁）` : ''} · ${b.count} 部作品`}
-                className="flex flex-col items-center gap-1 h-full justify-end min-w-[38px] group cursor-pointer"
+                className="flex flex-col items-center gap-1 h-full justify-end min-w-[38px] shrink-0 group cursor-pointer"
               >
                 <span className="text-[10px] text-[var(--ink)] tabular-nums">{b.count}</span>
                 <div
@@ -1735,7 +1828,7 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
                 {b.age ? <span className="text-[9px] text-[var(--text-faint)] tabular-nums">{b.age}岁</span> : null}
               </button>
             ))}
-          </div>
+          </HorizontalScrollRail>
         </section>
       ) : null}
 
@@ -1802,7 +1895,7 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
       {actorSeries.length > 0 ? (
         <section>
           <SectionHeader title="参演系列" badge={`${actorSeries.length} 个`} />
-          <div className="flex gap-3 overflow-x-auto pb-2">
+          <HorizontalScrollRail ariaLabel="参演系列列表" trackClassName="flex gap-3 pb-2">
             {actorSeries.map((sr) => (
               <button
                 key={sr.id || sr.name}
@@ -1842,7 +1935,7 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
                 </div>
               </button>
             ))}
-          </div>
+          </HorizontalScrollRail>
         </section>
       ) : null}
 

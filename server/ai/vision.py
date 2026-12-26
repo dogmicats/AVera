@@ -122,6 +122,26 @@ WARDROBE_GALLERY_TERMS: dict[str, tuple[str, ...]] = {
 }
 
 _MALE_PRONE_GALLERY_OUTFITS = frozenset({"suit", "white-shirt"})
+_WARDROBE_GROUPS = ("outfit", "look", "state", "scene", "angle")
+_WARDROBE_DIM_CUES = {
+    "bust": {"巨乳", "爆乳", "美乳", "Gカップ", "Hカップ", "Iカップ", "Jカップ"},
+    "slim": {"スレンダー", "纤细", "苗条", "纖細"}, "tall": {"高身長", "高挑", "长身", "長身"},
+    "petite": {"小柄", "娇小", "ミニ系", "嬌小"}, "long-legs": {"美脚", "美腿", "长腿", "長腿"},
+    "hips": {"美尻", "巨尻", "美臀", "翘臀"}, "waist": {"くびれ", "纤腰", "细腰"},
+    "tan": {"日焼け", "晒痕", "小麦肌", "曬痕"}, "gyaru": {"ギャル", "辣妹", "黒ギャル", "白ギャル"},
+    "mature": {"熟女", "美熟女"}, "pure": {"清楚", "清纯", "清純", "美少女"},
+    "short-hair": {"ショートカット", "ショートヘア", "短发", "短髮"}, "black-hair": {"黒髪", "黑发", "黑髮"},
+    "blonde": {"金髪", "金发", "金髮"}, "pigtails": {"ツインテール", "双马尾", "雙馬尾"},
+    "ponytail": {"ポニーテール", "马尾", "馬尾"}, "tattoo": {"タトゥー", "刺青", "纹身", "紋身"},
+    "athletic": {"筋肉", "アスリート", "健美"}, "sweat": {"汗だく", "汗湿", "発汗"},
+    "oil": {"オイル", "ローション・オイル", "油光"}, "spring": {"温泉", "露天風呂"},
+    "office": {"オフィス", "会社", "办公室", "職場"}, "hotel": {"ホテル", "ラブホ", "ラブホテル", "酒店", "情趣酒店"},
+    "pool": {"プール", "泳池"}, "sea": {"海", "ビーチ", "海边", "海滩"},
+    "car": {"カーセックス", "車内", "车内"}, "clinic": {"病院", "クリニック", "医院", "诊室"},
+    "gym": {"ジム", "スポーツジム", "健身房"}, "massage-room": {"エステ", "マッサージ店", "按摩房"},
+    "outdoors": {"野外", "露出", "户外", "野外・露出"}, "pov": {"主観", "POV", "主观视角", "第一视角"},
+    "selfie": {"自撮り", "ハメ撮り", "自拍", "自拍视角"}, "close": {"顔面特化", "クローズアップ", "表情特写"},
+}
 _RELAXED_GALLERY_OUTFITS = frozenset({"swimsuit", "bikini", "one-piece", "lingerie", "lace-lingerie",
                                      "bra", "pajamas", "nightdress", "bathrobe", "towel"})
 
@@ -1833,6 +1853,12 @@ class VisionIntelligenceService:
         def warm():
             try:
                 self._analyze_actor_stills_batch(films, 80, 40.0)
+                try:
+                    from server.ai.gallery import tagger as gallery_tagger
+                    gallery_tagger.tag_existing_stills(db=self.db, vision=self, assets_dir=self.assets_dir,
+                        canonical_keys=[f["canonical_key"] for f in films if f.get("canonical_key")], limit=400)
+                except Exception:
+                    pass
             finally:
                 with self._wardrobe_lock:
                     self._wardrobe_inflight.discard(aid)
@@ -1904,7 +1930,7 @@ class VisionIntelligenceService:
                               (actor_id,)).fetchone()
             name = ar[0] if ar else ""
             if ar and str(ar[1] or "").strip().lower() in ("male", "m", "男"):
-                return {"ok": True, "actor_id": actor_id, "actor_name": name, "outfits": [], "items": [], "dimensions": {"outfit": [], "look": [], "state": []}}
+                return {"ok": True, "actor_id": actor_id, "actor_name": name, "outfits": [], "items": [], "dimensions": {g: [] for g in _WARDROBE_GROUPS}}
             restrict = "" if scope is None else (
                 "AND EXISTS(SELECT 1 FROM catalog_sources s WHERE s.item_id=i.id "
                 "AND s.library_key IN (SELECT value FROM json_each(?))) "
@@ -2148,7 +2174,7 @@ class VisionIntelligenceService:
         return films
 
     def _wardrobe_observations(self, films, *, user_id=1, scope=None):
-        from server.ai.gallery.terms import ACTIVE_ONLY, TERMS
+        from server.ai.gallery.terms import ACTIVE_ONLY, FIXED, TERMS
         from server.ai.gallery.curation import LAYOUT
         by_key = {f["canonical_key"]: f for f in films}
         observations = []
@@ -2173,9 +2199,9 @@ class VisionIntelligenceService:
                             if isinstance(subject, list):
                                 values.extend(subject)
                     found = {t for t in values if isinstance(t, str) and t in TERMS and
-                             TERMS[t].person and TERMS[t].group in ("outfit", "look", "state") and
+                             TERMS[t].group in _WARDROBE_GROUPS and (TERMS[t].person or TERMS[t].group in ("scene", "angle")) and
                              (TERMS[t].group != "outfit" or float(attrs.get("clean_score", 1.0)) >= 0.45) and
-                             t not in ACTIVE_ONLY and t not in LAYOUT and
+                             t not in ACTIVE_ONLY and t not in FIXED and t not in LAYOUT and
                              (TERMS[t].group != "outfit" or (t not in _MALE_PRONE_GALLERY_OUTFITS and
                               (t in _RELAXED_GALLERY_OUTFITS or skin_ratio <= 0.38)))}
                 except (ValueError, TypeError, AttributeError):
@@ -2203,12 +2229,46 @@ class VisionIntelligenceService:
                             or picture.original not in f["refs"] or picture.quality < .35
                             or picture.stale_vector or not library.confirm(ctx, photos, picture)):
                         continue
-                    terms = set().union(*picture.derived.subjects) if picture.derived.subjects else set()
-                    found = {t for t in terms if t in TERMS and TERMS[t].person
-                             and TERMS[t].group in ("look", "state") and t not in ACTIVE_ONLY and t not in LAYOUT}
+                    terms = set(picture.derived.labels) | (set().union(*picture.derived.subjects) if picture.derived.subjects else set())
+                    found = {t for t in terms if t in TERMS and TERMS[t].group in ("look", "state", "scene", "angle")
+                             and t not in ACTIVE_ONLY and t not in FIXED and t not in LAYOUT}
                     if found:
                         observations.append((f, picture.original, found))
         return observations
+
+    def _wardrobe_catalog_cues(self, films):
+        """Film-level hints for wardrobe only; never persist them as image proof."""
+        _, cloud_roots = get_cloud_mount_scope(self.db)
+        with self.db.user_db() as conn:
+            for f in films:
+                try:
+                    tags = json.loads(f["tags_json"] or "[]")
+                    tags = {t.strip() for t in tags if isinstance(t, str) and t.strip()} if isinstance(tags, list) else set()
+                    terms = {term for term, cues in _WARDROBE_DIM_CUES.items() if tags & cues}
+                    if not terms:
+                        continue
+                    refs = json.loads(f["extrafanart_json"] or "[]")
+                    refs = _usable_stills(refs if isinstance(refs, list) else [], cloud_roots)
+                except (ValueError, TypeError):
+                    continue
+                raw = ""
+                for candidate in refs:
+                    row = conn.execute("SELECT attrs_json FROM still_attrs WHERE canonical_key=? AND still_ref=?",
+                                       (f["canonical_key"], candidate)).fetchone()
+                    if row:
+                        try:
+                            attrs = json.loads(row[0] or "{}")
+                            if attrs.get("dup_of") or float(attrs.get("clean_score", 1.0)) < .45:
+                                continue
+                        except (ValueError, TypeError, AttributeError):
+                            continue
+                    raw = candidate
+                    break
+                is_poster = not raw
+                if is_poster:
+                    raw = next(iter(_usable_stills([f["poster_path"]], cloud_roots)), "")
+                if raw:
+                    yield f, raw, terms, is_poster
 
     def _wardrobe_dimensions(self, actor_id, name, outfits, scope, user_id, ref):
         from server.ai.gallery.terms import TERMS
@@ -2222,8 +2282,14 @@ class VisionIntelligenceService:
                 by_film.setdefault(f["id"], {"still_key": _still_key(f["id"], raw), "metadata_id": f["id"],
                     "url": self._pub_url(raw), "portrait_url": self._wardrobe_url(raw, f["id"], ref),
                     "number": str(f["number"] or ""), "title": str(f["title"] or ""), "is_poster": False})
+        for f, raw, terms, is_poster in self._wardrobe_catalog_cues(films):
+            for term in terms:
+                observed.setdefault(term, {}).setdefault(f["id"], {
+                    "still_key": _still_key(f["id"], raw), "metadata_id": f["id"],
+                    "url": self._pub_url(raw), "portrait_url": self._wardrobe_url(raw, f["id"], ref),
+                    "number": str(f["number"] or ""), "title": str(f["title"] or ""), "is_poster": is_poster})
         dimensions = {"outfit": [{**o, "stills": [dict(s) for s in o["stills"]]} for o in outfits],
-                      "look": [], "state": []}
+                      "look": [], "state": [], "scene": [], "angle": []}
         for term, works in observed.items():
             info = TERMS[term]
             entries = dimensions[info.group]
@@ -2258,15 +2324,15 @@ class VisionIntelligenceService:
 
     def find_wardrobe_peers(self, actor_id: int, *, group="outfit", term_ids=(), name="", user_id=1,
                             allowed_library_keys=None, limit=16):
-        from server.ai.gallery.terms import ACTIVE_ONLY, TERMS
+        from server.ai.gallery.terms import ACTIVE_ONLY, FIXED, TERMS
         from server.ai.gallery.curation import LAYOUT
-        if group not in ("outfit", "look", "state"):
+        if group not in _WARDROBE_GROUPS:
             group = "outfit"
         profile = next((p for p in WARDROBE_PROFILES if name in (p["key"], p["name"])), None)
         if not term_ids and profile:
             term_ids = WARDROBE_GALLERY_TERMS.get(profile["key"], ())
         resolved = list(dict.fromkeys(t for t in term_ids if t in TERMS and TERMS[t].group == group
-                                      and t not in ACTIVE_ONLY and t not in LAYOUT))
+                                      and t not in ACTIVE_ONLY and t not in FIXED and t not in LAYOUT))
         films = [f for f in self._wardrobe_solo_films(allowed_library_keys, user_id) if f["actor_id"] != actor_id]
         hits = {}
         for f, raw, terms in self._wardrobe_observations(films, user_id=user_id, scope=allowed_library_keys):
@@ -2274,6 +2340,13 @@ class VisionIntelligenceService:
                 entry = hits.setdefault(f["actor_id"], {"film": {}, "stills": set()})
                 entry["film"].setdefault(f["id"], (f, raw))
                 entry["stills"].add((f["id"], raw))
+        if group in ("look", "state", "scene", "angle"):
+            for f, raw, terms, is_poster in self._wardrobe_catalog_cues(films):
+                if set(resolved) & terms:
+                    entry = hits.setdefault(f["actor_id"], {"film": {}, "stills": set()})
+                    entry["film"].setdefault(f["id"], (f, raw))
+                    if not is_poster:
+                        entry["stills"].add((f["id"], raw))
         if group == "outfit" and profile:
             for f in films:
                 cues = _film_outfit_cues(str(f["title"] or ""), str(f["tags_json"] or "[]"),

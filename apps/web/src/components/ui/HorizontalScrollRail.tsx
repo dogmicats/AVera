@@ -35,6 +35,7 @@ export const HorizontalScrollRail: React.FC<HorizontalScrollRailProps> = ({
 }) => {
   const internalRef = useRef<HTMLDivElement | null>(null);
   const elRef = railRef ?? internalRef;
+  const edgeLatchRef = useRef<{ dir: -1 | 1; until: number } | null>(null);
   const [canLeft, setCanLeft] = useState(false);
   const [canRight, setCanRight] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -71,28 +72,64 @@ export const HorizontalScrollRail: React.FC<HorizontalScrollRailProps> = ({
     };
   }, [elRef, expanded, measure, children]);
 
+  useEffect(() => {
+    const el = elRef.current;
+    if (!el || expanded) {
+      edgeLatchRef.current = null;
+      return;
+    }
+
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey) return;
+      const maxScroll = el.scrollWidth - el.clientWidth;
+      if (maxScroll <= 4) return;
+
+      if (Math.abs(e.deltaY) >= Math.abs(e.deltaX) && e.deltaY !== 0) {
+        const delta =
+          e.deltaMode === 1
+            ? e.deltaY * 28
+            : e.deltaMode === 2
+              ? e.deltaY * el.clientWidth * 0.85
+              : e.deltaY;
+        const dir: -1 | 1 = delta < 0 ? -1 : 1;
+        const atEdge = (dir < 0 && el.scrollLeft <= 1) || (dir > 0 && el.scrollLeft >= maxScroll - 1);
+        const now = performance.now();
+
+        if (!atEdge) {
+          e.preventDefault();
+          e.stopPropagation();
+          const next = Math.max(0, Math.min(maxScroll, el.scrollLeft + delta));
+          el.scrollLeft = next;
+          if ((dir < 0 && next <= 1) || (dir > 0 && next >= maxScroll - 1)) {
+            edgeLatchRef.current = { dir, until: now + 380 };
+          } else {
+            edgeLatchRef.current = null;
+          }
+        } else if (
+          edgeLatchRef.current &&
+          edgeLatchRef.current.dir === dir &&
+          now < edgeLatchRef.current.until
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+        } else {
+          edgeLatchRef.current = null;
+        }
+      }
+    };
+
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      edgeLatchRef.current = null;
+    };
+  }, [elRef, expanded]);
+
   const scrollByStep = (dir: -1 | 1) => {
     const el = elRef.current;
     if (!el) return;
     const step = Math.max(220, Math.round(el.clientWidth * 0.68));
     el.scrollBy({ left: dir * step, behavior: 'smooth' });
-  };
-
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (expanded) return;
-    const el = elRef.current;
-    if (!el) return;
-    const maxScroll = el.scrollWidth - el.clientWidth;
-    if (maxScroll <= 4) return;
-    // Map vertical wheel scrolling to horizontal rail scrolling when mouse is over the rail
-    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-      const atStart = el.scrollLeft <= 1 && e.deltaY < 0;
-      const atEnd = el.scrollLeft >= maxScroll - 1 && e.deltaY > 0;
-      if (!atStart && !atEnd) {
-        e.preventDefault();
-        el.scrollLeft += e.deltaY;
-      }
-    }
   };
 
   if (expanded) {
@@ -130,9 +167,8 @@ export const HorizontalScrollRail: React.FC<HorizontalScrollRailProps> = ({
     <div className={`relative flex items-center min-w-0 ${className}`} aria-label={ariaLabel}>
       <div
         ref={elRef}
-        onWheel={handleWheel}
         style={trackStyle}
-        className={`flex-1 min-w-0 overflow-x-auto no-scrollbar scroll-smooth ${trackClassName}`}
+        className={`flex-1 min-w-0 overflow-x-auto overscroll-x-contain no-scrollbar ${trackClassName}`}
       >
         {children}
       </div>

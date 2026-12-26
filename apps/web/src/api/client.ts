@@ -1376,6 +1376,8 @@ function normalizeOutfit(outfit: WardrobeTag) {
     (!outfit.stills && filmCount ? Math.max(filmCount, outfit.count) : filmCount) };
 }
 
+export type WardrobeDimensionKey = 'outfit' | 'look' | 'state' | 'scene' | 'angle';
+
 export type NormalizedWardrobeItem = ReturnType<typeof normalizeOutfit>;
 
 export interface ActorWardrobeBundle {
@@ -1384,13 +1386,18 @@ export interface ActorWardrobeBundle {
     outfit: NormalizedWardrobeItem[];
     look: NormalizedWardrobeItem[];
     state: NormalizedWardrobeItem[];
+    scene: NormalizedWardrobeItem[];
+    angle: NormalizedWardrobeItem[];
   };
 }
 
 export async function fetchActorWardrobeFull(id: number): Promise<ActorWardrobeBundle> {
   if (demo()) {
     const outfits = DEMO_WARDROBE.map(normalizeOutfit);
-    return { outfits, dimensions: { outfit: outfits, look: [], state: [] } };
+    return {
+      outfits,
+      dimensions: { outfit: outfits, look: [], state: [], scene: [], angle: [] },
+    };
   }
   const res = await transport.request<{
     outfits?: WardrobeTag[];
@@ -1400,6 +1407,8 @@ export async function fetchActorWardrobeFull(id: number): Promise<ActorWardrobeB
       outfit?: WardrobeTag[];
       look?: WardrobeTag[];
       state?: WardrobeTag[];
+      scene?: WardrobeTag[];
+      angle?: WardrobeTag[];
     };
   }>(`/api/user/actors/${id}/wardrobe`);
   const outfits = (res.outfits || res.items || res.wardrobe || []).map(normalizeOutfit);
@@ -1407,9 +1416,11 @@ export async function fetchActorWardrobeFull(id: number): Promise<ActorWardrobeB
   return {
     outfits,
     dimensions: {
-      outfit: dims?.outfit ? dims.outfit.map(normalizeOutfit) : outfits,
-      look: dims?.look ? dims.look.map(normalizeOutfit) : [],
-      state: dims?.state ? dims.state.map(normalizeOutfit) : [],
+      outfit: Array.isArray(dims?.outfit) ? dims.outfit.map(normalizeOutfit) : outfits,
+      look: Array.isArray(dims?.look) ? dims.look.map(normalizeOutfit) : [],
+      state: Array.isArray(dims?.state) ? dims.state.map(normalizeOutfit) : [],
+      scene: Array.isArray(dims?.scene) ? dims.scene.map(normalizeOutfit) : [],
+      angle: Array.isArray(dims?.angle) ? dims.angle.map(normalizeOutfit) : [],
     },
   };
 }

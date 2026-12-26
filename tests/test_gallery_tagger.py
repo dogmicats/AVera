@@ -73,7 +73,7 @@ def proof_for(ctx, key, ref):
 
 
 def test_lexicon_covers_groups_and_classics_without_light_words():
-    assert 55 <= len(tagger.CONCEPTS) <= 65
+    assert 55 <= len(tagger.CONCEPTS) <= 75
     groups = set()
     for key, concept in tagger.CONCEPTS.items():
         assert key == concept.term
@@ -95,6 +95,35 @@ def test_unavailable_engine_returns_not_ready(api):
                       "skipped": 0, "remaining": 0, "reason": "本地视觉模型未就绪"}
     ctx.vision.local_encoder = type("Unknown", (), {"model_id": "other"})()
     assert tagger.tag_existing_stills(ctx=ctx) == result
+
+
+def test_actor_filter_and_small_reference_fast_path(api, monkeypatch):
+    _c, ctx = api
+    vec = _still_vector({'office': 1.0})
+    _, path = sample(ctx, 'FILTER-A', [], [], model=siglip.MODEL_256, vector=vec)
+    sample(ctx, 'FILTER-B', [], [], model=siglip.MODEL_256, vector=vec, i=1, verified=False)
+    ctx.vision.local_encoder = FakeEngine()
+    monkeypatch.setattr(tagger, 'baseline', lambda *args: pytest.fail('small batch must not build baseline'))
+    result = tagger.tag_existing_stills(ctx=ctx, canonical_keys=['FILTER-A'])
+    assert result['tagged'] == 1
+    assert proof_for(ctx, 'FILTER-A', str(path))['method'] == 'verified_still'
+    with ctx.db.user_db() as db:
+        attrs = json.loads(db.execute("SELECT attrs_json FROM still_attrs WHERE canonical_key='FILTER-B'").fetchone()[0])
+    assert 'method' not in attrs.get('gallery_v1', {})
+
+
+def test_database_reference_baseline_uses_valid_matching_space(api, monkeypatch):
+    _c, ctx = api
+    with ctx.db.user_db() as db:
+        for i in range(32):
+            key = f'BASE-{i:02}'
+            db.execute('INSERT INTO still_embeddings(canonical_key,still_ref,model,vector_blob,updated_at) VALUES(?,?,?,?,?)',
+                       (key, 'ref', siglip.MODEL_256, b'vector', 'now'))
+            db.execute('INSERT INTO still_attrs(canonical_key,still_ref,attrs_json,updated_at) VALUES(?,?,?,?)',
+                       (key, 'ref', json.dumps({'valid': i != 0}), 'now'))
+    monkeypatch.setattr(tagger, 'reference_vector', lambda space, blob, attr: [1] if attr['valid'] else None)
+    monkeypatch.setattr(tagger, 'baseline', lambda engine, space, rows: {'count': len(rows)})
+    assert tagger._db_reference_baseline(ctx.db, object(), siglip.MODEL_256) == {'count': 31}
 
 
 def test_tags_existing_stills_without_encoding_images(api):

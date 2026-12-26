@@ -1219,7 +1219,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             assert_item_allowed(ctx, principal, item_id=item_id)
         try:
             if mode == "wardrobe-full":
-                if "." not in src:
+                if not src.strip():
                     raise PermissionError("请从造型相册查看原图")
                 original, _ = ctx.vision.wardrobe_image(src.strip(), actor_id, item_id)
                 path = ctx.vision.local_image_path(original)

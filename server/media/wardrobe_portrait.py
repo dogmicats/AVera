@@ -82,7 +82,7 @@ def resolve_source(db, assets: Path, actor_id: int, item_id: int, key: str) -> t
     keys = key.split(".")
     if row and 1 <= len(keys) <= 3 and len(keys) == len(set(keys)):
         extra = json.loads(row["extrafanart_json"] or "[]")
-        allowed = {source_id(s): s for s in [row["poster_path"], row["fanart_path"], *extra[:6]]
+        allowed = {source_id(s): s for s in [row["poster_path"], row["fanart_path"], *extra]
                    if isinstance(s, str) and s.strip()}
         if not all(k in allowed for k in keys):
             raise PermissionError("请重新打开当前造型")

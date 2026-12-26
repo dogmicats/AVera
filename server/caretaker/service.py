@@ -1438,7 +1438,7 @@ class CaretakerService:
 
                 tag_res = gallery_tagger.tag_existing_stills(
                     db=self.db, vision=self.vision, assets_dir=self.vision.assets_dir,
-                    limit=400, stop_event=stop_event,
+                    limit=2400, stop_event=stop_event,
                 )
                 tagged_n = int(tag_res.get("tagged") or 0) if tag_res.get("ok") else 0
             except Exception:

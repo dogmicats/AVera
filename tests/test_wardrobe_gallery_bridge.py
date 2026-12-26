@@ -23,6 +23,43 @@ def credit(ctx, iid, names):
             conn.execute('INSERT INTO item_actors(item_id,actor_id) SELECT ?,id FROM actors WHERE canonical_name=?', (iid, name))
 
 
+def test_five_dimensions_catalog_cues_and_late_single_image(api, monkeypatch):
+    from server.media import wardrobe_portrait as wd
+    client, ctx = api
+    alice, bob = actor(ctx, 'Five Alice'), actor(ctx, 'Five Bob')
+    iid, path = sample(ctx, 'FIVE-A', labels=['office', 'pov', 'portrait', 'all-stills'], people=[['long-hair']])
+    bid, _ = sample(ctx, 'FIVE-B', labels=[], people=[], i=1)
+    credit(ctx, iid, ['Five Alice']); credit(ctx, bid, ['Five Bob'])
+    late = ctx.settings.assets_dir / 'five-late.webp'
+    late.write_bytes(path.read_bytes())
+    with ctx.db.catalog_db() as conn:
+        conn.execute('UPDATE catalog_items SET extrafanart_json=?, tags_json=? WHERE id=?',
+                     (json.dumps([str(path)] * 6 + [str(late)]), json.dumps(['黒髪', 'ホテル']), iid))
+        conn.execute('UPDATE catalog_items SET tags_json=? WHERE id=?', (json.dumps(['ホテル']), bid))
+    monkeypatch.setattr(ctx.vision, '_kick_actor_wardrobe_bg', lambda *args: None)
+    dims = client.get(f'/api/user/actors/{alice}/wardrobe').json()['dimensions']
+    assert set(dims) == {'outfit', 'look', 'state', 'scene', 'angle'}
+    assert {'office', 'hotel'} <= {x['term_id'] for x in dims['scene']}
+    assert 'pov' in {x['term_id'] for x in dims['angle']}
+    assert 'black-hair' in {x['term_id'] for x in dims['look']}
+    assert not {'portrait', 'all-stills'} & {x['term_id'] for group in ('scene', 'angle') for x in dims[group]}
+    peer = ctx.vision.find_wardrobe_peers(alice, group='scene', term_ids=['hotel'])
+    assert [p['actor_id'] for p in peer['actors']] == [bob]
+    args = {'src': wd.source_id(str(late)), 'actor_id': alice, 'item_id': iid, 'mode': 'wardrobe-full'}
+    assert client.get('/api/user/vision/portrait', params=args).status_code == 200
+    assert client.get('/api/user/vision/portrait', params={**args, 'actor_id': bob}).status_code == 403
+    with ctx.db.user_db() as conn:
+        attrs = json.loads(conn.execute('SELECT attrs_json FROM still_attrs WHERE still_ref=?', (str(path),)).fetchone()[0])
+    assert 'black-hair' not in str(attrs.get('gallery_v1', {})) and 'hotel' not in str(attrs.get('gallery_v1', {}))
+
+
+def test_male_wardrobe_has_all_five_empty_dimensions(api):
+    client, ctx = api
+    aid = actor(ctx, 'Five Man', 'male')
+    assert client.get(f'/api/user/actors/{aid}/wardrobe').json()['dimensions'] == {
+        group: [] for group in ('outfit', 'look', 'state', 'scene', 'angle')}
+
+
 def test_wardrobe_dimensions_peers_and_vocabulary(api):
     client, ctx = api
     assert {p['key'] for p in WARDROBE_PROFILES} == set(WARDROBE_GALLERY_TERMS)
