@@ -34,3 +34,38 @@ def test_filter_edition_across_visible_libraries(api):
             query = "4K 中字" + (" 能直接播放" if online else "")
             data = c.post("/api/v1/search/smart", json=dict(q=query, interpret=False), headers=reader).json()
             assert {r["canonical_key"] for r in data["films"]} == expected
+
+
+def test_library_online_before_count_and_pagination(api):
+    c, ctx = api
+    sources = {}
+    for i, pair in enumerate([(True, False), (False, True), (True, True), (True, None)], 1):
+        key = f"SAIL-{i+700}"
+        iid = _catalog(ctx, key)
+        for lib, online in zip(("east", "west"), pair):
+            if online is not None:
+                sources[key, lib] = _source(ctx, iid, f"{key}-{lib}", online=online, library=lib)
+    creds = dict(username="patron", password=secrets.token_urlsafe(18))
+    uid = ctx.auth.create_user(**creds, allowed_library_ids=["east", "west"])["id"]
+    reader = _login(c, creds)
+    for path in ("/api/v1/catalog/items", "/api/user/browse"):
+        for scope, expected in [("east", {701, 703, 704}), ("west", {702, 703}), ("east,west", {703})]:
+            query = {"libs" if "," in scope else "library_key": scope}
+            for online in (dict(online_only=1), dict(stock="online")):
+                pages = [c.get(path, params=dict(query, **online, limit=1, offset=i), headers=reader).json()
+                         for i in range(len(expected) + 1)]
+                assert all(page["total"] == len(expected) for page in pages)
+                assert not pages[-1]["items"]
+                cards = [page["items"][0] for page in pages[:-1]]
+                assert {row["canonical_key"] for row in cards} == {f"SAIL-{n}" for n in expected}
+                for row in cards:
+                    fact = row["file_fact"]
+                    assert fact["online"]
+                    assert fact["source_id"] in {sources[row["canonical_key"], lib] for lib in scope.split(",")}
+        assert c.get(path, params={"library_key": "west"}, headers=reader).json()["total"] == 3
+    ctx.auth.update_user(uid, {"allowed_library_ids": ["east"]})
+    for path in ("/api/v1/catalog/items", "/api/user/browse"):
+        params = dict(library_key="west", online_only=1)
+        assert not c.get(path, params=params, headers=reader).json()["items"]
+        params["library_key"] = "east"
+        assert c.get(path, params=params, headers=reader).json()["total"] == 3

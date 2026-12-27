@@ -1222,6 +1222,7 @@ class UnifiedQueryBuilder:
         sub_raw = str(params.get("sub") or params.get("has_subtitle") or "").strip().lower()
         multi_raw = str(params.get("multi") or "").strip()
         online_only = str(params.get("online_only") or "").strip().lower() in ("1", "true", "yes")
+        scoped_online = bool(req_lib_keys) and (online_only or stock == "online")
         non_std_raw = params.get("non_standard")
         year_from, year_to = year_bounds(params.get("year_from"), params.get("year_to"))
         min_score = 0.0
@@ -1332,6 +1333,13 @@ class UnifiedQueryBuilder:
                     rel_rank, reasons = match
 
                 if lazy:
+                    # One visible file cannot borrow availability from another library.
+                    # Resolve ambiguous candidates before counting or slicing the page.
+                    if scoped_online and (sinfo["count"] > 1 or len(sinfo["base_libs"]) > 1):
+                        snap["hydrate_sources"](sinfo)
+                        if not file_facts.choose(sinfo, facts_limits, sort_key, stock=stock,
+                                                 online=True, libs=req_lib_keys):
+                            continue
                     # Sort and fold visible candidates before expanding just the requested page.
                     matched.append({"row": r, "sinfo": sinfo, "my_rating": user_ratings_map.get(ck, 0),
                                     "rel_rank": rel_rank, "match_reasons": reasons})
@@ -1536,7 +1544,7 @@ class UnifiedQueryBuilder:
                 )
                 # Combined badges describe the work, not a playable edition.
                 wants_sub = sub_raw in ("zh", "any", "1", "true", "yes")
-                if (facts_limits or req_marks_filter or wants_sub) and not selected:
+                if (facts_limits or req_marks_filter or wants_sub or scoped_online) and not selected:
                     continue
                 dates = dict(first_source_at=sinfo.get("first_source_at", ""),
                              latest_source_at=sinfo.get("latest_source_at", ""),
