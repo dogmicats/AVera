@@ -153,6 +153,8 @@ def setup(api: Any) -> None:
             "canonical_key": ck,
             "archived": True,
             "moved_to": moved_to,
+            "summary": ("已归档并移动网盘副本" if moved_to else
+                        "已标记归档，网盘文件未移动" if target_dir_raw else "已标记归档，洗版时会跳过"),
             "message": f"已归档「{ck}」并加入洗版豁免保护{move_note}",
         }
 

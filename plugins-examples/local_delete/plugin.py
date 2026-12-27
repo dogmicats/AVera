@@ -80,7 +80,15 @@ def setup(api: Any) -> None:
                 "can_delete_folder": can_folder,
                 "reason": reason or "允许安全清理",
             })
-        return {"canonical_key": ck, "sources": sources_out, "use_recycle_bin": bool(api.config.get("use_recycle_bin", True))}
+        eligible = sum(s["can_delete_file"] for s in sources_out)
+        if eligible:
+            summary = f"有 {eligible} 个本地副本可清理。到「文件与版本」选择具体文件。"
+        elif not roots:
+            summary = "请先在插件设置里填写允许清理的本地目录。"
+        else:
+            summary = "当前没有符合清理条件的本地副本。"
+        return {"canonical_key": ck, "sources": sources_out, "summary": summary,
+                "use_recycle_bin": bool(api.config.get("use_recycle_bin", True))}
 
     def delete_source(payload: dict[str, Any]) -> dict[str, Any]:
         source_id = int(payload.get("source_id") or 0)

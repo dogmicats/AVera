@@ -1049,6 +1049,9 @@ def test_p0_3_local_delete_and_favorite_ingest_starter_plugins(tmp_path: Path) -
             json={"payload": {"canonical_key": "SSIS-406"}},
         ).json()
         assert pv["ok"] is True and pv["result"]["sources"][0]["can_delete_file"] is True
+        assert "文件与版本" in pv["summary"]
+        menu = app.state.ctx.plugins.capabilities_summary()["actions"]
+        assert [a["id"] for a in menu if a["plugin_id"] == "local_delete"] == ["preview_delete"]
 
         # Without confirm=true -> refuses deletion
         no_cf = client.post(

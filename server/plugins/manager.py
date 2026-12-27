@@ -1610,6 +1610,10 @@ class PluginManager:
                     res = entry["fn"](payload)
             # Only a host-registered handoff has controls in the local save queue.
             management = {"local_save": True} if entry.get("local_save") else {}
+            # Detail-page buttons read a short text response, while the admin
+            # console uses the full nested result. Never promote paths or payloads.
+            if isinstance(res, dict) and isinstance(res.get("summary"), str):
+                management["summary"] = res["summary"][:160]
             return {"ok": True, "plugin_id": plugin_id, "action_id": action_id, "result": res, **management}
         except Exception as exc:
             return {"ok": False, "plugin_id": plugin_id, "action_id": action_id, "error": f"{type(exc).__name__}: {exc}"}
@@ -1680,6 +1684,11 @@ class PluginManager:
         for p in loaded:
             for a in (p["manifest"].get("actions") or []):
                 if not isinstance(a, dict):
+                    continue
+                # The work menu has only a work key. It cannot target a single
+                # file or collect confirmation. Keep the admin/API action intact.
+                if (p.get("source_type") == "builtin_example" and p["plugin_id"] == "local_delete"
+                        and a.get("id") == "delete_source" and a.get("placement") == "detail"):
                     continue
                 handler = self._action_handlers.get(f"{p['plugin_id']}:{a.get('id')}")
                 if (handler and handler.get("review_only")) or (p["plugin_id"] == "download_bridge" and not handler):
