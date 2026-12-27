@@ -498,7 +498,9 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/collections")
     def v1_list_collections(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.list_collections(user_id=principal.user_id)
+        return ctx.discovery.list_collections(
+            user_id=principal.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, principal)
+        )
 
     @router.post("/collections")
     async def v1_create_collection(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -528,10 +530,12 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/collections/of/{canonical_key}")
     def v1_item_collections(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_memory_item(ctx, principal, canonical_key)
         return ctx.discovery.get_item_collections(canonical_key, user_id=principal.user_id)
 
     @router.put("/collections/of/{canonical_key}")
     def v1_set_item_collections(canonical_key: str, body: dict[str, Any], principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_memory_item(ctx, principal, canonical_key)
         ids, previous = body.get("ids"), body.get("previous_ids")
         if any(not isinstance(group, list) or not all(str(v).isdecimal() for v in group)
                for group in ([ids] if previous is None else [ids, previous])):
