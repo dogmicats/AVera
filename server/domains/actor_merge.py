@@ -9,6 +9,7 @@ from contextlib import closing, nullcontext
 import hashlib
 import json
 import os
+import re
 import sqlite3
 
 from server.db import actor_identity as names
@@ -197,14 +198,24 @@ def profile_mismatch(row, birthday, gender, identifiers):
                 or (gender not in ("", None, "unknown") and row["gender"] not in ("", "unknown", gender)))
 
 
+def _identity_number(source, value):
+    # Only structured performer IDs can override independent profile evidence.
+    # Preserve opaque provider values as conflict evidence, including old slugs.
+    if source == "wikidata":
+        return re.fullmatch(r"Q[1-9][0-9]{0,13}", value.upper()) is not None
+    if source in {"stashdb", "fansdb", "tpdb", "theporndb"}:
+        return re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                            value, re.I) is not None
+    return False
+
+
 def same_provider_identity(left, right):
     """An old stage name can have no characters in common with today's credit."""
     try:
         a, b = _facts(left)[-1], _facts(right)[-1]
     except (ValueError, TypeError):
         return False
-    return any(a[k] == b[k] and a[k].casefold() not in {"0", "-1", "unknown", "null", "none"}
-               for k in a.keys() & b.keys() if k in {"wikidata", "stashdb", "tpdb", "theporndb", "fansdb"})
+    return any(a[k] == b[k] and _identity_number(k, a[k]) for k in a.keys() & b.keys())
 
 
 def conflict(keep, other, *, manual=False):
