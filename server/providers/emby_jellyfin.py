@@ -81,16 +81,30 @@ class EmbyJellyfinProvider:
         return httpx.Client(**kwargs)
 
     @staticmethod
-    def _pick_user(users: list[dict[str, Any]], username: str) -> dict[str, Any]:
-        target = username.strip().casefold()
+    def _valid_user(user: Any) -> bool:
+        return isinstance(user, dict) and all(
+            isinstance(user.get(field), str) and user[field].strip() for field in ("Name", "Id")
+        )
+
+    @classmethod
+    def _pick_user(cls, users: list[dict[str, Any]], username: str) -> dict[str, Any]:
+        target = username.strip()
+        entries = users if isinstance(users, list) else []
         if target:
-            matches = [u for u in users if (u.get("Name") or "").strip().casefold() == target]
-            if len(matches) != 1 or not str(matches[0].get("Id") or "").strip():
-                raise UserSelectionError("无法确认指定的 Emby/Jellyfin 用户，请重新选择用户后再同步。")
-            return matches[0]
-        if not users:
+            # Fold only to detect collisions. A broader spelling match alone
+            # (e.g. Straße / Strasse) cannot establish the selected identity.
+            matches = [
+                u for u in entries if isinstance(u, dict) and isinstance(u.get("Name"), str)
+                and u["Name"].strip().casefold() == target.casefold()
+            ]
+            if (len(matches) == 1 and cls._valid_user(matches[0])
+                    and matches[0]["Name"].strip().lower() == target.lower()):
+                return matches[0]
+        elif not entries:
             raise RuntimeError("No users returned by Emby/Jellyfin server")
-        return users[0]
+        elif cls._valid_user(entries[0]):
+            return entries[0]
+        raise UserSelectionError("无法确认指定的 Emby/Jellyfin 用户，请重新选择用户后再同步。")
 
     def list_views(
         self,
@@ -146,7 +160,7 @@ class EmbyJellyfinProvider:
         return {
             "ok": True,
             "selected_user": str(chosen.get("Name") or ""),
-            "users": [str(u.get("Name") or "") for u in users if u.get("Name")],
+            "users": [u["Name"] for u in users if self._valid_user(u)],
             "views": views_out,
         }
 

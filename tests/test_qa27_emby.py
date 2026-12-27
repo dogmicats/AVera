@@ -59,6 +59,20 @@ def test_missing_remote_account_never_imports_first_users_state(api, provider):
         assert c.post(scan).is_success
         assert calls[-2:] == ["/Users", "/Users/two/Items"]
         assert records() == [[1], [55], [4]]
+    users.extend([None, 42, {"Name": 42, "Id": "n"}, {"Name": "Ghost", "Id": []}])
+    result = c.post(preview, json=dict(payload, username="sel")).json()
+    assert result["users"] == ["First", "Sel"] and result["selected_user"] == "Sel"
+    assert c.post(scan).is_success and calls[-1] == "/Users/two/Items"
+    users.append({"Name": "sel", "Id": None})
+    assert c.post(scan).status_code == 409 and calls[-1] == "/Users"
+    users.pop()
     users[0]["Name"] = "sel"
     assert c.post(scan).status_code == 409
     assert records() == [[1], [55], [4]]
+
+
+@pytest.mark.parametrize("names", [["Strasse"], ["Straße", "Strasse"]])
+def test_folded_spelling_is_not_identity(names):
+    from server.providers.emby_jellyfin import EmbyJellyfinProvider, UserSelectionError
+    with pytest.raises(UserSelectionError):
+        EmbyJellyfinProvider._pick_user([dict(Name=name, Id=str(i)) for i, name in enumerate(names)], "Straße")
