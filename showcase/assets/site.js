@@ -248,6 +248,14 @@
     steps.addEventListener('change',update);
     update();
   }
+  // Browsers can treat sibling file:// URLs as a different origin and ignore download.
+  if (location.protocol === 'file:') {
+    const note = get('#install-note');
+    const download = get('.install-kit a[download]');
+    if (note && download) {
+      download.href = URL.createObjectURL(new Blob([note.textContent, '\n'], { type: 'text/plain;charset=utf-8' }));
+    }
+  }
   all('button.copy').forEach(button => {
     const code = get('code',button.closest('.example'));
     const original = button.cloneNode(true);
@@ -258,6 +266,8 @@
         await navigator.clipboard.writeText(code.textContent);
         button.textContent = '已复制';
       } catch {
+        const panel = code.closest('details');
+        if (panel) panel.open = true;
         const range = document.createRange();
         range.selectNodeContents(code);
         const selection = window.getSelection();

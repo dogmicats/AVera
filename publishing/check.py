@@ -17,6 +17,60 @@ SITE = ROOT / "showcase"
 PAGES = ("index", "features", "experience", "guide", "help", "release", "404")
 # Approval applies to individual files. Do not bulk-update these values on a directory.
 ART = {
+    "guide-55.webp": "d4aa7dd4c1f340ce115a511a2b5acd4b5a34d5b4f8afb0af4b2d6c4707a32923",
+    "guide-56.webp": "949d774adf11110093ef771efa43f746ac77a8765351b212839edcc659e9c18b",
+    "guide-57.webp": "96f871c05f9279003fc388a67ee5a82df224328b7d9d8c3c8b91039e21413265",
+    "guide-67.webp": "5bde03e97783faaa322b7d241dcff123a0f433143ec2bc58ecedf5f6477fc9ce",
+    "guide-12.webp": "4f07a6200e5b283fbdbcb99e702e28008ae6e2273493feb6735dbbb14ae3c984",
+    "guide-14.webp": "100a0ac91b0e703cfd724ab6e309bb69bffb0ce1ea831b06484356fa8a4ec44c",
+    "guide-69.webp": "316ab3a4d3f8b30afc185b6f54c9929e10cc5be6023104f2cf8c5a035c3d3600",
+    "guide-72.webp": "73a1166cb03419fd1cf6cf6761e61d919c3903aefef42c05d19cd417348efc7b",
+    "guide-74.webp": "73323648e2350ae33b8e3eb679a61869c90ec3c072355fcac031d2416443d3cb",
+    "guide-70.webp": "3ea5694cfe8772b31688d4bf838da6153afcbd9b89b5d147838773308c6a9014",
+    "guide-77.webp": "04e25c9bf1e67c87ea0d562117245b78336947a95958398c2f1ab512955204a8",
+    "guide-15.webp": "59d6decc0672e29f066127069945b0f0bbe507279b68a1997a6ddba4d82902b2",
+    "guide-16.webp": "aa10c3c7c5d1d3156ac438ccccf26ecd1f3c5025af19ea34da4bde3bfffd96fd",
+    "guide-17.webp": "22b3445d20bce031c92e20f29b1f1f190e85bf242a0fc09e5e60fe6b4b7cb953",
+    "guide-53.webp": "f490a3a4b34abd3c7cc3f878402f91f5022bce22cac6be6ccf44562cad49a2b7",
+    "guide-54.webp": "9fec8b1021cc0625ad17db744a7a8351ea72c4b6e08309f77e468b6e414c5504",
+    "guide-58.webp": "d7f44be5810e4efe645c5bd063fd4ea37af55110d54adaedeff46363deece161",
+    "guide-59.webp": "946b1aab613aea6241493385a1fa7338e9090f2087cb9f4520d7d6619c9be819",
+    "guide-60.webp": "32e25cfacd959c6d45477905e09259d8552b468ce61d0a50e035193b25d64e3a",
+    "guide-39.webp": "48cfcc1801430f5e178f47a285ec50af63f58db345363328adaf7f94515d0de1",
+    "guide-42.webp": "cbbb19ace9f402b77fb3e1c79e8650ae2839ead0187ccccb1f5e41302d43b11c",
+    "guide-43.webp": "b2acfd39f59ae058c58a31abe4a3b2c9fdee5e325633fe38212e5043e387086a",
+    "guide-75.webp": "7172e2a5fa45c25922069c0520e0b65212558449293a0dae4a0a6cdd34b1dffa",
+    "guide-35.webp": "ff859691dc46d18a82f319e9c97c77265a7831c2171ac9e0d884538a55255df7",
+    "guide-36.webp": "130aa80a74ce353218bff7f9b727aacff72b8f271a7d7287de36e89bc3bca859",
+    "guide-37.webp": "945cad97d2fff8334d57d4c586cc8a6f042fb2015d0147a728cbdf36637df192",
+    "guide-38.webp": "89ec9d52692239a33ef293da4471732b74750996bc09851166d2192aa14ecf8b",
+    "guide-33.webp": "99581b20b0851989fb3cd95c5532f1971ef3f31e276447c3a26c5b9ff795c5cb",
+    "guide-34.webp": "35811156cd0ed6f1b09001994f3b78fd11417d7e2f20f8ed50cf328302f1a244",
+    "guide-66.webp": "09c08dc3a37e3d5877f0333fc83c5216b156c547daa87fa1e4abb81b8640787b",
+    "guide-73.webp": "d66694f6e330fcc355d211b5464f2ed8a9f9294e7857fd62681c16da588b3096",
+    "guide-21.webp": "2befac7088872cc1bad6f1f4b90e3bd1dd12d8e1492b5c0232b8d41350f42a18",
+    "guide-31.webp": "e38ac7af0421bb788492c52d59017db5f88221f244f97aa460be6d223cf970ba",
+    "guide-32.webp": "9fa64afc34775c44e7c2a0ceaa5010088e74d345d179b3aff0393c16ee9b497f",
+    "guide-63.webp": "3968e4c2785b99125e189f420436444c22c1749f4ccea63f66f115316e4754de",
+    "guide-05.webp": "b23a07b8b3938249a359ed52ebc8d30a04abd2994423eaecf7626b9dff49cdd5",
+    "guide-40.webp": "1dabe96dced67edf2ac43a3edefa14468cee90c219f0c6b8d36cc4dcef144edc",
+    "guide-41.webp": "d84f03d347960e1c7dcd343b25a38c4db8b898f0b9ddc8072b266a4a7e29a281",
+    "guide-61.webp": "373e8412b97673915d522224a583b1efec4227ec18d100f96c9ceec314d6d73d",
+    "guide-78.webp": "a79854fd30c4817fa67b41fb45fb569c2110cc57d97d0be333d353145abbe924",
+    "guide-27.webp": "d74840953fbb649a35e3b25667afa89b11911aa6682c6d66b979f8852c692b29",
+    "guide-28.webp": "6879c1c400488300e63e7e86dea0df461cb1ff9645099a04643e4081a03ca2a3",
+    "guide-29.webp": "e9b60f37ef450b703d0f361a33a12b8bf5bafb797e4c5a342c2cf1f042d358c0",
+    "guide-30.webp": "478cfc354890018b5ac07318bd7d208a521a16f3636526b61538a91bc2673bcc",
+    "guide-76.webp": "7ad227d6633b10b4f86178c4c5577824e56aa5e258ddf1a9cc0c3170f679bba5",
+    "guide-44.webp": "d8f6915097cf93ac6fd03dad47f515b89c3f364c3911f64248b31a6ba885be27",
+    "guide-45.webp": "01623fea55c8837c06fd7134556ca4c70e17d728415fbe6cd2e34665727d4fdb",
+    "guide-46.webp": "c13319dd22b6f689b9a13534cc7936afa0e3662bb19efc49f3fb547892f8b4d5",
+    "guide-47.webp": "6c7050af08d78765fff248c15c6d8c135c1b56974e62c900bae949645595bf68",
+    "guide-48.webp": "ce69386aaeec72ffa3915c20293312e73a087338728326dbf869ad7a9b055382",
+    "guide-49.webp": "96a5f9b54b1e3c5e80d1ebea44cfff7ba8c964f4ec08ca41c75aeacaf04df0bd",
+    "guide-68.webp": "33bd3100cd52f9e8b48da61df1f7830a5374b1a83807ba48cd3ad8448f00f7a4",
+    "guide-79.webp": "f3eccf6f90e5c4511d3d32d3d8bc4fbbfc883c218ff2ca911e9d8dfe7dfe3926",
+    "guide-80.webp": "cf88371e93caf8a9d94c89f7766cd4792c38d5ac4166226ec6ccabb04645a325",
     "guide-50.webp": "a2e1f18d780b07c1d04926d051029c2642ffd729104f45efda2a787e3e461d61",
     "guide-51.webp": "13a0949cd1fece83d73bb171b68d04283342502a02ca8fd7e3925094f2737b22",
     "guide-52.webp": "3a32bf1fe805d0f32853cf9dd25664f42e6345b8d69045dfa8f3dc6c9cfa480f",
@@ -143,6 +197,60 @@ ART = {
 }
 # Reviewed product films, feature demos and excerpts. Publication rights are a separate launch check.
 CLIPS = {
+    "guide-55.mp4": "3f0d2cbfafcdb48a85d2ff32ed37d5a49ada96ae974328e6dd2986f21a3ced17",
+    "guide-56.mp4": "ccfa454f1efb908d2e16e4415937462510f10323ecd5cf9458044930d41812ad",
+    "guide-57.mp4": "38c30f2363b0b77badbbcc318f5be1c21d3113b62da127e64405da3278441e95",
+    "guide-67.mp4": "f9a728a56bd2f94b98d7d26ca772b48bb3d37710d912ea691dd0718bc6ab79a0",
+    "guide-12.mp4": "10940c5e7bdc01d3e82c8667fde0607b5270405f3c1016a2bed8b294ef2e1a84",
+    "guide-14.mp4": "2628cbc188f47d3aae3dec349b70b49e6e8df9cc3771b849eb052866995a3d80",
+    "guide-69.mp4": "0c6b85dfef2c18cb4ca5fadffe1fe1bcb54dc3760242d5110f4bce9dc381520a",
+    "guide-72.mp4": "9cb8b03f6b79522411929b3520739002bd732be2911f6bc9161b8526530a2b5c",
+    "guide-74.mp4": "5c5f637ff2c52880530e0f2d917bf1d34ce4ca5af75c1bf15995fa8eddffbf87",
+    "guide-70.mp4": "32bc9e13792e58a99149ebdd20c5d39b0c3c28e1066e6ad0e17e4ed31b8aa491",
+    "guide-77.mp4": "7b1b697849883e3aa05d6e4d1dcdf52de379656d0b64116f6e3093bd9036e9e5",
+    "guide-15.mp4": "0c7de040b41521c82761feec5de07e8cc3befffcc85768ecf09c38c7d11868a8",
+    "guide-16.mp4": "d03507ca77a94e8f36a17862c96c42f91a34e132dad993bd3ea03979c72624fc",
+    "guide-17.mp4": "0a9d0c9e897ddf220bc0aadac942376f817107fdd85827178a1790076021794b",
+    "guide-53.mp4": "87848cdeef7de7c08c54870665f65693f990994e6ea005a8617888b35dbcf464",
+    "guide-54.mp4": "4d1359fecf5dd74d3a3f86c41c33454e37cce9a93f39880dd4af4cdb5b823770",
+    "guide-58.mp4": "d64a71424cd8598b7af109a6d98ac4151153850c509be51e9e5766dd205376aa",
+    "guide-59.mp4": "f2d04ed1726ce9a54583a91e02fd0c91964f54ab8442f16e1b58a272791c1141",
+    "guide-60.mp4": "e9d80b95d28348ec3bf94ddd0777e66a3101b68a078841ae2733d0c8489d4f36",
+    "guide-39.mp4": "c80799433a1a68b8d825c0b5cfe69518f1c22c3fdb94ee50e9ad6c5c8c943962",
+    "guide-42.mp4": "4d510353a70ff24940ff7498bd20353261f21371f4b005af68be3ecb1af008b4",
+    "guide-43.mp4": "51fae771f7394c14b969a56a944e28404bd0feda83d06ab8be8dabaa9e421c7e",
+    "guide-75.mp4": "a5ea78d3d68500360b00430fd832e5c72c0e556e261d64a9508d61fe2102c80f",
+    "guide-35.mp4": "8eb8fe99a060be5abd53786a1331ae878c17e5b40501a2e51ab32b7be23ec5c6",
+    "guide-36.mp4": "e1a359d3615cfd263dc067760658d83322eedfbec1c18dce811a29227498a2e3",
+    "guide-37.mp4": "1f263acc2d4c3b65b200d44929d4eaf3ef248d78b831ee4144dbcdde3bca2f65",
+    "guide-38.mp4": "eec91e8e41fe4064d56cbdcaf9e4f559a67b6cdbb2412ead0539ccff93998ed2",
+    "guide-33.mp4": "5906d0f0f54435fdb4bf326e88bc4924c750c62dba7929de2c3c8a2fc1ed6bfb",
+    "guide-34.mp4": "62b5ac53589921bee9badc9d0cea0b49b6f18f350c7f19c1fee980bb41cc427d",
+    "guide-66.mp4": "f89bd3835c140fbacba16f8944a1b6cd64f9147f9c701b0555e59af15142b9e2",
+    "guide-73.mp4": "cda0e9a17b743a68c116933794f590b6c47d75f5dfaf5293fd8e4b565283cbbc",
+    "guide-21.mp4": "c68ad66a964efae22ac44da9d03bd62072c1915ee07c54bd48d6a83de6ecba8c",
+    "guide-31.mp4": "5bc36ac4f10422f93b3b8d678bb1ead2fa6dc8ae0f860d5b62bc41e285806880",
+    "guide-32.mp4": "52444fed5980495262c91b2b9f4c54609f3dc88b4ef915894e73d7b9ccfb652b",
+    "guide-63.mp4": "87a57b2a331b2359b0015afcd8c715435f57392ffd19af269eced9fbd089df78",
+    "guide-05.mp4": "21477263efac5428b39bedfe7d8b2501a1cf73fcc2819971bb99e11b37b049b7",
+    "guide-40.mp4": "d01992557c11d8344ee8c425d5cf88a9e1e1e7cfe34c18131ec3cf33d3f037a5",
+    "guide-41.mp4": "2f1f01400cbda0a121578c01a4e45f21e0645dcb63a978669085efc22bb41e4c",
+    "guide-61.mp4": "35e1bb06aeb06d464365c9f17bbd0eb5962172c1272471dc91206985e1a456dd",
+    "guide-78.mp4": "6a9e456a2004fe3fe0c84cd18b1bf5f05f3bbc02d1a036a07f3a8532b97c462d",
+    "guide-27.mp4": "f1b76516349f8bcb42c9a25e9635187124f09a6135143d68401bb20b67f7bdfb",
+    "guide-28.mp4": "35642ec8ff5732dd8aab2ace98cb1354d21a2456926a8d98f163414d1832701c",
+    "guide-29.mp4": "c26810600acec839203991f754a9858e1b98455794f32f27fd928721a1db0961",
+    "guide-30.mp4": "ea98c6b3b99fcb776289f89572fb2d6e4be2c4dcc9f1f25cb686a1064d5653f1",
+    "guide-76.mp4": "129dc6083c692fb73476109a7ddde5580ef9e2219f31da83dea9f9d6d3c7a46a",
+    "guide-44.mp4": "55011de496300ee9c81306b240bea37eab270b2c497f25017d77e2e7c5a16e46",
+    "guide-45.mp4": "a9f42bf6c8b9b617d479c23a0d29692ca763022f8992bc7dd782ca5897d7c4f5",
+    "guide-46.mp4": "7a5ac7f6d339c8e60acec90f15b2a7fc8d5afd91f5afdb256a776284deac3d94",
+    "guide-47.mp4": "a4e462462c00096b26cdb8887f741c6879c1fc339e85bec472d2038bd31ac828",
+    "guide-48.mp4": "c13cb7df04f410e22f7941d46ad5fd17de19c37d8c36b6cccc112e346b3987c9",
+    "guide-49.mp4": "001d518f73409894f97add2e16b6cc75a1265908c3b2dba72c82868d074c5dc5",
+    "guide-68.mp4": "8693d5880b3c1d803ec7b80922b72e998588a29177efa6febb93518b0d076bce",
+    "guide-79.mp4": "7829cbc7bae7126891890add504ea27573a9d36f72bdb90422679039d089cbc5",
+    "guide-80.mp4": "fd3b3000e5ec8974e1c9b32f985dce6c5c165582e0f66c47a60d4893d59809c9",
     "guide-50.mp4": "bf50000b2363141ebe5f8b2c48a1bd9c0f41637cc1ca032978093031b038c35c",
     "guide-51.mp4": "39e3ac9c386e9464522f5c5910de94be029a4c2f0e0475f22819e7984fd0a1b3",
     "guide-52.mp4": "69bb775ce0aa7234fce2c30f2abbedd43ff3550a154d2841c6d2a53515b86a14",
@@ -175,7 +283,8 @@ CLIPS = {
     "call.mp4": "156cb29c0fcdabcdf80e961e173daece183ffd8ef69df87ba7f75e14f474fc4e",
     "promise.mp4": "80bb983dc06915deb8061799074a6720eb1a490d8cec399137c2a109f1626bbc",
 }
-FILES = {f"{name}.html" for name in PAGES} | {
+INSTALL_NOTE = "assets/AVera-install.txt"
+FILES = {INSTALL_NOTE} | {f"{name}.html" for name in PAGES} | {
     f"assets/{name}" for name in (*ART, *CLIPS, "site.js", "site.css", "chapters.css",
                                   "folio.js", "folio.css", "shelf.css", "tokens.css",
                                   "premiere.js", "premiere.css", "guide-demos.js", "guide-demos.css")
@@ -261,7 +370,7 @@ def check_site() -> None:
         limit = {"avera-full.mp4": 50_000_000, "avera-30s.mp4": 10_000_000}.get(name, 4_000_000)
         require(len(raw) < limit, f"review clip size: {name}")
     text = {file: (SITE / file).read_text(encoding="utf-8")
-            for file in FILES if file.endswith((".html", ".js", ".css"))}
+            for file in FILES if file.endswith((".html", ".js", ".css", ".txt"))}
     for name, content in text.items():
         # This one non-clickable address was supplied for the installation tutorial.
         # Other locations, links, ports and repeated occurrences remain subject to review.
@@ -271,6 +380,10 @@ def check_site() -> None:
         require(not PRIVATE.search(content), f"{name}: review local data before publication")
     require(text["assets/tokens.css"] == (ROOT / "packages/design-tokens/generated/tokens.css").read_text(
         encoding="utf-8"), "copy the current token export, do not edit it")
+    # "Copy for AI" also works when the site is opened as a local file.
+    handouts = re.findall(r'<pre><code id="install-note">(.*?)</code></pre>', text["guide.html"], re.S)
+    require(len(handouts) == 1 and unescape(handouts[0]) + "\n" == text[INSTALL_NOTE],
+            "guide.html: keep the copied and downloadable installation instructions identical")
     license_text = (ROOT / "LICENSE").read_text(encoding="utf-8").strip()
     # The URL inside the license is necessarily escaped in the HTML source.
     blocks = re.findall(r'<pre class="license"[^>]*>(.*?)</pre>', text["release.html"], re.DOTALL)
