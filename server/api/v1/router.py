@@ -1620,18 +1620,23 @@ def build_v1_router() -> APIRouter:
 
             return _run_local_scan()
         if provider in ("emby", "jellyfin"):
-            return ctx.emby_provider.sync_library(
-                library_key=library_key,
-                base_url=str(cfg.get("base_url") or lib["root_path"]),
-                api_key=str(cfg.get("api_key") or ""),
-                username=str(cfg.get("username") or ""),
-                provider_name=provider,
-                user_id=_admin.user_id,
-                limit=eff_limit,
-                selected_view_ids=list(cfg.get("selected_view_ids") or []) or None,
-                sync_mode=str(cfg.get("sync_mode") or "full"),
-                only_jav_pattern=bool(cfg.get("only_jav_pattern", False)),
-            )
+            from server.providers.emby_jellyfin import UserSelectionError
+
+            try:
+                return ctx.emby_provider.sync_library(
+                    library_key=library_key,
+                    base_url=str(cfg.get("base_url") or lib["root_path"]),
+                    api_key=str(cfg.get("api_key") or ""),
+                    username=str(cfg.get("username") or ""),
+                    provider_name=provider,
+                    user_id=_admin.user_id,
+                    limit=eff_limit,
+                    selected_view_ids=list(cfg.get("selected_view_ids") or []) or None,
+                    sync_mode=str(cfg.get("sync_mode") or "full"),
+                    only_jav_pattern=bool(cfg.get("only_jav_pattern", False)),
+                )
+            except UserSelectionError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
         if provider == "legacy_amane":
             amane_db = Path(lib["root_path"])
             if amane_db.is_dir():

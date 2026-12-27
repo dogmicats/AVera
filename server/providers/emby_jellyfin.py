@@ -53,6 +53,10 @@ def classify_emby_view(name: str, collection_type: str = "") -> dict[str, Any]:
     return {"suggested_nsfw": False, "category_hint": "普通媒体库（请按需手动勾选）"}
 
 
+class UserSelectionError(ValueError):
+    """A named remote account could not be resolved unambiguously."""
+
+
 class EmbyJellyfinProvider:
     def __init__(
         self,
@@ -78,13 +82,14 @@ class EmbyJellyfinProvider:
 
     @staticmethod
     def _pick_user(users: list[dict[str, Any]], username: str) -> dict[str, Any]:
+        target = username.strip().casefold()
+        if target:
+            matches = [u for u in users if (u.get("Name") or "").strip().casefold() == target]
+            if len(matches) != 1 or not str(matches[0].get("Id") or "").strip():
+                raise UserSelectionError("无法确认指定的 Emby/Jellyfin 用户，请重新选择用户后再同步。")
+            return matches[0]
         if not users:
             raise RuntimeError("No users returned by Emby/Jellyfin server")
-        if username:
-            target = username.strip().lower()
-            for u in users:
-                if (u.get("Name") or "").strip().lower() == target:
-                    return u
         return users[0]
 
     def list_views(
