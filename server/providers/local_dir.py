@@ -196,6 +196,7 @@ def purge_misclassified_sidecar_items(db: DatabaseManager) -> dict[str, int]:
 
 def _runtime_seconds(value: str) -> int:
     """Keep the legacy integer convention. Only parse complete explicit formats."""
+    value = value.translate(str.maketrans("０１２３４５６７８９", "0123456789"))
     if re.fullmatch(r"[0-9]{1,12}", value):
         number = int(value)
         return number * 60 if number < 1000 else number
@@ -205,11 +206,19 @@ def _runtime_seconds(value: str) -> int:
     if clock:
         hours, minutes, seconds = map(int, clock.groups())
         return hours * 3600 + minutes * 60 + seconds
-    units = re.fullmatch(r"([0-9]{1,6})\s*(?:h|hours?|小时)(?:\s*([0-5]?[0-9])\s*(?:m|min(?:ute)?s?|分钟))?", value, re.I)
-    if units:
-        return int(units[1]) * 3600 + int(units[2] or 0) * 60
-    minutes = re.fullmatch(r"([0-9]{1,9})\s*(?:m|min(?:ute)?s?|分钟)", value, re.I)
-    return int(minutes[1]) * 60 if minutes else 0
+    minute_unit = r"(?:m|min\.?|minutes?|mins|分钟?)"
+    second_unit = r"(?:s|sec(?:ond)?s?|秒)"
+    hours = re.fullmatch(
+        rf"([0-9]{{1,6}})\s*(?:h|hrs?|hours?|小时)"
+        rf"(?:\s*([0-5]?[0-9])\s*{minute_unit})?(?:\s*([0-5]?[0-9])\s*{second_unit})?", value, re.I,
+    )
+    if hours:
+        return int(hours[1]) * 3600 + int(hours[2] or 0) * 60 + int(hours[3] or 0)
+    minutes = re.fullmatch(rf"([0-9]{{1,9}}(?:\.[0-9]{{1,9}})?)\s*{minute_unit}", value, re.I)
+    if minutes:
+        return round(float(minutes[1]) * 60)
+    seconds = re.fullmatch(rf"([0-9]{{1,12}})\s*{second_unit}", value, re.I)
+    return int(seconds[1]) if seconds else 0
 
 
 def parse_nfo_file(nfo_path: Path, *, reference: str = "") -> dict[str, Any]:
