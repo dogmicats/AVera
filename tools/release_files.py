@@ -307,6 +307,42 @@ def _match_examples(files: dict[str, bytes], previous: Path, public_key: Path, a
     return {p: data for p, data in files.items() if not p.startswith("plugins-examples/") or p in keep}
 
 
+def optional_extensions(root: Path, output: Path) -> None:
+    """Build separate opt-in downloads without traversing the local plugins volume."""
+    skill = "avera-plugin-builder"
+    kit = {f"{skill}/{name}": checked(root, f"skills/{skill}/{name}")
+           for name in ("SKILL.md", "references/host_api.md", "references/templates.md",
+                        "scripts/validate_plugin.py")}
+    packs = {skill: kit}
+    for pid in COMPAT_EXAMPLES:
+        files = {f"{pid}/{leaf}": checked(root, f"plugins-examples/{pid}/{leaf}")
+                 for leaf in ("manifest.json", "plugin.py")}
+        key = f"{pid}/manifest.json"
+        doc = json.loads(files[key])
+        if doc.get("id") != pid or doc.get("entry") != "plugin.py":
+            raise ValueError(f"Unexpected optional package: {pid}")
+        if pid == "custom_category_asmr":
+            kit.update({f"{skill}/assets/{name}": body for name, body in files.items()})
+            continue
+        # Preserve the signed manifest in upgrades. Only these independent
+        # downloads get fresh names and an explicit opt-in.
+        doc["default_enabled"] = False
+        if pid == "ok_rating":
+            doc.update(name="OK 快捷评分", description="在作品详情中一键评分，默认 4 星，可在插件设置里更改。")
+        else:
+            doc.update(name="收藏入库队列", description="手动把作品加入待处理队列。需要另接搬运工具，插件本身不下载文件。")
+        files[key] = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode()
+        packs[pid] = files
+    output.mkdir(parents=True, exist_ok=False)
+    for name, contents in packs.items():
+        with zipfile.ZipFile(output / f"{name}.zip", "x") as z:
+            for rel, content in sorted(contents.items()):
+                info = zipfile.ZipInfo(rel)
+                info.create_system = 3
+                info.external_attr = 0o100644 << 16
+                z.writestr(info, content, compress_type=zipfile.ZIP_DEFLATED)
+
+
 def bundle(root: Path, target: Path, *, previous=None, public_key=None, arch=None):
     """Create an unsigned application payload. Signing remains a separate decision."""
     files = application_files(root)
@@ -330,7 +366,7 @@ def bundle(root: Path, target: Path, *, previous=None, public_key=None, arch=Non
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("bundle", "stage", "docker"))
+    parser.add_argument("action", choices=("bundle", "stage", "docker", "extensions"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--docker-compat", action="store_true",
                         help="Keep legacy example files for existing Docker volumes (stage only)")
@@ -349,6 +385,8 @@ if __name__ == "__main__":
     if args.action == "bundle":
         bundle(ROOT, out, previous=args.previous.absolute() if args.previous else None,
                public_key=args.public_key.absolute() if args.public_key else None, arch=args.arch)
+    elif args.action == "extensions":
+        optional_extensions(ROOT, out)
     elif args.action == "docker":
         write_files(out, docker_context(ROOT))
     else:

@@ -1,217 +1,28 @@
 ---
 name: avera-plugin-builder
-description: Build, validate, and install third-party plugins for AVera's six-slot plugin engine (scrapers, subtitle providers, subscription/radar/sniffer sources, custom actions, scheduled automations, custom content types, and themes/widgets). Use when a user wants to add a custom site adapter, subtitle source, download/webhook action, RSS/radar feed, or automation to AVera.
+description: 为 AVera 开发、检查、试跑或安装用户自己的插件。适用于新增片库分类、接入资料或字幕来源、订阅更新、添加详情页按钮、编写自动任务和排查插件无法加载。Use for AVera plugin development and testing, including MCP drafts. 普通查片、筛选和订阅优先用现有功能。
 ---
 
-# AVera Plugin Builder
+# 帮用户做一个 AVera 插件
 
-Build clean, hot-reloadable AVera plugins that drop straight into the `/plugins/<plugin_id>/` directory without modifying AVera core code.
+把用户的话落实成一个能看到结果的小功能。先说清它出现在哪里、用户做什么、会看到什么。能从当前安装和现有配置查到的信息自己查。只在需要用户决定的地方停下，例如选择私人目录、确认外发范围、授权写入或启用。
 
-## Quick Workflow
+## 先确认现有能力
 
-1. **Choose the right slot** from the 6 supported slots:
-   - `scrapers`: Add a new metadata source (`host.register_scraper_source`) or custom site parser.
-   - `sources`: Add subscription/RSS feeds (`host.ingest_pool`, `host.fetch_rss_items`), follow radar sources (`host.register_radar_source`), resource sniffers (`host.register_sniffer_source`), or creator trend feeds (`host.register_creator_trend_provider`).
-   - `enrichers`: Add subtitle providers (`host.register_subtitle_provider`) or post-scrape enrichment hooks (`host.on_event`).
-   - `actions`: Add user-triggered buttons (`host.register_action`) on movie detail pages, actor pages, or subscription pools (e.g., send links to a user-owned webhook/downloader).
-   - `automations`: Register scheduled caretaker jobs (`host.register_schedule`), custom categories (`host.register_content_type`), or wash-engine protection rules (`host.register_wash_filter`).
-   - `themes_widgets`: Extend appearance themes and dashboard widgets.
+- 已连接 AVera 时，调用 `get_plugin_sdk_spec` 和 `list_plugins`，核实版本支持、当前权限、同名插件和已有功能。已有设置能满足时直接指出入口。`needs` 只传能力名称。
+- 没连服务也可以完成本地开发和交付。查 [接口说明](references/host_api.md) 和 [示例](references/templates.md)，有源码时核对 `server/plugins/manager.py` 的实际注册方法。别让用户为了写一个草稿先开管理权限。
+- 用最小权限。插件能执行 Python，安装来源要可信。不要在对话里收密码、登录码或会话，不读取他人的配置。需要密钥的输入框声明 `format: "password"`，不放默认值，让用户在 AVera 内填写。
 
-2. **Create the plugin folder** named with the exact plugin ID (`^[a-z0-9][a-z0-9_-]{1,48}$`):
-   ```text
-   <plugin_id>/
-   ├── manifest.json
-   └── plugin.py
-   ```
+## 编写与验证
 
-3. **Write `manifest.json`** following the required schema:
-   ```json
-   {
-     "id": "my_custom_scraper",
-     "name": "My Custom Scraper",
-     "version": "1.0.0",
-     "slot": "scrapers",
-     "description": "Short human-readable summary of what this plugin does.",
-     "author": "YourName",
-     "entry": "plugin.py",
-     "default_enabled": true,
-     "purposes": ["metadata"],
-     "config_schema": {
-       "type": "object",
-       "properties": {
-         "base_url": {
-           "type": "string",
-           "title": "站点地址",
-           "description": "允许用户在界面里随时更换镜像域名",
-           "default": "https://example.com"
-         }
-       }
-     },
-     "actions": [],
-     "hooks": []
-   }
-   ```
-   - `purposes` accepts any subset of: `discover`, `metadata`, `transfer`, `organize`, `media`, `automation`, `appearance`, `other`.
-   - `entry` must be a relative path inside the plugin directory (never `..` or absolute paths).
+1. 在独立工作目录生成 `<插件标识>/manifest.json` 与 `plugin.py`。标识与文件夹同名，匹配 `^[a-z0-9][a-z0-9_-]{1,48}$`。新插件明确设 `default_enabled: false`。旧插件先核对当前文件与用户改动，保留设置和关闭状态，避免覆盖同名目录。
+2. 入口用同步 `def setup(host):`。这里只注册功能。涉及读取目录、联网或写入的操作留到用户触发或明确授权的任务。按需用 `host.get_config`、`host.http_client` 和注册方法。不要绕过宿主直接改数据库、连接个人服务或操作媒体。对外发送前说明目标和需要的字段，只发送批准的内容。下载回执不明时保留原记录，先核对，禁止自动重发。
+3. 分类示例见发行包内的 `assets/custom_category_asmr/`，从源码工作时在仓库的 `plugins-examples/custom_category_asmr/`。写新分类时同时更换插件标识与分类键。卡片上的按钮要在 `actions` 声明并在 `setup` 注册，受限动作标明 `requires_admin`。先核对当前界面是否支持目标位置。
+4. 在本技能目录运行 `python -B scripts/validate_plugin.py <插件目录>`。它只检查文件。再用独立片库验证一条正常输入、一条缺配置或空结果、一条错误输入，检查重载后只执行一次、停用后停止。没有宿主时给出本地验证结果，把待验证项说清。
 
-4. **Implement `setup(host)` in `plugin.py`**:
-   - Read [references/host_api.md](references/host_api.md) for exact method signatures, return dicts, and built-in ID reservations.
-   - Always make outbound HTTP calls through `host.http_client(channel="scraper_proxy", target_url=url, timeout=15.0)` so AVera's proxy routing and timeouts apply automatically.
-   - Always read user settings dynamically via `host.get_config("key", default)` so changes take effect without restarting the server.
+## 安装和交付
 
-5. **Validate locally before installing**:
-   ```bash
-   python scripts/validate_plugin.py path/to/<plugin_id>
-   ```
-
-6. **Install & Hot Reload**:
-   - Copy `<plugin_id>/` into AVera's mounted `/plugins/` directory.
-   - Click **Reload Plugins** in AVera's Plugin Center (or call `POST /api/v1/plugins/reload` as admin) and enable the plugin.
-
-## Hard Guardrails (Never Violate)
-
-- **Never hardcode credentials, cookies, tokens, or personal URLs** in `plugin.py` or `manifest.json` defaults. Put configurable endpoints/keys in `config_schema` so users enter them safely in the UI.
-- **Never override built-in source IDs**: AVera rejects plugins attempting to replace built-in scraper adapters, subtitle providers, caretaker job IDs, or sniffers (`javdb`, `javbus`, `sukebei`). Always prefix your IDs (e.g., `my_site_scraper`).
-- **Keep plugins fault-isolated and polite**: Wrap network parsing in clean error handling, honor timeouts, and return `None` / `[]` cleanly on misses instead of crashing.
-- **Do not touch media files directly**: Never delete, move, or overwrite user video files from a scraper/source plugin.
-- **Stick to stable public `host.*` methods** listed in [references/host_api.md](references/host_api.md); do not rely on internal server globals or private tables.
-
-## Minimal Ready-to-Use Templates
-
-### 1. Custom Scraper Source (`slot: "scrapers"`)
-
-```python
-from __future__ import annotations
-import re
-from typing import Any
-
-
-def setup(host: Any) -> None:
-    def fetch(canonical_key: str) -> dict[str, Any] | None:
-        base = str(host.get_config("base_url", "https://example.com")).rstrip("/")
-        url = f"{base}/item/{canonical_key}"
-        with host.http_client(channel="scraper_proxy", target_url=url, timeout=15.0) as client:
-            resp = client.get(url)
-            if resp.status_code != 200:
-                return None
-            html = resp.text
-        title_m = re.search(r"<title>(.*?)</title>", html, re.S | re.I)
-        if not title_m:
-            return None
-        return {
-            "number": canonical_key,
-            "title": title_m.group(1).strip(),
-            "actors": [],
-            "tags": [],
-            "cover_url": "",
-            "poster_url": "",
-            "release_date": "",
-            "studio": "",
-            "plot": "",
-        }
-
-    host.register_scraper_source(
-        "my_site",
-        fetch,
-        label="My Site",
-        tier=1,
-    )
-```
-
-### 2. Custom Subtitle Provider (`slot: "enrichers"`)
-
-```python
-from __future__ import annotations
-from typing import Any
-
-
-def setup(host: Any) -> None:
-    def search(query: str) -> list[dict[str, Any]]:
-        base = str(host.get_config("base_url", "https://subs.example.com")).rstrip("/")
-        url = f"{base}/api/search"
-        with host.http_client(channel="scraper_proxy", target_url=url, timeout=12.0) as client:
-            resp = client.get(url, params={"q": query})
-            if resp.status_code != 200:
-                return []
-            items = resp.json().get("items") or []
-        return [
-            {
-                "name": str(it.get("filename") or query),
-                "lang": str(it.get("lang") or "中文"),
-                "ext": str(it.get("ext") or "srt"),
-                "note": str(it.get("note") or ""),
-                "ref_payload": {"url": str(it.get("download_url") or "")},
-            }
-            for it in items
-            if it.get("download_url")
-        ]
-
-    def download(ref_payload: dict[str, Any]) -> bytes:
-        dl_url = str(ref_payload.get("url") or "")
-        with host.http_client(channel="scraper_proxy", target_url=dl_url, timeout=20.0) as client:
-            resp = client.get(dl_url)
-            resp.raise_for_status()
-            return resp.content
-
-    host.register_subtitle_provider("my_sub_source", search, download, name="My Subtitle Source")
-```
-
-### 3. Custom User Action (`slot: "actions"`)
-
-Declare the action in `manifest.json`:
-```json
-"actions": [
-  {
-    "id": "send_webhook",
-    "label": "发送到自定义 Webhook",
-    "placement": "detail",
-    "requires_admin": true
-  }
-]
-```
-
-And handle it in `plugin.py`:
-```python
-from __future__ import annotations
-from typing import Any
-
-
-def setup(host: Any) -> None:
-    def send_webhook(payload: dict[str, Any]) -> dict[str, Any]:
-        endpoint = str(host.get_config("webhook_url", "")).strip()
-        if not endpoint.startswith(("http://", "https://")):
-            return {"ok": False, "message": "请先在插件配置中填写有效的 HTTP(S) Webhook 地址"}
-        with host.http_client(channel="direct", target_url=endpoint, timeout=15.0) as client:
-            resp = client.post(endpoint, json=payload)
-            resp.raise_for_status()
-        return {"ok": True, "message": "已发送"}
-
-    host.register_action("send_webhook", send_webhook)
-```
-
-### 4. Scheduled RSS / Source Automation (`slot: "automations"` or `"sources"`)
-
-```python
-from __future__ import annotations
-from typing import Any
-
-
-def setup(host: Any) -> None:
-    def sync_feed() -> dict[str, Any]:
-        feed_url = str(host.get_config("rss_url", "")).strip()
-        if not feed_url:
-            return {"ok": False, "summary": "未配置 RSS 地址", "affected": 0}
-        items = host.fetch_rss_items(feed_url, channel="scraper_proxy")
-        res = host.ingest_pool(items, channel="custom:my_rss_feed")
-        return {"ok": True, "summary": f"抓取 {len(items)} 条", "affected": int(res.get("added", 0))}
-
-    host.register_schedule(
-        "plugin_my_rss_sync",
-        sync_feed,
-        sla_minutes=720,
-        schedule_mode="night_only",
-        name="我的 RSS 订阅同步",
-        description="定时拉取自定义 RSS 并写入订阅池",
-        fix_hint="检查插件设置中的 RSS 地址与网络代理配置。",
-    )
-```
+- **已连接且用户允许安装**。先用 `write_plugin_draft` 预览，参数包含 `plugin_id`、`manifest` 和 `plugin_py`。核对会写入的文件、已有内容及权限。只有管理员允许 AI 写插件且用户确认该预览，才用相同内容和 `dry_run=false, confirm=true` 写入。内容变动先重新预览。不要代开权限。
+- `test_plugin_sandbox` 会在服务进程中执行 Python，即使模拟了部分回调也只能试跑已审阅的代码。禁用真实提交、删除和网络外发。确认允许重载后用 `reload_plugins`、`list_plugins` 核对目标。用户需要启用时用 `configure_plugin` 设置 `enabled=true`，检查实际入口和结果。已有同名插件若在运行，先停下确认替换影响。
+- **无写权限或离线交付**。给出只含该插件目录的压缩包。安装到当前实例的外部插件目录，按 `AVERA_PLUGINS_DIR` 或实际挂载位置核实。Docker 内通常是 `/plugins`。禁止覆盖内置目录。管理员可通过 `POST /api/v1/plugins/reload` 重新扫描，再到管理台的插件管理页启用。
+- 交付时用用户的语言告诉他在哪里用、试过什么、还有什么没试、如何停用。不要把工具调用清单、内部错误堆栈或英文参数当操作说明。

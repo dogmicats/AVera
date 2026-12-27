@@ -11,7 +11,7 @@ The table below lists the **stable public methods** on `host` verified against `
 | `host.http_client` | `(channel: str = "scraper_proxy", *, target_url: str = "", timeout: float = 15.0, headers: dict \| None = None) -> httpx.Client` | Create a context-managed `httpx.Client` routed through AVera's proxy policy. Channels: `"direct"`, `"scraper_proxy"`, `"plugin"`. |
 | `host.now_iso` | `() -> str` | Current UTC ISO-8601 timestamp string. |
 | `host.fetch_rss_items` | `(url: str, *, number_regex: str = "", timeout: float = 15.0, channel: str = "direct") -> list[dict]` | Fetch and normalize an RSS 2.0 / Atom feed into candidate items. |
-| `host.query_catalog_status` | `(keys: list[str]) -> dict[str, dict]` | Check whether `canonical_key` items already exist in the library, including online/version flags. |
+| `host.query_catalog_status` | `(canonical_keys: list[str]) -> dict[str, dict]` | Check whether `canonical_key` items already exist in the library, including online/version flags. |
 | `host.get_resources` | `(canonical_key: str, *, limit: int = 20) -> list[dict]` | Read sniffed magnet/ED2K resource clues for a work (scoped to current user). |
 
 ## Metadata, Subtitles, Radar & Sniffing
@@ -31,8 +31,8 @@ The table below lists the **stable public methods** on `host` verified against `
 | :--- | :--- | :--- |
 | `host.register_action` | `(action_id: str, fn: Callable[[dict], dict])` | Bind a handler to an action declared in `manifest.json`'s `actions` list. Supported placements: `detail`, `actor`, `pool`, `pool_batch`, `wanted`. Set `requires_admin: true` for privileged operations. |
 | `host.ingest_pool` | `(items: list[dict], *, channel: str = "", blocked_keywords: list[str] \| None = None, user_id: int = 1, subscribed: bool \| None = None, historical: bool = False) -> dict` | Submit candidate works into AVera's subscription pool with automatic deduplication and tombstone checks. |
-| `host.register_schedule` | `(job_id: str, fn: Callable, *, sla_minutes: int = 1440, schedule_mode: str = "night_only", name: str = "", description: str = "", fix_hint: str = "") -> dict` | Register a caretaker-managed background job (`schedule_mode`: `"immediate"`, `"night_only"`, or `"manual"`). Cannot conflict with built-in job IDs (`subtitle_backfill`, `metadata_enrich`, `cover_polish`, `actor_dedupe`, `quality_scan`, `ai_warmup`, `creator_trends_refresh`, `file_organizer`). |
-| `host.on_event` | `(event_name: str, fn: Callable)` | Subscribe to lifecycle events (e.g., `on_ingest`, `on_scrape_done`, `on_wanted`). |
+| `host.register_schedule` | `(job_id: str, fn: Callable, *, sla_minutes: int = 1440, schedule_mode: str = "night_only", name: str = "", description: str = "", fix_hint: str = "", work_source: dict \| None = None) -> dict` | Register a caretaker-managed background job (`schedule_mode`: `"immediate"`, `"night_only"`, or `"manual"`). Cannot conflict with built-in job IDs (`subtitle_backfill`, `metadata_enrich`, `cover_polish`, `actor_dedupe`, `quality_scan`, `ai_warmup`, `creator_trends_refresh`, `file_organizer`). |
+| `host.on_event` | `(event_name: str, fn: Callable)` | Check for an actual emitter in this version before promising automation. Registering a name does not establish that the event fires. |
 | `host.register_content_type` | `(spec: dict) -> dict` | Register a custom library content category visible in filters and onboarding. |
 | `host.register_wash_filter` | `(fn: Callable)` | Protect specific multi-version groups from automated wash/replacement suggestions. |
 
