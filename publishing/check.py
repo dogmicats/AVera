@@ -17,6 +17,12 @@ SITE = ROOT / "showcase"
 PAGES = ("index", "features", "experience", "guide", "help", "release", "404")
 # Approval applies to individual files. Do not bulk-update these values on a directory.
 ART = {
+    "radar-pills-mobile.png": "b658dbb4f19b58872b11927e79b34b342b58a78d7e939fbd0c9591ae7d931969",
+    "gallery-filters-mobile.png": "67225493aadff9b1f415df1400d70f16a0a07c5517b247dd4e732c915720aeea",
+    "today-picks-mobile.png": "8bbabbe12bf1540a5e39e85fa06debeb398181512308f472c04ca98c32a0e808",
+    "today-picks.png": "8f8102cab9e71804c1d6bbdb24961506003ed05599df1706495103027db3c8b1",
+    "radar-pills.png": "c25f6d4328c9222e73ff86eda38c15e45a20de6d2b18756ac790e8baf832a0c7",
+    "gallery-filters.png": "e0d33831134935f55c639519ad50d335ecbb012d87aeed11ca38877ab18e955a",
     "guide-55.webp": "d4aa7dd4c1f340ce115a511a2b5acd4b5a34d5b4f8afb0af4b2d6c4707a32923",
     "guide-56.webp": "949d774adf11110093ef771efa43f746ac77a8765351b212839edcc659e9c18b",
     "guide-57.webp": "96f871c05f9279003fc388a67ee5a82df224328b7d9d8c3c8b91039e21413265",

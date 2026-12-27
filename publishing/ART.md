@@ -48,6 +48,8 @@
 
 助手操作用本机模型与独立编写的 MCP 演示客户端。客户端按现场服务公布的能力选取工具、读取执行结果，界面明确署名。AVera 内实拍建单、改动撤销、连接撤销和插件权限说明。仅在隔离账号上发放两项临时授权，拍摄后均已注销。没有把插件代码写入、试跑或启用作为实拍结果。
 
+[订阅雷达](../showcase/assets/radar-pills.png)、[剧照组合筛选](../showcase/assets/gallery-filters.png)和[今日片单](../showcase/assets/today-picks.png)均用同一版网页和隔离演示库重新实拍，另有窄屏版[雷达](../showcase/assets/radar-pills-mobile.png)、[组合筛选](../showcase/assets/gallery-filters-mobile.png)和[今日片单](../showcase/assets/today-picks-mobile.png)。画廊在「OL装」上叠加「坐姿」，两张剧照分别来自两部作品。今日片单展示「一人一作」与「熟人私藏」。操作短片保留拍摄时的主题与入口。
+
 ## 后续改稿的八项检查
 
 1. 删掉页面上解释“这是示例”“仅本页生效”的小字。涉及数据去向的具体问题放在隐私问答里。
