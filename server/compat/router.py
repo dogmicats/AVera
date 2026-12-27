@@ -997,10 +997,8 @@ def build_compat_router() -> APIRouter:
                     (principal.user_id, ck),
                 )
             ]
-            ch_row = uconn.execute(
-                "SELECT status, chapters_json, summary FROM media_chapters WHERE canonical_key = ? ORDER BY updated_at DESC LIMIT 1",
-                (ck,),
-            ).fetchone()
+            from server.ai.chapter_scope import chapter_row
+            ch_row, _ = chapter_row(ctx.db, uconn, ck, principal.user_id)
             if ch_row and str(ch_row["status"] or "") == "ok":
                 try:
                     ch_list = json.loads(ch_row["chapters_json"] or "[]")

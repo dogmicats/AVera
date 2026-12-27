@@ -25,7 +25,7 @@ def _catalog(database, key, allowed, source_id=0):
     with database.catalog_db() as db:
         rows = db.execute(
             "SELECT s.id,s.library_key,s.file_path FROM catalog_sources s "
-            "JOIN catalog_items i ON i.id=s.item_id WHERE i.canonical_key=?", (key,)
+            "JOIN catalog_items i ON i.id=s.item_id WHERE i.canonical_key=? ORDER BY s.is_online DESC,s.id", (key,)
         ).fetchall()
     sources = {sid: (library, _tag(path)) for sid, library, path in rows
                if (not source_id or sid == source_id) and (allowed is None or library in allowed)}
@@ -63,14 +63,23 @@ def _tracks(database, key, sources, count, *, restricted):
     return result
 
 
-def reader_tracks(database, key, user_id) -> Tracks | None:
+def reader_tracks(database, key, user_id, *, selected=False) -> Tracks | None:
     """Use live grants even for work performed outside a foreground request."""
     from server.ingest.inventory import inventory_scope
 
     allowed = inventory_scope(database, user_id)
-    if allowed is None:
+    if allowed is None and not selected:
         return None
     sources, count = _catalog(database, key, allowed)
+    if selected and count > 1 and sources:
+        with database.user_db() as db:
+            row = db.execute("SELECT file_key FROM stream_choice WHERE canonical_key=? AND user_id=?",
+                             (key, user_id)).fetchone()
+        choice = row[0] if row else ""
+        sid = next((s for s in sources if choice in (str(s), f"f{s}")), next(iter(sources)))
+        sources = {sid: sources[sid]}
+    elif allowed is None:
+        return None
     if not sources:
         return Tracks({}, set(), set(), {})
     return _tracks(database, key, sources, count, restricted=True)

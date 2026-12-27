@@ -327,12 +327,10 @@ def save_bookmark(ctx, uid: int, allowed, iid: int, *, sid: int, kind: str, star
         conn.execute("BEGIN IMMEDIATE")
         label, quote = "收藏的片段", ""
         if kind == "chapter":
-            current = conn.execute(
-                "SELECT chapters_json,status FROM media_chapters WHERE canonical_key=? ORDER BY updated_at DESC LIMIT 1",
-                (ck,),
-            ).fetchone()
+            from server.ai.chapter_scope import chapter_row
+            current, _ = chapter_row(ctx.db, conn, ck, uid, source_id=sid, allowed=allowed)
             try:
-                chapters = json.loads(current[0]) if current and current[1] == "ok" else []
+                chapters = json.loads(current["chapters_json"]) if current and current["status"] == "ok" else []
                 hits = [
                     ch for ch in chapters
                     if isinstance(ch, dict) and type(ch.get("start_ms")) is int and ch["start_ms"] == start_ms

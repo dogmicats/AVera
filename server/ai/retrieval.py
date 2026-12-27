@@ -12,6 +12,7 @@ import re
 from collections import defaultdict
 
 from server.ai import still_index
+from server.ai.chapter_scope import CHOICE_TABLES, chapter_ids
 from server.ai.intent import Planner, build_index
 from server.ai.natural_query import _COMPILATION_KEYWORDS
 from server.ai.palette import classify_palette_mood
@@ -226,7 +227,7 @@ class Retrieval:
         self._hits = TTLCache(120, 36)
         self._evidence = TTLCache(300, 2)
 
-    def _cached_blobs(self, allowed, visual):
+    def _cached_blobs(self, allowed, visual, user_id=1):
         table = "still_attrs" if visual else "media_chapters"
         # DatabaseManager tracks writes in this process. File stamps also pick
         # up changes made by another process, including uncheckpointed WALs.
@@ -244,24 +245,24 @@ class Retrieval:
             with self.db.user_db() as conn:
                 # _blobs chooses a full scan for this deliberately broad scope.
                 if visual:
-                    rows = conn.execute("SELECT canonical_key, still_ref, attrs_json FROM still_attrs WHERE canonical_key!='_dims'")
+                    rows = conn.execute("SELECT canonical_key, still_ref, attrs_json, 0 FROM still_attrs WHERE canonical_key!='_dims'")
                 else:
-                    rows = conn.execute("SELECT canonical_key, summary, chapters_json FROM media_chapters WHERE status='ok' ORDER BY canonical_key, updated_at DESC, id DESC")
+                    rows = conn.execute("SELECT canonical_key, summary, chapters_json, id FROM media_chapters WHERE status='ok' ORDER BY canonical_key, updated_at DESC, id DESC")
                 result = []
-                last = None
-                for ck, field, raw in rows:
-                    if not visual and ck == last:
-                        continue
-                    last = ck
+                for ck, field, raw, rid in rows:
                     data = _decode(raw, {} if visual else [])
                     if visual:
                         flat = norm_query(_still_words(data))
                     else:
                         flat = norm_query(" ".join(str(ch.get(k) or "") for ch in data if isinstance(ch, dict) for k in ("title", "detail", "quote_text")))
-                    result.append((ck, field or "", flat, data))
+                    result.append((ck, field or "", flat, data, rid))
                 return result
         rows = self._evidence.get_or_create((table,), load, version=version, shared=True)
-        return (row for row in rows if row[0] in allowed)
+        if visual:
+            return (row[:4] for row in rows if row[0] in allowed)
+        with self.db.user_db() as conn:
+            ids, _ = chapter_ids(self.db, conn, {r[0] for r in rows if r[0] in allowed}, user_id)
+        return (row[:4] for row in rows if ids.get(row[0]) == row[4])
 
     def scope(self, builder, user_id, allowed):
         # Stamp before reading the snapshot: a concurrent catalog write must
@@ -291,7 +292,7 @@ class Retrieval:
         else:
             key = (scope, query, tuple(sorted(drops or ())), tuple(groups), anti, ordered, limit, bool(vision), llm is None)
             version = stamp + self.db.version("favorites", "history", "media_chapters", "still_attrs",
-                                            "media_palettes", "plot_tags", "still_embeddings", "app_settings")
+                                            "media_palettes", "plot_tags", "still_embeddings", "app_settings", *CHOICE_TABLES)
             found, total, partial = self._hits.get_or_create(
                 key, lambda: self._find(snap, index, spec, groups, ordered, anti, limit, user_id, vision, True),
                 version=version,
@@ -340,7 +341,7 @@ class Retrieval:
         partial = set()
         if groups:
             strict_scene = any(term in spec.get("raw", "") for term in ("剧情", "场景", "那段", "片段", "那一幕", "同一幕"))
-            self._collect(works, groups, ordered, anti, meta, chapters, stills, partial, vision, local_only, fused, strict_scene)
+            self._collect(works, groups, ordered, anti, meta, chapters, stills, partial, vision, local_only, fused, strict_scene, user_id)
         exact = (set(meta) | set(chapters) | set(stills) | set(fused)) if groups else works.keys()
         if not exact:
             return [], 0, len(partial)
@@ -366,7 +367,7 @@ class Retrieval:
                            stills.get(ck, (0, (), ""))[2], round(scores[ck], 5)))
         return result, len(ordered_keys), len(partial.difference(exact))
 
-    def _collect(self, works, groups, ordered, anti, meta, chapters, stills, partial, vision, local_only, fused, strict_scene):
+    def _collect(self, works, groups, ordered, anti, meta, chapters, stills, partial, vision, local_only, fused, strict_scene, user_id):
         want_frame = any(g.scope == "frame" for g in groups)
         want_scene = any(g.scope == "scene" for g in groups) and (strict_scene or len(groups) == 1)
         moods = [g for g in groups if g.scope == "mood"]
@@ -405,7 +406,7 @@ class Retrieval:
         # No chapter can prove that several attributes occur in the same
         # picture. No photograph can establish dialogue or sequence.
         if not want_frame and not moods:
-            for ck, summary, flat, data in self._cached_blobs(works, False):
+            for ck, summary, flat, data in self._cached_blobs(works, False, user_id):
                 if (summary and not want_scene and ck not in meta
                         and (not forms or _possible(summary, forms))):
                     hits = evidence(summary, groups, ordered, anti)

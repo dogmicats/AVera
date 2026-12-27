@@ -574,7 +574,7 @@ def build_m3_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         assert_item_allowed(ctx, principal, canonical_key=canonical_key)
-        res = ctx.subtitles.get_chapters(canonical_key)
+        res = ctx.subtitles.get_chapters(canonical_key, user_id=principal.user_id)
         return {"ok": True, "available": res is not None, "data": res}
 
     @router.post("/ai/story/{canonical_key}")
@@ -859,6 +859,7 @@ def build_m3_router() -> APIRouter:
         from server.domains.group_scope import resolve_group_scope
         _, group_keys = resolve_group_scope(ctx, _user, group_key)
         return ctx.subtitles.list_plot_tags_summary(
+            user_id=_user.user_id,
             limit=limit, sign_fn=ctx.sign_media_urls, allowed_library_keys=resolve_allowed_library_keys(ctx, _user),
             group_canonical_keys=group_keys,
         )
@@ -874,7 +875,7 @@ def build_m3_router() -> APIRouter:
         from server.domains.group_scope import resolve_group_scope
         _, group_keys = resolve_group_scope(ctx, _user, group_key)
         return ctx.subtitles.list_plot_tag_scenes(
-            tag, limit=limit, sign_fn=ctx.sign_media_urls, allowed_library_keys=resolve_allowed_library_keys(ctx, _user),
+            tag, user_id=_user.user_id, limit=limit, sign_fn=ctx.sign_media_urls, allowed_library_keys=resolve_allowed_library_keys(ctx, _user),
             group_canonical_keys=group_keys,
         )
 

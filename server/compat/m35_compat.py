@@ -446,7 +446,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
         target_ms = max(0, min(86_400_000, t_ms))
         if not target_ms and not rev:
-            chapters = (ctx.subtitles.get_chapters(ck) or {}).get("chapters") or []
+            chapters = (ctx.subtitles.get_chapters(ck, user_id=scope.uid) or {}).get("chapters") or []
             hit = next((c for c in chapters if int(c.get("idx") or 0) == idx), None)
             if hit is None and 1 <= idx <= len(chapters):
                 hit = chapters[idx - 1]
@@ -544,7 +544,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     ) -> dict[str, Any]:
         cid, ck = resolve_ck_by_id(ctx, item_id)
         assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
-        res = ctx.subtitles.get_chapters(ck)
+        res = ctx.subtitles.get_chapters(ck, user_id=principal.user_id)
         llm_cfg = ctx.llm.is_configured("plot_split")
         if not res:
             return {
@@ -1260,7 +1260,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
         if allowed_libs is not None and not ctx.discovery.is_actor_visible(aid, allowed_libs, user_id=principal.user_id):
             raise HTTPException(status_code=404, detail="演员不存在")
-        return ctx.subtitles.list_actor_plot_tags(aid, limit=limit,
+        return ctx.subtitles.list_actor_plot_tags(aid, limit=limit, user_id=principal.user_id,
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal))
 
     @router.get("/actors/{aid}/contrast-box")
@@ -3124,7 +3124,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     ) -> dict[str, Any]:
         from server.domains.group_scope import resolve_group_scope
         _, group_keys = resolve_group_scope(ctx, _u, group_key)
-        return ctx.subtitles.list_plot_tags_summary(
+        return ctx.subtitles.list_plot_tags_summary(user_id=_u.user_id,
             limit=limit,
             group_canonical_keys=group_keys,
             sort=sort,
@@ -3147,7 +3147,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     ) -> dict[str, Any]:
         from server.domains.group_scope import resolve_group_scope
         _, group_keys = resolve_group_scope(ctx, _u, group_key)
-        res = ctx.subtitles.list_plot_tags_summary(
+        res = ctx.subtitles.list_plot_tags_summary(user_id=_u.user_id,
             limit=limit,
             offset=offset,
             q=q,
@@ -3394,7 +3394,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             fid = int(want)
             start = 0
             while True:
-                labels = ctx.subtitles.list_plot_tags_summary(
+                labels = ctx.subtitles.list_plot_tags_summary(user_id=_u.user_id,
                     limit=500, offset=start, include_candidates=True, sort="popular", allowed_library_keys=allowed,
                     group_canonical_keys=group_keys,
                 )
@@ -3419,7 +3419,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         eff_lim = max(1, min(100, int(limit or page_size or 40)))
         eff_off = max(0, (max(1, int(page or 1)) - 1) * eff_lim)
         return ctx.subtitles.list_plot_tag_scenes(
-            want, limit=eff_lim, offset=eff_off, actor=actor,
+            want, user_id=_u.user_id, limit=eff_lim, offset=eff_off, actor=actor,
             pin_mid=pin_mid, pin_chapter=pin_chapter,
             sign_fn=_sign_fn(ctx),
             allowed_library_keys=allowed,

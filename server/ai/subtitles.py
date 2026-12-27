@@ -35,6 +35,7 @@ from typing import Any, Callable
 import httpx
 
 from server.cache import TTLCache
+from server.ai.chapter_scope import CHOICE_TABLES, chapter_ids, chapter_row
 from server.ai import chapter_voice, novel, novel_prose, novel_source, story_shelf
 from server.ai.story_jobs import Progress, StoryJobs
 from server.ai.idle import idle_stats, llm_gate
@@ -1073,6 +1074,7 @@ class SubtitlePlotService:
         self.subtitles_dir = Path(subtitles_dir)
         self.subtitles_dir.mkdir(parents=True, exist_ok=True)
         self._cache_write_lock = threading.Lock()
+        self._cue_info = threading.local()
         self._clear_interrupted_writes()
         self.proxy_router = proxy_router
         self.providers = SubtitleProviderRegistry(proxy_router=proxy_router, transport=transport)
@@ -1824,7 +1826,7 @@ class SubtitlePlotService:
         """
         from server.ai.subtitle_access import reader_tracks
 
-        scope = reader_tracks(self.db, canonical_key, user_id)
+        scope = reader_tracks(self.db, canonical_key, user_id, selected=True)
         # 1. Explicit user-pinned subtitle_choice
         with self.db.user_db() as uconn:
             ch_row = uconn.execute(
@@ -1941,9 +1943,7 @@ class SubtitlePlotService:
     def load_cues(self, canonical_key: str, *, user_id: int = 1) -> tuple[list[SubtitleCue], str, bool]:
         """Return (cues, sha256, analysis_only) across the deterministic 3-tier cascade."""
         cues, sha, analysis_only, src = self.load_cues_with_source(canonical_key, user_id=user_id)
-        if not hasattr(self, "_last_sub_used"):
-            self._last_sub_used: dict[str, dict[str, Any]] = {}
-        self._last_sub_used[canonical_key] = src
+        self._cue_info.source = src
         return cues, sha, analysis_only
 
     def _heuristic_chapters(
@@ -2011,7 +2011,7 @@ class SubtitlePlotService:
     ) -> dict[str, Any]:
         """Split subtitle into exact-ms chapters via line-number indexing (1:1 legacy prompt & narrative quality)."""
         cues, sha, analysis_only = self.load_cues(canonical_key, user_id=user_id)
-        sub_used = getattr(self, "_last_sub_used", {}).get(canonical_key) or {"source": "cached", "filename": "", "rule": "默认字幕"}
+        sub_used = getattr(self._cue_info, "source", None) or {"source": "cached", "filename": "", "rule": "默认字幕"}
         now = utc_now_iso()
 
         if should_stop and should_stop():
@@ -2234,13 +2234,9 @@ class SubtitlePlotService:
             "chapters": parsed_data["chapters"],
         }
 
-    def get_chapters(self, canonical_key: str) -> dict[str, Any] | None:
+    def get_chapters(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any] | None:
         with self.db.user_db() as uconn:
-            row = uconn.execute(
-                "SELECT summary, chapters_json, status, updated_at FROM media_chapters "
-                "WHERE canonical_key = ? ORDER BY updated_at DESC LIMIT 1",
-                (canonical_key,),
-            ).fetchone()
+            row, ambiguous = chapter_row(self.db, uconn, canonical_key, user_id)
             tags = [
                 r["name"]
                 for r in uconn.execute(
@@ -2255,7 +2251,7 @@ class SubtitlePlotService:
             "canonical_key": canonical_key,
             "status": row["status"],
             "summary": row["summary"],
-            "ai_tags": tags,
+            "ai_tags": [] if ambiguous else tags,
             "chapters": json.loads(row["chapters_json"] or "[]"),
             "updated_at": row["updated_at"],
         }
@@ -3035,7 +3031,7 @@ class SubtitlePlotService:
         meta_info = self._full_item_meta(canonical_key)
         film_number = str(meta_info.get("number") or canonical_key).strip()
 
-        ch_data = self.get_chapters(canonical_key)
+        ch_data = self.get_chapters(canonical_key, **({"user_id": user_id} if user_id != 1 else {}))
         if not ch_data or not ch_data.get("chapters"):
             return {
                 "ok": False,
@@ -3048,7 +3044,7 @@ class SubtitlePlotService:
         from server.ai.subtitle_access import reader_tracks
 
         local_cues = (self._story_cues(canonical_key, ch_data, user_id,
-                                      scope=reader_tracks(self.db, canonical_key, user_id))
+                                      scope=reader_tracks(self.db, canonical_key, user_id, selected=True))
                       if prompt_style in novel.LONG_STYLES else self.load_cues(canonical_key, user_id=user_id)[0])
         # Even for already-split legacy chapters, drop opening intro/OP/preview montages
         # and trailing ED/bloopers before planning or writing the Visual Novel.
@@ -4955,7 +4951,7 @@ class SubtitlePlotService:
     def _plot_art_for_page(
         self,
         page: list[dict[str, Any]],
-        art_rng: random.Random | None = None,
+        art_rng: random.Random | None = None, *, user_id=0, allowed=None,
     ) -> tuple[dict[str, list[str]], dict[str, dict[str, Any]]]:
         # Read chapters once for this page only. Keep signed URLs out of the shared summary cache.
         candidates = {ck for tag in page for _, _, _, ck in tag["_art_ids"]}
@@ -4964,6 +4960,7 @@ class SubtitlePlotService:
         aliases_by_target: dict[str, list[str]] = {}
         if keys:
             with self.db.user_db() as conn:
+                ids, _ = chapter_ids(self.db, conn, keys, user_id, allowed=allowed)
                 for target_raw, alias_raw in conn.execute("SELECT target, alias FROM plot_tag_aliases"):
                     t_low = str(target_raw or "").strip().lower()
                     a_str = str(alias_raw or "").strip()
@@ -4974,7 +4971,7 @@ class SubtitlePlotService:
                     ph = ",".join("?" for _ in batch)
                     for ck, raw in conn.execute(
                         f"SELECT canonical_key,chapters_json FROM media_chapters "
-                        f"WHERE status='ok' AND canonical_key IN ({ph})", batch
+                        f"WHERE status='ok' AND id IN ({ph})", tuple(ids.get(k) for k in batch)
                     ):
                         try:
                             rows = json.loads(raw)
@@ -5109,6 +5106,7 @@ class SubtitlePlotService:
     def list_plot_tags_summary(
         self,
         *,
+        user_id: int = 0,
         limit: int = 80,
         offset: int = 0,
         q: str = "",
@@ -5137,8 +5135,8 @@ class SubtitlePlotService:
         sort_mode = sort_aliases.get(str(sort or "").strip().lower(), "discover")
         with self._plot_tags_lock:
             visibility = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
-            version = self.db.version("catalog_items", "media_plot_tags", "plot_tags", "media_chapters", "catalog_sources")
-            version = (version, visibility, None if group_canonical_keys is None else tuple(sorted(group_canonical_keys)))
+            version = self.db.version("catalog_items", "media_plot_tags", "plot_tags", "media_chapters", "catalog_sources", *CHOICE_TABLES)
+            version = (version, user_id, visibility, None if group_canonical_keys is None else tuple(sorted(group_canonical_keys)))
             cached = self._plot_tags_summary_caches.get(version)
             self._plot_tags_summary_cache = cached
             if not cached or time.monotonic() >= cached[0] or cached[2] != version:
@@ -5169,6 +5167,9 @@ class SubtitlePlotService:
                         str(r[0])
                         for r in uconn.execute("SELECT canonical_key FROM media_chapters WHERE status='ok'")
                     }
+                    picked, ambiguous = chapter_ids(self.db, uconn, analyzed_cks & art_by_ck.keys(),
+                                                      user_id, allowed=allowed_library_keys)
+                    analyzed_cks = picked.keys()
                     # Aggregate ONLY real catalog canonical_keys & collect art-bearing sample cks for EVERY tag
                     # (canonical_key, tag_name) is unique. Stream once ordered newest-first per tag so we
                     # also capture each tag's latest arrival timestamp for freshness sorting.
@@ -5184,7 +5185,7 @@ class SubtitlePlotService:
                         "ORDER BY tag_name, created_at DESC, canonical_key"
                     ):
                         art = art_by_ck.get(ck)
-                        if not tn or not art:
+                        if not tn or not art or ck in ambiguous:
                             continue
                         counts[tn] = counts.get(tn, 0) + 1
                         ts = str(created_at or "")
@@ -5252,8 +5253,8 @@ class SubtitlePlotService:
                             chunk = sample_cks[start : start + 500]
                             ph2 = ",".join("?" * len(chunk))
                             for r in uconn.execute(
-                                f"SELECT canonical_key, chapters_json FROM media_chapters WHERE canonical_key IN ({ph2}) AND status='ok'",
-                                tuple(chunk),
+                                f"SELECT canonical_key, chapters_json FROM media_chapters WHERE id IN ({ph2}) AND status='ok'",
+                                tuple(picked.get(key) for key in chunk),
                             ):
                                 try:
                                     chapters = json.loads(r["chapters_json"] or "[]")
@@ -5451,7 +5452,8 @@ class SubtitlePlotService:
 
             options = scene_options(self.db, (a[0] for tag in page for a in tag["_art_ids"]))
             page = [dict(tag, _art_ids=[a for a in tag["_art_ids"] if a[0] in options][:12]) for tag in page]
-            art, spotlights = self._plot_art_for_page(page, art_rng=art_rng)
+            art, spotlights = self._plot_art_for_page(page, art_rng=art_rng, user_id=user_id,
+                                                       allowed=allowed_library_keys)
         items = []
         for raw_item in page:
             d = {k: v for k, v in raw_item.items() if k not in ("_art_ids", "_analyzed_ids")}
@@ -5514,6 +5516,7 @@ class SubtitlePlotService:
         limit: int = 40,
         offset: int = 0,
         actor: str = "",
+        user_id: int = 0,
         pin_mid: int = 0,
         pin_chapter: int = 0,
         sign_fn: Any = None,
@@ -5567,25 +5570,20 @@ class SubtitlePlotService:
             if want != want_raw.lower():
                 aliases.append(want)
             ch_by_ck: dict[str, list[dict[str, Any]]] = {}
-            if tagged_cks:
-                for start in range(0, len(tagged_cks), 500):
-                    chunk = tagged_cks[start : start + 500]
-                    ph = ",".join("?" * len(chunk))
-                    for r in uconn.execute(
-                        f"SELECT canonical_key, chapters_json FROM media_chapters WHERE canonical_key IN ({ph}) AND status = 'ok'",
-                        tuple(chunk),
-                    ):
-                        ch_by_ck[str(r["canonical_key"])] = chapter_rows(r["chapters_json"])
-            else:
-                # Fallback scan chapters if media_plot_tags has no binding yet
-                for r in uconn.execute(
-                    "SELECT canonical_key, chapters_json FROM media_chapters WHERE status = 'ok' ORDER BY updated_at DESC LIMIT 800"
-                ):
-                    ck = str(r["canonical_key"])
-                    chs = chapter_rows(r["chapters_json"])
-                    if any(self._score_chapter_for_tag(ch, want_raw, aliases) >= 4.0 for ch in chs):
-                        tagged_cks.append(ck)
-                        ch_by_ck[ck] = chs
+            candidates = tagged_cks or [r[0] for r in uconn.execute(
+                "SELECT canonical_key FROM media_chapters WHERE status='ok' "
+                "GROUP BY canonical_key ORDER BY max(updated_at) DESC LIMIT 800"
+            )]
+            picked, ambiguous = chapter_ids(self.db, uconn, candidates, user_id, allowed=allowed_library_keys)
+            for ck, raw in uconn.execute(
+                "SELECT canonical_key,chapters_json FROM media_chapters WHERE id IN (SELECT value FROM json_each(?))",
+                (json.dumps(list(picked.values())),),
+            ):
+                ch_by_ck[ck] = chapter_rows(raw)
+            explicit = bool(tagged_cks)
+            tagged_cks = [ck for ck in candidates if (explicit and ck not in ambiguous) or any(
+                self._score_chapter_for_tag(ch, want_raw, aliases) >= 4.0 for ch in ch_by_ck.get(ck, ())
+            )]
 
         if not tagged_cks:
             return {"ok": True, "tag": tag_obj, "scenes": [], "items": [], "total": 0, "top_actors": []}
@@ -5622,9 +5620,11 @@ class SubtitlePlotService:
                     by_tags: dict[int, set[str]] = {}
                     by_sub: dict[int, bool] = {}
                     for sr in cconn.execute(
-                        f"SELECT item_id, version_tags_json, has_external_sub FROM catalog_sources WHERE item_id IN ({ph_i})",
+                        f"SELECT item_id, version_tags_json, has_external_sub, library_key FROM catalog_sources WHERE item_id IN ({ph_i})",
                         tuple(ids),
                     ):
+                        if allowed_library_keys is not None and sr["library_key"] not in allowed_library_keys:
+                            continue
                         sid = int(sr["item_id"])
                         by_tags.setdefault(sid, set()).update(json.loads(sr["version_tags_json"] or "[]"))
                         if sr["has_external_sub"]:
@@ -5822,7 +5822,7 @@ class SubtitlePlotService:
             "top_actors": top_actors,
         }
 
-    def list_actor_plot_tags(self, actor_id: int, *, allowed_library_keys=None, limit: int = 12):
+    def list_actor_plot_tags(self, actor_id: int, *, allowed_library_keys=None, limit: int = 12, user_id=0):
         from server.domains.discovery import stable_facet_id
         with self.db.catalog_db() as conn:
             row = conn.execute("SELECT canonical_name FROM actors WHERE id=?", (actor_id,)).fetchone()
@@ -5840,13 +5840,15 @@ class SubtitlePlotService:
                 "WHERE ia.item_id=i.id AND ia.actor_id=?) OR EXISTS(SELECT 1 FROM json_each(i.actors_json) "
                 "WHERE value=?))" + scope, params)]
         with self.db.user_db() as conn:
+            picked, ambiguous = chapter_ids(self.db, conn, keys, user_id, allowed=allowed_library_keys)
+            keys = [k for k in keys if k not in ambiguous]
             rows = list(conn.execute(
                 "SELECT tag_name, COUNT(DISTINCT canonical_key) FROM media_plot_tags "
                 "WHERE canonical_key IN (SELECT value FROM json_each(?)) GROUP BY tag_name ORDER BY 2 DESC, tag_name LIMIT ?",
                 (json.dumps(keys), max(1, min(100, int(limit))))))
             chapters = list(conn.execute(
-                "SELECT chapters_json FROM media_chapters WHERE status='ok' AND canonical_key IN "
-                "(SELECT value FROM json_each(?))", (json.dumps(keys),)))
+                "SELECT chapters_json FROM media_chapters WHERE status='ok' AND id IN "
+                "(SELECT value FROM json_each(?))", (json.dumps(list(picked.values())),)))
         items = []
         for tag, count in rows:
             quote = ""
@@ -5882,7 +5884,7 @@ class SubtitlePlotService:
         key = (limit, offset, content_type, q, story_only, exclude_story, sort, mood, seed,
                user_id, include_counts, libs, hidden)
         version = self.db.version("catalog_items", "catalog_sources", "media_chapters", "story_scripts",
-                                  "favorites", "media_plot_tags")
+                                  "favorites", "media_plot_tags", *CHOICE_TABLES)
         result = self._analyzed_films_cache.get_or_create(
             key, lambda: self._list_analyzed_films_uncached(
                 limit=limit, offset=offset, sign_fn=lambda _: {"thumb_md": "__poster__", "fanart": "__fanart__"},
@@ -6000,7 +6002,11 @@ class SubtitlePlotService:
 
             seen: set[str] = set()
             candidates: list[tuple[int, str, str, int, int, int]] = []
+            picked, ambiguous = chapter_ids(self.db, uconn, (r[1] for r in base_rows if r[1] in categories),
+                                              user_id, allowed=allowed_library_keys)
             for rid, ck, summary, upd, ch_len, rich_q, raw_len in base_rows:
+                if picked.get(ck) != rid:
+                    continue
                 ck_s = str(ck)
                 if ck_s in seen or ck_s not in categories:
                     continue
@@ -6115,7 +6121,7 @@ class SubtitlePlotService:
                 "chapter_count": len(chapters),
                 "summary": r["summary"] or "",
                 "hook_quote": hook_quote,
-                "plot_tags": mpt_by_ck.get(ck, []),
+                "plot_tags": [] if ck in ambiguous else mpt_by_ck.get(ck, []),
                 "has_story": has_st,
                 "story_title": st_title,
                 "story_epigraph": str((smeta or {}).get("story_epigraph") or ""),

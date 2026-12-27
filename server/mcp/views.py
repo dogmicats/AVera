@@ -129,7 +129,7 @@ class Views:
             item["palette"] = dict(palette) if palette else None
             item["subtitles"] = c.execute("SELECT count(*) FROM subtitle_owned WHERE canonical_key=? AND analysis_only=0",
                                            (real,)).fetchone()[0]
-        plot = self.ctx.subtitles.get_chapters(real)
+        plot = self.ctx.subtitles.get_chapters(real, user_id=self.uid)
         item["chapters"] = fields(plot, "summary status updated_at tags")
         if plot:
             item["chapters"]["chapters"] = [fields(ch, "title start_sec end_sec start_ms end_ms")
