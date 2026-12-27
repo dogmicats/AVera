@@ -110,6 +110,7 @@
 .former-links span { position:absolute; top:0 }
 .page-index .link { display:inline-flex; align-items:center; gap:9px; font-size:15px; color:var(--pink); font-weight:550; min-height:42px; white-space:nowrap }
 .page-index .pitch .actions { margin-top:13px; gap:18px }
+.hero .pitch .pitch-subtitle { color:var(--text-primary); font-size:clamp(15px,1.18vw,18px); font-weight:550; line-height:1.6; margin-bottom:6px; text-wrap:balance }
 .hero .pitch .lede { max-width:26em }
 .sample-book { border-block-start:1px solid var(--stroke); padding:0 0 12px }
 .sample-book summary { cursor:pointer; color:var(--pink); font-weight:600; padding:20px 0 8px; line-height:1.65 }
