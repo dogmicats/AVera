@@ -4,18 +4,26 @@
 
 首版暂未开放下载，以下按发布后的使用顺序整理。用浏览器打开 [showcase/index.html](../showcase/index.html)，可以[按章节看完整影片](../showcase/index.html#film)、切到[30 秒版](../showcase/index.html#trailer)，也能[试读《十日之约》](../showcase/index.html#novel)。
 
-[Windows 电脑](#windows) · [家用 NAS](#nas) · [自动升级](#backup) · [让 AI 带我装](#ai-install) · [添加片源](#library) · [自动补资料和字幕](#enrich) · [挑片](#choose) · [常见问题](#help)
+[Windows 电脑](#windows) · [家用 NAS](#nas) · [自动升级](#backup) · [让 AI 安装](#ai-install) · [添加片源](#library) · [自动补资料和字幕](#enrich) · [挑片](#choose) · [常见问题](#help)
 
 <a name="ai-install"></a>
-## 让自己的 AI 带我装
+## 让 AI 安装 AVera
 
-在[官网安装指南](https://dogmicats.github.io/AVera/guide.html#ai-install)点 **复制给 AI**，粘贴到你常用的 AI 对话里。想升级，发完再告诉它「我已经装好了，想约今晚升级」。
+在[官网安装指南](https://dogmicats.github.io/AVera/guide.html#ai-install)点 **复制给 AI**，发给能在目标电脑或 NAS 上运行程序的 AI。它会检查已有安装、获取并核对软件、完成配置和启动，再检查能否打开。安装位置和影片目录可以提前告诉它，首次密码只在 AVera 页面填写。
 
-也可以直接打开 [AVera 安装与升级说明.txt](../showcase/assets/AVera-install.txt)，把全文复制给 AI。想用附件的话，在 GitHub 文件页点右上角下载按钮，把这份文字说明发给 AI，再粘贴下面这句话。文件里没有安装程序，也不需要你上传私人的片库。
+也可以下载 [AVera 安装与升级说明.txt](../showcase/assets/AVera-install.txt)，作为附件发给 AI，附上这句话。
 
 ```text
-请按附件带我安装或升级 AVera。像打电话教家人一样，一次只说一个动作，告诉我点哪里、会看到什么，等我回复。只用大白话，不说技术术语，不发代码。不要索取密码或片库资料。先问我想新装还是升级。
+请按附件直接安装 AVera，用推荐设置，装好后检查能否正常打开。选安装位置和影片目录时问我，密码由我在本机填写。其余能做的请自行完成，回复简洁，不用技术术语。
 ```
+
+已有片库想升级，发附件时改用这句。
+
+```text
+请按附件检查 AVera 有没有新版。核对好备份，确认没有重复预约后，帮我预约今晚空闲时升级。告诉我是否约上了。
+```
+
+说明文件不含安装包。只能聊天的 AI 无法代装。
 
 <a name="windows"></a>
 ## 影片就在这台 Windows 电脑上

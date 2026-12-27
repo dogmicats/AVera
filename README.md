@@ -13,7 +13,7 @@
   <a href="publishing/START.md#windows">Windows 电脑</a>　·　
   <a href="publishing/START.md#nas">家用 NAS</a>　·　
   <strong><a href="publishing/START.md#backup">自动升级</a></strong>　·　
-  <strong><a href="publishing/START.md#ai-install">让 AI 带我装</a></strong>
+  <strong><a href="publishing/START.md#ai-install">让 AI 安装</a></strong>
 </p>
 
 <p align="center">
