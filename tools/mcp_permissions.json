@@ -153,6 +153,7 @@
     "reason": "只读已有章节索引、色卡和字幕数量，不返回字幕正文、不生成和抓取。",
     "methods": [
       "GET /api/user/chapters/{item_id}",
+      "GET /api/user/palette/{item_id}",
       "GET /api/user/subtitles",
       "GET /api/user/subtitles/owned",
       "GET /api/v1/ai/chapters/{canonical_key}",
@@ -1455,6 +1456,7 @@
       "PUT /api/user/daily",
       "PUT /api/user/highlights/{item_id}/snap/{ms}",
       "PUT /api/user/item/{item_id}/comment/{cid}",
+      "PUT /api/user/visual-channels/{channel_id}",
       "PUT /api/v1/collections/moments/{playlist_id}",
       "PUT /api/v1/collections/of/{canonical_key}",
       "PUT /api/v1/collections/smart/{collection_id}",
