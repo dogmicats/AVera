@@ -314,6 +314,18 @@ NSFW 内容的公开资料天然残缺——影片标签笼统、各站信息零
   <a href="https://dogmicats.github.io/AVera/features.html#mcp"><strong>在官网查看 MCP 接入与权限教程 →</strong></a>
 </p>
 
+**[下载 AVera 插件开发 Skill（ZIP）](showcase/assets/avera-plugin-builder.zip)** · [官网使用示例与授权说明](https://dogmicats.github.io/AVera/features.html#plugin-builder)
+
+把 ZIP 导入 AI 助手的技能库，或解压后让助手读取文件夹里的 `SKILL.md`。把下面的例子换成你的需求即可。
+
+```text
+请用 AVera 插件开发 Skill，给我的片库加一个「音声」分类。
+文件夹名含有 ASMR 或「同人音声」的作品都归到这里。
+先用几个示例路径试一下，让我看看哪些会被选中。等我确认后再安装。
+```
+
+只生成插件文件，无需开放片库写入权限。要让助手直接安装，再按上面的「管理服务」说明授权。
+
 <br>
 
 <p align="center">

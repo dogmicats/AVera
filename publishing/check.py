@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import zipfile
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -301,11 +302,13 @@ CLIPS = {
     "promise.mp4": "80bb983dc06915deb8061799074a6720eb1a490d8cec399137c2a109f1626bbc",
 }
 INSTALL_NOTE = "assets/AVera-install.txt"
+PLUGIN_SKILL = "assets/avera-plugin-builder.zip"
 FILES = {INSTALL_NOTE} | {f"{name}.html" for name in PAGES} | {
     f"assets/{name}" for name in (*ART, *CLIPS, "site.js", "site.css", "chapters.css",
                                   "folio.js", "folio.css", "shelf.css", "tokens.css",
                                   "premiere.js", "premiere.css", "guide-demos.js", "guide-demos.css")
 }
+FILES.add(PLUGIN_SKILL)
 MARKDOWN = ("README.md", "publishing/START.md", "publishing/RELEASE.md",
             "publishing/COMMUNITY.md", "publishing/NOTICES.md", "publishing/LAUNCH.md",
             "publishing/ART.md", "publishing/SHOWCASE_REVIEW.md")
@@ -369,6 +372,21 @@ def check_site() -> None:
         require(item.is_file() and item.stat().st_nlink == 1, "expected an ordinary file")
         disk.add(item.relative_to(SITE).as_posix())
     require(disk == FILES, f"site inventory differs ({len(FILES-disk)} missing, {len(disk-FILES)} extra)")
+    # Pin the reviewed download and fail if its instructions or examples drift from source.
+    skill = SITE / PLUGIN_SKILL
+    require(hashlib.sha256(skill.read_bytes()).hexdigest() ==
+            "0f40e31b4b4e463e51f22ba33c2dc0d9cc2bdbe9e5b6d01d0c027012c7eda26c",
+            "review the plugin skill archive before publishing")
+    sources = {name: ROOT / "skills/avera-plugin-builder" / name for name in
+               ("SKILL.md", "references/templates.md", "references/host_api.md", "scripts/validate_plugin.py")}
+    for name in ("manifest.json", "plugin.py"):
+        sources[f"assets/custom_category_asmr/{name}"] = ROOT / "plugins-examples/custom_category_asmr" / name
+    with zipfile.ZipFile(skill) as archive:
+        require(sorted(archive.namelist()) == sorted(f"avera-plugin-builder/{p}" for p in sources),
+                "unexpected plugin skill contents")
+        for name, path in sources.items():
+            data = archive.read(f"avera-plugin-builder/{name}").decode("utf-8").replace("\r\n", "\n")
+            require(data == path.read_text(encoding="utf-8"), f"update plugin skill archive: {name}")
     for name, expected in ART.items():
         raw = (SITE / "assets" / name).read_bytes()
         require(hashlib.sha256(raw).hexdigest() == expected, f"review new asset first: {name}")
