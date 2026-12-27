@@ -122,6 +122,12 @@ def get_ctx(request: Request) -> AppContext:
     return request.app.state.ctx
 
 
+def assert_memory_item(ctx: AppContext, principal: AuthPrincipal, key: str) -> None:
+    if key not in ctx.discovery.visible_memory_keys(principal.user_id, [key]):
+        raise HTTPException(status_code=403, detail="当前账号未被授权访问该影片所属媒体库。")
+    assert_item_allowed(ctx, principal, canonical_key=key)
+
+
 def require_user(request: Request, ctx: AppContext = Depends(get_ctx)) -> AuthPrincipal:
     principal = ctx.auth.authenticate_request(request)
     if principal.auth_mode in ("scoped_token", "cast"):
@@ -2202,12 +2208,13 @@ def build_v1_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        assert_memory_item(ctx, principal, canonical_key)
         with ctx.db.user_db() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO favorites(user_id, canonical_key, created_at) VALUES(?,?,?)",
                 (principal.user_id, canonical_key, utc_now_iso()),
             )
-            total = int(conn.execute("SELECT COUNT(*) FROM favorites WHERE user_id = ?", (principal.user_id,)).fetchone()[0])
+            total = ctx.discovery.memory_total(conn, principal.user_id, favorites=True)
         return {"ok": True, "favorite": True, "total": total}
 
     @router.delete("/user/favorites/{canonical_key}")
@@ -2216,6 +2223,7 @@ def build_v1_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        assert_memory_item(ctx, principal, canonical_key)
         with ctx.db.user_db() as conn:
             conn.execute(
                 "DELETE FROM favorites WHERE user_id = ? AND canonical_key = ?",
@@ -2225,7 +2233,7 @@ def build_v1_router() -> APIRouter:
                 "DELETE FROM collection_items WHERE user_id = ? AND canonical_key = ?",
                 (principal.user_id, canonical_key),
             )
-            total = int(conn.execute("SELECT COUNT(*) FROM favorites WHERE user_id = ?", (principal.user_id,)).fetchone()[0])
+            total = ctx.discovery.memory_total(conn, principal.user_id, favorites=True)
         return {"ok": True, "favorite": False, "total": total}
 
     @router.post("/user/history")
@@ -2271,7 +2279,7 @@ def build_v1_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        assert_memory_item(ctx, principal, canonical_key)
         return ctx.discovery.set_rating(
             canonical_key, payload.score, user_id=principal.user_id, previous_score=payload.previous_score,
         )

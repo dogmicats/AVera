@@ -27,7 +27,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, StrictBool
 
 from server.api.v1.m3_router import RadarSyncPayload, mount_ai_routes
-from server.api.v1.router import get_ctx, require_admin, require_user
+from server.api.v1.router import assert_memory_item, get_ctx, require_admin, require_user
 from server.ai import chapter_voice, story_shelf
 from server.ai.subtitle_access import SubtitleAccess
 from server.auth import AuthPrincipal, SESSION_COOKIE_NAME
@@ -1919,12 +1919,14 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.post("/watch_later/{item_id}")
     def compat_wl_add(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         cid, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
+        assert_memory_item(ctx, principal, ck)
         res = ctx.discovery.add_watch_later(ck, user_id=principal.user_id)
         return {**res, "id": cid}
 
     @router.delete("/watch_later/{item_id}")
     def compat_wl_del(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         cid, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
+        assert_memory_item(ctx, principal, ck)
         res = ctx.discovery.remove_watch_later(ck, user_id=principal.user_id)
         return {**res, "id": cid}
 
@@ -1935,19 +1937,19 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/ratings/{item_id}")
     def compat_rating_get(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
-        assert_item_allowed(ctx, principal, canonical_key=ck)
+        assert_memory_item(ctx, principal, ck)
         return ctx.discovery.get_rating(ck, user_id=principal.user_id)
 
     @router.put("/ratings/{item_id}")
     def compat_rating_put(item_id: int, body: EditStars, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
-        assert_item_allowed(ctx, principal, canonical_key=ck)
+        assert_memory_item(ctx, principal, ck)
         return ctx.discovery.set_rating(ck, body.score, user_id=principal.user_id, previous_score=body.previous_score)
 
     @router.delete("/ratings/{item_id}")
     def compat_rating_del(item_id: int, previous_score: int | None = Query(None, ge=0, le=5), principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id, principal.user_id)
-        assert_item_allowed(ctx, principal, canonical_key=ck)
+        assert_memory_item(ctx, principal, ck)
         return ctx.discovery.set_rating(ck, 0, user_id=principal.user_id, previous_score=previous_score)
 
     # ==================================================================

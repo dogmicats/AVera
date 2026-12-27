@@ -23,7 +23,7 @@ from server.media.creator_titles import folder_label
 from server.domains.catalog_removal import removal_revision, retired
 from server.domains.source_parts import order_parts, part_fields
 from server.ai.search_and_curate import era_and_prefix, watch_weight
-from server.api.v1.router import get_ctx, require_user
+from server.api.v1.router import assert_memory_item, get_ctx, require_user
 from server.auth import AuthPrincipal
 from server.compat.m35_compat import mount_m35_compat_routes, resolve_ck_by_id
 from server.config import FINISH_RATIO, VERSION
@@ -1090,12 +1090,13 @@ def build_compat_router() -> APIRouter:
             if row is None and item_id >= FIRST_PERSONAL_ID:
                 raise HTTPException(404, "未找到这部作品。")
         ck = row["canonical_key"] if row else f"LEGACY-ID-{item_id}"
+        assert_memory_item(ctx, principal, ck)
         with ctx.db.user_db() as uconn:
             uconn.execute(
                 "INSERT OR IGNORE INTO favorites(user_id, canonical_key, created_at) VALUES(?,?,?)",
                 (principal.user_id, ck, utc_now_iso()),
             )
-            total = int(uconn.execute("SELECT COUNT(*) FROM favorites WHERE user_id = ?", (principal.user_id,)).fetchone()[0])
+            total = ctx.discovery.memory_total(uconn, principal.user_id, favorites=True)
         return {"ok": True, "favorite": True, "total": total}
 
     @router.delete("/favorites/{item_id}")
@@ -1110,11 +1111,12 @@ def build_compat_router() -> APIRouter:
             if row is None and item_id >= FIRST_PERSONAL_ID:
                 raise HTTPException(404, "未找到这部作品。")
         ck = row["canonical_key"] if row else f"LEGACY-ID-{item_id}"
+        assert_memory_item(ctx, principal, ck)
         with ctx.db.user_db() as uconn:
             uconn.execute("DELETE FROM favorites WHERE user_id = ? AND canonical_key = ?", (principal.user_id, ck))
             # Inherited legacy rule: removing favorite cascades out of static collections
             uconn.execute("DELETE FROM collection_items WHERE user_id = ? AND canonical_key = ?", (principal.user_id, ck))
-            total = int(uconn.execute("SELECT COUNT(*) FROM favorites WHERE user_id = ?", (principal.user_id,)).fetchone()[0])
+            total = ctx.discovery.memory_total(uconn, principal.user_id, favorites=True)
         return {"ok": True, "favorite": False, "total": total}
 
     @router.get("/history")

@@ -10,7 +10,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 
-from server.api.v1.router import client_ip_of, get_ctx, require_admin, require_user
+from server.api.v1.router import assert_memory_item, client_ip_of, get_ctx, require_admin, require_user
 from server.auth import AuthPrincipal
 from server.ai.subtitle_access import SubtitleAccess
 from server.compat.m35_compat import annotation_list, require_user_or_cast, write_annotation, stream_choice_key
@@ -544,10 +544,12 @@ def build_m35_router() -> APIRouter:
 
     @router.post("/watch-later/{canonical_key}")
     def v1_add_watch_later(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_memory_item(ctx, principal, canonical_key)
         return ctx.discovery.add_watch_later(canonical_key, user_id=principal.user_id)
 
     @router.delete("/watch-later/{canonical_key}")
     def v1_del_watch_later(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_memory_item(ctx, principal, canonical_key)
         return ctx.discovery.remove_watch_later(canonical_key, user_id=principal.user_id)
 
     @router.get("/ratings")
@@ -556,17 +558,17 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/ratings/{canonical_key}")
     def v1_get_rating(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        assert_memory_item(ctx, principal, canonical_key)
         return ctx.discovery.get_rating(canonical_key, user_id=principal.user_id)
 
     @router.put("/ratings/{canonical_key}")
     def v1_put_rating(canonical_key: str, body: EditStars, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        assert_memory_item(ctx, principal, canonical_key)
         return ctx.discovery.set_rating(canonical_key, body.score, user_id=principal.user_id, previous_score=body.previous_score)
 
     @router.delete("/ratings/{canonical_key}")
     def v1_del_rating(canonical_key: str, previous_score: int | None = Query(None, ge=0, le=5), principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        assert_memory_item(ctx, principal, canonical_key)
         return ctx.discovery.set_rating(canonical_key, 0, user_id=principal.user_id, previous_score=previous_score)
 
     @router.get("/satisfaction/{canonical_key}")

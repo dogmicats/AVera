@@ -3803,6 +3803,30 @@ class DiscoveryDomainService:
             )
         return {"ok": True, "ids": chosen, "favorite": is_fav}
 
+    def visible_memory_keys(self, user_id, keys):
+        """Personal library records require a visible source for a restricted reader.
+
+        Acquisition wishes use the separate subscription pool, even without a file.
+        Never infer an external wish from a failed scoped lookup.
+        """
+        from server.ingest.inventory import inventory_scope
+
+        allowed = inventory_scope(self.db, user_id)
+        if allowed is None or not keys:
+            return set(keys)
+        with self.db.catalog_db() as db:
+            return {row[0] for row in db.execute(
+                "SELECT i.canonical_key FROM catalog_items i WHERE i.canonical_key IN "
+                "(SELECT value FROM json_each(?)) AND EXISTS (SELECT 1 FROM catalog_sources s "
+                "WHERE s.item_id=i.id AND s.library_key IN (SELECT value FROM json_each(?)))",
+                (json.dumps(list(keys)), json.dumps(sorted(allowed))),
+            )}
+
+    def memory_total(self, conn, user_id, *, favorites=False):
+        table = "favorites" if favorites else "watch_later"
+        keys = [row[0] for row in conn.execute(f"SELECT canonical_key FROM {table} WHERE user_id=?", (user_id,))]
+        return len(self.visible_memory_keys(user_id, keys))
+
     def list_watch_later(self, *, user_id: int = 1) -> dict[str, Any]:
         with self.db.user_db() as uconn:
             cks = [
@@ -3812,6 +3836,8 @@ class DiscoveryDomainService:
                     (user_id,),
                 )
             ]
+        visible = self.visible_memory_keys(user_id, cks)
+        cks = [key for key in cks if key in visible]
         ids: list[int] = []
         if cks:
             ck_to_id: dict[str, int] = {}
@@ -3833,7 +3859,7 @@ class DiscoveryDomainService:
                 "INSERT OR IGNORE INTO watch_later(user_id, canonical_key, created_at) VALUES(?,?,?)",
                 (user_id, canonical_key, utc_now_iso()),
             )
-            total = int(uconn.execute("SELECT COUNT(*) FROM watch_later WHERE user_id = ?", (user_id,)).fetchone()[0])
+            total = self.memory_total(uconn, user_id)
         return {"ok": True, "canonical_key": canonical_key, "watch_later": True, "total": total}
 
     def remove_watch_later(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
@@ -3842,7 +3868,7 @@ class DiscoveryDomainService:
                 "DELETE FROM watch_later WHERE user_id = ? AND canonical_key = ?",
                 (user_id, canonical_key),
             )
-            total = int(uconn.execute("SELECT COUNT(*) FROM watch_later WHERE user_id = ?", (user_id,)).fetchone()[0])
+            total = self.memory_total(uconn, user_id)
         return {"ok": True, "canonical_key": canonical_key, "watch_later": False, "total": total}
 
     def list_ratings(self, *, user_id: int = 1) -> dict[str, Any]:
@@ -3853,7 +3879,9 @@ class DiscoveryDomainService:
                 (user_id,),
             ).fetchall()
         ck_to_id: dict[str, int] = {}
-        cks = [str(r["canonical_key"]) for r in rows]
+        cks = self.visible_memory_keys(user_id, [str(r["canonical_key"]) for r in rows])
+        rows = [r for r in rows if r["canonical_key"] in cks]
+        cks = list(cks)
         if cks:
             with self.db.catalog_db() as cconn:
                 for i in range(0, len(cks), 500):
