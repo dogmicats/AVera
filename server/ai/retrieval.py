@@ -18,6 +18,7 @@ from server.ai.natural_query import _COMPILATION_KEYWORDS
 from server.ai.palette import classify_palette_mood
 from server.cache import TTLCache
 from server.db.text_norm import norm_query
+from server.domains import file_facts
 from server.domains.query_builder import _age_at_release
 from server.domains.keyword import spellings
 from server.media.scene_art import still_refs
@@ -104,7 +105,7 @@ def eligible(db, index, snapshot, spec, user_id):
         src = snapshot["src_info"].get(iid) or {}
         if cons.get("available") and not src.get("online"):
             continue
-        if marks and not any(marks.issubset(file_marks) for file_marks in src.get("file_marks", ())):
+        if marks and not file_facts.choose(src, {}, "", marks=marks, online=bool(cons.get("available"))):
             continue
         if exc["uncensored"] and (src.get("mosaics") or set()).intersection({"UNCENSORED", "LEAKED", "CRACKED"}):
             continue

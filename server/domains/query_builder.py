@@ -1534,7 +1534,9 @@ class UnifiedQueryBuilder:
                     marks=req_marks_filter, sub=sub_raw, stock=stock,
                     online=online_only, libs=req_lib_keys, folders=folder_scopes_parsed,
                 )
-                if facts_limits and not selected:
+                # Combined badges describe the work, not a playable edition.
+                wants_sub = sub_raw in ("zh", "any", "1", "true", "yes")
+                if (facts_limits or req_marks_filter or wants_sub) and not selected:
                     continue
                 dates = dict(first_source_at=sinfo.get("first_source_at", ""),
                              latest_source_at=sinfo.get("latest_source_at", ""),
