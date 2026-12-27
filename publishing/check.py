@@ -283,7 +283,8 @@ CLIPS = {
     "call.mp4": "156cb29c0fcdabcdf80e961e173daece183ffd8ef69df87ba7f75e14f474fc4e",
     "promise.mp4": "80bb983dc06915deb8061799074a6720eb1a490d8cec399137c2a109f1626bbc",
 }
-FILES = {f"{name}.html" for name in PAGES} | {
+INSTALL_NOTE = "assets/AVera-install.txt"
+FILES = {INSTALL_NOTE} | {f"{name}.html" for name in PAGES} | {
     f"assets/{name}" for name in (*ART, *CLIPS, "site.js", "site.css", "chapters.css",
                                   "folio.js", "folio.css", "shelf.css", "tokens.css",
                                   "premiere.js", "premiere.css", "guide-demos.js", "guide-demos.css")
@@ -369,7 +370,7 @@ def check_site() -> None:
         limit = {"avera-full.mp4": 50_000_000, "avera-30s.mp4": 10_000_000}.get(name, 4_000_000)
         require(len(raw) < limit, f"review clip size: {name}")
     text = {file: (SITE / file).read_text(encoding="utf-8")
-            for file in FILES if file.endswith((".html", ".js", ".css"))}
+            for file in FILES if file.endswith((".html", ".js", ".css", ".txt"))}
     for name, content in text.items():
         # This one non-clickable address was supplied for the installation tutorial.
         # Other locations, links, ports and repeated occurrences remain subject to review.
@@ -379,6 +380,10 @@ def check_site() -> None:
         require(not PRIVATE.search(content), f"{name}: review local data before publication")
     require(text["assets/tokens.css"] == (ROOT / "packages/design-tokens/generated/tokens.css").read_text(
         encoding="utf-8"), "copy the current token export, do not edit it")
+    # "Copy for AI" also works when the site is opened as a local file.
+    handouts = re.findall(r'<pre><code id="install-note">(.*?)</code></pre>', text["guide.html"], re.S)
+    require(len(handouts) == 1 and unescape(handouts[0]) + "\n" == text[INSTALL_NOTE],
+            "guide.html: keep the copied and downloadable installation instructions identical")
     license_text = (ROOT / "LICENSE").read_text(encoding="utf-8").strip()
     # The URL inside the license is necessarily escaped in the HTML source.
     blocks = re.findall(r'<pre class="license"[^>]*>(.*?)</pre>', text["release.html"], re.DOTALL)

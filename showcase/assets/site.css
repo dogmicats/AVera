@@ -188,6 +188,34 @@ code { background:var(--card-hi); color:var(--text-primary); border-radius:6px; 
 .copy { display:flex; align-items:center; gap:6px; min-height:41px; color:var(--tab-idle) }
 pre { margin:0; padding:17px 19px; font-size:14px; line-height:1.85; white-space:pre-wrap; user-select:all }
 pre code { padding:0; background:none; font-size:inherit }
+.install-kit {
+  padding:clamp(16px,3vw,26px);
+  background:linear-gradient(125deg,color-mix(in srgb,var(--accent-soft) 64%,var(--bg-raised)),var(--bg-raised) 80%);
+}
+.install-kit .btn { min-height:46px; padding-inline:20px; font-size:15px }
+.install-kit .copy,.install-kit .copy:hover { color:var(--bg-root) }
+.install-kit .copy:hover { background:var(--accent2) }
+.install-kit p { margin-block:var(--g-l); font-size:15px; line-height:1.75 }
+.read .install-kit details { border-top:1px solid var(--stroke-hi); border-bottom:none }
+.install-kit summary { font-size:14px; padding:var(--g-m) 0 0; color:var(--graph) }
+.install-kit pre {
+  padding:var(--g-m) var(--g-l);
+  margin-top:var(--g-m);
+  background:var(--bg-root);
+  border-radius:var(--r-img);
+  max-height:min(46vh,420px);
+  overflow:auto;
+  overflow-wrap:anywhere;
+  scrollbar-color:var(--text-faint) transparent;
+}
+.install-kit code { font-family:var(--sans) }
+@media (max-width:540px) {
+  .install-kit .actions { gap:var(--g-s) }
+  .install-kit .btn { padding-inline:var(--g-m); font-size:14px; flex:1 0 auto }
+}
+@media (max-width:360px) {
+  .install-kit .btn { flex-basis:100% }
+}
 .steps { margin-top:24px; border:1px solid var(--stroke-hi); border-radius:var(--r-card); padding:20px 24px; background:var(--bg-raised) }
 .steps>div:first-child { display:flex; gap:10px; justify-content:space-between; align-items:baseline; margin-bottom:12px }
 .steps h3 { margin:0; font-size:17px }
