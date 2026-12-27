@@ -23,7 +23,7 @@ COPY apps/legacy-dev /src/apps/legacy-dev
 COPY apps/userscript/avera-companion.user.js /src/apps/userscript/
 COPY --from=web-builder /src/packages/design-tokens /src/packages/design-tokens
 COPY --from=web-builder /src/apps/web /src/apps/web
-RUN python -B tools/release_files.py stage /public
+RUN python -B tools/release_files.py stage /public --docker-compat
 
 # Lightweight Python runtime image (no Node/node_modules in final image)
 FROM python:3.12-slim

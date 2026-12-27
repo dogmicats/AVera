@@ -31,6 +31,10 @@ from server.media.classifier import (
 
 VALID_SLOTS = ("sources", "scrapers", "enrichers", "actions", "automations", "themes_widgets")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
+# These examples were shipped in older builds. A restored registry may still
+# refer to them. Installing a copy under /plugins is always an explicit choice.
+_COMPAT_EXAMPLES = frozenset({"favorite_ingest", "ok_rating", "custom_category_asmr"})
+_OPTIONAL_EXAMPLES = frozenset({"caretaker_notify", "creator_trends_feed", "local_cloud_archive", "local_delete"})
 _JOB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9:_-]{1,62}$")
 _BUILTIN_JOB_IDS = {
     "subtitle_backfill",
@@ -930,6 +934,12 @@ class PluginManager:
         for src_type, pdir in self._discover_dirs():
             manifest_file = pdir / "manifest.json"
             raw_id = pdir.name
+            is_example = src_type == "builtin_example" and pdir.parent == self.examples_dir
+            if is_example and raw_id in _COMPAT_EXAMPLES:
+                # A Docker image can be started with either an empty or a pre-existing volume.
+                # Never replace a missing third-party plugin with a namesake from the image.
+                if existing_rows.get(raw_id, {}).get("source_type") != "builtin_example":
+                    continue
             try:
                 raw_data = json.loads(manifest_file.read_text(encoding="utf-8"))
                 manifest = validate_plugin_manifest(raw_data)
@@ -944,8 +954,16 @@ class PluginManager:
             ex = existing_rows.get(pid)
             if ex and ex["status"] == "removed":
                 continue
+            # Old signed manifests must stay byte-identical for upgrades. Scope
+            # first-install defaults to our packages, never to user-supplied plugins.
+            if is_example and pid == raw_id and pid in _OPTIONAL_EXAMPLES:
+                manifest["default_enabled"] = False
             enabled = bool(ex["enabled"]) if ex is not None else bool(manifest.get("default_enabled", True))
             cfg = json.loads(ex["config_json"] or "{}") if ex is not None else {}
+            if is_example and pid == raw_id == "local_cloud_archive" and ex is None:
+                # A folder name alone is not a user instruction. Explicitly
+                # preserve the old fallback for upgrades whose saved config is {}.
+                cfg["archive_library_keywords"] = ""
 
             status = "disabled"
             last_error = ""

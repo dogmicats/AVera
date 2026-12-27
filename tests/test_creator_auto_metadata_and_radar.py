@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -469,6 +470,8 @@ def test_03_zero_touch_bootstrap_llm_merge_override_lock_packs_and_custom_plugin
     assert det["platform"] == "twitter"  # Unlocked field enriched!
     assert "黑丝女神" in det["tags"]  # Unlocked field enriched!
 
+    shutil.copytree(Path("plugins-examples/custom_category_asmr"), tmp_path / "plugins/custom_category_asmr")
+    ctx.plugins.reload_all()
     # Plugin Custom Content-Type (`api.register_content_type`): enable `custom_category_asmr`!
     en_r = client.put("/api/v1/plugins/custom_category_asmr", headers=hdrs, json={"enabled": True})
     assert en_r.status_code == 200, en_r.text

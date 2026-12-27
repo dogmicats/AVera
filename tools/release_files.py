@@ -24,8 +24,10 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGINS = ("download_bridge", "openlist_cloud", "owned_http_export")
-EXAMPLES = ("caretaker_notify", "creator_trends_feed", "custom_category_asmr", "favorite_ingest",
-            "local_cloud_archive", "local_delete", "ok_rating")
+EXAMPLES = ("caretaker_notify", "creator_trends_feed", "local_cloud_archive", "local_delete")
+COMPAT_EXAMPLES = ("custom_category_asmr", "favorite_ingest", "ok_rating")
+COMPAT_FILES = tuple(f"plugins-examples/{name}/{leaf}" for name in COMPAT_EXAMPLES
+                     for leaf in ("manifest.json", "plugin.py"))
 ENTRY_POINTS = ("server.app", "server.mcp.__main__", *(
     f"server.plugins.available.{name}.plugin" for name in PLUGINS
 ))
@@ -149,6 +151,9 @@ def docker_context(root: Path) -> dict[str, bytes]:
     """Stage a source-only Docker context. No caches, local settings, or prebuilt Web output."""
     files = python_files(root)
     paths = [p for p in DATA if not p.startswith("apps/web/dist/")]
+    # One image serves both fresh and upgraded persistent volumes. The
+    # host discovers these files only for an existing built-in registration.
+    paths.extend(COMPAT_FILES)
     paths.extend(("pyproject.toml", "README.md", "VERSION", "LICENSE", "deploy/Dockerfile",
                   "tools/release_files.py", "tools/check_secrets.py", *NOTICES, *web_sources(root)))
     for rel in paths:
@@ -246,8 +251,10 @@ def write_files(dst: Path, files: dict[str, bytes]):
             stream.write(body)
 
 
-def standalone(root: Path) -> dict[str, bytes]:
+def standalone(root: Path, *, docker: bool = False) -> dict[str, bytes]:
     files = application_files(root)
+    if docker:
+        files.update({rel: checked(root, rel) for rel in COMPAT_FILES})
     files.update(notices(root, {MODEL: MODEL_HASH}))
     files.update(browser_notices(root))
     for name in ("LICENSE", "apps/web/index.html"):
@@ -284,7 +291,7 @@ def _match_examples(files: dict[str, bytes], previous: Path, public_key: Path, a
         if entries != required:
             raise ValueError("Incompatible built-in receivers")
     pairs = [{f"plugins-examples/{name}/{leaf}" for leaf in ("manifest.json", "plugin.py")}
-             for name in EXAMPLES]
+             for name in (*EXAMPLES, *COMPAT_EXAMPLES)]
     examples = {p for p in old if p.startswith("plugins-examples/")}
     keep = set().union(*(pair for pair in pairs if pair <= examples))
     if examples != keep or not keep <= files.keys():
@@ -306,6 +313,9 @@ def bundle(root: Path, target: Path, *, previous=None, public_key=None, arch=Non
     if any(x is not None for x in (previous, public_key, arch)):
         if not (previous and public_key and arch):
             raise ValueError("Previous release, verification key and architecture are required together")
+        # The signed predecessor, never a glob or a registry value, selects
+        # which legacy pairs are retained. New installs contain none of them.
+        files.update({rel: checked(root, rel) for rel in COMPAT_FILES})
         files = _match_examples(files, previous, public_key, arch)
     for rel, body in {**notices(root, {MODEL: MODEL_HASH}), **browser_notices(root)}.items():
         files["server/" + rel] = body
@@ -322,10 +332,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("bundle", "stage", "docker"))
     parser.add_argument("output", type=Path)
+    parser.add_argument("--docker-compat", action="store_true",
+                        help="Keep legacy example files for existing Docker volumes (stage only)")
     parser.add_argument("--previous", type=Path, help="Match optional examples in a signed installed <digest>.zip")
     parser.add_argument("--public-key", type=Path, help="Trusted raw public verification key for --previous")
     parser.add_argument("--arch", help="Expected architecture of --previous")
     args = parser.parse_args()
+    if args.docker_compat and args.action != "stage":
+        parser.error("--docker-compat applies only to the Docker stage")
     if any(x is not None for x in (args.previous, args.public_key, args.arch)):
         if args.action != "bundle" or not (args.previous and args.public_key and args.arch):
             parser.error("Use bundle with --previous, --public-key and --arch together")
@@ -338,4 +352,4 @@ if __name__ == "__main__":
     elif args.action == "docker":
         write_files(out, docker_context(ROOT))
     else:
-        write_files(out, standalone(ROOT))
+        write_files(out, standalone(ROOT, docker=args.docker_compat))

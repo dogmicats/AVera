@@ -760,6 +760,7 @@ def test_home_distinct_covers_and_local_cloud_archive_plugin(client, tmp_path):
     assert lib_covers["loc_lib"] != lib_covers["cld_lib"]
     assert any(c["key"] == "jav" and c["count"] == 2 and c["cover"] for c in home["content_categories"])
 
+    assert client.put("/api/v1/plugins/local_cloud_archive", headers=admin, json={"enabled": True}).status_code == 200
     # 2. local_cloud_archive plugin auto-protects SSIS-777 (local+cloud dual backup) while keeping ABP-100 in wash!
     wash = client.get("/api/v1/quality/redundant", headers=admin).json()
     assert [g["canonical_key"] for g in wash["groups"]] == ["ABP-100"]

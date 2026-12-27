@@ -43,7 +43,7 @@ def package(repo, key, version, *, source=(), expires=None, extra=None, arch=Non
 
 @pytest.mark.parametrize("n", [0, 1, None])
 def test_upgrade_keeps_only_the_signed_predecessors_examples(tmp_path, n):
-    from tools.release_files import EXAMPLES, PLUGINS, _match_examples
+    from tools.release_files import COMPAT_EXAMPLES, EXAMPLES, PLUGINS, _match_examples
 
     key = Ed25519PrivateKey.generate()
     pub = tmp_path / "public.key"
@@ -51,8 +51,8 @@ def test_upgrade_keeps_only_the_signed_predecessors_examples(tmp_path, n):
     core = {f"server/plugins/available/{name}/{leaf}": b"required"
             for name in PLUGINS for leaf in ("manifest.json", "plugin.py")}
     optional = {f"plugins-examples/{name}/{leaf}": b"new"
-                for name in EXAMPLES for leaf in ("manifest.json", "plugin.py")}
-    selected = {p for p in optional if p.split("/")[1] in EXAMPLES[:n]}
+                for name in (*EXAMPLES, *COMPAT_EXAMPLES) for leaf in ("manifest.json", "plugin.py")}
+    selected = {p for p in optional if p.split("/")[1] in (*EXAMPLES, *COMPAT_EXAMPLES)[:n]}
     old = {**core, **{p: optional[p] if p.endswith(".json") else b"never copy the old data"
                      for p in selected}}
     label = f"server/plugins/available/{PLUGINS[0]}/manifest.json"

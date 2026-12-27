@@ -39,6 +39,8 @@ def test_plain_application_and_reproducible_release_share_inputs(sources, tmp_pa
     (sources / "server/local-only.json").write_text("do not include")
     (sources / "server/user.db").write_bytes(b"not a database")
     portable.application(dst)
+    assert {d.name for d in (dst / "plugins-examples").iterdir()} == {
+        "caretaker_notify", "creator_trends_feed", "local_cloud_archive", "local_delete"}
     assert not (dst / "server/local-only.json").exists()
     assert not (dst / "server/user.db").exists()
     assert not (dst / "portable.json").exists() and not (dst / "initial").exists()
@@ -64,6 +66,7 @@ assert load_builtin_aliases() and server.phone_releases.current() is None
     hashes = inspect_bundle(one, (sources / "VERSION").read_text().strip())
     with zipfile.ZipFile(one) as z:
         assert "server/notices/YuNet-MIT.txt" in z.namelist()
+        assert not set(release_files.COMPAT_FILES).intersection(z.namelist())
     for rel, sha in hashes.items():
         if not rel.startswith("server/notices/"):
             assert hashlib.sha256((dst / rel).read_bytes()).hexdigest() == sha

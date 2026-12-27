@@ -580,6 +580,10 @@ def test_plugins_fault_isolation_mcp_rbac_and_userscript(tmp_path: Path) -> None
     app = _make_app(tmp_path)
     _seed_sample_catalog(app, tmp_path)
 
+    # Exercise an explicitly installed optional action, not a fresh-install default.
+    shutil.copytree(Path("plugins-examples/ok_rating"), tmp_path / "plugins" / "ok_rating")
+    app.state.ctx.plugins.update_plugin("caretaker_notify", enabled=True)
+
     # Plant a deliberately broken plugin in /plugins to prove fault isolation never crashes AVera
     bad_dir = tmp_path / "plugins" / "broken_sample"
     bad_dir.mkdir(parents=True, exist_ok=True)
@@ -997,6 +1001,10 @@ def test_p0_2_vision_no_hash_false_positive_and_external_ml_client(tmp_path: Pat
 
 def test_p0_3_local_delete_and_favorite_ingest_starter_plugins(tmp_path: Path) -> None:
     app = _make_app(tmp_path)
+    for name in ("ok_rating", "favorite_ingest"):
+        shutil.copytree(Path("plugins-examples") / name, tmp_path / "plugins" / name)
+    for name in ("caretaker_notify", "local_delete"):
+        app.state.ctx.plugins.update_plugin(name, enabled=True)
     media_root = tmp_path / "writable_media"
     sub_dir = media_root / "SSIS-406"
     sub_dir.mkdir(parents=True, exist_ok=True)
