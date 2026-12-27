@@ -37,7 +37,7 @@ from server.media.cloud_guard import (
 from server.media.image_proxy import _url_matches_origin_base
 from server.media.streaming import direct_play_response, web_remux_response, web_transcode_response
 from server.media.thumbs import THUMB_ASSET_VERSION
-from server.providers.base import canonical_source_path, compute_marks, source_filename
+from server.providers.base import canonical_source_path, compute_marks, display_duration, display_tags, source_filename
 from server.providers.install_paths import folder_path, unavailable_message, windows_volume_choices
 from server.rbac import (
     assert_can_use_ai,
@@ -1789,7 +1789,7 @@ def build_v1_router() -> APIRouter:
             ck = str(it["canonical_key"])
             srcs = sources_by_item.get(iid, [])
             is_online = any(int(s["is_online"]) == 1 for s in srcs) if srcs else False
-            all_vtags = sorted({t for s in srcs for t in json.loads(s["version_tags_json"] or "[]")})
+            all_vtags = sorted({t for s in srcs for t in display_tags(s)})
             urls = ctx.sign_media_urls(iid, int(srcs[0]["id"]) if srcs else None)
             items.append({
                 **it,
@@ -1991,14 +1991,16 @@ def build_v1_router() -> APIRouter:
             use_facts = s["is_strm"] or s["file_fact"].get("origin")
             if use_facts:
                 s["file_size"] = s["file_fact"]["bytes"] or 0
-            if use_facts or s["duration_sec"] <= 0:
+            s["duration_sec"] = display_duration(s)
+            if use_facts or not s["duration_sec"]:
                 s["duration_sec"] = s["file_fact"]["seconds"] or 0
             s.update(parts.get(s["id"], {}))
             lcfg = json.loads(s.pop("library_config_json", "{}") or "{}")
             s["is_cloud_mount"] = configured_cloud_mount(
                 s.pop("library_provider"), s["library_name"], s["library_root"] or s["file_path"], lcfg,
             )
-            s["version_tags"] = json.loads(s.pop("version_tags_json", "[]") or "[]")
+            s["version_tags"] = display_tags(s)
+            s.pop("version_tags_json", None)
             s["media_info"] = json.loads(s.pop("media_info_json", "{}") or "{}")
             record = s["media_info"].pop("_original", None)
             if (record and principal.role == "admin" and record.get("original") and s["is_online"]
@@ -2159,8 +2161,8 @@ def build_v1_router() -> APIRouter:
                 ck = source["canonical_key"]
                 owned_ids[ck] = int(source["item_id"])
                 from server.providers.base import source_edition_marks
-                vtags_by_ck.setdefault(ck, []).extend(json.loads(source["version_tags_json"] or "[]"))
-                source_marks_by_ck.setdefault(ck, set()).update(source_edition_marks(source))
+                vtags_by_ck.setdefault(ck, []).extend(display_tags(source))
+                source_marks_by_ck.setdefault(ck, set()).update(source_edition_marks(source, display=True))
                 if source["has_external_sub"]:
                     ext_sub_by_ck[ck] = True
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 from pathlib import Path
@@ -67,9 +68,35 @@ def compute_marks(version_tags: list[str] | set[str], has_external_sub: bool = F
     return [m for m in MARK_ORDER if m in normalized]
 
 
-def source_edition_marks(source: sqlite3.Row) -> set[str]:
+def _invalid_field(source, field):
+    key = "id" if "id" in source.keys() else "item_id"
+    logging.getLogger(__name__).warning("catalog_sources %s=%s invalid %s", key, source[key], field)
+
+
+def display_duration(source):
+    raw = source["duration_sec"]
+    try:
+        return max(0, int(raw or 0))
+    except (TypeError, ValueError, OverflowError):
+        _invalid_field(source, "duration_sec")
+        return 0
+
+
+def display_tags(source):
+    """Tolerate a damaged field on reads. Keep write/upgrade eligibility strict."""
+    try:
+        tags = json.loads(source["version_tags_json"] or "[]")
+    except (ValueError, TypeError):
+        tags = None
+    if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+        _invalid_field(source, "version_tags_json")
+        return []
+    return tags
+
+
+def source_edition_marks(source: sqlite3.Row, *, display=False) -> set[str]:
     """Read per-file evidence, never aggregate another copy's badges."""
-    tags = json.loads(source["version_tags_json"] or "[]")
+    tags = display_tags(source) if display else json.loads(source["version_tags_json"] or "[]")
     if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
         raise ValueError("片源版本资料不完整。")
     if source["provider"] in ("local", "legacy_amane", "strm"):
@@ -101,7 +128,7 @@ def _subtitle_tags(tags: list[str], source: sqlite3.Row) -> list[str]:
 def accumulate_source_tags(slot: dict[str, Any], source: sqlite3.Row, *,
                            location: tuple[str, str], kind: str = "") -> None:
     """Keep per-file evidence for filters alongside the work's combined badges."""
-    tags = json.loads(source["version_tags_json"] or "[]")
+    tags = display_tags(source)
     tags = _subtitle_tags(tags, source)
     if _chinese_subtitle(source):
         tags.append("中字")

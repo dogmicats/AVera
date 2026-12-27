@@ -8,7 +8,7 @@ from collections import defaultdict
 from server.db.connection import utc_now_iso
 from server.domains.source_parts import part_fields
 from server.providers import source_facts
-from server.providers.base import _chinese_subtitle, _subtitle_tags, compute_marks, source_filename
+from server.providers.base import _chinese_subtitle, _subtitle_tags, compute_marks, display_duration, display_tags, source_filename
 
 RANGES = ("file_min_bytes", "file_max_bytes", "file_min_seconds", "file_max_seconds")
 PRESENCE = ("file_size_known", "file_duration_known")
@@ -97,7 +97,7 @@ class Evidence:
 
     def measure(self, row, kind, library, relative="", allowed=None, *, preview=False):
         sid = row["id"]
-        tags = json.loads(row["version_tags_json"] or "[]")
+        tags = display_tags(row)
         tags = _subtitle_tags(tags, row)
         if _chinese_subtitle(row):
             tags.append("中字")
@@ -105,7 +105,7 @@ class Evidence:
         marks = compute_marks(tags, subtitles)
         info = json.loads(row["media_info_json"] or "{}")
         obs = self.observed.get(sid)
-        size, seconds = row["file_size"], max(0, row["duration_sec"])
+        size, seconds = row["file_size"], display_duration(row)
         width, height, codec = row["video_width"], row["video_height"], info.get("codec")
         reason = "file"
         if row["is_strm"]:
@@ -331,7 +331,7 @@ def details(conn, item_id, rows, allowed=None, *, preview=False, db=None):
     if db is not None and len(files) == 1:
         source, fact = rows[0], files[0]["fact"]
         obs = evidence.observed.get(source["id"])
-        if (not fact["seconds"] and source["duration_sec"] <= 0 and not source["is_strm"]
+        if (not fact["seconds"] and not display_duration(source) and not source["is_strm"]
                 and source["provider"] == "local" and not (obs and obs["replaced_at"])):
             seconds = _chapter_seconds(conn, db, item_id, source["id"])
             if seconds:

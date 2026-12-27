@@ -34,7 +34,7 @@ from server.db.text_norm import norm_query
 from server.domains.query_builder import BadFilterError, _best_score_of, visible_categories
 from server.media.classifier import catalog_content_type, get_all_content_type_meta
 from server.media.cloud_guard import configured_cloud_mount
-from server.providers.base import compute_marks, source_filename, source_edition_marks
+from server.providers.base import compute_marks, display_duration, display_tags, source_filename, source_edition_marks
 from server.rbac import assert_item_allowed, resolve_allowed_library_keys
 
 
@@ -112,7 +112,7 @@ def _marks_map_for_ids(cconn: sqlite3.Connection, item_ids: list[int]) -> dict[i
             tuple(chunk),
         ):
             iid = int(s["item_id"])
-            by_id_marks.setdefault(iid, set()).update(source_edition_marks(s))
+            by_id_marks.setdefault(iid, set()).update(source_edition_marks(s, display=True))
     return {
         iid: compute_marks(by_id_marks.get(iid, set()))
         for iid in item_ids
@@ -815,7 +815,7 @@ def build_compat_router() -> APIRouter:
                             "filename": parts[-1],
                             "folder": parts[-2] if len(parts) > 1 else source["name"].replace(chr(92), "/").split("/")[-1],
                             "size": (fact["bytes"] or 0) if fact else source["file_size"],
-                            "seconds": (fact["seconds"] or 0) if fact else source["duration_sec"],
+                            "seconds": (fact["seconds"] or 0) if fact else display_duration(source),
                         })
                         card = bare[source["item_id"]]
                         hint = card.get("cover_hint")
@@ -891,8 +891,8 @@ def build_compat_router() -> APIRouter:
                 if triage:
                     triage_reason = triage["reason_human"]
         ck = row["canonical_key"]
-        raw_vtags = {t for s in srcs for t in json.loads(s["version_tags_json"] or "[]")}
-        marks = compute_marks({mark for s in srcs for mark in source_edition_marks(s)})
+        raw_vtags = {t for s in srcs for t in display_tags(s)}
+        marks = compute_marks({mark for s in srcs for mark in source_edition_marks(s, display=True)})
         data = _item_card(row, ctx, marks=marks)
         is_non_std = bool(row["is_non_standard"]) or str(ck).startswith("NONSTD-")
         has_media_meta = bool(row["poster_path"] or row["fanart_path"] or row["plot"] or data.get("actors"))

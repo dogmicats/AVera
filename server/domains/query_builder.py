@@ -34,7 +34,7 @@ from server.ingest.inventory import source_condition
 from server.domains.library_traits import STOCK, DETAIL_FLAGS, stock_matches, file_kind, detail_flags
 from server.domains.library_art import cached_stills, cover_hint
 from server.domains import file_facts
-from server.providers.base import accumulate_source_tags, compute_marks, matches_ltx_edition
+from server.providers.base import accumulate_source_tags, compute_marks, display_duration, matches_ltx_edition
 
 _SQLITE_IN_BATCH = 500
 _PREFIX_RE = re.compile(r"^[A-Z][A-Z0-9]{1,11}$")
@@ -421,7 +421,7 @@ class UnifiedQueryBuilder:
                 slot["count"] += 1
                 if kind == "remote" and s["provider"] in ("local", "legacy_amane"):
                     slot["mounted_bytes"] = int(s["file_size"] or 0)
-                slot["max_duration"] = max(slot["max_duration"], int(s["duration_sec"] or 0))
+                slot["max_duration"] = max(slot["max_duration"], display_duration(s))
                 if s["is_online"]:
                     slot["online"] = True
                 if not lazy:
