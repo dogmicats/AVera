@@ -1,10 +1,10 @@
 # AVera 展示升级 · 内容核对与功能导览实拍
 
-**功能导览已接入 [80 支实拍](FEATURE_STORYBOARDS.md#pilots)。** 在[本地导览](../showcase/features.html)的 17 个栏目里，34 支随正文展示，46 支展开对应问题后可看。全部为 1080p、30 帧，合计 24 分 07.3 秒。可以从[联合筛选](../showcase/features.html#advanced-filters)、[对白跳播](../showcase/features.html#dialogue)或[请助手建片单](../showcase/features.html#demo-55)开始。
+**功能导览已接入 [86 支实拍](FEATURE_STORYBOARDS.md#pilots)。** 在[本地导览](../showcase/features.html)的 17 个栏目里，35 支随正文展示，51 支按问题展开。全部为 1080p、30 帧，合计 24 分 47.9 秒。可以从[组合筛选](../showcase/features.html#demo-81)、[小说排版](../showcase/features.html#demo-83)或[字幕样式](../showcase/features.html#demo-84)开始。
 
-[完整分镜 · 80 支 / 269 镜](FEATURE_STORYBOARDS.md#contents) · [新旧功能核对](FEATURE_STORYBOARDS.md#changes) · [按素材排拍摄](FEATURE_STORYBOARDS.md#schedule) · [各节怎么放](#treatments) · [试拍](#scripts) · [画面与验收](#craft) · [本地官网](../showcase/index.html)
+[完整分镜 · 86 支](FEATURE_STORYBOARDS.md#contents) · [新旧功能核对](FEATURE_STORYBOARDS.md#changes) · [按素材排拍摄](FEATURE_STORYBOARDS.md#schedule) · [各节怎么放](#treatments) · [试拍](#scripts) · [画面与验收](#craft) · [本地官网](../showcase/index.html)
 
-**范围**　保留前 45 支，本轮补拍 35 支。首页、README、长短宣传片与导览布局保持不变。成片已接入本地网站，尚未对外发布。下文保留早期内容核对和拍摄方案，实际入口、时长与操作结果见[成片索引](FEATURE_STORYBOARDS.md#pilots)。
+**范围**　更新 26 支，新增 [6 支](FEATURE_STORYBOARDS.md#more-guides)，保留 54 支。第 47 支保留先前的真实写作进度，其余按新版书架与阅读器重剪。首页、README、长短宣传片与导览布局保持不变。下文保留早期拍摄计划，实际入口、时长与结果见[成片索引](FEATURE_STORYBOARDS.md#pilots)。
 
 **实拍边界**　演示库没有已完成的网盘任务。[14](../showcase/features.html#demo-14) 从本机只读挂载目录保存到独立片库，[12](../showcase/features.html#demo-12) 接着从「已就绪」记录播放本地版。网盘任务配对保留文字步骤。[57](../showcase/features.html#demo-57) 演示插件开发指南和权限区别，未写入或运行插件。[34](../showcase/features.html#demo-34) 拍到私密保存回执，但「我的 → 片单」未列出该片单。[70](../showcase/features.html#demo-70) 拍到暂停播放后后台恢复处理，这次任务最终没有生成可用肖像。
 
@@ -55,11 +55,11 @@
 <a name="treatments"></a>
 ## 现有导览与拍摄位置
 
-官网保留 17 个主题锚点，现有 93 处图片可放大。[手动建档](../showcase/features.html#add-number)、[复查想看](../showcase/features.html#wanted-review)和[刷片范围](../showcase/features.html#shorts)都能直接定位。更多界面变动按[18 组新旧入口](FEATURE_STORYBOARDS.md#changes)查找，每组都能跳到具体分镜。
+官网保留 17 个主题锚点，现有 99 处图片可放大。[手动建档](../showcase/features.html#add-number)、[复查想看](../showcase/features.html#wanted-review)和[刷片范围](../showcase/features.html#shorts)都能直接定位。更多界面变动按[18 组新旧入口](FEATURE_STORYBOARDS.md#changes)查找，每组都能跳到具体分镜。
 
 **原位点播。** 保留当前目录、步骤说明与全部深链接。点图放大，点「看操作」播放，关闭后回到原处。选看短片跟着各自的小标题走，同一动作多处用到时只拍一次。参数、权限与风险提示始终能停下来读。
 
-**本地检查**　80 支视频的编码、时长和配图已逐项核对。Chrome 分批在 1440 和 390 像素宽下逐支点播，关闭后焦点回到原按钮。最后在 1440、390 和 320 像素宽下打开本地文件，核对全部索引，并分别从 55、57、12 的链接进入播放。页面没有横向溢出，点击前没有请求视频。窄屏为浏览器模拟。
+**本地检查**　本次 32 支成片逐支完整解码，核对了帧数、时长、音轨、文件大小和黑帧。浏览器在 1440 与 390 像素宽度逐条打开这 32 支，另在 320 像素宽的本地文件中抽测 8 支。均能原位静音播放、关闭，无页面横向溢出。窄屏使用浏览器模拟。
 
 | 现有位置 | 每节主片，点片名看分镜 | 选看编号 | 仍然保留的说明 |
 | --- | --- | --- | --- |
