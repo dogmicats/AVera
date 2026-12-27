@@ -194,6 +194,24 @@ def purge_misclassified_sidecar_items(db: DatabaseManager) -> dict[str, int]:
     return {"removed_sources": removed_sources, "removed_items": removed_items}
 
 
+def _runtime_seconds(value: str) -> int:
+    """Keep the legacy integer convention. Only parse complete explicit formats."""
+    if re.fullmatch(r"[0-9]{1,12}", value):
+        number = int(value)
+        return number * 60 if number < 1000 else number
+    if re.fullmatch(r"[0-9]{1,9}\.[0-9]{1,9}", value):
+        return round(float(value) * 60)
+    clock = re.fullmatch(r"([0-9]{1,6}):([0-5][0-9]):([0-5][0-9])", value)
+    if clock:
+        hours, minutes, seconds = map(int, clock.groups())
+        return hours * 3600 + minutes * 60 + seconds
+    units = re.fullmatch(r"([0-9]{1,6})\s*(?:h|hours?|小时)(?:\s*([0-5]?[0-9])\s*(?:m|min(?:ute)?s?|分钟))?", value, re.I)
+    if units:
+        return int(units[1]) * 3600 + int(units[2] or 0) * 60
+    minutes = re.fullmatch(r"([0-9]{1,9})\s*(?:m|min(?:ute)?s?|分钟)", value, re.I)
+    return int(minutes[1]) * 60 if minutes else 0
+
+
 def parse_nfo_file(nfo_path: Path, *, reference: str = "") -> dict[str, Any]:
     """Parse Kodi/Emby-compatible .nfo XML safely."""
     try:
@@ -223,13 +241,7 @@ def parse_nfo_file(nfo_path: Path, *, reference: str = "") -> dict[str, Any]:
             if el.text and el.text.strip():
                 tags.append(el.text.strip())
 
-    runtime_raw = text_of("runtime")
-    runtime_sec = 0
-    if runtime_raw:
-        digits = "".join(ch for ch in runtime_raw if ch.isdigit())
-        if digits:
-            val = int(digits)
-            runtime_sec = val * 60 if val < 1000 else val
+    runtime_sec = _runtime_seconds(text_of("runtime"))
 
     scores: dict[str, float] = {}
     rating_txt = text_of("rating", "criticrating")
