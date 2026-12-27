@@ -151,6 +151,8 @@ def _owned(user_path, actor, *, receiving=None):
 
 def _source_key(provider):
     key = provider.strip().casefold()
+    if key == "theporndb":
+        return "tpdb"
     return "wikidata" if key in {"wikidata_id", "wikidataid"} else key
 
 
@@ -215,7 +217,10 @@ def same_provider_identity(left, right):
         a, b = _facts(left)[-1], _facts(right)[-1]
     except (ValueError, TypeError):
         return False
-    return any(a[k] == b[k] and _identity_number(k, a[k]) for k in a.keys() & b.keys())
+    shared = a.keys() & b.keys()
+    if any(a[k] != b[k] for k in shared):
+        return False
+    return any(_identity_number(k, a[k]) for k in shared)
 
 
 def conflict(keep, other, *, manual=False):
