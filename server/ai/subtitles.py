@@ -35,7 +35,7 @@ from typing import Any, Callable
 import httpx
 
 from server.cache import TTLCache
-from server.ai.chapter_scope import CHOICE_TABLES, chapter_ids, chapter_row
+from server.ai.chapter_scope import CHOICE_TABLES, bind_chapter, chapter_ids, chapter_row
 from server.ai import chapter_voice, novel, novel_prose, novel_source, story_shelf
 from server.ai.story_jobs import Progress, StoryJobs
 from server.ai.idle import idle_stats, llm_gate
@@ -1824,7 +1824,10 @@ class SubtitlePlotService:
         2. Ranked local sidecar & cached subtitles: video-stem match + Chinese filename/content + complete cues
         3. Local non-cloud embedded soft subtitle extraction via ffmpeg
         """
-        from server.ai.subtitle_access import reader_tracks
+        from server.ai.subtitle_access import _tag, reader_tracks
+
+        def edition(row):
+            return row["id"], row["library_key"], _tag(row["file_path"])
 
         scope = reader_tracks(self.db, canonical_key, user_id, selected=True)
         # 1. Explicit user-pinned subtitle_choice
@@ -1842,6 +1845,7 @@ class SubtitlePlotService:
                 if cues:
                     sha = hashlib.sha256(txt.encode("utf-8")).hexdigest()
                     disp = self._resolve_display_name(canonical_key, sid, p_pinned.name)
+                    self._cue_info.track = (sid, None)
                     return cues, sha, self._item_has_hardsub_zh(canonical_key), {
                         "source": "choice",
                         "filename": disp,
@@ -1868,7 +1872,8 @@ class SubtitlePlotService:
 
         # 2. Rank discovered local sidecars + cached/owned subtitles
         subs = self.discover_subtitles(canonical_key, **self._discovery_scope(scope))
-        scored_cands: list[tuple[int, int, list[SubtitleCue], str, bool, dict[str, Any]]] = []
+        editions = {row["id"]: edition(row) for row in srcs}
+        scored_cands = []
         for order_i, s in enumerate(subs):
             p = Path(s["path"])
             try:
@@ -1911,10 +1916,13 @@ class SubtitlePlotService:
                 sha,
                 bool(s.get("analysis_only")),
                 {"source": str(s.get("source") or "cached"), "filename": disp, "rule": rule, "cn_ratio": round(cn_r, 2)},
+                (hashlib.sha256(raw).hexdigest()[:24], editions[s["source_id"]])
+                if s.get("source_id") in editions else (sid_guess, None),
             ))
         if scored_cands:
             scored_cands.sort(key=lambda x: (-x[0], -x[1]))
             best = scored_cands[0]
+            self._cue_info.track = best[6]
             return best[2], best[3], best[4], best[5]
 
         # 3. Tier 2: Local non-cloud non-strm embedded soft sub extraction
@@ -1929,6 +1937,7 @@ class SubtitlePlotService:
                 cues = parse_subtitle_cues(txt)
                 if cues:
                     sha = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+                    self._cue_info.track = (sha[:24], edition(s))
                     return cues, sha, False, {
                         "source": "embedded",
                         "filename": Path(str(s["file_path"])).name,
@@ -2010,7 +2019,9 @@ class SubtitlePlotService:
         should_stop: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Split subtitle into exact-ms chapters via line-number indexing (1:1 legacy prompt & narrative quality)."""
+        self._cue_info.track = None
         cues, sha, analysis_only = self.load_cues(canonical_key, user_id=user_id)
+        track = self._cue_info.track
         sub_used = getattr(self._cue_info, "source", None) or {"source": "cached", "filename": "", "rule": "默认字幕"}
         now = utc_now_iso()
 
@@ -2048,6 +2059,8 @@ class SubtitlePlotService:
                     "WHERE canonical_key = ? AND subtitle_sha256 = ? AND prompt_ver = ? AND status = 'ok'",
                     (canonical_key, sha, PLOT_PROMPT_VER),
                 ).fetchone()
+                if cached:
+                    bind_chapter(uconn, canonical_key, sha, PLOT_PROMPT_VER, track)
             if cached:
                 return {
                     "ok": True,
@@ -2206,6 +2219,7 @@ class SubtitlePlotService:
                     now,
                 ),
             )
+            bind_chapter(uconn, canonical_key, sha, PLOT_PROMPT_VER, track)
             # A completed book carries its original timeline. Only discard temporary
             # chapter-only fallbacks; re-analysis alone must never erase a saved draft.
             if force:

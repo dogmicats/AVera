@@ -2,11 +2,14 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 
+import pytest
+
 from server.providers.base import upsert_catalog_item, upsert_catalog_source
 from test_wave123_backend import client, login, viewer
 
 
-def test_edition_bound_chapters(client, tmp_path):
+@pytest.mark.parametrize("encodings", [("utf8", "utf8"), ("utf-8-sig", "utf-16"), ("gb18030", "utf8")])
+def test_edition_bound_chapters(client, tmp_path, encodings):
     c = client
     admin = login(c, "admin")
     reader = viewer(c, admin)
@@ -30,13 +33,22 @@ def test_edition_bound_chapters(client, tmp_path):
         video.write_bytes(b"synthetic" * 1000)
         video.with_suffix(".srt").write_text("".join(
             f"{n+1}\n{stamp(t)} --> {stamp(t+1)}\n{text}附近有第{n+1}个气象观测站。\n\n"
-            for n, t in enumerate(range(start, start + 84, 2))), encoding="utf8")
+            for n, t in enumerate(range(start, start + 84, 2))), encoding=encodings[len(tracks)])
         assert c.post("/api/v1/libraries", json=dict(
             library_key=lib, name=lib, provider="local", root_path=str(folder))).is_success
         with ctx.db.catalog_db() as db:
             sid = upsert_catalog_source(db, item_id=iid, provider="local", library_key=lib,
                                         file_path=str(video), file_size=video.stat().st_size,
                                         duration_sec=196, has_external_sub=True)
+        tracks[lib] = sid, None
+
+    if encodings[0] != "utf8":
+        # No prior subtitle request. The analysis itself must prove which cut it read.
+        assert c.put("/api/user/stream-choice", json=dict(item_id=iid, file_key=f"f{sid}")).is_success
+        assert c.post(endpoint + "/analyze").json()["chapters"][0]["quote_ms"] == 101000
+        assert c.get(endpoint).json()["data"]["chapters"][0]["quote_ms"] == 101000
+        assert c.post(endpoint + "/analyze").json()["cached"]
+    for lib, (sid, _) in tracks.items():
         res = c.get("/api/user/subtitles/local", params=dict(item_id=iid, source_id=sid, name=lib + ".srt"))
         tracks[lib] = sid, res.json()["id"]
 

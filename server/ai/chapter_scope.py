@@ -7,7 +7,37 @@ import json
 from server.ai.subtitle_access import _tag
 from server.ingest.inventory import inventory_scope
 
-CHOICE_TABLES = ("stream_choice", "subtitle_choice", "subtitle_sidecars", "users", "libraries")
+CHOICE_TABLES = ("stream_choice", "subtitle_choice", "subtitle_sidecars", "chapter_tracks", "users", "libraries")
+
+
+def bind_chapter(conn, key, digest, prompt, track):
+    """Keep the decoded chapter digest linked to the actual input, even on a cache hit."""
+    if not track:
+        return
+    sub, source = track
+    # A cached file is named by the original bytes, not the decoded UTF-8.
+    # Only an existing sidecar receipt can locate that file on an edition.
+    links = [source] if source else conn.execute(
+        "SELECT source_id,library_key,path_tag FROM subtitle_sidecars WHERE canonical_key=? AND subtitle_id=?",
+        (key, sub),
+    ).fetchall()
+    if not links:
+        return
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS chapter_tracks ("
+        "chapter_id INTEGER NOT NULL REFERENCES media_chapters(id) ON DELETE CASCADE,"
+        "source_id INTEGER NOT NULL,library_key TEXT NOT NULL,path_tag TEXT NOT NULL,subtitle_id TEXT NOT NULL,"
+        "PRIMARY KEY(chapter_id,source_id,subtitle_id))"
+    )
+    for sid, lib, tag in links:
+        conn.execute(
+            "INSERT INTO chapter_tracks(chapter_id,source_id,library_key,path_tag,subtitle_id) "
+            "SELECT id,?,?,?,? FROM media_chapters WHERE canonical_key=? AND subtitle_sha256=? AND prompt_ver=? "
+            "ON CONFLICT(chapter_id,source_id,subtitle_id) DO UPDATE SET "
+            "library_key=excluded.library_key,path_tag=excluded.path_tag "
+            "WHERE library_key!=excluded.library_key OR path_tag!=excluded.path_tag",
+            (sid, lib, tag, sub, key, digest, prompt),
+        )
 
 
 def chapter_ids(db, conn, keys, uid, *, allowed=None, source_id=0, ok_only=True):
@@ -56,6 +86,17 @@ def chapter_ids(db, conn, keys, uid, *, allowed=None, source_id=0, ok_only=True)
         bound[ck].add(sub)
         if selected.get(ck) == (sid, lib, tag):
             valid[ck].add(sub)
+    tracks = defaultdict(set)
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chapter_tracks'").fetchone():
+        for ck, rid, sub, sid, lib, tag in conn.execute(
+            "SELECT m.canonical_key,m.id,t.subtitle_id,t.source_id,t.library_key,t.path_tag "
+            "FROM media_chapters m JOIN chapter_tracks t ON t.chapter_id=m.id WHERE m.canonical_key"
+            + where, (encoded,)
+        ):
+            bound[ck].add(sub)
+            if selected.get(ck) == (sid, lib, tag):
+                valid[ck].add(sub)
+                tracks[rid].add(sub)
     ambiguous = {k for k in keys if counts[k] > 1 or bound[k] - valid[k]}
     result = {}
     for ck, rid, digest in conn.execute(
@@ -67,9 +108,12 @@ def chapter_ids(db, conn, keys, uid, *, allowed=None, source_id=0, ok_only=True)
         # A sidecar receipt names the content by its 24-digit SHA prefix.
         # Unknown imports remain readable on the legacy single-edition path.
         sid = digest[:24] if len(digest) == 64 else ""
-        if ck in ambiguous and sid not in valid[ck]:
+        matched = tracks[rid]
+        if sid in valid[ck]:
+            matched.add(sid)
+        if ck in ambiguous and not matched:
             continue
-        if pins.get(ck) in valid[ck] and pins[ck] != sid:
+        if pins.get(ck) in valid[ck] and pins[ck] not in matched:
             continue
         result[ck] = rid
     return result, ambiguous
