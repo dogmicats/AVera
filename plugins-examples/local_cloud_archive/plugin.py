@@ -40,6 +40,21 @@ def _save_archived_keys(db: Any, data: dict[str, dict[str, Any]], now_iso: str) 
         )
 
 
+def _move_new(src: Path, dst: Path) -> None:
+    if os.name == "nt":
+        src.rename(dst)  # Windows refuses an existing destination.
+        return
+    # Reserve the name before renaming on platforms where rename overwrites.
+    with dst.open("xb") as reserved:
+        identity = os.fstat(reserved.fileno())
+    try:
+        src.replace(dst)
+    except OSError:
+        if dst.exists() and os.path.samestat(identity, dst.lstat()) and dst.stat().st_size == 0:
+            dst.unlink()
+        raise
+
+
 def setup(api: Any) -> None:
     def filter_wash_groups(groups: list[dict[str, Any]]) -> dict[str, str]:
         cfg = api.config or {}
@@ -92,7 +107,7 @@ def setup(api: Any) -> None:
                 cloud_srcs = []
                 if item:
                     for s in cconn.execute(
-                        "SELECT cs.id, cs.file_path, cs.library_key, l.config_json, l.provider "
+                        "SELECT cs.id, cs.file_path, cs.library_key, l.config_json, l.provider, l.read_only "
                         "FROM catalog_sources cs LEFT JOIN libraries l ON l.library_key = cs.library_key "
                         "WHERE cs.item_id = ? AND cs.is_online = 1",
                         (int(item["id"]),),
@@ -100,15 +115,21 @@ def setup(api: Any) -> None:
                         lcfg = json.loads(s["config_json"] or "{}")
                         if bool(lcfg.get("is_cloud_mount")) or str(s["provider"] or "") == "strm":
                             cloud_srcs.append(dict(s))
-                if cloud_srcs:
+                if len(cloud_srcs) > 1:
+                    move_note = "；有多个网盘副本，仅标记归档，未移动文件"
+                elif cloud_srcs and cloud_srcs[0]["read_only"] != 0:
+                    move_note = "；来源库只读，仅标记归档，未移动文件"
+                elif cloud_srcs:
                     src = cloud_srcs[0]
                     orig = Path(str(src["file_path"] or ""))
                     dst_dir = Path(target_dir_raw)
                     dst = dst_dir / orig.name
                     try:
-                        if orig.is_file() and str(orig) != str(dst):
+                        if not dst_dir.is_absolute() or not orig.is_absolute() or orig.is_symlink():
+                            move_note = "；请核对来源和归档目录，仅标记归档，未移动文件"
+                        elif orig.is_file() and str(orig) != str(dst):
                             dst_dir.mkdir(parents=True, exist_ok=True)
-                            os.replace(str(orig), str(dst))
+                            _move_new(orig, dst)
                             moved_to = str(dst).replace("\\", "/")
                             cconn.execute(
                                 "UPDATE catalog_sources SET file_path = ?, updated_at = ? WHERE id = ?",
@@ -117,6 +138,8 @@ def setup(api: Any) -> None:
                             move_note = f"；网盘副本已移至 {moved_to}"
                         else:
                             move_note = f"；目标路径：{dst}"
+                    except FileExistsError:
+                        move_note = "；归档目录已有同名文件，仅标记归档，未覆盖文件"
                     except OSError as exc:
                         if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM, errno.EXDEV):
                             move_note = f"；网盘目录为只读挂载未移动文件，建议手动移至 {dst}"

@@ -5,7 +5,7 @@ from __future__ import annotations
 import errno
 import json
 import os
-import shutil
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -15,15 +15,19 @@ def _allowed_roots(cfg: dict[str, Any]) -> list[Path]:
     roots: list[Path] = []
     for part in raw.split(","):
         p = part.strip()
-        if p:
+        if p and Path(p).is_absolute():
             try:
-                roots.append(Path(p).resolve())
+                root = Path(p).resolve(strict=True)
+                if root.is_dir() and root != root.parent:
+                    roots.append(root)
             except OSError:
                 continue
     return roots
 
 
 def _is_strictly_under(path: Path, roots: list[Path]) -> Path | None:
+    if not path.is_absolute() or path.is_symlink():
+        return None
     try:
         resolved = path.resolve()
     except OSError:
@@ -43,8 +47,9 @@ def setup(api: Any) -> None:
         allow_folder = bool(api.config.get("allow_folder_delete", False))
         with api.db.catalog_db() as cconn:
             rows = cconn.execute(
-                "SELECT s.id, s.library_key, s.provider, s.file_path, s.file_size, s.is_online "
-                "FROM catalog_sources s JOIN catalog_items c ON c.id = s.item_id WHERE c.canonical_key = ?",
+                "SELECT s.id, s.library_key, s.provider, s.file_path, s.file_size, s.is_online, l.read_only "
+                "FROM catalog_sources s JOIN catalog_items c ON c.id = s.item_id "
+                "LEFT JOIN libraries l ON l.library_key=s.library_key WHERE c.canonical_key = ?",
                 (ck,),
             ).fetchall()
 
@@ -52,12 +57,14 @@ def setup(api: Any) -> None:
         for r in rows:
             fp = Path(str(r["file_path"] or ""))
             matched_root = _is_strictly_under(fp, roots) if r["file_path"] else None
-            can_file = bool(r["provider"] == "local" and fp.is_file() and matched_root is not None)
+            can_file = bool(r["provider"] == "local" and r["read_only"] == 0 and matched_root and fp.is_file())
             reason = ""
             if r["provider"] != "local":
                 reason = f"仅允许本地文件（当前为 {r['provider']}）"
+            elif r["read_only"] != 0:
+                reason = "来源库只读或已移除，不能清理文件"
             elif not roots:
-                reason = "尚未在插件配置中填写允许清理的根目录白名单（writable_roots）"
+                reason = "请先在插件设置里选择允许清理的本地目录"
             elif matched_root is None:
                 reason = "文件路径不在允许清理的白名单根目录之下"
             elif not fp.is_file():
@@ -77,7 +84,7 @@ def setup(api: Any) -> None:
 
     def delete_source(payload: dict[str, Any]) -> dict[str, Any]:
         source_id = int(payload.get("source_id") or 0)
-        confirm = bool(payload.get("confirm", False))
+        confirm = payload.get("confirm") is True
         mode = str(payload.get("mode") or "file").strip().lower()
         if not source_id:
             raise ValueError("缺少 source_id")
@@ -89,12 +96,15 @@ def setup(api: Any) -> None:
 
         with api.db.catalog_db() as cconn:
             row = cconn.execute(
-                "SELECT s.id, s.provider, s.file_path, c.canonical_key "
-                "FROM catalog_sources s JOIN catalog_items c ON c.id = s.item_id WHERE s.id = ?",
+                "SELECT s.id, s.provider, s.file_path, c.canonical_key, l.read_only "
+                "FROM catalog_sources s JOIN catalog_items c ON c.id = s.item_id "
+                "LEFT JOIN libraries l ON l.library_key=s.library_key WHERE s.id = ?",
                 (source_id,),
             ).fetchone()
         if not row:
             raise FileNotFoundError(f"副本 #{source_id} 不存在")
+        if row["read_only"] != 0:
+            raise PermissionError("来源库只读或已移除，不能清理文件。")
         if row["provider"] != "local":
             raise PermissionError(f"拒绝清理非本地副本：{row['provider']}")
 
@@ -111,7 +121,10 @@ def setup(api: Any) -> None:
             if use_recycle:
                 rdir = matched_root / ".avera_recycle"
                 rdir.mkdir(parents=True, exist_ok=True)
-                dst = rdir / f"{row['canonical_key']}_{source_id}_{fp.name}"
+                if rdir.is_symlink() or rdir.resolve() != rdir:
+                    raise PermissionError("回收站必须在允许清理的目录内。")
+                # Repeated imports can reuse a source ID. Keep earlier recoverable copies.
+                dst = rdir / f"{source_id}_{uuid.uuid4().hex}_{fp.name}"
                 os.replace(fp, dst)
                 recycled_to = str(dst)
             else:

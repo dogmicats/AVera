@@ -1058,6 +1058,25 @@ def test_p0_3_local_delete_and_favorite_ingest_starter_plugins(tmp_path: Path) -
         ).json()
         assert no_cf["result"]["requires_confirm"] is True and dup_file.is_file()
 
+        refused = client.post(
+            "/api/v1/plugins/local_delete/actions/delete_source", headers=hdrs,
+            json={"payload": {"source_id": src_id, "confirm": "false"}},
+        ).json()
+        assert refused["result"]["requires_confirm"] and dup_file.is_file()
+        with app.state.ctx.db.catalog_db() as cconn:
+            cconn.execute("UPDATE libraries SET read_only=1 WHERE library_key='loc-del'")
+        preview = client.post("/api/v1/plugins/local_delete/actions/preview_delete", headers=hdrs,
+                              json={"payload": {"canonical_key": "SSIS-406"}}).json()
+        assert not preview["result"]["sources"][0]["can_delete_file"]
+        blocked = client.post("/api/v1/plugins/local_delete/actions/delete_source", headers=hdrs,
+                              json={"payload": {"source_id": src_id, "confirm": True}})
+        assert (blocked.status_code >= 400 or not blocked.json()["ok"]) and dup_file.is_file()
+        with app.state.ctx.db.catalog_db() as cconn:
+            cconn.execute("UPDATE libraries SET read_only=0 WHERE library_key='loc-del'")
+        recycle = media_root / ".avera_recycle"
+        recycle.mkdir()
+        earlier = recycle / f"SSIS-406_{src_id}_{dup_file.name}"
+        earlier.write_bytes(b"EARLIER")
         # With confirm=true -> moves safely to .avera_recycle/
         yes_cf = client.post(
             "/api/v1/plugins/local_delete/actions/delete_source",
@@ -1065,7 +1084,8 @@ def test_p0_3_local_delete_and_favorite_ingest_starter_plugins(tmp_path: Path) -
             json={"payload": {"source_id": src_id, "confirm": True}},
         ).json()
         assert yes_cf["ok"] is True and yes_cf["result"]["applied"] is True
-        assert not dup_file.exists() and Path(yes_cf["result"]["recycled_to"]).is_file()
+        assert not dup_file.exists() and Path(yes_cf["result"]["recycled_to"]).read_bytes() == b"DUPLICATE_COPY"
+        assert earlier.read_bytes() == b"EARLIER"
 
         # Test favorite_ingest on_favorite hook + list_queue action
         app.state.ctx.plugins.emit_event("on_favorite", {"canonical_key": "SSIS-406"})

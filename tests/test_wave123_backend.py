@@ -788,6 +788,28 @@ def test_home_distinct_covers_and_local_cloud_archive_plugin(client, tmp_path):
     assert uact["ok"] is True and uact["result"]["archived"] is False
     assert [g["canonical_key"] for g in client.get("/api/v1/quality/redundant", headers=admin).json()["groups"]] == ["ABP-100"]
 
+    # Archive protection may succeed without permission to move a file.
+    target = tmp_path / "archive"
+    ctx.plugins.update_plugin("local_cloud_archive", config={"cloud_archive_dir": str(target)})
+
+    def archive():
+        response = client.post("/api/v1/plugins/local_cloud_archive/actions/archive_film", headers=admin,
+                               json={"payload": {"canonical_key": "SSIS-777"}})
+        assert response.status_code == 200 and response.json()["result"]["archived"]
+        return response.json()["result"]
+
+    assert archive()["moved_to"] == "" and f_cld.is_file() and not target.exists()
+    with ctx.db.catalog_db() as db:
+        db.execute("UPDATE libraries SET read_only=0 WHERE library_key='cld_lib'")
+    target.mkdir()
+    conflict = target / f_cld.name
+    conflict.write_bytes(b"prior")
+    assert archive()["moved_to"] == "" and conflict.read_bytes() == b"prior" and f_cld.is_file()
+    safe = tmp_path / "new-archive"
+    ctx.plugins.update_plugin("local_cloud_archive", config={"cloud_archive_dir": str(safe)})
+    assert archive()["moved_to"] == (safe / f_cld.name).as_posix()
+    assert not f_cld.exists() and (safe / f_cld.name).read_bytes() == b"x" * 9000
+
 
 def test_director_facet_actor_age_chapters_compat_and_full_legacy_migration(client, tmp_path):
     import sqlite3
