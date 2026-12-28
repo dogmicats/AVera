@@ -135,6 +135,21 @@ def _parse_natural_query(raw_q: str, actor_index, plot_names=()) -> dict:
 
     actor_by_id, actor_pairs = actor_index
 
+    # Protect a quoted phrase before parsing negation, actor names or time limits.
+    spoken = re.fullmatch(r"(?:台词|原话)(?:是|为)?[\s：:]+(.+)", q)
+    phrase = spoken[1].strip() if spoken else q
+    quoted = len(phrase) > 2 and (phrase[0], phrase[-1]) in (
+        ("“", "”"), ("「", "」"), ("『", "』"), ('"', '"'), ("‘", "’"),
+    )
+    literal = phrase[1:-1].strip() if quoted else (phrase if spoken else "")
+    if literal:
+        work = ""
+    else:
+        work = re.sub(r"^只记得\s*(?=在|.+(?:那段|那一幕|画面))", "", work)
+    no_subs = r"(?:没有|不带|无|不要|不含)(?:中文)?字幕"
+    without_subtitles = bool(re.search(no_subs, work))
+    work = re.sub(no_subs, " ", work)
+
     # 0.5 布尔否定排除（不要/不看/排除/不含/去掉/别看/除了/以外/-）
     exclude: dict = {
         "compilations": False,
@@ -287,6 +302,9 @@ def _parse_natural_query(raw_q: str, actor_index, plot_names=()) -> dict:
 
     # 2. 真实结构化硬条件解析（年龄 / 罩杯 / 身高 / 年份 / 字幕 / 无码破解 / 时长 / 高分）
     constraints: dict = {}
+    if without_subtitles:
+        constraints["has_subtitle"] = False
+        _add_chip("sub", "filter", "无字幕", negated=True)
     cur_year = time.localtime().tm_year
 
     for key, pattern, label in (
@@ -419,18 +437,23 @@ def _parse_natural_query(raw_q: str, actor_index, plot_names=()) -> dict:
             work = re.sub(pattern, " ", work, flags=re.I)
     work = re.sub(r"(?:两|二)个?小时", "2小时", work)
     work = re.sub(r"一个?小时", "1小时", work)
-    m_max = re.search(r"(\d+)\s*小时(?:以下|内|以内)|(\d{2,3})\s*分钟(?:以下|内|以内)", work)
-    if m_max:
-        minutes = int(m_max.group(1)) * 60 if m_max.group(1) else int(m_max.group(2))
-        constraints["runtime_max"] = minutes
-        _add_chip("runtime_max", "filter", f"≤ {minutes} 分钟")
-        work = work.replace(m_max.group(0), " ")
-    m_rt = re.search(r"(\d+)\s*小时以上|(\d{2,3})\s*分钟以上", work)
-    if m_rt:
-        rt_v = int(m_rt.group(1)) * 60 if m_rt.group(1) else int(m_rt.group(2))
-        constraints["runtime_min"] = rt_v
-        _add_chip("runtime", "filter", f"≥ {rt_v}分")
-        work = work.replace(m_rt.group(0), " ")
+    def duration(m):
+        hours, rest, total, bound = m.groups()
+        if rest and (int(rest) >= 60 or "." in hours):
+            return m[0]
+        minutes = round(float(hours or 0) * 60 + int(rest or total or 0), 6)
+        if minutes.is_integer():
+            minutes = int(minutes)
+        if bound == "以上":
+            constraints["runtime_min"] = minutes
+            _add_chip("runtime", "filter", f"≥ {minutes}分")
+        else:
+            constraints["runtime_max"] = minutes
+            _add_chip("runtime_max", "filter", f"≤ {minutes} 分钟")
+        return " "
+
+    work = re.sub(r"(?<![\d.])(?:(\d{1,3}(?:\.\d{1,3})?)\s*小时(?:\s*(\d{1,2})\s*分钟)?|"
+                  r"(\d{1,4})\s*分钟)\s*(以内|内|以下|以上)", duration, work)
     m_sc = re.search(r"(\d(?:\.\d)?)\s*分以上", work)
     if m_sc:
         constraints["score_min"] = float(m_sc.group(1))
@@ -497,7 +520,7 @@ def _parse_natural_query(raw_q: str, actor_index, plot_names=()) -> dict:
     stop.update({"先", "再", "一起", "最后"})
     work = re.sub(r"(?:剧情|情节|剧照|这一幕|时刻|画面|场景|片段|两人|他们|她们)", " ", work)
     rem_tokens = [w.strip() for w in re.split(r"[\s,，、。/+\-_]+", work) if len(w.strip()) >= 1]
-    free_terms: list[str] = []
+    free_terms: list[str] = [literal] if literal else []
     for t in rem_tokens:
         if t in stop or t == year_filter:
             continue
@@ -525,6 +548,7 @@ def _parse_natural_query(raw_q: str, actor_index, plot_names=()) -> dict:
         "code_query": "",
         "terms": all_terms[:16],
         "free_terms": free_terms,
+        "literal": literal,
         "concepts": concepts,
         "concept_chips": concept_chips,
         "actors": hit_actors,

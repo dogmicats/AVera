@@ -76,6 +76,7 @@ def eligible(db, index, snapshot, spec, user_id):
     terms = tuple(norm_query(t) for t in exc.get("tags", ()) if t)
     compilation = tuple(norm_query(t) for t in _COMPILATION_KEYWORDS) + ("best", "総集編")
     marks = set(cons.get("marks", []))
+    sub = "confirmed_absent" if cons.get("has_subtitle") is False else ""
     need_person = any(k.startswith(("age_", "height_", "cup_")) for k in cons)
     watched, fav = set(), set()
     with db.user_db() as conn:
@@ -105,7 +106,8 @@ def eligible(db, index, snapshot, spec, user_id):
         src = snapshot["src_info"].get(iid) or {}
         if cons.get("available") and not src.get("online"):
             continue
-        if marks and not file_facts.choose(src, {}, "", marks=marks, online=bool(cons.get("available"))):
+        if (marks or sub) and not file_facts.choose(src, {}, "", marks=marks, sub=sub,
+                                                   online=bool(cons.get("available"))):
             continue
         if exc["uncensored"] and (src.get("mosaics") or set()).intersection({"UNCENSORED", "LEAKED", "CRACKED"}):
             continue

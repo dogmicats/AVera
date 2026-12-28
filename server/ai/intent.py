@@ -151,6 +151,9 @@ class Planner:
             kind, label = chip["kind"], chip["label"]
             if kind not in ("concept", "free", "plot"):
                 continue
+            if label == spec.get("literal"):
+                clauses.append(Clause(chip["id"], label, (norm_query(label),)))
+                continue
             terms = list(legacy.equivalent_terms(label))
             terms += [norm_query(t) for _, t in load_builtin_aliases().get(norm_query(label), [])]
             clauses.append(Clause(chip["id"], label, tuple(dict.fromkeys(terms)), "scene" if kind == "plot" else "any"))
@@ -163,6 +166,8 @@ class Planner:
                 key = chip["id"].split(":")[-1]
                 kws = legacy._VISUAL_MOOD_MAP.get(key, ("", []))[1]
                 clauses.append(Clause(chip["id"], chip["label"], tuple([key, *kws]), "mood"))
+        if spec.get("literal"):
+            lowered = ""
         if "画面" in lowered or "剧照" in lowered or "同一张" in lowered:
             clauses = [Clause(g.id, g.label, g.terms, "frame" if g.scope == "any" else g.scope) for g in clauses]
         elif any(t in lowered for t in ("剧情", "场景", "那段", "片段", "那一幕", "同一幕")):
@@ -194,7 +199,7 @@ class Planner:
             expanded = []
             for g in clauses:
                 label = norm_query(g.label)
-                if g.id.startswith("free:") and g.scope == "any" and re.fullmatch(r"[\u4e00-\u9fff]{4,}", label):
+                if not spec.get("literal") and g.id.startswith("free:") and g.scope == "any" and re.fullmatch(r"[\u4e00-\u9fff]{4,}", label):
                     parts = [p for p in re.split(r"[的了在和与里中后前]", label) if p]
                     if len(parts) == 1 and parts[0] == label:
                         parts = [label[i:i + 2] for i in range(len(label) - 1)]
