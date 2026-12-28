@@ -806,17 +806,15 @@ class AutoCreatorBootstrapService:
         ext_id = str(perf.get("external_id") or "").strip()
 
         from server.db import actor_identity as names
-        from server.domains.actor_merge import profile_mismatch
+        from server.domains.actor_merge import profile_mismatch, provider_owners
 
         # Never choose the first of multiple profiles carrying a disputed source ID.
         row = None
         if ext_id:
-            for cand in cconn.execute("SELECT * FROM actors WHERE external_ids_json != '{}'").fetchall():
-                eids = _parse_json_dict(cand["external_ids_json"])
-                if str(eids.get(src) or "") == ext_id:
-                    if row is not None:
-                        return 0, ""
-                    row = cand
+            for cand in provider_owners(cconn, src, ext_id):
+                if row is not None:
+                    return 0, ""
+                row = cand
         indexed = names.available(cconn)
         if indexed:
             names.refresh(cconn)
@@ -835,7 +833,7 @@ class AutoCreatorBootstrapService:
             aid = int(row["id"])
             locks = set(_parse_json_list(row["locked_fields_json"]))
             eids = _parse_json_dict(row["external_ids_json"])
-            if ext_id and not locks & {"external_ids", "external_ids_json"}:
+            if ext_id and not eids.get(src) and not locks & {"external_ids", "external_ids_json"}:
                 eids[src] = ext_id
             cur_al = _parse_aliases_json(row["aliases_json"])
             incoming = [name, *(perf.get("aliases") or [])]
@@ -1453,7 +1451,7 @@ class AutoCreatorBootstrapService:
     def enrich_creator(self, creator_id: int) -> dict[str, Any]:
         """Query StashDB / FansDB / ThePornDB for one creator profile and enrich unlocked fields."""
         from server.db.actor_identity import remember, valid_alias
-        from server.domains.actor_merge import profile_mismatch
+        from server.domains.actor_merge import profile_mismatch, provider_owners
         from server.scraper.actor_aliases import bound_entity, wikidata_aliases
 
         clients = self._build_clients()
@@ -1507,10 +1505,10 @@ class AutoCreatorBootstrapService:
                 return {"ok": True, "creator_id": creator_id, "matched": bool(labels),
                         "labels": label_status, "added": added, "provider_conflict": True}
             if matched_perf.get("external_id"):
-                if eids.get(src) and str(eids[src]) != str(matched_perf["external_id"]):
+                if any(owner["id"] != creator_id for owner in provider_owners(cconn, src, matched_perf["external_id"])):
                     return {"ok": True, "creator_id": creator_id, "matched": bool(labels),
                             "labels": label_status, "added": added, "provider_conflict": True}
-                if not locks & {"external_ids", "external_ids_json"}:
+                if not eids.get(src) and not locks & {"external_ids", "external_ids_json"}:
                     eids[src] = matched_perf["external_id"]
             cur_al = _parse_aliases_json(row["aliases_json"])
             incoming = [s.strip() for s in matched_perf.get("aliases") or [] if valid_alias(s) and s.strip() != name]

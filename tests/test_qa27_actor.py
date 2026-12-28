@@ -61,3 +61,20 @@ def test_same_source_conflict_overrides_wikidata(db):
             assert not actor_merge.same_provider_identity(
                 dict(left, external_ids_json=json.dumps({"tpdb": missing})),
                 dict(right, external_ids_json="{}", bio_json=json.dumps({"provider_ids": {"theporndb": missing}})))
+
+
+def test_disputed_uuid_is_not_authority_to_enrich(db, tmp_path):
+    from server.domains.creator_enrichment import AutoCreatorBootstrapService
+    value = "72ad9412-a4bf-45ac-b4e7-b750d564fe48"
+    profile = dict(source="tpdb", external_id=value.upper(), name="海风", birthday="1990-03-03")
+    service = AutoCreatorBootstrapService(db, None, None, tmp_path / "assets")
+    with db.catalog_db() as c:
+        lead = actor(c, "海风", external_ids_json=json.dumps({"tpdb": value}))
+        actor(c, "青木", bio_json=json.dumps({"provider_ids": {"ThePornDB": value.upper()}}))
+        assert service._upsert_enriched_performer(c, profile, "now") == (0, "")
+        assert not c.execute("SELECT birthday FROM actors WHERE id=?", (lead,)).fetchone()[0]
+        c.execute("UPDATE actors SET bio_json='{}' WHERE id<>?", (lead,))
+        assert service._upsert_enriched_performer(c, profile, "now")[0] == lead
+        assert json.loads(c.execute("SELECT external_ids_json FROM actors WHERE id=?", (lead,)).fetchone()[0]) == {"tpdb": value}
+        actor(c, "浮云", external_ids_json=json.dumps({"tpdb": "SlugX"}))
+        assert not list(actor_merge.provider_owners(c, "tpdb", "slugx"))

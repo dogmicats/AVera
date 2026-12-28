@@ -163,6 +163,34 @@ def _comparison_id(source, raw):
     return value
 
 
+def provider_owners(conn, provider, raw):
+    """Keep disputed IDs visible even when one profile has conflicting metadata."""
+    key = _source_key(provider)
+    value = _comparison_id(key, raw)
+    structured = key in {"stashdb", "fansdb", "tpdb"} and _identity_number(key, value)
+    rows = conn.execute("SELECT * FROM actors WHERE external_ids_json != '{}' OR bio_json LIKE '%provider_ids%'")
+    for row in rows:
+        for field in ("external_ids_json", "bio_json"):
+            try:
+                ids = json.loads(row[field])
+            except (ValueError, TypeError):
+                continue
+            if field == "bio_json":
+                if not structured or not isinstance(ids, dict):
+                    continue
+                ids = ids.get("provider_ids")
+            if not isinstance(ids, dict):
+                continue
+            if structured:
+                match = any(_source_key(k) == key and _comparison_id(key, v) == value for k, v in ids.items())
+            else:
+                # Do not promote slugs or numeric IDs to case-insensitive identifiers.
+                match = str(ids.get(provider) or "") == str(raw)
+            if match:
+                yield row
+                break
+
+
 def _facts(row):
     bio = json.loads(row["bio_json"])
     ids = json.loads(row["external_ids_json"])
