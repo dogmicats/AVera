@@ -670,9 +670,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             scope = _reading(ctx, principal, cid, ck)
             missing, untimed = story_art.story_timing(ctx, ck, raw_pages_in, scope)
             if missing or untimed:
-                note = "无法核实读本与当前片源的时间对应，部分插图已暂停同步。切回原版本可再核对。"
+                note = story_art.TIMING_WARNING
                 res["warning"] = " ".join(filter(None, [res.get("warning"), note]))
-            if attach_clips and raw_pages_in and scope.edition:
+            if attach_clips and raw_pages_in and scope.edition and not untimed:
                 from server.media.live_portrait import (
                     STORY_CLIP_VERSION,
                     pick_story_clip_ms,
@@ -695,10 +695,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 times = story_art.frame_slots(pg, s_ms, e_ms) if scope.edition else (s_ms,) * 3
                 if scope.edition and scope.edition.duration and max(times) >= scope.edition.duration * 1000:
                     times = (s_ms,) * 3
-                if pos in missing:
+                if pos in missing or untimed:
                     times = (0,) * 3
-                elif untimed:
-                    times = (1000,) * 3
                 pg["idx"] = p_idx
                 pg["start_ms"] = s_ms
                 pg["end_ms"] = e_ms or (s_ms + 60000)
@@ -707,13 +705,18 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 suffix = f"v={story_art.FRAME_VERSION}&{scope.binding}"
                 if pos in missing:
                     suffix += "&still=1"
-                pg["thumb"] = ctx.public_image_url(f"/api/user/chapters/{cid}/thumb/{p_idx}?t={times[0]}&{suffix}")
-                pg["frames"] = [
-                    ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot={i}&t={ms}&{suffix}")
-                    for i, ms in enumerate(times)
-                ]
+                if untimed:
+                    # All slots share the same non-chapter preview of the selected film.
+                    pg["thumb"] = ctx.public_image_url(f"/api/user/chapters/{cid}/thumb/0?t=0&{suffix}")
+                    pg["frames"] = [pg["thumb"]] * 3
+                else:
+                    pg["thumb"] = ctx.public_image_url(f"/api/user/chapters/{cid}/thumb/{p_idx}?t={times[0]}&{suffix}")
+                    pg["frames"] = [
+                        ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot={i}&t={ms}&{suffix}")
+                        for i, ms in enumerate(times)
+                    ]
                 if pos not in missing and pick_clip_ms is not None:
-                    hero_clip_ms = times[0] if untimed else pick_clip_ms(pg, times, float(scope.edition.duration or 0))
+                    hero_clip_ms = pick_clip_ms(pg, times, float(scope.edition.duration or 0))
                     clip_slots = [hero_clip_ms, *times[1:]]
                     pg["frame_clips"] = [
                         ctx.public_image_url(
@@ -912,6 +915,12 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         scope = _reading(ctx, principal, cid, ck, reader, rev)
         if not scope.edition:
             raise HTTPException(404, "本章没有可用的本地片源，请使用静态插图。")
+        # Reject previously issued preview links when there is no longer a timeline.
+        from server.ai.chapter_scope import chapter_row
+        with ctx.db.user_db() as db:
+            row, ambiguous = chapter_row(ctx.db, db, ck, scope.uid, source_id=scope.edition.sid, allowed=scope.allowed)
+        if ambiguous and (not row or row["status"] != "ok"):
+            raise HTTPException(404, "本章动图暂不可用，请使用静态插图。")
         safe_ms = max(0, min(86_400_000, int(t)))
         res = generate_story_clip(ctx.db, ctx.discovery.assets_dir, cid, safe_ms, allowed_keys=scope.allowed,
                                   source_id=scope.edition.sid, expected_revision=scope.revision)

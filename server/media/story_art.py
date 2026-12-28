@@ -70,6 +70,9 @@ def chapter_range(page: dict) -> tuple[int, int]:
     return start, end if end > start else 0
 
 
+TIMING_WARNING = "无法核实读本与当前片源的时间对应，部分插图已暂停同步。切回原版本可再核对。"
+
+
 def story_timing(ctx, key, pages, scope):
     """Return unverified page numbers and whether only an untimed edition preview is possible."""
     if not scope.edition or not pages:
@@ -208,12 +211,13 @@ def _album_path(ctx, ref: str, roots: list[str], allowed: set[str] | None) -> Pa
 class Illustrations:
     chapters: dict[int, list[str]] = field(default_factory=dict)
     album: list[str] = field(default_factory=list)
+    warning: str = ""
 
 
 def collect(ctx, item_id: int, pages: list[dict], allowed_keys: set[str] | None = None, *,
             edition: LocalEdition | None = None, untimed=False, skip=()) -> Illustrations:
     """One picture per chapter first, then a second if cached. Bound both time and total file size."""
-    pictures = Illustrations()
+    pictures = Illustrations(warning=TIMING_WARNING if untimed or skip else "")
     with ctx.db.catalog_db() as db:
         item = db.execute(
             "SELECT extrafanart_json,fanart_path,poster_path FROM catalog_items WHERE id=?", (item_id,)
@@ -274,12 +278,12 @@ def collect(ctx, item_id: int, pages: list[dict], allowed_keys: set[str] | None 
     missing: list[tuple[int, int]] = []
     pending: dict[int, list[Path]] = {}
     for pos, page in enumerate(pages, 1):
-        if pos in skip:
+        if untimed or pos in skip:
             continue
         try:
             idx = int(page.get("idx") or page.get("page") or pos)
             start, end = chapter_range(page)
-            times = (1000,) * 3 if untimed else frame_slots(page, start, end)
+            times = frame_slots(page, start, end)
         except (TypeError, ValueError, OverflowError):
             continue
         if idx <= 0 or idx >= 2**31:
@@ -337,6 +341,10 @@ def collect(ctx, item_id: int, pages: list[dict], allowed_keys: set[str] | None 
                 continue
             if len(pictures.album) == (1 if pictures.chapters else 3):
                 break
+    if untimed and edition and not pictures.album:
+        # A standalone manuscript has no chapter anchors. Use one film preview.
+        if uri := take(scene_art.snap_local_frame(ctx, item_id, 0, edition=edition)):
+            pictures.album.append(uri)
     return pictures
 
 
@@ -379,6 +387,8 @@ def render(number: str, title: str, epigraph: str, pages: list[dict], labels: li
     )
     if epigraph:
         header += f"<p>{esc(epigraph)}</p>"
+    if art.warning:
+        header += f'<p class="small">{esc(art.warning)}</p>'
     if art.album:
         photos = "".join(f'<img src="{u}" alt="影片配图">' for u in art.album)
         header += f'<figure><figcaption>影片配图</figcaption><div class="album">{photos}</div></figure>'
