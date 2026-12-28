@@ -99,6 +99,20 @@ def test_edition_bound_chapters(client, tmp_path, encodings):
         return c.post(f"/api/v1/memories/{iid}/bookmarks", headers=reader, json=dict(
             kind=kind, source_id=tracks["cutone"][0], start_ms=ch["start_ms"], end_ms=ch["end_ms"]))
 
+    if encodings[0] != "utf8":
+        # Simulate a database written before chapter_tracks. Never borrow the
+        # other cut when the selected file no longer proves the old timeline.
+        with ctx.db.user_db() as db:
+            db.execute("DELETE FROM chapter_tracks")
+        sub_path = tmp_path / "cutone" / "cutone.srt"
+        original = sub_path.read_bytes()
+        sub_path.write_bytes(b"changed")
+        check(reader, "帆船赛", "水杉林", None)
+        sub_path.write_bytes(original)
+        with ThreadPoolExecutor(2) as pool:
+            future = pool.submit(check, reader, "帆船赛", "水杉林", 30000)
+            check(admin, "水杉林", "帆船赛", 101000)
+            future.result()
     assert bookmark(second).status_code == 409
     assert bookmark(first).is_success
     assert bookmark(second, "segment").is_success

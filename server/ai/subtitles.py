@@ -2248,9 +2248,74 @@ class SubtitlePlotService:
             "chapters": parsed_data["chapters"],
         }
 
+    def _recover_chapter_track(self, conn, key: str, user_id: int) -> bool:
+        """On a detail miss, prove a legacy timeline using only this cut's local subtitle."""
+        from server.ai.subtitle_access import _catalog, reader_tracks
+
+        drafts = conn.execute(
+            "SELECT subtitle_sha256,prompt_ver FROM media_chapters "
+            "WHERE canonical_key=? AND status='ok' AND length(subtitle_sha256)=64", (key,),
+        ).fetchall()
+        if not drafts:
+            return False
+        scope = reader_tracks(self.db, key, user_id, selected=True)
+        sources = scope.sources if scope is not None else _catalog(self.db, key, None)[0]
+        if len(sources) != 1:
+            return False
+        source, (library, tag) = next(iter(sources.items()))
+        pin = conn.execute(
+            "SELECT c.subtitle_id FROM subtitle_choice c JOIN subtitle_sidecars s "
+            "ON s.canonical_key=c.canonical_key AND s.subtitle_id=c.subtitle_id "
+            "WHERE c.user_id=? AND c.canonical_key=? AND s.source_id=? AND s.library_key=? AND s.path_tag=?",
+            (user_id, key, source, library, tag),
+        ).fetchone()
+        matches = set()
+        for sub in self.discover_subtitles(key, source_ids={source}, local_only=True):
+            path = Path(sub["path"])
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                with path.open("rb") as stream:
+                    raw = stream.read(MAX_SUB_BYTES + 1)
+            except OSError:
+                continue
+            if not raw or len(raw) > MAX_SUB_BYTES:
+                continue
+            sid = hashlib.sha256(raw).hexdigest()[:24]
+            if pin and pin[0] != sid:
+                continue
+            text, _ = decode_subtitle_bytes(raw)
+            encoded = text.encode("utf8")
+            digests = {hashlib.sha256(encoded).hexdigest()}
+            # UTF-16 decoding retains a leading BOM. A prior local cache write
+            # encoded it as UTF-8 and choice playback decoded that BOM away.
+            if text.startswith("\ufeff") and conn.execute(
+                "SELECT 1 FROM subtitle_sidecars WHERE canonical_key=? AND subtitle_id=? "
+                "AND source_id=? AND library_key=? AND path_tag=?", (key, sid, source, library, tag),
+            ).fetchone():
+                cached_text, _ = decode_subtitle_bytes(encoded)
+                cached_digest = hashlib.sha256(cached_text.encode("utf8")).hexdigest()
+                # If both historical forms exist, match playback's actual input.
+                if any(sha == cached_digest for sha, _ in drafts) and (
+                    pin or not any(sha in digests for sha, _ in drafts)
+                ):
+                    digests = {cached_digest}
+            matches.update((sid, sha) for sha, _ in drafts if sha in digests)
+        if len(matches) != 1:
+            return False
+        sid, digest = matches.pop()
+        if _catalog(self.db, key, None, source)[0] != sources:
+            return False
+        for sha, prompt in drafts:
+            if sha == digest:
+                bind_chapter(conn, key, digest, prompt, (sid, (source, library, tag)))
+        return True
+
     def get_chapters(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any] | None:
         with self.db.user_db() as uconn:
             row, ambiguous = chapter_row(self.db, uconn, canonical_key, user_id)
+            if row is None and self._recover_chapter_track(uconn, canonical_key, user_id):
+                row, ambiguous = chapter_row(self.db, uconn, canonical_key, user_id)
             tags = [
                 r["name"]
                 for r in uconn.execute(
