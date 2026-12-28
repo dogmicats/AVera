@@ -706,6 +706,18 @@ class PluginManager:
                         payload["source_id"] = sid
                         payload.setdefault("canonical_key", canonical_key)
                         payload.setdefault("number", canonical_key)
+                        # Public plugin samples also use cover_url and stills.
+                        # Preserve native fields and let the normal scraper vet URLs.
+                        cover = payload.get("cover_url")
+                        if not payload.get("poster_url") and isinstance(cover, str):
+                            if cover.strip().startswith(("http://", "https://")):
+                                payload["poster_url"] = cover.strip()
+                        stills = payload.get("stills")
+                        if not payload.get("extrafanart") and isinstance(stills, list):
+                            payload["extrafanart"] = list(dict.fromkeys(
+                                url.strip() for url in stills
+                                if isinstance(url, str) and url.strip().startswith(("http://", "https://"))
+                            ))
                         return ScrapedRawRecord.from_dict(payload)
                     return None
 
