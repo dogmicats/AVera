@@ -23,7 +23,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { transport, TransportError } from '@/adapters/transport';
-import { fetchActorStillsV1, fetchPlugins, fetchPoolItems } from '@/api/averaV1';
+import { fetchActorStillsV1, fetchPlugins, fetchPoolItems, runPluginAction } from '@/api/averaV1';
 import { ActorLocalCopyModal } from '@/components/actors/ActorLocalCopyModal';
 import { ActorPoolBatchModal } from '@/components/actors/ActorPoolBatchModal';
 import { ActorPluginBatchModal } from '@/components/plugins/ActorPluginBatchModal';
@@ -866,6 +866,18 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
     actionId: string;
     label: string;
   } | null>(null);
+  const pluginActionRunRef = React.useRef<{ scope: string; seq: number; pendingKey: string }>({
+    scope: portraitScopeKey,
+    seq: 0,
+    pendingKey: '',
+  });
+  const [pendingPluginKey, setPendingPluginKey] = useState('');
+  const [pluginActionReceipt, setPluginActionReceipt] = useState<{
+    scopeKey: string;
+    label: string;
+    ok: boolean;
+    text: string;
+  } | null>(null);
   const [poolBatchOpen, setPoolBatchOpen] = useState(false);
   const [localCopyOpen, setLocalCopyOpen] = useState(false);
   React.useEffect(() => {
@@ -874,7 +886,8 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
   }, [actorId]);
 
   const canBatchPool = !transport.isDemoMode() && Boolean(authUser);
-  const canBatchLocalCopy = !transport.isDemoMode() && authUser?.role === 'admin';
+  const isAdmin = authUser?.role === 'admin';
+  const canBatchLocalCopy = !transport.isDemoMode() && isAdmin;
 
   const { data: actorPoolSummary } = useQuery({
     queryKey: ['actor-pool-pending-count', actorId, authUser?.id || 0],
@@ -884,25 +897,58 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
   });
   const actorPendingPoolCount = Number(actorPoolSummary?.total || 0);
 
-  const { data: pluginsRes } = useQuery({
-    queryKey: ['plugins-actor-mounts'],
+  const { data: pluginsRes, error: pluginsError } = useQuery({
+    queryKey: ['plugins-actor-mounts', authScopeKey],
     queryFn: fetchPlugins,
     enabled: !transport.isDemoMode(),
-    staleTime: 60_000,
+    staleTime: 0,
   });
 
   const actorPluginActions = useMemo(() => {
-    const out: Array<{ pluginId: string; actionId: string; label: string }> = [];
+    if (isPermissionError(pluginsError)) return [];
+    const out: Array<{
+      pluginId: string;
+      actionId: string;
+      label: string;
+      mode: 'batch' | 'single';
+      version: string;
+      requiresAdmin: boolean;
+    }> = [];
+    const seen = new Set<string>();
     for (const p of pluginsRes?.items || []) {
-      if (!p.enabled || (p.status && p.status !== 'loaded')) continue;
+      if (!p.enabled || (p.status !== undefined && p.status !== 'loaded')) continue;
+      const pluginId = String(p.id || p.plugin_id || '').trim();
+      if (!pluginId) continue;
+      const version = typeof p.version === 'string' ? p.version.trim() : '';
       for (const act of p.actions || []) {
-        if (act.mount === 'actor_detail' || act.placement === 'actor_detail') {
-          out.push({ pluginId: p.id || p.plugin_id || '', actionId: act.id, label: act.label || p.name });
-        }
+        const requiresAdmin = Boolean(act.requires_admin);
+        if (requiresAdmin && !isAdmin) continue;
+        const actionId = String(act.id || '').trim();
+        if (!actionId) continue;
+        const mount = typeof act.mount === 'string' ? act.mount.trim() : '';
+        const placement = typeof act.placement === 'string' ? act.placement.trim() : '';
+        const mode: 'batch' | 'single' | null =
+          mount === 'actor_detail' || placement === 'actor_detail'
+            ? 'batch'
+            : mount === 'actor' || placement === 'actor'
+              ? 'single'
+              : null;
+        if (!mode) continue;
+        const dedupKey = `${pluginId}:${actionId}`;
+        if (seen.has(dedupKey)) continue;
+        seen.add(dedupKey);
+        out.push({
+          pluginId,
+          actionId,
+          label: String(act.label || p.name || actionId).trim(),
+          mode,
+          version,
+          requiresAdmin,
+        });
       }
     }
     return out;
-  }, [pluginsRes]);
+  }, [pluginsRes, pluginsError, isAdmin]);
 
   const saveLiveMotion = React.useCallback((enabled: boolean) => {
     setLiveMotion(enabled);
@@ -933,7 +979,16 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
     setBusyScope('');
     setDeniedScope('');
     setLocalPortraitError(null);
-    return () => { current.key = ''; };
+    const nextSeq = pluginActionRunRef.current.seq + 1;
+    pluginActionRunRef.current = { scope: portraitScopeKey, seq: nextSeq, pendingKey: '' };
+    setPendingPluginKey('');
+    setPluginActionReceipt(null);
+    setActivePluginAction(null);
+    return () => {
+      current.key = '';
+      pluginActionRunRef.current.scope = '';
+      pluginActionRunRef.current.pendingKey = '';
+    };
   }, [portraitScopeKey]);
 
   const { data: actor, isLoading } = useQuery({
@@ -941,6 +996,89 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
     queryFn: () => fetchActorDetail(actorId),
     enabled: actorId > 0,
   });
+
+  const runSinglePluginAction = async (pa: (typeof actorPluginActions)[number]) => {
+    if (transport.isDemoMode() || !actor) return;
+    if (actor.id && actorId > 0 && actor.id !== actorId) return;
+    if (pa.requiresAdmin && !isAdmin) return;
+    const actionKey = `${pa.pluginId}:${pa.actionId}`;
+    if (pluginActionRunRef.current.pendingKey) return;
+    const runScope = portraitScopeKey;
+    const runSeq = pluginActionRunRef.current.seq + 1;
+    pluginActionRunRef.current = { scope: runScope, seq: runSeq, pendingKey: actionKey };
+    const isCurrent = () =>
+      pluginActionRunRef.current.scope === runScope && pluginActionRunRef.current.seq === runSeq;
+    setPendingPluginKey(actionKey);
+    setPluginActionReceipt(null);
+
+    const payload = {
+      actor_id: actor.id,
+      actor_name: actor.name,
+      name: actor.name,
+      aliases: Array.isArray(actor.aliases) ? actor.aliases : [],
+    };
+    const rawUserId = authUser?.id ?? authUser?.user_id;
+    const expectedUserId = typeof rawUserId === 'number' ? rawUserId : Number(rawUserId);
+    const expected =
+      pa.version && Number.isFinite(expectedUserId) && expectedUserId > 0
+        ? { expected_version: pa.version, expected_user_id: expectedUserId }
+        : undefined;
+
+    try {
+      const res = await runPluginAction(pa.pluginId, pa.actionId, payload, expected);
+      if (!isCurrent()) return;
+      const resObj = res && typeof res === 'object' ? res : null;
+      const resultObj =
+        resObj && resObj.result && typeof resObj.result === 'object' && !Array.isArray(resObj.result)
+          ? (resObj.result as Record<string, unknown>)
+          : null;
+      const outerSummary = typeof resObj?.summary === 'string' ? resObj.summary.trim() : '';
+      const innerSummary = typeof resultObj?.summary === 'string' ? resultObj.summary.trim() : '';
+      const rawSummary = outerSummary || innerSummary;
+      const summary = rawSummary.length > 200 ? `${rawSummary.slice(0, 200)}…` : rawSummary;
+      const explicitFailure =
+        !resObj ||
+        resObj.ok === false ||
+        (resObj.ok !== undefined && resObj.ok !== true) ||
+        resultObj?.ok === false ||
+        (resultObj !== null && resultObj.ok !== undefined && resultObj.ok !== true);
+
+      if (!explicitFailure && summary) {
+        setPluginActionReceipt({ scopeKey: runScope, label: pa.label, ok: true, text: summary });
+        pushToast(summary, 'accent');
+      } else if (explicitFailure) {
+        const text = summary || '插件动作未完成';
+        setPluginActionReceipt({ scopeKey: runScope, label: pa.label, ok: false, text });
+        pushToast(summary ? `${pa.label}未完成：${summary}` : `${pa.label}未完成`, 'danger');
+      } else {
+        setPluginActionReceipt({ scopeKey: runScope, label: pa.label, ok: false, text: '插件未返回结果' });
+        pushToast('插件未返回结果', 'danger');
+      }
+    } catch (err) {
+      if (!isCurrent()) return;
+      const status = err instanceof TransportError ? err.status : 0;
+      if (status === 401 || status === 403 || status === 404 || status === 409) {
+        void qc.invalidateQueries({ queryKey: ['plugins-actor-mounts'] });
+      }
+      const errorText =
+        status === 401
+          ? '登录状态已失效，请重新登录后重试'
+          : status === 403
+            ? '无权限执行该插件动作'
+            : status === 404
+              ? '插件动作不可用，请刷新后重试'
+              : status === 409
+                ? '插件状态已变更，请刷新后重试'
+                : '插件动作执行失败，请稍后重试';
+      setPluginActionReceipt({ scopeKey: runScope, label: pa.label, ok: false, text: errorText });
+      pushToast(errorText, 'danger');
+    } finally {
+      if (isCurrent()) {
+        pluginActionRunRef.current.pendingKey = '';
+        setPendingPluginKey('');
+      }
+    }
+  };
 
   const canManageLivePortrait = Boolean(actor?.can_generate_live_portrait) && !transport.isDemoMode();
   const portraitTaskKey = ['actor-live-portrait-task', actorId, authScopeKey] as const;
@@ -1549,19 +1687,58 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
                 网盘转存本地
               </GlassCapsule>
             )}
-            {actorPluginActions.map((pa) => (
-              <GlassCapsule
-                key={`${pa.pluginId}:${pa.actionId}`}
-                size="sm"
-                onClick={() => setActivePluginAction(pa)}
-              >
-                <Puzzle className="w-3.5 h-3.5 text-[var(--ink)]" />
-                {pa.label}
-              </GlassCapsule>
-            ))}
+            {actorPluginActions.map((pa) => {
+              const actionKey = `${pa.pluginId}:${pa.actionId}`;
+              const isRunning = pa.mode === 'single' && pendingPluginKey === actionKey;
+              return (
+                <GlassCapsule
+                  key={actionKey}
+                  size="sm"
+                  disabled={pa.mode === 'single' && Boolean(pendingPluginKey)}
+                  onClick={() => {
+                    if (pa.mode === 'batch') {
+                      setActivePluginAction(pa);
+                    } else {
+                      void runSinglePluginAction(pa);
+                    }
+                  }}
+                >
+                  {isRunning ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none text-[var(--ink)]" />
+                  ) : (
+                    <Puzzle className="w-3.5 h-3.5 text-[var(--ink)]" />
+                  )}
+                  {pa.label}
+                </GlassCapsule>
+              );
+            })}
             <ActorSocials key={actorId} id={actorId} links={sns.length ? sns : actor.sns || []} />
             {snsError && <GlassCapsule size="sm" onClick={() => void reloadSns()}>官号加载失败，重试</GlassCapsule>}
           </div>
+
+          {pluginActionReceipt?.scopeKey === portraitScopeKey ? (
+            <div
+              role={pluginActionReceipt.ok ? 'status' : 'alert'}
+              aria-live="polite"
+              className="rounded-2xl border border-[var(--stroke)] bg-white/[0.04] px-3 py-2 flex items-center justify-between gap-2 text-xs"
+            >
+              <div className="flex items-start gap-2 min-w-0 flex-1">
+                <Puzzle className="w-3.5 h-3.5 mt-0.5 shrink-0 text-[var(--ink)]" />
+                <p className={`min-w-0 flex-1 break-words leading-relaxed ${pluginActionReceipt.ok ? 'text-white/90' : 'text-[var(--text-dim)]'}`}>
+                  <span className="font-medium text-white/80">{pluginActionReceipt.label}</span>
+                  {pluginActionReceipt.ok ? '：' : '（未完成）：'}
+                  <span>{pluginActionReceipt.text}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPluginActionReceipt(null)}
+                className="shrink-0 text-[11px] text-[var(--text-dim)] hover:text-white cursor-pointer"
+              >
+                关闭
+              </button>
+            </div>
+          ) : null}
 
           {showPortraitStatus ? (
             <div
