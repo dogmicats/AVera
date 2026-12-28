@@ -1311,6 +1311,39 @@ def build_v1_router() -> APIRouter:
 
         return {"ok": True, "current_path": "", "parent_path": "", "roots": roots_out, "entries": flat_entries}
 
+    def confirm_remote(ctx, cfg, root, submitted, previous=None, previous_root=""):
+        from server.providers.emby_jellyfin import UserSelectionError
+
+        old = previous or {}
+        keys = ("base_url", "api_key", "username", "remote_user_id", "remote_server_id")
+        changed = previous is None or previous_root != root or any(cfg.get(k) != old.get(k) for k in keys)
+        explicit = submitted.get("view_selection_explicit") is True
+        if "selected_view_ids" in submitted and submitted["selected_view_ids"] is None and not explicit:
+            if "selected_view_ids" in old:
+                cfg["selected_view_ids"] = old["selected_view_ids"]
+            else:
+                cfg.pop("selected_view_ids", None)
+        views = cfg.get("selected_view_ids")
+        if explicit or views != old.get("selected_view_ids") or (changed and submitted.get("selected_view_ids") is not None):
+            if not isinstance(views, list) or not views or not all(isinstance(v, str) and v.strip() for v in views):
+                raise HTTPException(422, "请至少选择一个要同步的媒体库。")
+        if not changed and not explicit:
+            return
+        base = str(cfg.get("base_url") or root).strip().rstrip("/")
+        old_base = str(old.get("base_url") or previous_root).strip().rstrip("/")
+        if previous is not None and base != old_base and submitted.get("api_key") in (None, "", "****"):
+            raise HTTPException(422, "更换服务器后请重新填写 API 密钥。")
+        if not base or not cfg.get("api_key") or cfg.get("api_key") == "****":
+            raise HTTPException(422, "请先填写 Emby/Jellyfin 服务器地址和 API 密钥。")
+        if not all(submitted.get(k) for k in ("remote_user_id", "remote_server_id")):
+            raise HTTPException(409, "请先预览并重新选择远端用户。")
+        try:
+            ctx.emby_provider.confirm_binding(base, cfg)
+        except UserSelectionError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except (httpx.HTTPError, ValueError) as exc:
+            raise HTTPException(502, "无法核实远端用户，请检查连接后重新预览。") from exc
+
     @router.post("/libraries")
     def register_library(
         payload: LibraryCreatePayload,
@@ -1328,6 +1361,8 @@ def build_v1_router() -> APIRouter:
                                     (payload.library_key, payload.provider)).fetchone()
             root_path_val = local_path(payload.root_path, ctx, prev["root_path"] if prev else "")
         cfg_data = dict(payload.config or {})
+        if payload.provider in ("emby", "jellyfin"):
+            confirm_remote(ctx, cfg_data, root_path_val, payload.config)
         if payload.provider == "virtual":
             cfg_data["is_cloud_mount"] = False
             cfg_data["show_as_media_library"] = True
@@ -1400,21 +1435,26 @@ def build_v1_router() -> APIRouter:
         base_url = (payload.base_url or "").strip()
         api_key = (payload.api_key or "").strip()
         username = (payload.username or "").strip()
+        expected = None
         if payload.library_key and (not api_key or api_key == "****" or not base_url):
             with ctx.db.catalog_db() as conn:
                 row = conn.execute("SELECT root_path, config_json FROM libraries WHERE library_key = ?", (payload.library_key,)).fetchone()
             if row:
                 saved_cfg = json.loads(row["config_json"] or "{}")
-                if not base_url:
-                    base_url = str(saved_cfg.get("base_url") or row["root_path"] or "").strip()
+                old_base = str(saved_cfg.get("base_url") or row["root_path"] or "").strip()
+                base_url = base_url or old_base
                 if not api_key or api_key == "****":
+                    if old_base.rstrip("/") != base_url.rstrip("/"):
+                        raise HTTPException(422, "更换服务器后请重新填写 API 密钥。")
                     api_key = str(saved_cfg.get("api_key") or "").strip()
                 if not username:
                     username = str(saved_cfg.get("username") or "").strip()
+                    if saved_cfg.get("remote_server_id") or saved_cfg.get("remote_user_id"):
+                        expected = (saved_cfg.get("remote_server_id"), saved_cfg.get("remote_user_id"))
         if not base_url or not api_key:
             raise HTTPException(status_code=400, detail="请先填写 Emby/Jellyfin 服务器地址和 API 密钥。")
         try:
-            return ctx.emby_provider.list_views(base_url=base_url, api_key=api_key, username=username)
+            return ctx.emby_provider.list_views(base_url=base_url, api_key=api_key, username=username, expected=expected)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"连接 Emby/Jellyfin 失败：{exc}") from exc
 
@@ -1460,6 +1500,13 @@ def build_v1_router() -> APIRouter:
                 new_root = local_path(rp, ctx, row["root_path"]) if provider in ("local", "strm") else rp
                 if provider in ("emby", "jellyfin"):
                     cfg["base_url"] = new_root
+            if provider in ("emby", "jellyfin"):
+                confirm_remote(ctx, cfg, new_root, payload.config or {}, json.loads(row["config_json"] or "{}"),
+                               row["root_path"])
+                conn.execute("BEGIN IMMEDIATE")
+                fresh = conn.execute("SELECT * FROM libraries WHERE library_key=?", (library_key,)).fetchone()
+                if not fresh or tuple(fresh) != tuple(row):
+                    raise HTTPException(409, "媒体库设置已变化，请刷新后重试。")
             from server.ingest.mounted_exports import configure_request
             configure_request(ctx, cfg, json.loads(row["config_json"] or "{}"), payload.config,
                               library_key=library_key, owner=_admin.user_id, provider=provider,
@@ -1623,8 +1670,12 @@ def build_v1_router() -> APIRouter:
             from server.providers.emby_jellyfin import UserSelectionError
 
             try:
+                if cfg.get("view_selection_explicit") and not cfg.get("selected_view_ids"):
+                    raise HTTPException(422, "请至少选择一个要同步的媒体库。")
                 return ctx.emby_provider.sync_library(
                     library_key=library_key,
+                    expected=ctx.emby_provider.binding(cfg),
+                    library_snapshot=(provider, lib["root_path"], lib["config_json"]),
                     base_url=str(cfg.get("base_url") or lib["root_path"]),
                     api_key=str(cfg.get("api_key") or ""),
                     username=str(cfg.get("username") or ""),
@@ -1637,6 +1688,8 @@ def build_v1_router() -> APIRouter:
                 )
             except UserSelectionError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except httpx.HTTPError as exc:
+                raise HTTPException(502, "无法核实远端用户，请检查连接后重试。") from exc
         if provider == "legacy_amane":
             amane_db = Path(lib["root_path"])
             if amane_db.is_dir():

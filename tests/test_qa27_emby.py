@@ -14,7 +14,7 @@ def test_missing_remote_account_never_imports_first_users_state(api, provider):
     key = "JET-700"
     _source(ctx, _catalog(ctx, key), key)
     url = "http://offline.invalid"
-    config = dict(username="  SEL  ", sync_mode="memory_only")
+    config = dict(username="  SEL  ", sync_mode="memory_only", remote_server_id="server", remote_user_id="two")
     with ctx.db.catalog_db() as db:
         db.execute("INSERT INTO libraries(library_key,name,provider,root_path,config_json,created_at,updated_at) "
                    "VALUES('qa','qa',?,?,?,'then','then')", (provider, url, json.dumps(config)))
@@ -25,7 +25,7 @@ def test_missing_remote_account_never_imports_first_users_state(api, provider):
         path = req.url.path
         calls.append(path)
         if path == "/Users":
-            return httpx.Response(200, json=users)
+            return httpx.Response(200, json=[dict(u, ServerId="server") if isinstance(u, dict) else u for u in users])
         if path.endswith("/Views"):
             return httpx.Response(200, json={"Items": []})
         assert path == "/Users/two/Items"
@@ -57,12 +57,12 @@ def test_missing_remote_account_never_imports_first_users_state(api, provider):
     users.reverse()
     for _ in range(2):
         assert c.post(scan).is_success
-        assert calls[-2:] == ["/Users", "/Users/two/Items"]
+        assert calls[-3:] == ["/Users", "/Users/two/Items", "/Users"]
         assert records() == [[1], [55], [4]]
     users.extend([None, 42, {"Name": 42, "Id": "n"}, {"Name": "Ghost", "Id": []}])
     result = c.post(preview, json=dict(payload, username="sel")).json()
     assert result["users"] == ["First", "Sel"] and result["selected_user"] == "Sel"
-    assert c.post(scan).is_success and calls[-1] == "/Users/two/Items"
+    assert c.post(scan).is_success and calls[-2:] == ["/Users/two/Items", "/Users"]
     users.append({"Name": "sel", "Id": None})
     assert c.post(scan).status_code == 409 and calls[-1] == "/Users"
     users.pop()
@@ -76,3 +76,88 @@ def test_folded_spelling_is_not_identity(names):
     from server.providers.emby_jellyfin import EmbyJellyfinProvider, UserSelectionError
     with pytest.raises(UserSelectionError):
         EmbyJellyfinProvider._pick_user([dict(Name=name, Id=str(i)) for i, name in enumerate(names)], "Straße")
+
+
+@pytest.mark.parametrize("provider", ["emby", "jellyfin"])
+def test_remote_identity_through_save_rescan_and_reselection(api, provider):
+    c, ctx = api
+    base = "http://offline.invalid"
+    key = "SEA-981"
+    _source(ctx, _catalog(ctx, key), key)
+    remote = {"Name": "Casey", "Id": "c", "ServerId": "box"}
+    calls, during = [], []
+
+    def reply(req):
+        calls.append((req.url.path, req.url.params.get("ParentId")))
+        assert req.url.host == "offline.invalid"
+        if req.url.path == "/Users":
+            return httpx.Response(200, json=[remote])
+        if req.url.path.endswith("/Views"):
+            return httpx.Response(200, json={"Items": [dict(Id="v1"), dict(Id="v2")]})
+        if req.url.params.get("Limit") == "0":
+            return httpx.Response(200, json={"TotalRecordCount": 1})
+        assert req.url.path == "/Users/c/Items"
+        if during:
+            during.pop()()
+        row = dict(Id="sample", Name=key, Path=f"/sample/{key}.mp4", RunTimeTicks=1500000000,
+                   UserData=dict(IsFavorite=True, PlaybackPositionTicks=340000000, Rating=8, LastPlayedDate="2025-04-01"))
+        return httpx.Response(200, json={"Items": [row], "TotalRecordCount": 1})
+
+    def memory():
+        with ctx.db.user_db() as db:
+            return [db.execute(f"SELECT count(*) FROM {table} WHERE canonical_key=?", (key,)).fetchone()[0]
+                    for table in ("favorites", "history", "user_ratings")]
+
+    ctx.emby_provider._transport = httpx.MockTransport(reply)
+    libraries = "/api/v1/libraries"
+    preview = libraries + "/emby/preview-views"
+    edit = libraries + "/box"
+    scan = edit + "/scan"
+    params = dict(username="Casey", api_key="synthetic", base_url=base)
+    info = c.post(preview, json=params).json()
+    cfg = dict(params, remote_server_id=info["selected_server_id"], remote_user_id=info["selected_user_id"],
+               selected_view_ids=["v1"], view_selection_explicit=True, sync_mode="memory_only")
+    payload = dict(provider=provider, name="Bridge", library_key="box", root_path=base, config=cfg)
+    remote["Id"] = "new"
+    assert c.post(libraries, json=payload).status_code == 409
+    remote.update(Id="c", ServerId="other")
+    assert c.post(libraries, json=payload).status_code == 409
+    remote["ServerId"] = "box"
+    assert c.post(libraries, json=dict(payload, config=dict(cfg, selected_view_ids=[]))).status_code == 422
+    assert c.post(libraries, json=payload).is_success
+    assert c.put(edit, json={"config": {"selected_view_ids": []}}).status_code == 422
+    assert c.put(edit, json={"name": "rename"}).is_success
+    assert c.post(preview, json={"library_key": "box", "base_url": "http://other.invalid"}).status_code == 422
+    for field, value in (("Id", "new"), ("Name", "Dee"), ("ServerId", "second")):
+        previous = remote[field]
+        remote[field] = value
+        assert c.post(scan).status_code == 409 and calls[-1][0] == "/Users"
+        remote[field] = previous
+    during.append(lambda: remote.update(Id="new"))
+    assert c.post(scan).status_code == 409
+    remote["Id"] = "c"
+
+    def switch():
+        with ctx.db.catalog_db() as db:
+            db.execute("UPDATE libraries SET config_json=? WHERE library_key='box'",
+                       (json.dumps(dict(cfg, selected_view_ids=["v2"])),))
+
+    during.append(switch)
+    assert c.post(scan).status_code == 409
+    assert memory() == [0, 0, 0]
+    assert c.post(scan).is_success and calls[-2] == ("/Users/c/Items", "v2")
+    assert memory() == [1, 1, 1]
+    remote["Id"] = "new"
+    assert c.post(scan).status_code == 409 and memory() == [1, 1, 1]
+    remote["Id"] = "c"
+    for old in [params, dict(params, selected_view_ids=[])]:
+        with ctx.db.catalog_db() as db:
+            db.execute("UPDATE libraries SET config_json=? WHERE library_key='box'", (json.dumps(old),))
+        calls.clear()
+        assert c.post(scan).status_code == 409 and not calls
+        assert c.put(edit, json={"name": "keep"}).is_success
+        info = c.post(preview, json={"library_key": "box", "username": "Casey"}).json()
+        pair = dict(remote_server_id=info["selected_server_id"], remote_user_id=info["selected_user_id"])
+        assert c.put(edit, json={"config": pair}).is_success
+        assert c.post(scan).is_success and calls[-2] == ("/Users/c/Items", None)
+        assert memory() == [1, 1, 1]

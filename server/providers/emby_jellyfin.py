@@ -106,22 +106,54 @@ class EmbyJellyfinProvider:
             return entries[0]
         raise UserSelectionError("无法确认指定的 Emby/Jellyfin 用户，请重新选择用户后再同步。")
 
+    def _remote_user(self, client, base, headers, username, expected=None):
+        response = client.get(f"{base}/Users", headers=headers)
+        response.raise_for_status()
+        users = response.json()
+        chosen = self._pick_user(users, username)
+        uid = chosen["Id"]
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", uid):
+            raise UserSelectionError("无法确认远端用户，请重新选择用户。")
+        server_id = chosen.get("ServerId")
+        if not server_id:
+            info = client.get(f"{base}/System/Info/Public", headers=headers)
+            info.raise_for_status()
+            data = info.json()
+            server_id = data.get("Id") if isinstance(data, dict) else None
+        if not isinstance(server_id, str) or not server_id.strip():
+            raise UserSelectionError("无法确认远端服务器，请检查地址后重新选择用户。")
+        if expected is not None and (server_id, uid) != expected:
+            raise UserSelectionError("远端服务器或用户已变更，请重新选择用户后再同步。")
+        return chosen["Name"].strip(), (server_id, uid), [u["Name"] for u in users if self._valid_user(u)]
+
+    @staticmethod
+    def binding(config):
+        pair = config.get("remote_server_id"), config.get("remote_user_id")
+        if not all(isinstance(v, str) and v.strip() for v in (*pair, config.get("username"))):
+            raise UserSelectionError("请管理员先预览并重新选择远端用户，再同步个人记录。")
+        return pair
+
+    def confirm_binding(self, base_url, config):
+        expected = self.binding(config)
+        base = base_url.rstrip("/")
+        headers = {"X-Emby-Token": config.get("api_key") or ""}
+        with self._client(base) as client:
+            name, _, _ = self._remote_user(client, base, headers, config["username"], expected)
+        config["username"] = name
+
     def list_views(
         self,
         *,
         base_url: str,
         api_key: str,
         username: str = "",
+        expected: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         """Connect read-only to Emby/Jellyfin and return its users & selectable libraries (views)."""
         base = base_url.rstrip("/")
         headers = {"X-Emby-Token": api_key}
         with self._client(base) as client:
-            users_resp = client.get(f"{base}/Users", headers=headers)
-            users_resp.raise_for_status()
-            users = users_resp.json()
-            chosen = self._pick_user(users, username)
-            emby_uid = str(chosen["Id"])
+            name, (server_id, emby_uid), users = self._remote_user(client, base, headers, username, expected)
 
             views_resp = client.get(f"{base}/Users/{emby_uid}/Views", headers=headers)
             views_resp.raise_for_status()
@@ -159,8 +191,10 @@ class EmbyJellyfinProvider:
 
         return {
             "ok": True,
-            "selected_user": str(chosen.get("Name") or ""),
-            "users": [u["Name"] for u in users if self._valid_user(u)],
+            "selected_user": name,
+            "selected_user_id": emby_uid,
+            "selected_server_id": server_id,
+            "users": users,
             "views": views_out,
         }
 
@@ -179,6 +213,8 @@ class EmbyJellyfinProvider:
         sync_mode: str = "full",
         only_jav_pattern: bool = False,
         dedup_existing_local: bool = True,
+        library_snapshot: tuple[str, str, str] | None = None,
+        expected: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         """Read-only sync from Emby/Jellyfin.
 
@@ -199,11 +235,14 @@ class EmbyJellyfinProvider:
         view_ids = [str(v).strip() for v in (selected_view_ids or []) if str(v).strip()]
 
         with self._client(base) as client:
-            users_resp = client.get(f"{base}/Users", headers=headers)
-            users_resp.raise_for_status()
-            users = users_resp.json()
-            chosen = self._pick_user(users, username)
-            emby_uid = str(chosen["Id"])
+            if library_snapshot is not None:
+                if expected is None:
+                    raise UserSelectionError("请管理员重新选择远端用户。")
+                _, (_, emby_uid), _ = self._remote_user(client, base, headers, username, expected)
+            else:
+                users_resp = client.get(f"{base}/Users", headers=headers)
+                users_resp.raise_for_status()
+                emby_uid = self._pick_user(users_resp.json(), username)["Id"]
 
             fetched: list[dict[str, Any]] = []
             seen_ext_ids: set[str] = set()
@@ -254,6 +293,10 @@ class EmbyJellyfinProvider:
                 if limit > 0 and len(fetched) >= limit:
                     break
 
+            # No personal writes until the same remote identity is confirmed after paging.
+            if library_snapshot is not None:
+                self._remote_user(client, base, headers, username, expected)
+
         now = utc_now_iso()
         items_synced = 0
         sources_deduped_local = 0
@@ -266,6 +309,13 @@ class EmbyJellyfinProvider:
         ratings_imported = 0
 
         with self.db.catalog_db() as cconn, self.db.user_db() as uconn:
+            if library_snapshot is not None:
+                cconn.execute("BEGIN IMMEDIATE")
+                current = cconn.execute(
+                    "SELECT provider,root_path,config_json FROM libraries WHERE library_key=?", (library_key,)
+                ).fetchone()
+                if not current or tuple(current) != library_snapshot:
+                    raise UserSelectionError("媒体库设置已变化，请确认用户后重新同步。")
             # Build fast lookup maps for path-first + filename + canonical_key dedup matching
             existing_by_path: dict[str, tuple[int, str]] = {}
             existing_by_basename: dict[str, list[tuple[int, str]]] = {}
