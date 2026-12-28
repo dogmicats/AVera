@@ -3049,6 +3049,18 @@
             }
           },
           {
+            "name": "w",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1920,
+              "minimum": 0,
+              "default": 0,
+              "title": "W"
+            }
+          },
+          {
             "name": "exp",
             "in": "query",
             "required": false,
@@ -6575,8 +6587,18 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "minimum": 0,
+              "minimum": -1,
               "title": "Still Index"
+            }
+          },
+          {
+            "name": "u",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "U"
             }
           }
         ],
@@ -7223,6 +7245,18 @@
               "type": "integer",
               "default": 0,
               "title": "V"
+            }
+          },
+          {
+            "name": "w",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1920,
+              "minimum": 0,
+              "default": 0,
+              "title": "W"
             }
           }
         ],
@@ -31588,6 +31622,16 @@
             }
           },
           {
+            "name": "still",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Still"
+            }
+          },
+          {
             "name": "reader",
             "in": "query",
             "required": false,
@@ -31674,6 +31718,16 @@
               "type": "integer",
               "default": 0,
               "title": "T"
+            }
+          },
+          {
+            "name": "still",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Still"
             }
           },
           {
@@ -42853,6 +42907,13 @@
           "query": {
             "$ref": "#/components/schemas/server__api__v1__gallery__Selection"
           },
+          "seed": {
+            "type": "integer",
+            "maximum": 999999.0,
+            "minimum": 0.0,
+            "title": "Seed",
+            "default": 0
+          },
           "focus": {
             "anyOf": [
               {
@@ -43511,6 +43572,13 @@
           },
           "query": {
             "$ref": "#/components/schemas/server__api__v1__gallery__Selection"
+          },
+          "seed": {
+            "type": "integer",
+            "maximum": 999999.0,
+            "minimum": 0.0,
+            "title": "Seed",
+            "default": 0
           },
           "focus": {
             "anyOf": [
@@ -44528,6 +44596,20 @@
       },
       "CreatorSniffPayload": {
         "properties": {
+          "public_sources": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Public Sources"
+          },
           "limit": {
             "type": "integer",
             "maximum": 100.0,
@@ -44978,13 +45060,6 @@
       },
       "DiscoverSniffPayload": {
         "properties": {
-          "limit": {
-            "type": "integer",
-            "maximum": 100.0,
-            "minimum": 1.0,
-            "title": "Limit",
-            "default": 20
-          },
           "public_sources": {
             "anyOf": [
               {
@@ -44999,6 +45074,13 @@
               }
             ],
             "title": "Public Sources"
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "default": 20
           },
           "name": {
             "type": "string",
@@ -50389,6 +50471,12 @@
           "limit": {
             "title": "Limit",
             "default": 50
+          },
+          "provider": {
+            "type": "string",
+            "maxLength": 64,
+            "title": "Provider",
+            "default": ""
           },
           "item_ids": {
             "items": {
