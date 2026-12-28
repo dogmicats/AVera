@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:ui';
+import 'package:path_provider/path_provider.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +9,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import '../core/api_client.dart';
 import '../core/playback_subtitles.dart';
+import '../core/offline_playback.dart';
 import '../core/app_state.dart';
 import '../core/experience_focus.dart';
 import '../core/formatters.dart';
@@ -39,6 +41,7 @@ class AveraPlayerPage extends StatefulWidget {
     required this.title,
     required this.streamUrl,
     this.fileKey = '',
+    this.offline = false,
     this.fileName = '',
     this.sourceTitle = '',
     this.isPart = false,
@@ -55,6 +58,7 @@ class AveraPlayerPage extends StatefulWidget {
   final String title;
   final String streamUrl;
   final String fileKey;
+  final bool offline;
   final String fileName;
   final String sourceTitle;
   final bool isPart;
@@ -79,6 +83,8 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   AveraApiClient? _boundApi;
   String _boundSessionKey = '';
   String _boundDisplayName = '';
+  String _boundLocalScope = '';
+  bool get _isOffline => widget.offline || OfflinePlayback.looksLocal(widget.streamUrl);
   late PlaybackProgressStateMachine _progressMachine;
   int _opGeneration = 0;
   bool _exiting = false;
@@ -147,7 +153,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     final app = _boundApp;
     final api = _boundApi;
     if (app == null || api == null) return true;
-    if (!app.isLoggedIn) return false;
+    if (_isOffline ? (!app.api.hasAuth || app.localScope.isEmpty || app.localScope != _boundLocalScope) : !app.isLoggedIn) return false;
     if (!identical(app.api, api)) return false;
     if (api.sessionKey != _boundSessionKey) return false;
     if (_boundDisplayName.isNotEmpty &&
@@ -306,6 +312,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     _boundApi = app.api;
     _boundSessionKey = app.api.sessionKey;
     _boundDisplayName = app.displayName;
+    _boundLocalScope = app.localScope;
   }
 
   void _onSessionInvalidated() {
@@ -414,6 +421,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   }
 
   bool _canWriteHistory() {
+    if (_isOffline) return false;
     final app = _boundApp;
     final api = _boundApi;
     if (app == null || api == null) return false;
@@ -452,23 +460,37 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     }
 
     if (widget.reusedPlayer == null) {
+      PlaybackSource source;
       try {
-        await app.api.preferLanForPlay();
-      } catch (_) {}
+        source = await PlaybackSource.prepare(
+          offline: _isOffline, raw: widget.streamUrl, token: app.api.token,
+          local: () async {
+          final docs = await getApplicationDocumentsDirectory();
+          return OfflinePlayback.verifiedUri(
+            raw: widget.streamUrl, scope: app.localScope, documentsPath: docs.path,
+            canonicalKey: widget.canonicalKey, fileKey: widget.fileKey, tasks: app.offlineTasks,
+          );
+          },
+          remote: () async {
+            try { await app.api.preferLanForPlay(); } catch (_) {}
+            return app.api.resolveUrl(widget.streamUrl);
+          },
+        );
+      } catch (e) {
+        if (_isOpActive(gen)) setState(() => _errorText = e is FormatException ? e.message : '离线文件无法打开');
+        return;
+      }
       if (!_isOpActive(gen)) return;
-      final url = app.api.resolveUrl(widget.streamUrl);
+      final url = source.uri;
       if (url.trim().isEmpty) {
         _handleProgressUpdate(_progressMachine.onError('file not found'), gen);
         return;
       }
-      final headers = <String, String>{
-        if (app.api.token.isNotEmpty) 'Authorization': 'Bearer ${app.api.token}',
-      };
       final start = _progressMachine.initialMediaStart;
       final shouldPlay = !_screenLockedOff && !_backgroundSafePaused;
       try {
         await _player.open(
-          Media(url, httpHeaders: headers, start: start),
+          Media(url, httpHeaders: source.headers, start: start),
           play: shouldPlay,
         );
       } catch (e) {
@@ -489,7 +511,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
       _startAndroidVoProbeLoop(gen);
       unawaited(_probeAndroidVideoOutput(gen));
     }
-    _loadServerSubtitles(gen);
+    if (!_isOffline) _loadServerSubtitles(gen);
   }
 
   void _startAndroidVoProbeLoop(int gen) {

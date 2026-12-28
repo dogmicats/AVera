@@ -298,7 +298,7 @@ class OfflinePage extends StatelessWidget {
                                     onPressed: () => Navigator.of(context).push(
                                       MaterialPageRoute(
                                         builder: (_) => AveraPlayerPage(
-                                          canonicalKey: t.canonicalKey, number: t.number, title: t.title, streamUrl: t.localPath, fileKey: t.fileKey,
+                                          canonicalKey: t.canonicalKey, number: t.number, title: t.title, streamUrl: t.localPath, fileKey: t.fileKey, offline: true,
                                         ),
                                       ),
                                     ),
