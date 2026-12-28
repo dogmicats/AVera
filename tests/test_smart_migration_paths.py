@@ -1239,6 +1239,8 @@ def test_actor_avatar_signing_slimmer_protection_fanart_fallback_emby_views_and_
         # 4. Verify Emby list_views NSFW classification & memory_only hybrid sync (zero dupes, zero mainstream movies!)
         def _mock_emby(request: httpx.Request) -> httpx.Response:
             path = request.url.path
+            if path.endswith("/System/Info/Public"):
+                return httpx.Response(200, json={"Id": "migration-server"})
             if path.endswith("/Users"):
                 return httpx.Response(200, json=[{"Id": "u1", "Name": "owner"}])
             if path.endswith("/Views"):
@@ -1270,6 +1272,7 @@ def test_actor_avatar_signing_slimmer_protection_fanart_fallback_emby_views_and_
 
         emby_p = EmbyJellyfinProvider(ctx.db, ctx.proxy_router, ctx.path_mapper, transport=httpx.MockTransport(_mock_emby))
         vinfo = emby_p.list_views(base_url="http://emby.local:8096", api_key="k1")
+        assert (vinfo["selected_server_id"], vinfo["selected_user_id"]) == ("migration-server", "u1")
         vmap = {v["id"]: v for v in vinfo["views"]}
         assert vmap["v-jav"]["suggested_nsfw"] is True
         assert vmap["v-jav"]["item_count"] == 3210
