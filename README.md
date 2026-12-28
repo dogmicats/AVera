@@ -46,7 +46,9 @@
 **AVera** 是一款运行在你自己 Windows 电脑或 NAS 上的私人成人影音库——把散落硬盘的视频收拢成完整的作品档案，让收藏、挑片与重温都成为享受。
 
 > [!NOTE]
-> 当前首版安装包暂未开放下载；本地克隆仓库后，也可直接用浏览器打开 `showcase/index.html` 离线浏览完整官网导览。
+> **[下载 AVera 1.0.0](https://github.com/dogmicats/AVera/releases/tag/v1.0.0)** · [安装指南](https://dogmicats.github.io/AVera/guide.html) · [交给 AI 安装](https://github.com/dogmicats/AVera/releases/download/v1.0.0/AVera-install.txt)
+>
+> 本地克隆仓库后，也可直接用浏览器打开 `showcase/index.html` 离线浏览完整官网导览。
 
 ---
 
@@ -357,7 +359,7 @@ NSFW 内容的公开资料天然残缺——影片标签笼统、各站信息零
 <a name="availability"></a>
 ## 安装、搬家与发布进度
 
-首版发布后，按你的片库位置选一条路即可开始，**原影片全程留在原目录**：
+按你的片库位置选一条路即可开始，**原影片全程留在原目录**：
 
 | 你的影片在哪儿 | 怎么上手 | 说明 |
 | :--- | :--- | :--- |
@@ -365,7 +367,7 @@ NSFW 内容的公开资料天然残缺——影片标签笼统、各站信息零
 | **家里的 NAS** | [用 Docker Compose 只读挂载 →](https://dogmicats.github.io/AVera/guide.html#nas) | 媒体目录 `:ro` 只读挂载；支持多用户分账号独立收藏、进度与推荐 |
 | **已有旧片库** | [三步搬家 →](https://dogmicats.github.io/AVera/features.html#migration) · [升级与回退 →](https://dogmicats.github.io/AVera/guide.html#upgrade) | 支持从 **Emby / Jellyfin / Jvedio / Amane** 迁入已有记录；已接入更新助手的片库可预约今晚空闲时升级 |
 
-- **在线与离线预览**：当前首版安装包暂未开放下载；你可以直接访问 [AVera 官网导览](https://dogmicats.github.io/AVera/) 或查看 [发布进度](https://dogmicats.github.io/AVera/release.html)（克隆仓库后也可直接用浏览器打开本地 `showcase/index.html` 离线浏览）。
+- **在线与离线预览**：你可以直接访问 [AVera 官网导览](https://dogmicats.github.io/AVera/) 或查看 [各平台下载](https://dogmicats.github.io/AVera/release.html)（克隆仓库后也可直接用浏览器打开本地 `showcase/index.html` 离线浏览）。
 - **按需开启大模型玩法**：建库、检索、播放、收藏与跨端续看即装即用；想体验简介补译、剧情拆章与视觉小说时，再在设置中接入你自己的大语言模型。
 
 ---

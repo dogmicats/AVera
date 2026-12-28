@@ -21,7 +21,7 @@ AVera 1.0.0 的 Windows 服务端、Windows 桌面、Android 和鸿蒙候选共�
 | 交付物 | 已知证据 | 正式分发前怎样收口 |
 | --- | --- | --- |
 | Windows 本机包 | 运行时保留 Python 许可和依赖原文，另附 certifi、tqdm 对应源码。使用 OpenCV 的图像处理能力，打包时排除可选的视频读写插件。 | 解包确认 cv2 图像解码与 YuNet 仍能使用，核对版本、原文和源码附件。 |
-| 容器 | `deploy/Dockerfile` 已通过 `tools/release_files.py` 显式带入根 `LICENSE`、`YuNet-MIT.txt`、`tokenizers-Apache-2.0.txt`，并在镜像内自动写出 Python 包、系统包与 FFmpeg 构建信息清单。 | 正式发版前逐架构核对最终镜像里的清单与适用许可，并验证无登录匿名拉取。 |
+| 容器 | `deploy/Dockerfile` 已通过 `tools/release_files.py` 显式带入根 `LICENSE`、`YuNet-MIT.txt`、`tokenizers-Apache-2.0.txt`，并在镜像内自动写出 Python 包、系统包与 FFmpeg 构建信息清单。 | [Docker 组件、许可及源码清单](https://github.com/dogmicats/AVera/releases/download/v1.0.0/AVera-1.0.0-docker-notices.zip)覆盖 amd64 和 arm64。 |
 | Windows / macOS 桌面客户端 | Windows 固定 mpv-winbuild 的 LGPL x64 版本，构建时验证上游压缩包与 DLL。macOS 依赖本机安装的库。 | 每次核实实装库、对应源码、编译参数及随附许可。macOS 必须单独核对，不能照搬 Windows 的结论。 |
 | HarmonyOS / Flutter | 需按最终选入的播放库、原生依赖和字体复核。Flutter 声明见 `apps/mobile/pubspec.yaml:20–22`。 | 对真实签名包留档，逐个确认许可证、署名、适用的源码和再分发条件。不要把桌面包的核查结论用在移动包上。 |
 

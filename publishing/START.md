@@ -2,7 +2,7 @@
 
 **选一个影片目录就能建库。** AVera 会按番号匹配作品，优先导入视频旁的 NFO。文件留在原处，封面和观影记录另存。
 
-首版暂未开放下载，以下按发布后的使用顺序整理。用浏览器打开 [showcase/index.html](../showcase/index.html)，可以[按章节看完整影片](../showcase/index.html#film)、切到[30 秒版](../showcase/index.html#trailer)，也能[试读《十日之约》](../showcase/index.html#novel)。
+[下载 AVera 1.0.0](https://github.com/dogmicats/AVera/releases/tag/v1.0.0)。用浏览器打开 [showcase/index.html](../showcase/index.html)，可以[按章节看完整影片](../showcase/index.html#film)、切到[30 秒版](../showcase/index.html#trailer)，也能[试读《十日之约》](../showcase/index.html#novel)。
 
 [Windows 电脑](#windows) · [家用 NAS](#nas) · [自动升级](#backup) · [让 AI 安装](#ai-install) · [添加片源](#library) · [自动补资料和字幕](#enrich) · [挑片](#choose) · [常见问题](#help)
 
@@ -28,7 +28,7 @@
 <a name="windows"></a>
 ## 影片就在这台 Windows 电脑上
 
-1. 将 **Windows 本机版** 解压到可写的独立目录，例如 `D:\AVera`。
+1. 将 [Windows 本机版](https://github.com/dogmicats/AVera/releases/download/v1.0.0/AVera-1.0.0-Windows-Server-x64.zip) 解压到可写的独立目录，例如 `D:\AVera`。
 2. 运行 `AVera.exe`，在自动打开的网页里创建管理员账号。
 3. 在首页的 **管理片源** 里[添加影片目录](#library)。关闭网页后程序还在运行，可以从系统托盘重开或退出。
 
@@ -41,7 +41,7 @@
 
 家里的电脑和手机可以共用 NAS 上的片库。新装前先选好以后怎么更新。
 
-- **想在 AVera 里预约升级**　等官方提供适合你设备、带更新助手的版本。全新安装可用配套的[托管安装模板](../deploy/compose.managed.yml)。用发布说明提供的镜像校验值填写 `AVERA_MANAGER_SHA256`，已有影片文件夹填入 `AVERA_MEDIA_LOCAL_DIR`。单独保留 `avera_managed` 数据卷，影片目录保持只读。缺少配套文件或校验值就先停下。不要用这个模板覆盖旧片库。
+- **想在 AVera 里预约升级**　在[发行页](https://github.com/dogmicats/AVera/releases/tag/v1.0.0)选托管版镜像和配套的离线 Compose 包，按包内说明安装。从镜像仓库全新安装可用配套的[托管安装模板](../deploy/compose.managed.yml)。1.0.0 的镜像摘要为 `AVERA_MANAGER_SHA256=7d97797f64af9c03586f6576e080b9a7dcddaa5b2b30781137447860b0cfb504`，已有影片文件夹填入 `AVERA_MEDIA_LOCAL_DIR`。单独保留 `avera_managed` 数据卷，影片目录保持只读。缺少配套文件或校验值就先停下。不要用这个模板覆盖旧片库。
 - **自己管理更新**　以下步骤适用于普通安装。已有片库请看[升级与回退](#backup)。
 
 1. 按 NAS 处理器架构选择镜像，把同版本的 [Compose 文件](../deploy/compose.standalone.yml) 放进独立项目目录。正式部署时按发布说明固定镜像版本。

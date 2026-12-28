@@ -1,0 +1,79 @@
+name: Publish AVera guide
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: read
+concurrency:
+  group: avera-pages
+  cancel-in-progress: false
+jobs:
+  package:
+    if: >-
+      github.repository == 'dogmicats/AVera' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Validate and copy only reviewed website files
+        run: python -B publishing/check.py --export "$RUNNER_TEMP/avera-site"
+      - name: Attach the verified signed server feed from this release
+        shell: bash
+        run: |
+          python -B - <<'PY'
+          import hashlib, io, os, pathlib, urllib.request, zipfile, datetime
+          from pathlib import Path
+          dest=Path(os.environ['RUNNER_TEMP'])/'avera-site'
+          if not (dest/'index.html').is_file() or (dest/'updates').exists(): raise SystemExit('Check site export')
+          if datetime.datetime.now(datetime.timezone.utc)>=datetime.datetime.fromisoformat('2027-06-26T11:18:11+08:00'): raise SystemExit('Refresh signed feed before deploying Pages')
+          with urllib.request.urlopen('https://github.com/dogmicats/AVera/releases/download/v1.0.0/AVera-1.0.0-update-feed.zip',timeout=60) as response:
+              data=response.read(20000000)
+          if hashlib.sha256(data).hexdigest()!='94a17d038bebe39a2b37b0d570e5eac7be3f9b68b0855216eed36aa9f24bcde0': raise SystemExit('Unexpected feed asset')
+          expected={
+              "updates/v1/stable/linux-aarch64-py312/a6536c5d3adc5875dd4f66bbd51d8ab7263c05d6a47411cddefbbdd87cd3cbb9.json": "0b6e8ce19a46549038bc63d0f03906dfe5de810bb4f475ef03513dd4135692a7",
+              "updates/v1/stable/linux-aarch64-py312/a6536c5d3adc5875dd4f66bbd51d8ab7263c05d6a47411cddefbbdd87cd3cbb9.sig": "e1706f3277bf1c4604782132d0799f19d8cf7b61b9755f25f67b82f7ba3ff335",
+              "updates/v1/stable/linux-aarch64-py312/a6536c5d3adc5875dd4f66bbd51d8ab7263c05d6a47411cddefbbdd87cd3cbb9.zip": "a6536c5d3adc5875dd4f66bbd51d8ab7263c05d6a47411cddefbbdd87cd3cbb9",
+              "updates/v1/stable/linux-aarch64-py312/channel.json": "8f8e98ec376d237147dfbb75692cb5eb0459a4c64c05a890719bf143484c8922",
+              "updates/v1/stable/linux-aarch64-py312/channel.sig": "b49ec3d937914a6cf533ab70388ddc7f11f8534ad9e4ccd3b9a01d260a53d3bb",
+              "updates/v1/stable/linux-x86_64-py312/a6536c5d3adc5875dd4f66bbd51d8ab7263c05d6a47411cddefbbdd87cd3cbb9.json": "0be91bfce503f852a14af7d7a00b57fd04b78565f7b94387193bd869a005ac99",
+              "updates/v1/stable/linux-x86_64-py312/a6536c5d3adc5875dd4f66bbd51d8ab7263c05d6a47411cddefbbdd87cd3cbb9.sig": "a63e64c908488769d9808f000782c92ff71721be58e428651351789b4e4bdde9",
+              "updates/v1/stable/linux-x86_64-py312/a6536c5d3adc5875dd4f66bbd51d8ab7263c05d6a47411cddefbbdd87cd3cbb9.zip": "a6536c5d3adc5875dd4f66bbd51d8ab7263c05d6a47411cddefbbdd87cd3cbb9",
+              "updates/v1/stable/linux-x86_64-py312/channel.json": "b0ba91a642e4f4709e024d7dd123a97ea9dc92358a60217d9ebf0267c9cb1abc",
+              "updates/v1/stable/linux-x86_64-py312/channel.sig": "b382e88cbe9241409a8cdd6ce8fb60a35f14074d09db2fd5c87e5530eb6b9117",
+              "updates/v1/stable/win32-amd64-py314/a6536c5d3adc5875dd4f66bbd51d8ab7263c05d6a47411cddefbbdd87cd3cbb9.json": "d6982f84a2c27ef1a79a78135a30d72ff81b80f1e1b79dc9e5f9a9567a177557",
+              "updates/v1/stable/win32-amd64-py314/a6536c5d3adc5875dd4f66bbd51d8ab7263c05d6a47411cddefbbdd87cd3cbb9.sig": "73ef390a63f88656a2f63dcabab12b82e9c5164881a1555b4d430855bb6a142b",
+              "updates/v1/stable/win32-amd64-py314/a6536c5d3adc5875dd4f66bbd51d8ab7263c05d6a47411cddefbbdd87cd3cbb9.zip": "a6536c5d3adc5875dd4f66bbd51d8ab7263c05d6a47411cddefbbdd87cd3cbb9",
+              "updates/v1/stable/win32-amd64-py314/channel.json": "6ab012caf4c9d071056afca30053cd4609387d1ea143c01a64564e40d234df16",
+              "updates/v1/stable/win32-amd64-py314/channel.sig": "d1e01c9de8e4a9ae013bed8f3ff8303b5e9bcc982e9d6b849385b570c0547f44"
+          }
+          with zipfile.ZipFile(io.BytesIO(data)) as archive:
+              if sorted(archive.namelist())!=sorted(expected): raise SystemExit('Check feed layout')
+              for name,digest in expected.items():
+                  content=archive.read(name)
+                  if hashlib.sha256(content).hexdigest()!=digest: raise SystemExit('Check feed file')
+                  target=dest/name
+                  target.parent.mkdir(exist_ok=True,parents=True)
+                  with target.open('xb') as h: h.write(content)
+          PY
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: ${{ runner.temp }}/avera-site
+  deploy:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

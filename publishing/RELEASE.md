@@ -1,4 +1,4 @@
-# AVera 首版预告 · 以作品为主体的自托管成人影音库
+# AVera v1.0.0 · 以作品为主体的自托管成人影音库
 
 **一部作品可以先收藏，再等片源。收到几个版本，都放在同一张海报下。**
 
@@ -10,7 +10,7 @@ AVera 在你的 Windows 电脑或 NAS 上运行。收藏和评分跟随作品，
 
 ![片库里的三部作品都标着「仅有资料」](../showcase/assets/catalogue-only.png)
 
-> **暂未开放下载。** 克隆仓库后可以直接用浏览器打开 `showcase/index.html` 离线观看。
+> **[下载 AVera 1.0.0](https://github.com/dogmicats/AVera/releases/tag/v1.0.0)** · [完整校验表](https://github.com/dogmicats/AVera/releases/download/v1.0.0/SHA256SUMS)。 克隆仓库后可以直接用浏览器打开 `showcase/index.html` 离线观看。
 
 ## 01　建库
 
@@ -108,6 +108,6 @@ MCP 可以按连接授予只读、整理片库或管理服务权限。要助手�
 | Windows 电脑 | [本机版](START.md#windows) | 解压到单独的可写目录。 |
 | 家里的 NAS | [Docker](START.md#nas) | 影片只读挂载，数据库和资料目录单独可写。 |
 
-首版开放后按系统和处理器选择安装包，核对 SHA-256。可把[安装说明交给自己的 AI](START.md#ai-install)。已接入更新助手的片库可以[预约今晚空闲时升级](START.md#backup)，每次只预约当前版本。升级前检查备份，完成后核对实际运行版本、收藏和续播。
+按系统和处理器选择安装包，核对 SHA-256。可把[安装说明交给自己的 AI](START.md#ai-install)。已接入更新助手的片库可以[预约今晚空闲时升级](START.md#backup)，每次只预约当前版本。升级前检查备份，完成后核对实际运行版本、收藏和续播。
 
 [常见问题](START.md#help) · [反馈与隐私](COMMUNITY.md) · [第三方说明](NOTICES.md)
