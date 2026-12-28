@@ -1222,7 +1222,8 @@ class UnifiedQueryBuilder:
         sub_raw = str(params.get("sub") or params.get("has_subtitle") or "").strip().lower()
         multi_raw = str(params.get("multi") or "").strip()
         online_only = str(params.get("online_only") or "").strip().lower() in ("1", "true", "yes")
-        scoped_online = bool(req_lib_keys) and (online_only or stock == "online")
+        scoped_online = ((bool(req_lib_keys) and (online_only or stock == "online"))
+                         or (online_only and stock in ("local", "strm", "remote")))
         non_std_raw = params.get("non_standard")
         year_from, year_to = year_bounds(params.get("year_from"), params.get("year_to"))
         min_score = 0.0
@@ -1333,7 +1334,7 @@ class UnifiedQueryBuilder:
                     rel_rank, reasons = match
 
                 if lazy:
-                    # One visible file cannot borrow availability from another library.
+                    # One visible file cannot borrow availability from another library or source type.
                     # Resolve ambiguous candidates before counting or slicing the page.
                     if scoped_online and (sinfo["count"] > 1 or len(sinfo["base_libs"]) > 1):
                         snap["hydrate_sources"](sinfo)

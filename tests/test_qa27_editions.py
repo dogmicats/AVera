@@ -69,3 +69,25 @@ def test_library_online_before_count_and_pagination(api):
         assert not c.get(path, params=params, headers=reader).json()["items"]
         params["library_key"] = "east"
         assert c.get(path, params=params, headers=reader).json()["total"] == 3
+
+
+def test_online_filter_uses_the_requested_kind_before_pagination(api):
+    from server.providers.base import upsert_catalog_source
+    c, ctx = api
+    for i, (local, remote) in enumerate([(True, False), (False, True), (True, True)], 1):
+        key = f"LAND-{800+i}"
+        iid = _catalog(ctx, key)
+        _source(ctx, iid, key, online=local, library="east")
+        with ctx.db.catalog_db() as db:
+            upsert_catalog_source(db, item_id=iid, library_key="west", provider="strm",
+                                  file_path=f"/west/{key}.strm", stream_ref=f"https://offline.invalid/{key}",
+                                  is_strm=True, is_online=remote)
+    for path in ("/api/v1/catalog/items", "/api/user/browse"):
+        for stock, ids in (("local", [801, 803]), ("remote", [802, 803]), ("strm", [802, 803])):
+            params = dict(stock=stock, sort="number", order="asc")
+            assert c.get(path, params=params).json()["total"] == 3
+            for i, n in enumerate(ids):
+                page = c.get(path, params=dict(params, online_only=1, limit=1, offset=i)).json()
+                assert page["total"] == 2
+                assert page["items"][0]["canonical_key"] == f"LAND-{n}"
+                assert page["items"][0]["file_fact"]["online"]
