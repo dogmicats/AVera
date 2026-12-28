@@ -531,15 +531,22 @@ def _companion_stem_candidates(stem: str) -> list[str]:
     return out
 
 
+def _companion_suffixes(stem: str, stems: list[str]):
+    candidates = _companion_stem_candidates(stem)
+    for name in stems:
+        for candidate in candidates:
+            if name == candidate or name.startswith((
+                candidate + ".", candidate + "_", candidate + "-zh", candidate + "-chs",
+                candidate + "-cht", candidate + "-cn",
+            )):
+                yield name[len(candidate):]
+                break
+
+
 def _has_companion_subtitle(video_path: Path, snap: _DirSnapshot | None = None) -> bool:
-    candidates = _companion_stem_candidates(video_path.stem)
     if snap is None:
         snap = _scan_dir_once(video_path.parent, {})
-    return any(
-        s == stem or s.startswith((stem + ".", stem + "_", stem + "-zh", stem + "-chs", stem + "-cht", stem + "-cn"))
-        for stem in candidates
-        for s in snap.subtitle_stems
-    )
+    return next(_companion_suffixes(video_path.stem, snap.subtitle_stems), None) is not None
 
 
 def has_zh_companion(stem: str, stems: list[str]) -> bool:
@@ -1086,13 +1093,21 @@ class LocalDirProvider:
                     if structured.get(key) and not nfo.get(key):
                         nfo[key] = structured[key]
             poster, fanart, stills = _find_companion_art(file_path, parent_snap, canonical_key=identity.canonical_key)
-            has_sub = _has_companion_subtitle(file_path, parent_snap)
+            suffixes = list(_companion_suffixes(file_path.stem, parent_snap.subtitle_stems))
+            has_sub = bool(suffixes)
             vtags = list(identity.version_tags)
             if has_sub:
-                media_info["zh_subtitle"] = ("中字" in vtags or "SUB" in vtags or
-                                             has_zh_companion(file_path.stem, parent_snap.subtitle_stems))
-            if has_sub and media_info["zh_subtitle"] and "中字" not in vtags:
-                vtags.append("中字")
+                zh = ("中字" in vtags or "SUB" in vtags or
+                      has_zh_companion(file_path.stem, parent_snap.subtitle_stems))
+                if zh:
+                    media_info["zh_subtitle"] = True
+                    if "中字" not in vtags:
+                        vtags.append("中字")
+                elif all(re.fullmatch(r"[._](?:en|eng|ja|jpn|ko|kor)(?:[._-](?:forced|default|sdh))?", suffix)
+                         for suffix in suffixes):
+                    # A single unlabelled companion makes the language uncertain.
+                    media_info["zh_subtitle"] = False
+                    media_info["sidecar_languages_known"] = True
 
             source_provider = "strm" if is_strm else ("local" if provider_name in ("local", "strm") else provider_name)
 

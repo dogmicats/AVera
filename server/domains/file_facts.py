@@ -104,6 +104,11 @@ class Evidence:
         subtitles = bool(row["has_external_sub"]) or bool({"CHS", "CHT", "SUB", "中字"}.intersection(tags))
         marks = compute_marks(tags, subtitles)
         info = json.loads(row["media_info_json"] or "{}")
+        # Older directory scans wrote False for every companion without a
+        # Chinese suffix. Keep explicit language facts from other providers.
+        legacy_sidecar = (row["has_external_sub"] and row["provider"] in ("local", "strm")
+                          and ("container" in info or info.get("strm_zero_probe"))
+                          and info.get("sidecar_languages_known") is not True)
         obs = self.observed.get(sid)
         size, seconds = row["file_size"], display_duration(row)
         width, height, codec = row["video_width"], row["video_height"], info.get("codec")
@@ -167,7 +172,7 @@ class Evidence:
                     added_at=(obs["replaced_at"] if obs else "") or row["created_at"] or "",
                     missing=bool(obs and obs["missing_at"] and not row["is_online"]))
         return dict(fact=data, id=sid, library_key=row["library_key"], file_path=row["file_path"], tags=tuple(marks),
-                    no_zh_subtitle=info.get("zh_subtitle") is False,
+                    no_zh_subtitle=info.get("zh_subtitle") is False and not legacy_sidecar,
                     no_subtitle=info.get("zh_subtitle") is False and not subtitles,
                     kind=kind, rel=relative, provider=row["provider"])
 

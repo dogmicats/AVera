@@ -60,3 +60,36 @@ def test_foreign_subtitles_are_not_absent_and_unknown_is_neither(api):
         r = c.post("/api/v1/search/smart", json={"q": text, "interpret": False})
         assert r.is_success
         assert {i["canonical_key"] for i in r.json()["films"]} == (set() if text == "无字幕" else {"FIND-353"})
+
+
+def test_directory_language_evidence_survives_unknown_legacy_and_mixed_companions(api, tmp_path):
+    from server.providers.local_dir import LocalDirProvider
+
+    client, ctx = api
+    directory = tmp_path / "sample"
+    directory.mkdir()
+    with ctx.db.catalog_db() as db:
+        db.execute("INSERT INTO libraries(library_key,name,provider,root_path,created_at,updated_at) "
+                   "VALUES('side','side','local',?,'now','now')", (str(directory),))
+    for i, suffixes in enumerate([[".en"], [""], [".en", ""], [".zh"], [], [".en", ".zh"]], 1):
+        key = f"BANK-{460+i}"
+        (directory / (key + ".strm")).write_text("https://media.invalid/film.mp4", encoding="utf8")
+        for suffix in suffixes:
+            (directory / (key + suffix + ".srt")).write_text("1\n00:00:00,500 --> 00:00:02,000\nHi\n", encoding="utf8")
+    assert LocalDirProvider(ctx.db).scan_library("side", directory)["scanned"] == 6
+
+    def keys(q):
+        result = client.post("/api/v1/search/smart", json={"q": q, "interpret": False})
+        return {item["canonical_key"] for item in result.json()["films"]}
+
+    assert keys("无中字") == {"BANK-461"}
+    assert keys("中文字幕") == {"BANK-464", "BANK-466"}
+    assert not keys("无字幕")
+    # Simulate old directory scans. The previous false did not distinguish an
+    # English suffix from no language suffix on either local or STRM sources.
+    with ctx.db.catalog_db() as db:
+        for suffix, info, provider in [(462, {"strm_zero_probe": True}, "strm"), (463, {"container": "mp4"}, "local")]:
+            db.execute("UPDATE catalog_sources SET media_info_json=?, provider=? WHERE file_path LIKE ?",
+                       (json.dumps(dict(info, zh_subtitle=False)), provider, f"%BANK-{suffix}.strm"))
+    assert keys("不要中字") == {"BANK-461"}
+    assert not keys("无字幕")
