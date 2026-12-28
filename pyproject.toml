@@ -17,6 +17,7 @@ dependencies = [
     "cryptography>=44.0.0",
     "pillow>=10.0.0",
     "python-multipart>=0.0.9",
+    "tzdata; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]

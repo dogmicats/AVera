@@ -1,6 +1,7 @@
 """The filesystem belongs to the selected service, not to the client running the UI."""
 import os
 
+import httpx
 import pytest
 
 from server.providers.install_paths import folder_path, installation_mode
@@ -63,5 +64,26 @@ def test_only_local_path_change_uses_the_deployments_own_rules(api, mode, bad, g
         ctx.settings.server_environment = mode
         assert c.post(PATH + "/inspect-subfolders", json={"root_path": bad}).status_code == 400
         assert c.get(PATH + "/browse-mounts", params={"path": bad}).status_code == 400
-    assert c.post(PATH, json=dict(name="远端", library_key="remote", provider="emby",
-                                  root_path="https://media.example/emby")).is_success
+    # A remote URL still bypasses local path validation, but adding a connection
+    # now requires a verified user and explicitly selected media library.
+    remote = dict(name="远端", library_key="remote", provider="emby", root_path="https://media.example/emby")
+    calls = []
+
+    def reply(request):
+        assert request.url.host == "media.example"
+        calls.append(request.url.path)
+        if request.url.path == "/emby/Users":
+            return httpx.Response(200, json=[dict(Name="Viewer", Id="viewer", ServerId="box")])
+        assert request.url.path == "/emby/Users/viewer/Views"
+        return httpx.Response(200, json={"Items": [dict(Id="library")]})
+
+    ctx.emby_provider._transport = httpx.MockTransport(reply)
+    assert c.post(PATH, json=remote).status_code == 422 and not calls
+    remote["config"] = dict(username="Viewer", api_key="synthetic", remote_user_id="viewer",
+                            remote_server_id="box", selected_view_ids=["library"],
+                            view_selection_explicit=True, sync_mode="memory_only")
+    saved = c.post(PATH, json=remote)
+    assert saved.is_success and saved.json()["library_key"] == "remote"
+    with ctx.db.catalog_db() as db:
+        assert db.execute("SELECT root_path FROM libraries WHERE library_key='remote'").fetchone()[0] == remote["root_path"]
+    assert calls == ["/emby/Users", "/emby/Users/viewer/Views"]
