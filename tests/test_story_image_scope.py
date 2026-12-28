@@ -1,4 +1,5 @@
 """Story art must follow the reader's actual, currently visible local edition."""
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -7,6 +8,8 @@ from urllib.parse import parse_qs, urlsplit
 from PIL import Image
 import pytest
 
+from server.ai.chapter_scope import bind_chapter
+from server.ai.subtitle_access import _catalog
 from server.media import ffmpeg_guard, live_portrait, story_art
 from server.providers.base import upsert_catalog_source
 from test_illustrated_export import _embedded, _photo
@@ -132,6 +135,38 @@ def test_reader_motion_edition_and_current_permission_checked_before_hits(client
         return next(pg["clip"] for pg in pages if pg.get("clip"))
 
     monkeypatch.setattr(live_portrait, "_encode_webp_atomic", encode)
+    # The original two-cut book alone cannot establish any chapter timestamps.
+    for headers in (admin, reader):
+        book = client.get(f"/api/user/story/{mid}?read_only=1", headers=headers).json()
+        assert book["warning"] and book["pages"]
+        for page in book["pages"]:
+            assert not page.get("clip") and not page.get("frame_clips") and not page.get("clip_ms")
+        old = f"/api/user/story/{mid}/clip/1?t=1000"
+        assert client.get(old, headers=headers).status_code == client.head(old, headers=headers).status_code == 404
+    assert not calls
+
+    # Bind each edition to its own local subtitle before requesting authorized motion.
+    key = "ALPHA-001"
+    chapters = [{"start_ms": 2000, "quote_ms": 3000, "quote_text": "请收好。"},
+                {"start_ms": 64000, "quote_ms": 66000, "quote_text": "请收好。"}]
+    sources, count = _catalog(ctx.db, key, None)
+    assert count == 2
+    with ctx.db.catalog_db() as catalog:
+        videos = dict(catalog.execute("SELECT id,file_path FROM catalog_sources WHERE item_id=?", (mid,)))
+    with ctx.db.user_db() as db:
+        for source, (lib, tag) in sources.items():
+            video = Path(videos[source])
+            assert video.resolve().is_relative_to(tmp_path.resolve())
+            sidecar = video.with_suffix(".srt")
+            # Both cuts have the same two lines but different cue durations.
+            end = "04" if source == sid else "05"
+            sidecar.write_text(f"1\n00:00:03,000 --> 00:00:{end},000\n请收好。\n\n"
+                               "2\n00:01:06,000 --> 00:01:07,000\n请收好。\n", encoding="utf8")
+            digest = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+            db.execute("INSERT INTO media_chapters(canonical_key,prompt_ver,subtitle_sha256,chapters_json,updated_at) "
+                       "VALUES (?,1,?,?,?)", (key, digest, json.dumps(chapters), "today"))
+            bind_chapter(db, key, digest, 1, (digest[:24], (source, lib, tag)))
+
     theirs = clip(admin)
     assert client.get(theirs).content == b"B" * 5000
     assert client.get(theirs, headers=reader).status_code == 403
