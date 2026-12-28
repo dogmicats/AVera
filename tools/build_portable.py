@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -59,6 +60,13 @@ def interpreter(dst: Path):
     (dst / (dll + "._pth")).write_text("Lib\nDLLs\nvendor\n../app\n", encoding="ascii")
 
 
+def _optional_video_backend(name: str, rel: Path) -> bool:
+    # Only image processing is needed from OpenCV. Its separately distributed
+    # video plugin is optional (OpenCV 3rdparty/ffmpeg/readme.txt).
+    return (name == "opencv-python-headless" and rel.parent == Path("cv2")
+            and re.fullmatch(r"opencv_videoio_ffmpeg[0-9]*(?:_64)?\.dll", rel.name, re.I) is not None)
+
+
 def wheels(dst: Path):
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     # Uvicorn's h11 server is sufficient for this HTTP-only application.
@@ -85,6 +93,8 @@ def wheels(dst: Path):
                     rel.name in ("RECORD", "direct_url.json", "INSTALLER", "REQUESTED")):
                 continue
             if "tests" in rel.parts and not rel.parts[0].endswith(".dist-info"):
+                continue
+            if _optional_video_backend(name, rel):
                 continue
             source = Path(distribution.locate_file(item))
             destination = dst / rel
@@ -206,6 +216,7 @@ def build(output: Path, *, archive: bool = True, managed=None):
     runtime = output / "runtime"
     interpreter(runtime)
     wheels(runtime / "vendor")
+    copy(ROOT / "THIRD_PARTY_NOTICES.md", runtime / "THIRD_PARTY_NOTICES.md")
     compile_launcher(output, managed=managed is not None)
     update = (
         "首次启动会配置本机更新服务。用管理员账号打开「版本与更新」即可安排升级或查看恢复结果。\r\n"
@@ -217,6 +228,8 @@ def build(output: Path, *, archive: bool = True, managed=None):
         "请勿用解压覆盖的方式替换正在使用的程序。\r\n\r\n"
         if managed is not None else ""
     )
+    if managed is not None and managed.get("feed") is None:
+        update = "本地验证版未连接在线更新源。请保留原来的安装和资料。\r\n\r\n"
     (output / "使用说明.txt").write_text(
         "AVera · 本机版\r\n\r\n"
         "请将整个文件夹解压到可写位置，双击 AVera.exe。首次打开请自己创建管理员账号。\r\n"

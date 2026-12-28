@@ -101,6 +101,17 @@ def test_clean_docker_context_has_build_inputs_and_no_cached_dist(sources):
     assert not {"apps/web/.env", "server/unrelated.py"}.intersection(inputs)
 
 
+def test_portable_opencv_omits_only_its_optional_video_backend():
+    opencv = "opencv-python-headless"
+    plugin = "cv2/opencv_videoio_ffmpeg510_64.dll"
+    assert portable._optional_video_backend(opencv, Path(plugin))
+    assert portable._optional_video_backend(opencv, Path("cv2/opencv_videoio_ffmpeg_64.dll"))
+    assert not portable._optional_video_backend("other", Path(plugin))
+    for keep in ("cv2/cv2.pyd", "cv2/other.dll", "vendor/opencv_videoio_ffmpeg510_64.dll",
+                 "cv2/opencv_videoio_ffmpeg_help.dll", "cv2/LICENSE.txt"):
+        assert not portable._optional_video_backend(opencv, Path(keep))
+
+
 def test_runtime_wheel_digests_are_required(tmp_path):
     path = tmp_path / "library"
     path.write_bytes(b"abc")

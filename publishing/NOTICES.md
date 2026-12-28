@@ -18,9 +18,9 @@
 
 | 交付物 | 已知证据 | 正式分发前怎样收口 |
 | --- | --- | --- |
-| Windows 本机包 | 本机留存样本的 ZIP 校验和与交接一致。新打包流程已通过 `tools/release_files.py` 统一收入根许可、`YuNet-MIT.txt`、`tokenizers-Apache-2.0.txt` 与前端依赖许可。 | 最终正式包重新解包核对实际包含的 Python 运行时、第三方依赖与模型署名，不要覆盖旧包。 |
+| Windows 本机包 | 运行时保留 Python 许可和依赖原文，另附 certifi、tqdm 对应源码。使用 OpenCV 的图像处理能力，打包时排除可选的视频读写插件。 | 解包确认 cv2 图像解码与 YuNet 仍能使用，核对版本、原文和源码附件。 |
 | 容器 | `deploy/Dockerfile` 已通过 `tools/release_files.py` 显式带入根 `LICENSE`、`YuNet-MIT.txt`、`tokenizers-Apache-2.0.txt`，并在镜像内自动写出 Python 包、系统包与 FFmpeg 构建信息清单。 | 正式发版前逐架构核对最终镜像里的清单与适用许可，并验证无登录匿名拉取。 |
-| Windows / macOS 桌面客户端 | `.github/workflows/build-desktop.yml:65,83,92,115–131` 会从动态来源取库并检查安装包里有相应文件。 | 固定来自可追溯构建的库，保存版本、校验和、编译参数、依赖清单和许可。检查分发包、安装后文件与实际加载的副本。 |
+| Windows / macOS 桌面客户端 | Windows 固定 mpv-winbuild 的 LGPL x64 版本，构建时验证上游压缩包与 DLL。macOS 依赖本机安装的库。 | 每次核实实装库、对应源码、编译参数及随附许可。macOS 必须单独核对，不能照搬 Windows 的结论。 |
 | HarmonyOS / Flutter | 需按最终选入的播放库、原生依赖和字体复核。Flutter 声明见 `apps/mobile/pubspec.yaml:20–22`。 | 对真实签名包留档，逐个确认许可证、署名、适用的源码和再分发条件。不要把桌面包的核查结论用在移动包上。 |
 
 [mpv 的许可说明](https://raw.githubusercontent.com/mpv-player/mpv/master/Copyright)和 [FFmpeg 的发布指引](https://ffmpeg.org/legal.html)都要求结合具体构建及所用依赖判断适用许可。动态库文件名不能证明其授权模式。遇到来源、授权或履约条件不明的包，先停在审核阶段。
