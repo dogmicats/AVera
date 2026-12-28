@@ -3,6 +3,7 @@ import json
 
 from server.domains import actor_merge
 from test_actor_identity import actor, db
+from test_subscription_inventory import api
 
 
 def test_automatic_credit_and_undo(db):
@@ -78,3 +79,55 @@ def test_disputed_uuid_is_not_authority_to_enrich(db, tmp_path):
         assert json.loads(c.execute("SELECT external_ids_json FROM actors WHERE id=?", (lead,)).fetchone()[0]) == {"tpdb": value}
         actor(c, "浮云", external_ids_json=json.dumps({"tpdb": "SlugX"}))
         assert not list(actor_merge.provider_owners(c, "tpdb", "slugx"))
+
+
+def test_mixed_scene_keeps_prior_credits_in_the_catalog(api, tmp_path):
+    from server.domains.creator_enrichment import AutoCreatorBootstrapService
+    from server.scraper.tpdb import _normalize_tpdb_performer
+
+    client, ctx = api
+    value = "72ad9412-a4bf-45ac-b4e7-b750d564fe48"
+    names = ["黎晴然", "白海灯", "华秋熙"]
+    last = value[:-1] + "9"
+    with ctx.db.catalog_db() as conn:
+        for uid, name in zip((value, value, last), names):
+            conn.execute("INSERT INTO actors(canonical_name,creator_kind,external_ids_json,updated_at) "
+                         "VALUES(?,'western_performer',?,'then')", (name, json.dumps({"tpdb": uid})))
+        first = conn.execute("SELECT id FROM actors WHERE canonical_name=?", (names[0],)).fetchone()[0]
+        for key, prior, locks in (("CTX-470", True, []), ("CTX-471", False, []), ("CTX-472", True, ["actors_json"])):
+            iid = conn.execute(
+                "INSERT INTO catalog_items(canonical_key,title,content_type,studio,runtime_sec,actors_json,"
+                "locked_fields_json,created_at,updated_at) VALUES(?,'春游','western','Cascade',4200,?,?,'then','then')",
+                (key, json.dumps(names[:1] if prior else []), json.dumps(locks))).lastrowid
+            if prior:
+                conn.execute("INSERT INTO item_actors VALUES(?,?)", (iid, first))
+
+    class Offline:
+        def search_scenes(self, query, limit):
+            assert query == "春游"
+            return [dict(source="tpdb", scene_id="", title=query, studio="Cascade", runtime_sec=4200,
+                         performers=[_normalize_tpdb_performer(dict(id=uid.upper(), name=name, birthday="1994-08-23"))
+                                     for uid, name in [(value, names[0]), (last, names[2])]])]
+
+    service = AutoCreatorBootstrapService(ctx.db, None, None, tmp_path / "assets")
+    service._build_clients = lambda: dict(stash_clients=[], tpdb=Offline(), bgm=None, dlsite=None)
+    with ctx.db.catalog_db() as conn:
+        rows = list(conn.execute("SELECT id,canonical_key FROM catalog_items WHERE title='春游' ORDER BY id"))
+
+    def display():
+        items = client.get("/api/v1/catalog/items?content_types=western").json()["items"]
+        return {item["canonical_key"]: item["actors"] for item in items}
+
+    expected = {"CTX-470": names[::2], "CTX-471": names[2:], "CTX-472": names[:1]}
+    assert display() == {"CTX-470": names[:1], "CTX-471": [], "CTX-472": names[:1]}
+    for _ in range(2):
+        for iid, key in rows:
+            assert service.enrich_item_non_jav(iid)["matched"]
+        shown = display()
+        with ctx.db.catalog_db() as conn:
+            for iid, key in rows:
+                links = [r[0] for r in conn.execute("SELECT canonical_name FROM actors JOIN item_actors "
+                                                    "ON actor_id=id WHERE item_id=? ORDER BY actor_id", (iid,))]
+                assert shown[key] == links == expected[key]
+            assert not conn.execute("SELECT birthday FROM actors WHERE id=?", (first,)).fetchone()[0]
+            assert conn.execute("SELECT birthday FROM actors WHERE canonical_name=?", (names[2],)).fetchone()[0] == "1994-08-23"

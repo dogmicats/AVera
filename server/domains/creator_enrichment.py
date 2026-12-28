@@ -904,6 +904,27 @@ class AutoCreatorBootstrapService:
         )
         return int(cur.lastrowid), name
 
+    def _add_scene_credits(self, conn, item_id, performers, now, updates):
+        """A partial provider match may add credits, never replace the stored cast."""
+        if not performers:
+            return 0
+        current = conn.execute("SELECT actors_json,locked_fields_json FROM catalog_items WHERE id=?",
+                               (item_id,)).fetchone()
+        if not current or {"actors", "actors_json"} & set(_parse_json_list(current["locked_fields_json"])):
+            return 0
+        prior = _parse_json_list(current["actors_json"])
+        accepted = []
+        for performer in performers:
+            actor_id, name = self._upsert_enriched_performer(conn, performer, now)
+            if actor_id:
+                conn.execute("INSERT OR IGNORE INTO item_actors(item_id,actor_id) VALUES(?,?)", (item_id, actor_id))
+                accepted.append(name)
+        if accepted:
+            credits = list(dict.fromkeys([*prior, *accepted]))
+            if credits != prior:
+                updates["actors_json"] = json.dumps(credits, ensure_ascii=False)
+        return len(accepted)
+
     def _merge_duplicate_item_by_external_id(self, cconn: Any, current_id: int, src: str, ext_scene_id: str, now: str) -> int | None:
         """If another catalog_item already owns this StashDB/TPDB scene_id, merge current_id's sources into it!"""
         if not ext_scene_id:
@@ -1251,6 +1272,7 @@ class AutoCreatorBootstrapService:
                     scene = hits[0]
             if scene or offline_studio:
                 with self.db.catalog_db() as cconn:
+                    cconn.execute("BEGIN IMMEDIATE")
                     updates: dict[str, Any] = {"has_metadata": 1, "updated_at": now}
                     if offline_studio and "studio" not in locks:
                         updates["studio"] = offline_studio
@@ -1269,15 +1291,7 @@ class AutoCreatorBootstrapService:
                             eids = _parse_json_dict(row["external_ids_json"])
                             eids["tpdb"] = scene["scene_id"]
                             updates["external_ids_json"] = json.dumps(eids, ensure_ascii=False)
-                        if scene.get("performers") and not ({"actors", "actors_json"} & locks):
-                            actor_names = []
-                            for p in scene["performers"]:
-                                aid, anm = self._upsert_enriched_performer(cconn, p, now)
-                                if aid:
-                                    cconn.execute("INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?,?)", (item_id, aid))
-                                    actor_names.append(anm)
-                            if actor_names and "actors" not in locks:
-                                updates["actors_json"] = json.dumps(actor_names, ensure_ascii=False)
+                        self._add_scene_credits(cconn, item_id, scene.get("performers"), now, updates)
                     set_sql = ", ".join(f"{k}=?" for k in updates)
                     cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*updates.values(), item_id))
                     from server.domains.local_metadata import refresh_local_fts
@@ -1422,14 +1436,7 @@ class AutoCreatorBootstrapService:
                     if matched_scene.get("tags") and "tags" not in tlocks:
                         cur_t = _parse_json_list(trow["tags_json"]) if trow else []
                         updates["tags_json"] = json.dumps(list(dict.fromkeys([*cur_t, *matched_scene["tags"]]))[:24], ensure_ascii=False)
-                    actor_names = []
-                    for p in (matched_scene.get("performers") or []) if not ({"actors", "actors_json"} & tlocks) else []:
-                        aid, anm = self._upsert_enriched_performer(cconn, p, now)
-                        if aid:
-                            cconn.execute("INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?,?)", (target_id, aid))
-                            actor_names.append(anm)
-                    if actor_names and "actors" not in tlocks:
-                        updates["actors_json"] = json.dumps(actor_names, ensure_ascii=False)
+                    linked = self._add_scene_credits(cconn, target_id, matched_scene.get("performers"), now, updates)
                     set_sql = ", ".join(f"{k}=?" for k in updates)
                     cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*updates.values(), target_id))
                     from server.domains.local_metadata import refresh_local_fts
@@ -1443,7 +1450,7 @@ class AutoCreatorBootstrapService:
                     "match_provenance": match_provenance,
                     "provider": src_name,
                     "matched": True,
-                    "performers_linked": len(actor_names),
+                    "performers_linked": linked,
                 }
 
         return miss()
