@@ -21,6 +21,7 @@ export interface TransportConfig {
 }
 
 const CFG_KEY = 'avera.web.transport.v2';
+const KEYRING_REVOKED_KEY = 'avera.web.keyring.revoked.v1';
 
 export class TransportError extends Error {
   status: number;
@@ -58,6 +59,8 @@ class TransportAdapterImpl {
   private playbackSource = 'local';
   private listeners = new Set<() => void>();
   private keyringHydrated = false;
+  private keyringOp: Promise<void> = Promise.resolve();
+  private sessionGeneration = 0;
 
   constructor() {
     this.cfg = this.loadPersisted();
@@ -105,8 +108,15 @@ class TransportAdapterImpl {
     if (this.keyringHydrated) return this.cfg.token;
     this.keyringHydrated = true;
     if (!isTauriRuntime()) return this.cfg.token;
+    const generation = this.sessionGeneration;
+    await this.keyringOp;
+    try {
+      if (localStorage.getItem(KEYRING_REVOKED_KEY) === '1') return this.cfg.token;
+    } catch {
+      return this.cfg.token;
+    }
     const tok = await desktopBridge.readKeyringToken(KEYRING_SERVICE, KEYRING_ACCOUNT_TOKEN);
-    if (tok && tok.trim()) {
+    if (generation === this.sessionGeneration && tok && tok.trim()) {
       this.cfg = { ...this.cfg, token: tok.trim() };
       this.notify();
     }
@@ -211,7 +221,7 @@ class TransportAdapterImpl {
           const peers = await this.discoverLanServers(false);
           const matched = peers.find((p) => p.server_id === this.cfg.serverId);
           if (matched && matched.url && this.normalizeBase(matched.url) !== lan) {
-            this.setConfig({ serverBase: matched.url, serverId: matched.server_id });
+            this.setConfig({ serverBase: matched.url, serverId: matched.server_id }, true);
             this.activeBase = this.normalizeBase(matched.url);
             this.activeRoute = 'lan';
             return this.activeBase;
@@ -242,7 +252,7 @@ class TransportAdapterImpl {
         const peers = await this.discoverLanServers(false);
         const matched = peers.find((p) => p.server_id === this.cfg.serverId);
         if (matched && matched.url) {
-          this.setConfig({ serverBase: matched.url, serverId: matched.server_id });
+          this.setConfig({ serverBase: matched.url, serverId: matched.server_id }, true);
           this.activeBase = this.normalizeBase(matched.url);
           this.activeRoute = 'lan';
           return this.activeBase;
@@ -284,8 +294,16 @@ class TransportAdapterImpl {
     if (cfg.playback_source) this.playbackSource = cfg.playback_source;
   }
 
-  setConfig(patch: Partial<TransportConfig>): void {
+  setConfig(patch: Partial<TransportConfig>, rediscovered = false): void {
     const nextServerBase = patch.serverBase ?? patch.userBase ?? this.cfg.serverBase;
+    const sameKnownServer = rediscovered && !!this.cfg.serverId && this.cfg.serverId === patch.serverId;
+    const changedServer = this.normalizeBase(nextServerBase) !== this.normalizeBase(this.cfg.serverBase)
+      && !sameKnownServer;
+    const changedIdentity = !!this.cfg.serverId && !!patch.serverId && this.cfg.serverId !== patch.serverId;
+    if (isTauriRuntime() && (changedServer || changedIdentity)) {
+      // A manually selected server must never receive another server's token.
+      void this.clearSession();
+    }
     this.cfg = {
       ...this.cfg,
       ...patch,
@@ -308,19 +326,30 @@ class TransportAdapterImpl {
       // ignore
     }
     if (isTauriRuntime() && typeof patch.token === 'string') {
-      if (patch.token.trim()) {
-        void desktopBridge.writeKeyringToken(KEYRING_SERVICE, KEYRING_ACCOUNT_TOKEN, patch.token.trim());
-      } else {
-        void desktopBridge.deleteKeyringToken(KEYRING_SERVICE, KEYRING_ACCOUNT_TOKEN);
-      }
+      const token = patch.token.trim();
+      const generation = this.sessionGeneration;
+      this.keyringOp = this.keyringOp.then(async () => {
+        if (token) {
+          const saved = await desktopBridge.writeKeyringToken(KEYRING_SERVICE, KEYRING_ACCOUNT_TOKEN, token);
+          if (saved && generation === this.sessionGeneration) {
+            try { localStorage.removeItem(KEYRING_REVOKED_KEY); } catch { /* keep the session in memory */ }
+          }
+        }
+        else await desktopBridge.deleteKeyringToken(KEYRING_SERVICE, KEYRING_ACCOUNT_TOKEN);
+      });
     }
     this.notify();
   }
 
   async clearSession(): Promise<void> {
+    this.sessionGeneration += 1;
     this.cfg = { ...this.cfg, token: '', csrfToken: '' };
     if (isTauriRuntime()) {
-      await desktopBridge.deleteKeyringToken(KEYRING_SERVICE, KEYRING_ACCOUNT_TOKEN);
+      try { localStorage.setItem(KEYRING_REVOKED_KEY, '1'); } catch { /* do not restore from inaccessible storage */ }
+      this.keyringOp = this.keyringOp.then(async () => {
+        await desktopBridge.deleteKeyringToken(KEYRING_SERVICE, KEYRING_ACCOUNT_TOKEN);
+      });
+      await this.keyringOp;
     }
     this.notify();
   }

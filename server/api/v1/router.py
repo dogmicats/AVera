@@ -2533,8 +2533,10 @@ def build_v1_router() -> APIRouter:
             return remote
         is_cloud = is_library_cloud_mount(ctx.db, str(src["library_key"] or ""))
         cloud_cache = ctx.play_cache if is_cloud else None
+        playback_principal = f"{principal.user_id}:{principal.session_id}" if principal else ""
         if mode == "transcode" and not (download or dl):
-            return web_transcode_response(file_path, request, start_sec=start, source_id=source_id, is_cloud_mount=is_cloud)
+            return web_transcode_response(file_path, request, start_sec=start, source_id=source_id, is_cloud_mount=is_cloud,
+                                          principal_id=playback_principal)
         if mode == "remux" and not (download or dl):
             return web_remux_response(
                 file_path,
@@ -2543,6 +2545,7 @@ def build_v1_router() -> APIRouter:
                 source_id=source_id,
                 is_cloud_mount=is_cloud,
                 cloud_cache=cloud_cache,
+                principal_id=playback_principal,
             )
         return direct_play_response(
             file_path,

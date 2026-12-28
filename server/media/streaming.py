@@ -5,7 +5,7 @@ Inherits legacy Amane's CD2 / 115 production lessons:
     absorbs hundreds of tiny interleaved demuxer Range seeks into a single sequential 4 MiB read and
     protects head/tail `moov` blocks on LRU eviction so reopening a cloud film hits local SSD in milliseconds.
   - Web Direct Stream Remux (`ffmpeg -c:v copy -c:a aac`) uses `stderr=DEVNULL` (zero pipe deadlock),
-    capped probe size (`-analyzeduration 2M -probesize 4M`) on cloud mounts, and single-active-remux-per-source
+    capped probe size (`-analyzeduration 2M -probesize 4M`) on cloud mounts, and one stream per session and source
     superseding so scrubbing the seek bar never piles up parallel cloud downloads.
 """
 
@@ -24,6 +24,7 @@ from typing import Any, Iterator
 from urllib.parse import quote
 
 from fastapi import HTTPException, Request
+from starlette.background import BackgroundTask
 from fastapi.responses import Response, StreamingResponse
 
 from server.providers.fs_probe import PathState, probe_path
@@ -34,9 +35,10 @@ CLOUD_BLOCK_SIZE = 4 * 1024 * 1024  # 4 MiB aligned blocks (proven optimal again
 PLAY_CACHE_VERSION = 1
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 
-# Track at most 1 active ffmpeg remux process per cloud source_id (scrubbing cancels stale remux immediately)
+# Scrubbing replaces only this session's stream; independent sessions share a bounded source cap.
 _ACTIVE_CLOUD_REMUX_LOCK = threading.Lock()
-_ACTIVE_CLOUD_REMUX: dict[int, subprocess.Popen[bytes]] = {}
+_ACTIVE_CLOUD_REMUX: dict[tuple[str, int], subprocess.Popen[bytes]] = {}
+_MAX_CLOUD_STREAMS_PER_SOURCE = 4
 
 
 class CloudBlockCache:
@@ -409,7 +411,34 @@ def build_transcode_command(file_path: Path, start_sec: float = 0.0, *, is_cloud
     return cmd + ["-i", str(file_path), "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-vf", "scale='min(1920,iw)':-2", "-c:a", "aac", "-b:a", "192k", "-movflags", "frag_keyframe+empty_moov+faststart", "-f", "mp4", "pipe:1"]
 
 
-def web_transcode_response(file_path: Path, request: Request, start_sec: float = 0.0, *, source_id: int = 0, is_cloud_mount: bool = False) -> Response:
+def _start_cloud_stream(cmd: list[str], source_id: int, session_key: str) -> tuple[subprocess.Popen[bytes], tuple[str, int]]:
+    key = (session_key, source_id)
+    with _ACTIVE_CLOUD_REMUX_LOCK:
+        old = _ACTIVE_CLOUD_REMUX.get(key)
+        if old is None and sum(k[1] == source_id for k in _ACTIVE_CLOUD_REMUX) >= _MAX_CLOUD_STREAMS_PER_SOURCE:
+            raise HTTPException(status_code=429, detail="该云端片源播放连接已满，请稍后再试。")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        _ACTIVE_CLOUD_REMUX[key] = proc
+    if old is not None:
+        _terminate_proc(old)
+    return proc, key
+
+
+def _cloud_session(request: Request, principal_id: str = "") -> str:
+    client = request.client.host if request.client else ""
+    explicit = (request.query_params.get("play_session") or request.headers.get("x-avera-play-session") or "")[:128]
+    return "\x1f".join((principal_id, client, explicit or request.headers.get("user-agent", "")[:512]))
+
+
+def _end_cloud_stream(key: tuple[str, int] | None, proc: subprocess.Popen[bytes]) -> None:
+    if key is not None:
+        with _ACTIVE_CLOUD_REMUX_LOCK:
+            if _ACTIVE_CLOUD_REMUX.get(key) is proc:
+                _ACTIVE_CLOUD_REMUX.pop(key, None)
+    _terminate_proc(proc)
+
+
+def web_transcode_response(file_path: Path, request: Request, start_sec: float = 0.0, *, source_id: int = 0, is_cloud_mount: bool = False, principal_id: str = "") -> Response:
     _ensure_playable_file(file_path)
     cmd = build_transcode_command(file_path, start_sec, is_cloud_mount=is_cloud_mount)
     headers = {"X-AVera-Play-Mode": "web-h264-transcode", "Cache-Control": "no-store"}
@@ -417,25 +446,20 @@ def web_transcode_response(file_path: Path, request: Request, start_sec: float =
         headers["X-AVera-Cloud-Guard"] = "single-stream-capped-probe"
     if request.method.upper() == "HEAD":
         return Response(status_code=200, media_type="video/mp4", headers=headers)
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    key = None
     if is_cloud_mount and source_id > 0:
-        with _ACTIVE_CLOUD_REMUX_LOCK:
-            old = _ACTIVE_CLOUD_REMUX.get(source_id)
-            _ACTIVE_CLOUD_REMUX[source_id] = proc
-        if old is not None and old is not proc:
-            _terminate_proc(old)
+        proc, key = _start_cloud_stream(cmd, source_id, _cloud_session(request, principal_id))
+    else:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     def stream():
         try:
             assert proc.stdout is not None
             while chunk := proc.stdout.read(CHUNK_SIZE):
                 yield chunk
         finally:
-            if is_cloud_mount and source_id > 0:
-                with _ACTIVE_CLOUD_REMUX_LOCK:
-                    if _ACTIVE_CLOUD_REMUX.get(source_id) is proc:
-                        _ACTIVE_CLOUD_REMUX.pop(source_id, None)
-            _terminate_proc(proc)
-    return StreamingResponse(stream(), media_type="video/mp4", headers=headers)
+            _end_cloud_stream(key, proc)
+    return StreamingResponse(stream(), media_type="video/mp4", headers=headers,
+                             background=BackgroundTask(_end_cloud_stream, key, proc))
 
 
 def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
@@ -471,6 +495,7 @@ def web_remux_response(
     source_id: int = 0,
     is_cloud_mount: bool = False,
     cloud_cache: CloudBlockCache | None = None,
+    principal_id: str = "",
 ) -> Response:
     """Stream video for Web browsers: Direct Play if MP4/WebM, else zero-video-transcode fMP4 remux."""
     _ensure_playable_file(file_path)
@@ -488,16 +513,11 @@ def web_remux_response(
 
     # Use DEVNULL for stderr so verbose ffmpeg warnings on messy MKV/AC3 timestamps
     # can NEVER fill the OS pipe buffer (4KB-64KB) and deadlock playback mid-stream.
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-
-    # On cloud mounts, supersede any stale remux process for the same source_id immediately
-    # so rapid seek-bar scrubbing NEVER spawns parallel cloud downloads against 115/CD2!
+    key = None
     if is_cloud_mount and source_id > 0:
-        with _ACTIVE_CLOUD_REMUX_LOCK:
-            old = _ACTIVE_CLOUD_REMUX.get(source_id)
-            _ACTIVE_CLOUD_REMUX[source_id] = proc
-        if old is not None and old is not proc:
-            _terminate_proc(old)
+        proc, key = _start_cloud_stream(cmd, source_id, _cloud_session(request, principal_id))
+    else:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def _stream() -> Iterator[bytes]:
         try:
@@ -508,11 +528,7 @@ def web_remux_response(
                     break
                 yield chunk
         finally:
-            if is_cloud_mount and source_id > 0:
-                with _ACTIVE_CLOUD_REMUX_LOCK:
-                    if _ACTIVE_CLOUD_REMUX.get(source_id) is proc:
-                        _ACTIVE_CLOUD_REMUX.pop(source_id, None)
-            _terminate_proc(proc)
+            _end_cloud_stream(key, proc)
 
     hdrs = {"X-AVera-Play-Mode": "direct-stream-remux", "Cache-Control": "no-store"}
     if is_cloud_mount:
@@ -522,6 +538,7 @@ def web_remux_response(
         status_code=200,
         media_type="video/mp4",
         headers=hdrs,
+        background=BackgroundTask(_end_cloud_stream, key, proc),
     )
 
 

@@ -557,6 +557,7 @@ export const PlayerPage: React.FC = () => {
   const needsRemuxInWeb = !useNativeMpv && mayNeedExternalPlayer(primarySource?.file_path || detail?.files?.[0]?.path);
   const effectiveRemux = remuxMode === 'remux' || (remuxMode === 'auto' && needsRemuxInWeb);
   const isTranscodeMode = !useNativeMpv && remuxMode === 'transcode' && Boolean(primarySource?.play_transcode);
+  const [cloudPlaySession] = useState(() => globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`);
 
   const signedStreamPath = isTranscodeMode && primarySource?.play_transcode
     ? `${primarySource.play_transcode}${transcodeOriginSec > 0 ? `${primarySource.play_transcode.includes('?') ? '&' : '?'}start=${Math.floor(transcodeOriginSec)}` : ''}`
@@ -597,7 +598,9 @@ export const PlayerPage: React.FC = () => {
   const unassignedAnnotations = annBundle?.unassigned_items ?? [];
   const streamUrl = !transport.isDemoMode() && streamReady
     ? signedStreamPath
-      ? transport.resolveMediaUrl(signedStreamPath)
+      ? transport.resolveMediaUrl(!useNativeMpv && (effectiveRemux || isTranscodeMode)
+        ? `${signedStreamPath}${signedStreamPath.includes('?') ? '&' : '?'}play_session=${encodeURIComponent(cloudPlaySession)}`
+        : signedStreamPath)
       : transport.resolvePlayUrl(metaId, primarySourceFileKey || fileKey)
     : '';
   const absPlayUrl = signedStreamPath
