@@ -111,6 +111,15 @@ def _web_entry(dist: Path) -> str:
     return html
 
 
+def _prewarm_gallery(ctx: AppContext) -> None:
+    # A fresh installation has no account yet. Keep the owner's actual scope
+    # if their access or role has changed since the last startup.
+    owner = ctx.auth.principal_for_user(1, auth_mode="cookie")
+    if owner is not None:
+        from server.ai.gallery import library
+        library.visible(ctx, owner)
+
+
 def create_app(settings: AveraSettings | None = None) -> FastAPI:
     if settings is not None and settings.db_dir.name == "db":
         from server.upgrade_enrollment import check_legacy_start
@@ -176,9 +185,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                 except Exception:
                     logging.getLogger("avera.startup").exception("Offline source healing failed")
                 try:
-                    from server.ai.gallery import library
-                    from server.auth import AuthPrincipal
-                    library.visible(ctx, AuthPrincipal(user_id=1, username="admin", role="admin", auth_mode="cookie"))
+                    _prewarm_gallery(ctx)
                 except Exception:
                     logging.getLogger("avera.startup").exception("Gallery prewarm failed")
                 try:

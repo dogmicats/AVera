@@ -12,6 +12,36 @@ from test_source_clues import viewer
 from test_gallery_explorer import ROOT, action, cards, find_card, get, has, sample
 
 
+def test_fresh_install_never_prewarms_a_missing_owner(isolated_app, monkeypatch):
+    from server.app import _prewarm_gallery
+
+    _, ctx = isolated_app
+    assert not ctx.auth.has_any_user()
+    seen = []
+    monkeypatch.setattr(library, "visible", lambda _, principal: seen.append(principal))
+    _prewarm_gallery(ctx)
+    assert not seen
+
+
+def test_startup_gallery_uses_only_an_existing_enabled_principal(api, monkeypatch):
+    from server.app import _prewarm_gallery
+
+    _, ctx = api
+    seen = []
+    monkeypatch.setattr(library, "visible", lambda _, principal: seen.append(principal))
+    _prewarm_gallery(ctx)
+    assert len(seen) == 1 and seen[0].role == "admin"
+    with ctx.db.user_db() as db:
+        db.execute("UPDATE users SET username='reader', role='viewer', allowed_library_ids_json='[]' WHERE id=1")
+    _prewarm_gallery(ctx)
+    assert len(seen) == 2 and (seen[1].username, seen[1].role) == ("reader", "viewer")
+    assert seen[1].allowed_library_ids == []
+    with ctx.db.user_db() as db:
+        db.execute("UPDATE users SET is_disabled=1 WHERE id=1")
+    _prewarm_gallery(ctx)
+    assert len(seen) == 2
+
+
 def actors(ctx, iid, names):
     with ctx.db.catalog_db() as db:
         db.execute("UPDATE catalog_items SET actors_json=? WHERE id=?",
