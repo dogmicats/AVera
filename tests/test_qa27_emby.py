@@ -124,8 +124,14 @@ def test_remote_identity_through_save_rescan_and_reselection(api, provider):
     assert c.post(libraries, json=payload).status_code == 409
     remote["ServerId"] = "box"
     assert c.post(libraries, json=dict(payload, config=dict(cfg, selected_view_ids=[]))).status_code == 422
+    implicit = {k: v for k, v in cfg.items() if k not in ("view_selection_explicit", "selected_view_ids")}
+    for extra in ({}, {"selected_view_ids": None}, {"selected_view_ids": [" "]},
+                  {"selected_view_ids": ["v1"], "sync_mode": "memory-only"}):
+        assert c.post(libraries, json=dict(payload, config=dict(implicit, **extra))).status_code == 422
+    assert c.post(libraries, json=dict(payload, config=dict(cfg, selected_view_ids=["gone"]))).status_code == 409
     assert c.post(libraries, json=payload).is_success
     assert c.put(edit, json={"config": {"selected_view_ids": []}}).status_code == 422
+    assert c.put(edit, json={"config": dict(implicit, remote_user_id="new")}).status_code == 422
     assert c.put(edit, json={"name": "rename"}).is_success
     assert c.post(preview, json={"library_key": "box", "base_url": "http://other.invalid"}).status_code == 422
     for field, value in (("Id", "new"), ("Name", "Dee"), ("ServerId", "second")):
@@ -158,6 +164,19 @@ def test_remote_identity_through_save_rescan_and_reselection(api, provider):
         assert c.put(edit, json={"name": "keep"}).is_success
         info = c.post(preview, json={"library_key": "box", "username": "Casey"}).json()
         pair = dict(remote_server_id=info["selected_server_id"], remote_user_id=info["selected_user_id"])
-        assert c.put(edit, json={"config": pair}).is_success
+        assert c.put(edit, json={"config": pair}).status_code == 422
+        assert c.put(edit, json={"config": dict(pair, selected_view_ids=["v2"])}).is_success
+        assert c.post(scan).is_success and calls[-2] == ("/Users/c/Items", "v2")
+        # An already-bound historical library may retain its old full scope.
+        with ctx.db.catalog_db() as db:
+            db.execute("UPDATE libraries SET config_json=? WHERE library_key='box'", (json.dumps(dict(old, **pair)),))
+        assert c.put(edit, json={"name": "rename only"}).is_success
         assert c.post(scan).is_success and calls[-2] == ("/Users/c/Items", None)
+        with ctx.db.catalog_db() as db:
+            conflict = dict(old, **pair, selected_view_ids=[], included_view_ids=["v1"])
+            db.execute("UPDATE libraries SET config_json=? WHERE library_key='box'", (json.dumps(conflict),))
+        calls.clear()
+        assert c.post(scan).status_code == 422 and not calls
+        assert c.put(edit, json={"config": dict(pair, selected_view_ids=["v2"])}).is_success
+        assert c.post(scan).is_success and calls[-2] == ("/Users/c/Items", "v2")
         assert memory() == [1, 1, 1]

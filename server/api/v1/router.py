@@ -1320,6 +1320,27 @@ def build_v1_router() -> APIRouter:
         if not isinstance(views, list) or not views or not all(isinstance(v, str) and v.strip() for v in views):
             raise HTTPException(422, "请至少选择一个要同步的媒体库。")
 
+    def remote_options(cfg):
+        def flag(current, legacy):
+            if current and current in cfg:
+                value = cfg[current]
+            else:
+                value = cfg.get(legacy, False)
+                # Accept only a text flag that preserves the restriction.
+                if value == "true":
+                    return True
+            if not isinstance(value, bool):
+                raise HTTPException(422, "同步设置无法确认，请重新选择同步模式和筛选范围。")
+            return value
+
+        if "sync_mode" in cfg:
+            mode = cfg["sync_mode"]
+            if mode not in ("memory_only", "full"):
+                raise HTTPException(422, "同步模式无法确认，请重新选择同步模式。")
+        else:
+            mode = "memory_only" if flag(None, "memory_only") else "full"
+        return mode, flag("only_jav_pattern", "jav_only")
+
     def confirm_remote(ctx, cfg, root, submitted, previous=None, previous_root=""):
         from server.providers.emby_jellyfin import UserSelectionError
 
@@ -1327,19 +1348,22 @@ def build_v1_router() -> APIRouter:
         keys = ("base_url", "api_key", "username", "remote_user_id", "remote_server_id")
         changed = previous is None or previous_root != root or any(cfg.get(k) != old.get(k) for k in keys)
         explicit = submitted.get("view_selection_explicit") is True
-        if "selected_view_ids" in submitted and submitted["selected_view_ids"] is None and not explicit:
+        if not changed and not explicit and submitted.get("selected_view_ids", []) is None:
             if "selected_view_ids" in old:
                 cfg["selected_view_ids"] = old["selected_view_ids"]
             else:
                 cfg.pop("selected_view_ids", None)
-        if "included_view_ids" in submitted and remote_views(cfg) != submitted["included_view_ids"]:
-            raise HTTPException(422, "媒体库范围不一致，请重新选择要同步的媒体库。")
         views = remote_views(cfg)
-        if explicit:
+        if "included_view_ids" in submitted and views != submitted["included_view_ids"]:
+            raise HTTPException(422, "媒体库范围不一致，请重新选择要同步的媒体库。")
+        if changed or explicit or views != remote_views(old):
+            # Never infer a new user's scope from the previous connection.
             check_remote_views(remote_views(submitted))
-        elif views != remote_views(old) or (changed and remote_views(submitted) is not None):
-            check_remote_views(views)
-        if not changed and not explicit:
+            if views != remote_views(submitted):
+                raise HTTPException(422, "媒体库范围不一致，请重新选择要同步的媒体库。")
+        if changed or explicit or any(k in submitted for k in ("sync_mode", "memory_only", "only_jav_pattern", "jav_only")):
+            remote_options(cfg)
+        if not changed and not explicit and views == remote_views(old):
             return
         base = str(cfg.get("base_url") or root).strip().rstrip("/")
         old_base = str(old.get("base_url") or previous_root).strip().rstrip("/")
@@ -1347,10 +1371,10 @@ def build_v1_router() -> APIRouter:
             raise HTTPException(422, "更换服务器后请重新填写 API 密钥。")
         if not base or not cfg.get("api_key") or cfg.get("api_key") == "****":
             raise HTTPException(422, "请先填写 Emby/Jellyfin 服务器地址和 API 密钥。")
-        if not all(submitted.get(k) for k in ("remote_user_id", "remote_server_id")):
+        if (changed or explicit) and not all(submitted.get(k) for k in ("remote_user_id", "remote_server_id")):
             raise HTTPException(409, "请先预览并重新选择远端用户。")
         try:
-            ctx.emby_provider.confirm_binding(base, cfg)
+            ctx.emby_provider.confirm_binding(base, cfg, views)
         except UserSelectionError as exc:
             raise HTTPException(409, str(exc)) from exc
         except (httpx.HTTPError, ValueError) as exc:
@@ -1683,11 +1707,12 @@ def build_v1_router() -> APIRouter:
 
             try:
                 views = remote_views(cfg)
+                if views == [] and cfg.get("included_view_ids"):
+                    raise HTTPException(422, "新旧媒体库范围不一致，请重新选择要同步的媒体库。")
                 if cfg.get("view_selection_explicit") or (views is not None and views != []):
                     check_remote_views(views)
                 # Read old wizard flags without rewriting the saved configuration.
-                mode = cfg.get("sync_mode") or ("memory_only" if cfg.get("memory_only") is True else "full")
-                jav_only = cfg.get("only_jav_pattern", cfg.get("jav_only", False))
+                mode, jav_only = remote_options(cfg)
                 return ctx.emby_provider.sync_library(
                     library_key=library_key,
                     expected=ctx.emby_provider.binding(cfg),
@@ -1699,13 +1724,15 @@ def build_v1_router() -> APIRouter:
                     user_id=_admin.user_id,
                     limit=eff_limit,
                     selected_view_ids=views or None,
-                    sync_mode=str(mode),
-                    only_jav_pattern=bool(jav_only),
+                    sync_mode=mode,
+                    only_jav_pattern=jav_only,
                 )
             except UserSelectionError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             except httpx.HTTPError as exc:
                 raise HTTPException(502, "无法核实远端用户，请检查连接后重试。") from exc
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise HTTPException(502, "远端用户或媒体数据格式异常，本次未同步。请检查远端数据后重试。") from exc
         if provider == "legacy_amane":
             amane_db = Path(lib["root_path"])
             if amane_db.is_dir():

@@ -133,13 +133,26 @@ class EmbyJellyfinProvider:
             raise UserSelectionError("请管理员先预览并重新选择远端用户，再同步个人记录。")
         return pair
 
-    def confirm_binding(self, base_url, config):
+    def confirm_binding(self, base_url, config, views):
         expected = self.binding(config)
         base = base_url.rstrip("/")
         headers = {"X-Emby-Token": config.get("api_key") or ""}
         with self._client(base) as client:
-            name, _, _ = self._remote_user(client, base, headers, config["username"], expected)
+            name, (_, uid), _ = self._remote_user(client, base, headers, config["username"], expected)
+            available = {str(v.get("Id")) for v in self._views(client, base, headers, uid) if v.get("Id")}
+            if not set(views).issubset(available):
+                raise UserSelectionError("所选媒体库已变化，请重新预览并选择媒体库。")
         config["username"] = name
+
+    @staticmethod
+    def _views(client, base, headers, uid):
+        response = client.get(f"{base}/Users/{uid}/Views", headers=headers)
+        response.raise_for_status()
+        data = response.json()
+        views = data.get("Items") if isinstance(data, dict) else None
+        if not isinstance(views, list) or not all(isinstance(v, dict) for v in views):
+            raise ValueError("未能读取远端媒体库，请检查后重新预览。")
+        return views
 
     def list_views(
         self,
@@ -155,9 +168,7 @@ class EmbyJellyfinProvider:
         with self._client(base) as client:
             name, (server_id, emby_uid), users = self._remote_user(client, base, headers, username, expected)
 
-            views_resp = client.get(f"{base}/Users/{emby_uid}/Views", headers=headers)
-            views_resp.raise_for_status()
-            raw_views = (views_resp.json() or {}).get("Items") or []
+            raw_views = self._views(client, base, headers, emby_uid)
 
             views_out: list[dict[str, Any]] = []
             for vw in raw_views:
@@ -264,8 +275,8 @@ class EmbyJellyfinProvider:
                     resp = client.get(f"{base}/Users/{emby_uid}/Items", headers=headers, params=params)
                     resp.raise_for_status()
                     payload = resp.json()
-                    batch = payload.get("Items")
-                    if not isinstance(batch, list):
+                    batch = payload.get("Items") if isinstance(payload, dict) else None
+                    if not isinstance(batch, list) or not all(isinstance(row, dict) for row in batch):
                         raise ValueError("没有读到媒体列表，请检查所选媒体库后重试。")
                     total = payload.get("TotalRecordCount")
                     if not batch:
