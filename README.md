@@ -377,7 +377,7 @@ NSFW 内容的公开资料天然残缺——影片标签笼统、各站信息零
 <summary><strong>English Overview</strong></summary>
 <br>
 
-**AVera** is a self-hosted private adult media library running right on your own Windows PC or NAS — bringing videos scattered across your drives into complete work archives, so collecting, choosing, and revisiting every film becomes a pleasure.
+**AVera** is a private local adult media library running right on your own Windows PC or NAS — bringing videos scattered across your drives into complete work archives, so collecting, choosing, and revisiting every film becomes a pleasure.
 
 Longtime favorites like Emby, Jellyfin, Stash, Jvedio, Amane, MDCx, and JavSP — along with the wave of newer AI-assisted tools — have all pushed local collecting forward, and **AVera stands on their shoulders**. Today, spinning up a "scan folders + fetch posters + play video" browser is no longer a barrier — even an AI can build one in days. What sets AVera apart is **redefining what a private cinema actually is**: starting from works and metadata to unify wishlists, tracking, gap-finding, upgrades, and multi-version files; enriching performer profiles (photos, verified socials, still walls) and using AI to read stills and subtitles so outfits, story chapters, visual links, wardrobes, career arcs, and co-star webs emerge organically from the films themselves; **turning browsing itself into an alluring prelude to watching** — helping collectors rediscover hidden gems across a growing archive with visual novels, blind-box discovery, a local clip feed, and side-by-side frame previews; and opening the entire library to your own AI assistant to manage and extend. Built for **both first-time builders and multi-TB veterans**, AVera brings it together in one place:
 
@@ -387,7 +387,7 @@ Longtime favorites like Emby, Jellyfin, Stash, Jvedio, Amane, MDCx, and JavSP �
 - **Understand the film, and grow with your taste**: Experience stories before and during playback through AI chapters, extracted scenes, and literary **Visual Novels** gathered on your Story Bookshelf and illustrated with frames from the film (supporting multi-perspective rereading, seamless playback entry, and side-by-side companion reading). Browse themed daily picks, combine a look with a plot detail in a live playlist, or swipe through unwatched clips. Capture your own memories as you watch — ratings, reviews, timeline highlights, frame captures (`S`), and GIF clips tied to the exact version — while shaping tunable recommendations.
 - **AI-Native via MCP**: Connect your favorite AI assistant over Streamable HTTP MCP with three scoped permission tiers (Read-only, Curate, Admin) to search, build dynamic smart playlists, track missing works, diagnose scraping, or even author private plugins — with per-item undo for recent changes to favorites, Watch Later, and ratings.
 
-> First release downloads are not public yet. Open `showcase/index.html` locally in your browser to explore real NAS screenshots and play three non-explicit excerpts linked directly from Chapter 1 of the interactive visual novel.
+> AVera 1.0.0 is now available on [GitHub Releases](https://github.com/dogmicats/AVera/releases/tag/v1.0.0). You can also open `showcase/index.html` locally in your browser to explore real NAS screenshots and play three non-explicit excerpts linked directly from Chapter 1 of the interactive visual novel.
 
 </details>
 
