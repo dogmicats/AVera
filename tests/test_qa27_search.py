@@ -93,3 +93,29 @@ def test_directory_language_evidence_survives_unknown_legacy_and_mixed_companion
                        (json.dumps(dict(info, zh_subtitle=False)), provider, f"%BANK-{suffix}.strm"))
     assert keys("不要中字") == {"BANK-461"}
     assert not keys("无字幕")
+
+
+def test_bounded_spoken_duration_consumes_whole_phrase_and_preserves_titles(api):
+    client, ctx = api
+    for i, (seconds, title) in enumerate([(1800, "半个小时"), (5400, "一小时三十分钟"),
+                                          (5401, "最多90分钟"), (6000, "一个半小时")], 1):
+        iid = _movie(ctx, 380 + i, title)
+        with ctx.db.catalog_db() as db:
+            db.execute("UPDATE catalog_items SET runtime_sec=? WHERE id=?", (seconds, iid))
+
+    def keys(q):
+        response = client.post("/api/v1/search/smart", json={"q": q, "interpret": False})
+        assert response.is_success
+        return {item["canonical_key"] for item in response.json()["films"]}
+
+    assert keys("半个小时以内") == {"FIND-381"}
+    assert keys("半 个 小时以上") == {f"FIND-{n}" for n in range(381, 385)}
+    for term in ("最多90分钟", "不超过一小时三十分钟", "一小时三十分钟以内", "1.5小时以内"):
+        assert keys(term) == {"FIND-381", "FIND-382"}
+    assert keys("半个小时") == {"FIND-381"}
+    assert keys("“最多90分钟”") == {"FIND-383"}
+    assert keys("台词 一小时三十分钟") == {"FIND-382"}
+    from server.ai.natural_query import _parse_natural_query
+    for term in ("不超过一小时七十分钟", "不超过一小时三十分", "十一小时以内", "10000分钟以上"):
+        parsed = _parse_natural_query(term, ({}, []))
+        assert not {"runtime_min", "runtime_max"}.intersection(parsed["constraints"])

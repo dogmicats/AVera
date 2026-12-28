@@ -443,12 +443,22 @@ def _parse_natural_query(raw_q: str, actor_index, plot_names=()) -> dict:
             constraints.setdefault("marks", []).append(mark)
             _add_chip("mark:" + mark, "mark", mark)
             work = re.sub(pattern, " ", work, flags=re.I)
+
+    # Accept complete, bounded durations. A bare expression can be a film title.
     def duration(m):
         prefix, hours, half, rest, tail, standalone, total, bound = m.groups()
         if not (prefix or bound) or (prefix and bound == "以上"):
             return m[0]
         hours = {"一": "1", "两": "2", "二": "2"}.get(hours, hours)
-        if hours and ((rest and int(rest) >= 60) or ("." in hours and (rest or half or tail))):
+        if hours and "." in hours and (rest or half or tail):
+            return m[0]
+        if rest and not rest.isdecimal():
+            # Spoken minutes below sixty, such as 十五、三十、四十五.
+            digits = "零一二三四五六七八九"
+            tens, unit, ones = rest.replace("两", "二").partition("十")
+            rest = ((digits.index(tens or "一") * 10 + digits.index(ones or "零"))
+                    if unit else digits.index(tens))
+        if rest and int(rest) >= 60:
             return m[0]
         extra = 30 if half or tail or standalone else int(rest or total or 0)
         minutes = round(float(hours or 0) * 60 + extra, 6)
@@ -462,9 +472,13 @@ def _parse_natural_query(raw_q: str, actor_index, plot_names=()) -> dict:
             _add_chip("runtime_max", "filter", f"≤ {minutes} 分钟")
         return " "
 
+    minute_part = r"(?:\d{1,2}|[一二三四五]?十[一二三四五六七八九]?|[一二两三四五六七八九])"
     work = re.sub(
-        r"(?<![\d.])(不超过\s*)?(?:(\d{1,3}(?:\.\d{1,3})?|[一二两])\s*(?:个\s*)?"
-        r"(?:(半)\s*小时|小时(?:\s*(?:(\d{1,2})\s*分钟|(半)))?)|(半)\s*小时|(\d{1,4})\s*分钟)"
+        r"(?<![\d.零一二两三四五六七八九十百])((?:不超过|最多)\s*)?"
+        r"(?:(\d{1,3}(?:\.\d{1,3})?|[一二两])\s*(?:个\s*)?"
+        rf"(?:(半)\s*小时|小时(?:\s*(?:({minute_part})\s*分钟|(半)))?)"
+        r"(?!\s*[\d.零一二两三四五六七八九十百]+\s*分)"
+        r"|(半)\s*(?:个\s*)?小时|(\d{1,4})\s*分钟)"
         r"\s*(以内|内|以下|以上)?", duration, work)
     m_sc = re.search(r"(\d(?:\.\d)?)\s*分以上", work)
     if m_sc:
