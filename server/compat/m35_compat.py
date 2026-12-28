@@ -440,7 +440,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         assert_item_allowed(ctx, _user, item_id=item_id, canonical_key=ck)
         return ctx.discovery.get_item_cast(ck, user_id=_user.user_id)
 
-    def _chapter_frame_response(ctx, cid, ck, idx, principal, reader, rev, t_ms, slot) -> Response:
+    def _chapter_frame_response(ctx, cid, ck, idx, principal, reader, rev, t_ms, slot, still) -> Response:
         """A cached image needs the same library and edition checks as a fresh one."""
         scope = _reading(ctx, principal, cid, ck, reader, rev)
         headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
@@ -452,7 +452,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 hit = chapters[idx - 1]
             if hit:
                 target_ms = int(hit.get("thumb_ms") or hit.get("quote_ms") or hit.get("start_ms") or 0)
-        if scope.edition:
+        if scope.edition and not still:
             frame = scene_art.snap_local_frame(ctx, cid, target_ms, edition=scope.edition)
             _recheck(ctx, principal, cid, ck, scope)
             if frame:
@@ -488,6 +488,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         idx: int,
         t: int = 0,
         scene: bool = False,
+        still: bool = False,
         reader: int = 0,
         rev: str = "",
         principal: AuthPrincipal = Depends(require_user_or_cast),
@@ -501,7 +502,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             if not hit:
                 raise HTTPException(status_code=404, detail="此桥段暂时没有可用画面")
             return FileResponse(hit[0], media_type=hit[1], headers={"Cache-Control": "private, max-age=86400"})
-        return _chapter_frame_response(ctx, cid, ck, idx, principal, reader, rev, t, 0)
+        return _chapter_frame_response(ctx, cid, ck, idx, principal, reader, rev, t, 0, still)
 
     @router.get("/chapters/{item_id}/frame/{idx}")
     def compat_chapter_frame(
@@ -509,13 +510,14 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         idx: int,
         slot: int = 0,
         t: int = 0,
+        still: bool = False,
         reader: int = 0,
         rev: str = "",
         principal: AuthPrincipal = Depends(require_user_or_cast),
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
         cid, ck = resolve_ck_by_id(ctx, item_id)
-        return _chapter_frame_response(ctx, cid, ck, idx, principal, reader, rev, t, slot)
+        return _chapter_frame_response(ctx, cid, ck, idx, principal, reader, rev, t, slot, still)
 
     @router.get("/palette/{item_id}")
     def compat_item_palette(item_id: int, response: Response, principal: AuthPrincipal = Depends(require_user),
@@ -666,6 +668,10 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             clip_ver = 1
             pick_clip_ms = None
             scope = _reading(ctx, principal, cid, ck)
+            missing, untimed = story_art.story_timing(ctx, ck, raw_pages_in, scope)
+            if missing or untimed:
+                note = "无法核实读本与当前片源的时间对应，部分插图已暂停同步。切回原版本可再核对。"
+                res["warning"] = " ".join(filter(None, [res.get("warning"), note]))
             if attach_clips and raw_pages_in and scope.edition:
                 from server.media.live_portrait import (
                     STORY_CLIP_VERSION,
@@ -689,19 +695,25 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 times = story_art.frame_slots(pg, s_ms, e_ms) if scope.edition else (s_ms,) * 3
                 if scope.edition and scope.edition.duration and max(times) >= scope.edition.duration * 1000:
                     times = (s_ms,) * 3
+                if pos in missing:
+                    times = (0,) * 3
+                elif untimed:
+                    times = (1000,) * 3
                 pg["idx"] = p_idx
                 pg["start_ms"] = s_ms
                 pg["end_ms"] = e_ms or (s_ms + 60000)
                 pg["title"] = str(pg.get("title") or f"第 {p_idx} 幕")
                 pg["quote"] = str(pg.get("quote") or pg.get("quote_text") or "")
                 suffix = f"v={story_art.FRAME_VERSION}&{scope.binding}"
+                if pos in missing:
+                    suffix += "&still=1"
                 pg["thumb"] = ctx.public_image_url(f"/api/user/chapters/{cid}/thumb/{p_idx}?t={times[0]}&{suffix}")
                 pg["frames"] = [
                     ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot={i}&t={ms}&{suffix}")
                     for i, ms in enumerate(times)
                 ]
-                if attach_clips and scope.edition and pick_clip_ms is not None:
-                    hero_clip_ms = pick_clip_ms(pg, times, float(scope.edition.duration or 0))
+                if pos not in missing and pick_clip_ms is not None:
+                    hero_clip_ms = times[0] if untimed else pick_clip_ms(pg, times, float(scope.edition.duration or 0))
                     clip_slots = [hero_clip_ms, *times[1:]]
                     pg["frame_clips"] = [
                         ctx.public_image_url(
@@ -851,7 +863,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
         def artwork(pages):
             scope = _reading(ctx, principal, cid, ck)
-            art = story_art.collect(ctx, cid, pages, scope.allowed, edition=scope.edition)
+            missing, untimed = story_art.story_timing(ctx, ck, pages, scope)
+            art = story_art.collect(ctx, cid, pages, scope.allowed, edition=scope.edition, skip=missing, untimed=untimed)
             _recheck(ctx, principal, cid, ck, scope)
             return art
 

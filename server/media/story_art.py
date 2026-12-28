@@ -5,6 +5,7 @@ import base64
 import hashlib
 import html
 import io
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -67,6 +68,43 @@ def chapter_range(page: dict) -> tuple[int, int]:
     start = valid(page.get("start_ms"), valid(page.get("quote_ms"), 0))
     end = valid(page.get("end_ms"), 0)
     return start, end if end > start else 0
+
+
+def story_timing(ctx, key, pages, scope):
+    """Return unverified page numbers and whether only an untimed edition preview is possible."""
+    if not scope.edition or not pages:
+        return set(), False
+    from server.ai.chapter_scope import chapter_row
+
+    with ctx.db.user_db() as db:
+        row, ambiguous = chapter_row(ctx.db, db, key, scope.uid, source_id=scope.edition.sid, allowed=scope.allowed)
+        if not ambiguous:
+            return set(), False
+        if not row and not db.execute("SELECT 1 FROM media_chapters WHERE canonical_key=?", (key,)).fetchone():
+            # Standalone books predate chapter analysis. Keep their edition-local
+            # preview, but never apply the manuscript's times to another cut.
+            return set(), True
+    try:
+        chapters = json.loads(row["chapters_json"]) if row and row["status"] == "ok" else []
+    except (TypeError, ValueError):
+        chapters = []
+    anchors = {}
+    for chapter in chapters if isinstance(chapters, list) else ():
+        if isinstance(chapter, dict) and isinstance(chapter.get("start_ms"), int):
+            anchors.setdefault(chapter["start_ms"], []).append(chapter)
+    missing = set()
+    for pos, page in enumerate(pages, 1):
+        start, end = chapter_range(page)
+        quote = str(page.get("quote") or page.get("quote_text") or "").strip()
+        for chapter in anchors.get(start, ()):
+            spoken = str(chapter.get("quote_text") or "").strip()
+            when = chapter.get("quote_ms")
+            if (isinstance(when, int) and start <= when < end and len(quote) >= 4
+                    and (spoken == quote or (spoken.startswith(quote) and spoken[len(quote)] in "，。！？、,.!? "))):
+                break
+        else:
+            missing.add(pos)
+    return missing, False
 
 
 def frame_slots(page: dict, start: int, end: int) -> tuple[int, int, int]:
@@ -173,7 +211,7 @@ class Illustrations:
 
 
 def collect(ctx, item_id: int, pages: list[dict], allowed_keys: set[str] | None = None, *,
-            edition: LocalEdition | None = None) -> Illustrations:
+            edition: LocalEdition | None = None, untimed=False, skip=()) -> Illustrations:
     """One picture per chapter first, then a second if cached. Bound both time and total file size."""
     pictures = Illustrations()
     with ctx.db.catalog_db() as db:
@@ -236,10 +274,12 @@ def collect(ctx, item_id: int, pages: list[dict], allowed_keys: set[str] | None 
     missing: list[tuple[int, int]] = []
     pending: dict[int, list[Path]] = {}
     for pos, page in enumerate(pages, 1):
+        if pos in skip:
+            continue
         try:
             idx = int(page.get("idx") or page.get("page") or pos)
             start, end = chapter_range(page)
-            times = frame_slots(page, start, end)
+            times = (1000,) * 3 if untimed else frame_slots(page, start, end)
         except (TypeError, ValueError, OverflowError):
             continue
         if idx <= 0 or idx >= 2**31:
