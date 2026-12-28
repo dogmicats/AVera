@@ -288,6 +288,8 @@ class EmbyJellyfinProvider:
                         raise ValueError("来源重复返回了同一页，请检查媒体库分页后重试。")
                     pages_seen.add(signature)
                     for it in batch:
+                        if it.get("UserData") is not None and not isinstance(it["UserData"], dict):
+                            raise ValueError("远端个人记录格式异常，请检查后重试。")
                         eid = str(it.get("Id") or "")
                         if eid and eid in seen_ext_ids:
                             continue

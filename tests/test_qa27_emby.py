@@ -180,3 +180,43 @@ def test_remote_identity_through_save_rescan_and_reselection(api, provider):
         assert c.put(edit, json={"config": dict(pair, selected_view_ids=["v2"])}).is_success
         assert c.post(scan).is_success and calls[-2] == ("/Users/c/Items", "v2")
         assert memory() == [1, 1, 1]
+
+
+@pytest.mark.parametrize("provider", ["emby", "jellyfin"])
+def test_malformed_user_data_rejects_entire_scan_but_null_and_missing_are_valid(api, provider):
+    c, ctx = api
+    url = "http://offline.invalid"
+    config = dict(username="Casey", remote_user_id="one", remote_server_id="srv",
+                  selected_view_ids=["films"], sync_mode="full")
+    with ctx.db.catalog_db() as db:
+        db.execute("INSERT INTO libraries(library_key,name,provider,root_path,config_json,created_at,updated_at) "
+                   "VALUES('qa','qa',?,?,?,'then','then')", (provider, url, json.dumps(config)))
+    rows = [dict(Id=str(n), Name=f"SUN-{n}", Path=f"/sample/SUN-{n}.mp4") for n in range(710, 713)]
+    rows[0]["UserData"] = dict(IsFavorite=True, PlaybackPositionTicks=550000000, Rating=8)
+    rows[1]["UserData"] = [1]
+
+    def remote(req):
+        assert req.url.host == "offline.invalid"
+        if req.url.path == "/Users":
+            return httpx.Response(200, json=[dict(Name="Casey", Id="one", ServerId="srv")])
+        assert req.url.path == "/Users/one/Items" and req.url.params["ParentId"] == "films"
+        return httpx.Response(200, json=dict(Items=rows, TotalRecordCount=3))
+
+    def counts():
+        with ctx.db.catalog_db() as catalog, ctx.db.user_db() as user:
+            return [catalog.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                    for table in ("catalog_items", "catalog_sources")] + [
+                user.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                for table in ("favorites", "history", "user_ratings")]
+
+    ctx.emby_provider._transport = httpx.MockTransport(remote)
+    path = "/api/v1/libraries/qa/scan"
+    before = counts()
+    error = c.post(path)
+    assert error.status_code == 502 and "本次未同步" in error.json()["detail"]
+    assert "SUN-" not in error.text and counts() == before
+    rows[1]["UserData"] = None
+    for _ in range(2):
+        response = c.post(path)
+        assert response.is_success and response.json()["items_synced"] == 3
+        assert [a - b for a, b in zip(counts(), before)] == [3, 3, 1, 1, 1]
