@@ -156,6 +156,13 @@ def _source_key(provider):
     return "wikidata" if key in {"wikidata_id", "wikidataid"} else key
 
 
+def _comparison_id(source, raw):
+    value = str(raw).strip()
+    if source in {"tpdb", "stashdb", "fansdb"} and _identity_number(source, value):
+        return value.lower()
+    return value
+
+
 def _facts(row):
     bio = json.loads(row["bio_json"])
     ids = json.loads(row["external_ids_json"])
@@ -177,7 +184,8 @@ def _facts(row):
                 continue
             if type(raw) not in (int, str):
                 raise ValueError
-            k, v = _source_key(provider), str(raw).strip()
+            k = _source_key(provider)
+            v = _comparison_id(k, raw)
             if not k or not v:
                 raise ValueError
             if k in providers and providers[k] != v:
@@ -192,7 +200,7 @@ def profile_mismatch(row, birthday, gender, identifiers):
         *_, prior = _facts(row)
         for source, value in identifiers.items():
             key = _source_key(source)
-            if value and key in prior and prior[key] != str(value).strip():
+            if value and key in prior and prior[key] != _comparison_id(key, value):
                 return True
     except (ValueError, TypeError, AttributeError):
         return True

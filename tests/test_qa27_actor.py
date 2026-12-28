@@ -49,6 +49,12 @@ def test_same_source_conflict_overrides_wikidata(db):
         assert actor_merge.conflict(left, right) == "different_source_id"
         assert not actor_merge.same_provider_identity(left, right)
         assert actor_merge.profile_mismatch(left, "", "", {"theporndb": b})
+        assert not actor_merge.profile_mismatch(left, "", "", {"theporndb": a.upper()})
+        same = dict(right, bio_json=json.dumps({"provider_ids": {"theporndb": a.upper()}}))
+        assert actor_merge.same_provider_identity(left, same)
+        assert actor_merge._facts(same)[0]["provider_ids"]["theporndb"] == a.upper()
+        assert actor_merge._comparison_id("tpdb", "SlugX") == "SlugX"
+        assert actor_merge._comparison_id("unknown", a.upper()) == a.upper()
         assert actor_merge.same_provider_identity(left, dict(right, bio_json=json.dumps(
             {"provider_ids": {"ThePornDB": a}}), external_ids_json="{}"))
         for missing in ("47261", "N/A"):
