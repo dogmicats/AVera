@@ -175,13 +175,21 @@ export const CategorySourceConfigPanel: React.FC<{
 
   // Lightweight Emby / Jellyfin modal state
   const [embyOpen, setEmbyOpen] = useState(false);
+  const [embyEditKey, setEmbyEditKey] = useState<string | null>(null);
   const [embyProvider, setEmbyProvider] = useState<'emby' | 'jellyfin'>('emby');
   const [embyUrl, setEmbyUrl] = useState('');
   const [embyApiKey, setEmbyApiKey] = useState('');
   const [embyUsername, setEmbyUsername] = useState('');
   const [embyViews, setEmbyViews] = useState<Array<{ id: string; name: string; item_count?: number }>>([]);
   const [embySelectedViewIds, setEmbySelectedViewIds] = useState<string[]>([]);
+  const [embyPreview, setEmbyPreview] = useState<{
+    selectedUser: string;
+    selectedUserId: string;
+    selectedServerId: string;
+  } | null>(null);
   const [embyBusy, setEmbyBusy] = useState(false);
+  const embyReqSeqRef = useRef(0);
+  const embySubmitLockRef = useRef(false);
 
   const {
     data: mountsResp,
@@ -201,13 +209,47 @@ export const CategorySourceConfigPanel: React.FC<{
     setAddLocationMode('auto');
   };
 
+  const invalidateEmbyPreview = () => {
+    embyReqSeqRef.current += 1;
+    setEmbyPreview(null);
+    setEmbyViews([]);
+    setEmbySelectedViewIds([]);
+    setEmbyBusy(false);
+  };
+
+  const closeEmbyPanel = () => {
+    invalidateEmbyPreview();
+    setEmbyOpen(false);
+    setEmbyEditKey(null);
+    setEmbyProvider('emby');
+    setEmbyUrl('');
+    setEmbyApiKey('');
+    setEmbyUsername('');
+  };
+
+  const openEmbyEdit = (lib: AveraLibrary) => {
+    if (embyBusy && embyPreview) return;
+    invalidateEmbyPreview();
+    setEmbyEditKey(lib.library_key);
+    setEmbyProvider(lib.provider === 'jellyfin' ? 'jellyfin' : 'emby');
+    setEmbyUrl(String(lib.config?.base_url ?? lib.root_path ?? '').trim());
+    setEmbyApiKey('');
+    setEmbyUsername(String(lib.config?.username ?? '').trim());
+    setEmbyOpen(true);
+  };
+
   useEffect(() => {
     if (prevAccountKeyRef.current === accountKey) return;
     prevAccountKeyRef.current = accountKey;
     setPickerCatId(null);
     setCloudGuide(null);
+    closeEmbyPanel();
     resetPickerAddState();
   }, [accountKey]);
+
+  useEffect(() => () => {
+    embyReqSeqRef.current += 1;
+  }, []);
 
   useEffect(() => {
     if (bossMode) setCloudGuide(null);
@@ -236,6 +278,24 @@ export const CategorySourceConfigPanel: React.FC<{
     () => libs.filter((l) => l.provider === 'emby' || l.provider === 'jellyfin'),
     [libs],
   );
+  const editingBridgeLib = useMemo(
+    () => (embyEditKey ? bridgeLibs.find((l) => l.library_key === embyEditKey) || null : null),
+    [bridgeLibs, embyEditKey],
+  );
+  const editingBridgeUrl = String(editingBridgeLib?.config?.base_url ?? editingBridgeLib?.root_path ?? '').trim();
+  const needsEmbyApiKey = !editingBridgeLib || embyUrl.trim() !== editingBridgeUrl;
+  const isEmbySaving = embyBusy && embyPreview !== null;
+  const canEmbyPreview = Boolean(
+    embyUrl.trim() &&
+      (!needsEmbyApiKey || embyApiKey.trim()) &&
+      (!editingBridgeLib || embyUsername.trim()),
+  );
+
+  useEffect(() => {
+    if (embyOpen && embyEditKey && !editingBridgeLib) {
+      closeEmbyPanel();
+    }
+  }, [embyOpen, embyEditKey, editingBridgeLib]);
 
   const libsByCat = useMemo(() => {
     const map: Record<string, AveraLibrary[]> = {};
@@ -445,8 +505,13 @@ export const CategorySourceConfigPanel: React.FC<{
       const isOffline = res.root_online === false || res.monitor_status === 'offline';
       const isFailed = res.ok === false || res.monitor_status === 'error';
       const isPartial = Boolean(res.partial) || res.monitor_status === 'partial';
+      const bridgeErr =
+        (lib.provider === 'emby' || lib.provider === 'jellyfin') &&
+        typeof (res.detail ?? res.error ?? res.last_error) === 'string'
+          ? String(res.detail ?? res.error ?? res.last_error).trim()
+          : '';
       if (isOffline || isFailed) {
-        pushToast(pathCopy.offlineScanToast, 'danger');
+        pushToast(bridgeErr || pathCopy.offlineScanToast, 'danger');
       } else if (isPartial) {
         pushToast('部分文件夹无法读取，已保留可用影片。请检查目录权限后重试。', 'info');
       } else {
@@ -475,6 +540,9 @@ export const CategorySourceConfigPanel: React.FC<{
         setSelectedLibKey(null);
         setDraft(null);
       }
+      if (embyEditKey === lib.library_key) {
+        closeEmbyPanel();
+      }
       await refetchLibs();
       void queryClient.invalidateQueries({ queryKey: ['local-copies'] });
       pushToast(`已安全移除「${lib.name}」`, 'info');
@@ -482,6 +550,125 @@ export const CategorySourceConfigPanel: React.FC<{
       pushToast(e instanceof Error ? e.message : '移除失败', 'danger');
     } finally {
       setSavingKey('');
+    }
+  };
+
+  const handleEmbyPreview = async () => {
+    if (embyBusy || embySubmitLockRef.current) return;
+    const trimmedUrl = embyUrl.trim();
+    const trimmedApiKey = embyApiKey.trim();
+    const trimmedUsername = embyUsername.trim();
+    if (!trimmedUrl || (editingBridgeLib && !trimmedUsername) || (needsEmbyApiKey && !trimmedApiKey)) {
+      pushToast(
+        editingBridgeLib && !trimmedUsername
+          ? '重选旧库请填写明确的用户名'
+          : needsEmbyApiKey && editingBridgeLib
+            ? '修改服务地址后请填写新的 API Key'
+            : '请填写服务地址和 API Key',
+        'danger',
+      );
+      return;
+    }
+    const seq = ++embyReqSeqRef.current;
+    setEmbyPreview(null);
+    setEmbyViews([]);
+    setEmbySelectedViewIds([]);
+    setEmbyBusy(true);
+    try {
+      const res = await previewEmbyViewsV1({
+        base_url: trimmedUrl,
+        api_key: trimmedApiKey,
+        username: trimmedUsername,
+        ...(editingBridgeLib ? { library_key: editingBridgeLib.library_key } : {}),
+      });
+      if (embyReqSeqRef.current !== seq) return;
+      const selectedUser = (res.selected_user || '').trim();
+      const selectedUserId = (res.selected_user_id || '').trim();
+      const selectedServerId = (res.selected_server_id || '').trim();
+      if (res.ok === false || !selectedUser || !selectedUserId || !selectedServerId) {
+        invalidateEmbyPreview();
+        pushToast('未能核实远端账号或服务器 ID，请检查配置后重试', 'danger');
+        return;
+      }
+      const views = res.views || [];
+      setEmbyPreview({ selectedUser, selectedUserId, selectedServerId });
+      setEmbyViews(views);
+      setEmbySelectedViewIds([]);
+      pushToast(
+        views.length > 0
+          ? `已核实账号「${selectedUser}」，共读取 ${views.length} 个媒体库，请勾选要导入的库`
+          : `已核实账号「${selectedUser}」，当前无可导入媒体库`,
+        views.length > 0 ? 'accent' : 'info',
+      );
+    } catch (e) {
+      if (embyReqSeqRef.current !== seq) return;
+      invalidateEmbyPreview();
+      pushToast(e instanceof Error ? e.message : '连接失败', 'danger');
+    } finally {
+      if (embyReqSeqRef.current === seq) setEmbyBusy(false);
+    }
+  };
+
+  const handleEmbySubmit = async () => {
+    if (embyBusy || embySubmitLockRef.current) return;
+    if (!embyPreview) {
+      await handleEmbyPreview();
+      return;
+    }
+    const validIds = embySelectedViewIds.filter((id) => embyViews.some((v) => v.id === id));
+    if (validIds.length === 0) {
+      pushToast('请至少勾选 1 个媒体库后再保存', 'danger');
+      return;
+    }
+    const trimmedUrl = embyUrl.trim();
+    const trimmedApiKey = embyApiKey.trim();
+    if (!trimmedUrl || (needsEmbyApiKey && !trimmedApiKey)) {
+      pushToast(editingBridgeLib ? '修改服务地址后请填写新的 API Key' : '请填写服务地址和 API Key', 'danger');
+      return;
+    }
+    const seq = ++embyReqSeqRef.current;
+    embySubmitLockRef.current = true;
+    setEmbyBusy(true);
+    try {
+      const bindConfig: Record<string, unknown> = {
+        base_url: trimmedUrl,
+        username: embyPreview.selectedUser,
+        remote_user_id: embyPreview.selectedUserId,
+        remote_server_id: embyPreview.selectedServerId,
+        selected_view_ids: validIds,
+        view_selection_explicit: true,
+        ...(trimmedApiKey ? { api_key: trimmedApiKey } : {}),
+      };
+      if (editingBridgeLib) {
+        await updateV1Library(editingBridgeLib.library_key, {
+          root_path: trimmedUrl,
+          config: bindConfig,
+        });
+      } else {
+        await createV1Library({
+          library_key: makeLibraryKey(embyProvider, trimmedUrl, existingKeys),
+          name: embyProvider === 'emby' ? 'Emby 媒体库' : 'Jellyfin 媒体库',
+          provider: embyProvider,
+          root_path: trimmedUrl,
+          read_only: true,
+          config: bindConfig,
+        });
+      }
+      if (embyReqSeqRef.current === seq) closeEmbyPanel();
+      await refetchLibs();
+      pushToast(
+        editingBridgeLib
+          ? `已更新「${editingBridgeLib.name}」账号绑定与媒体库，可点击刷新图标同步`
+          : '已接入，可点击上方刷新图标开始同步',
+        'accent',
+      );
+    } catch (e) {
+      if (embyReqSeqRef.current !== seq) return;
+      invalidateEmbyPreview();
+      pushToast(e instanceof Error ? e.message : (editingBridgeLib ? '保存失败' : '接入失败'), 'danger');
+    } finally {
+      embySubmitLockRef.current = false;
+      if (embyReqSeqRef.current === seq) setEmbyBusy(false);
     }
   };
 
@@ -1102,7 +1289,19 @@ export const CategorySourceConfigPanel: React.FC<{
       {/* 底部轻量次级入口：Emby/Jellyfin 桥接 & 旧版搬家 */}
       <div className="pt-3 border-t border-[var(--stroke)] flex flex-wrap items-center justify-between gap-3 text-xs">
         <div className="flex flex-wrap items-center gap-2">
-          <GlassCapsule size="sm" active={embyOpen} onClick={() => setEmbyOpen((v) => !v)}>
+          <GlassCapsule
+            size="sm"
+            active={embyOpen && !embyEditKey}
+            disabled={isEmbySaving}
+            onClick={() => {
+              if (embyOpen && !embyEditKey) {
+                closeEmbyPanel();
+              } else {
+                closeEmbyPanel();
+                setEmbyOpen(true);
+              }
+            }}
+          >
             <Server className="w-3.5 h-3.5 text-[var(--ink)]" /> 接入 Emby / Jellyfin
             {bridgeLibs.length > 0 ? (
               <span className="ml-1 px-1.5 rounded-full text-[10px] bg-[var(--soft)] text-[var(--ink)] tabular-nums">
@@ -1118,31 +1317,65 @@ export const CategorySourceConfigPanel: React.FC<{
         </div>
         {bridgeLibs.length > 0 ? (
           <div className="flex flex-wrap items-center gap-1.5">
-            {bridgeLibs.map((b) => (
-              <span
-                key={b.library_key}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.04] border border-[var(--stroke)] text-[11px] text-[var(--text-dim)]"
-              >
-                <Folder className="w-3 h-3 text-[var(--ink)]" />
-                {b.name}
-                <button
-                  type="button"
-                  title="扫描"
-                  onClick={() => void handleScanFolder(b)}
-                  className="hover:text-white cursor-pointer"
+            {bridgeLibs.map((b) => {
+              const boundUser = String(b.config?.username || '').trim();
+              const hasBoundIdentity = Boolean(
+                String(b.config?.remote_user_id || '').trim() &&
+                  String(b.config?.remote_server_id || '').trim(),
+              );
+              const isEditingThis = embyOpen && embyEditKey === b.library_key;
+              return (
+                <span
+                  key={b.library_key}
+                  className={[
+                    'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px]',
+                    isEditingThis
+                      ? 'bg-[var(--soft)] border-[var(--accent)] text-white'
+                      : 'bg-white/[0.04] border-[var(--stroke)] text-[var(--text-dim)]',
+                  ].join(' ')}
                 >
-                  <RefreshCw className={`w-3 h-3 ${scanningKey === b.library_key ? 'animate-spin' : ''}`} />
-                </button>
-                <button
-                  type="button"
-                  title="安全移除"
-                  onClick={() => void handleRemoveFolder(b)}
-                  className="hover:text-rose-300 cursor-pointer"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </span>
-            ))}
+                  <Folder className="w-3 h-3 text-[var(--ink)]" />
+                  <span>{b.name}</span>
+                  {boundUser ? <span className="text-[10px] text-[var(--text-faint)]">· {boundUser}</span> : null}
+                  {!hasBoundIdentity ? (
+                    <span className="text-[10px] text-[var(--gold)]" title="缺少远端用户或服务器 ID，请重选确认">
+                      待确认
+                    </span>
+                  ) : b.last_error ? (
+                    <span className="text-[10px] text-[var(--gold)]" title={b.last_error}>
+                      需重选
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    title="重新核实账号并重选媒体库"
+                    disabled={isEmbySaving || savingKey === b.library_key}
+                    onClick={() => openEmbyEdit(b)}
+                    className="text-[10px] text-[var(--ink)] hover:text-white cursor-pointer disabled:opacity-50"
+                  >
+                    重选
+                  </button>
+                  <button
+                    type="button"
+                    title="扫描"
+                    disabled={scanningKey === b.library_key || savingKey === b.library_key}
+                    onClick={() => void handleScanFolder(b)}
+                    className="hover:text-white cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${scanningKey === b.library_key ? 'animate-spin' : ''}`} />
+                  </button>
+                  <button
+                    type="button"
+                    title="安全移除"
+                    disabled={savingKey === b.library_key || scanningKey === b.library_key}
+                    onClick={() => void handleRemoveFolder(b)}
+                    className="hover:text-rose-300 cursor-pointer disabled:opacity-50"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              );
+            })}
           </div>
         ) : null}
       </div>
@@ -1150,102 +1383,145 @@ export const CategorySourceConfigPanel: React.FC<{
       {/* 折叠的 Emby / Jellyfin 精准挑库卡片 */}
       {embyOpen ? (
         <div className="p-4 rounded-2xl bg-black/35 border border-[var(--stroke-hi)] space-y-3 text-xs">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <GlassCapsule size="sm" active={embyProvider === 'emby'} onClick={() => setEmbyProvider('emby')}>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <GlassCapsule
+                size="sm"
+                active={embyProvider === 'emby'}
+                disabled={Boolean(editingBridgeLib) || isEmbySaving}
+                onClick={() => {
+                  if (embyProvider === 'emby') return;
+                  setEmbyProvider('emby');
+                  invalidateEmbyPreview();
+                }}
+              >
                 Emby
               </GlassCapsule>
-              <GlassCapsule size="sm" active={embyProvider === 'jellyfin'} onClick={() => setEmbyProvider('jellyfin')}>
+              <GlassCapsule
+                size="sm"
+                active={embyProvider === 'jellyfin'}
+                disabled={Boolean(editingBridgeLib) || isEmbySaving}
+                onClick={() => {
+                  if (embyProvider === 'jellyfin') return;
+                  setEmbyProvider('jellyfin');
+                  invalidateEmbyPreview();
+                }}
+              >
                 Jellyfin
               </GlassCapsule>
+              {editingBridgeLib ? (
+                <span className="text-[11px] text-[var(--text-dim)]">重选：{editingBridgeLib.name}</span>
+              ) : null}
             </div>
-            <button type="button" onClick={() => setEmbyOpen(false)} className="text-[var(--text-dim)] hover:text-white cursor-pointer">
+            <button
+              type="button"
+              disabled={isEmbySaving}
+              onClick={closeEmbyPanel}
+              className="text-[var(--text-dim)] hover:text-white cursor-pointer disabled:opacity-50"
+            >
               <X className="w-4 h-4" />
             </button>
           </div>
+          {editingBridgeLib ? (
+            <div className="space-y-1 text-[11px]">
+              {String(editingBridgeLib.config?.remote_user_id || '').trim() &&
+              String(editingBridgeLib.config?.remote_server_id || '').trim() ? (
+                <div className="text-[var(--text-dim)] break-all">
+                  已绑定：{String(editingBridgeLib.config?.username || '').trim() || '未记录'} · 用户 ID{' '}
+                  <span className="font-mono">{String(editingBridgeLib.config?.remote_user_id || '').trim()}</span> · 服务器 ID{' '}
+                  <span className="font-mono">{String(editingBridgeLib.config?.remote_server_id || '').trim()}</span>
+                </div>
+              ) : (
+                <div className="text-[var(--gold)]">
+                  该旧库缺少可信的远端用户或服务器 ID，请确认用户名并重新读取核实后保存。
+                </div>
+              )}
+              {editingBridgeLib.last_error ? (
+                <div className="text-[var(--gold)] break-words">上次异常：{editingBridgeLib.last_error}</div>
+              ) : null}
+            </div>
+          ) : null}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
             <input
               value={embyUrl}
-              onChange={(e) => setEmbyUrl(e.target.value)}
+              disabled={isEmbySaving}
+              onChange={(e) => {
+                setEmbyUrl(e.target.value);
+                invalidateEmbyPreview();
+              }}
               placeholder="服务地址，如 http://192.0.2.10:8096"
-              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white disabled:opacity-50"
             />
             <input
               value={embyApiKey}
-              onChange={(e) => setEmbyApiKey(e.target.value)}
+              disabled={isEmbySaving}
+              autoComplete="new-password"
+              onChange={(e) => {
+                setEmbyApiKey(e.target.value);
+                invalidateEmbyPreview();
+              }}
               type="password"
-              placeholder="API Key"
-              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              placeholder={
+                !editingBridgeLib
+                  ? 'API Key'
+                  : needsEmbyApiKey
+                    ? '地址已变更，请输入新 API Key'
+                    : 'API Key（留空沿用当前密钥）'
+              }
+              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white disabled:opacity-50"
             />
             <input
               value={embyUsername}
-              onChange={(e) => setEmbyUsername(e.target.value)}
-              placeholder="用户名（可选）"
-              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              disabled={isEmbySaving}
+              onChange={(e) => {
+                setEmbyUsername(e.target.value);
+                invalidateEmbyPreview();
+              }}
+              placeholder={editingBridgeLib ? '用户名（必填）' : '用户名（可选）'}
+              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white disabled:opacity-50"
             />
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <GlassCapsule
               size="sm"
-              disabled={!embyUrl.trim() || !embyApiKey.trim() || embyBusy}
-              onClick={async () => {
-                setEmbyBusy(true);
-                try {
-                  const res = await previewEmbyViewsV1({
-                    base_url: embyUrl.trim(),
-                    api_key: embyApiKey.trim(),
-                    username: embyUsername.trim(),
-                  });
-                  const views = res.views || [];
-                  setEmbyViews(views);
-                  setEmbySelectedViewIds([]);
-                  pushToast(`已读取 ${views.length} 个媒体库，请勾选要导入的库`, 'accent');
-                } catch (e) {
-                  pushToast(e instanceof Error ? e.message : '连接失败', 'danger');
-                } finally {
-                  setEmbyBusy(false);
-                }
-              }}
+              disabled={!canEmbyPreview || embyBusy}
+              onClick={() => void handleEmbyPreview()}
             >
-              读取媒体库列表
+              {embyBusy && !embyPreview ? '读取核实中…' : '读取媒体库列表'}
             </GlassCapsule>
             <PrimaryCta
               size="sm"
-              disabled={!embyUrl.trim() || !embyApiKey.trim() || embyBusy}
-              onClick={async () => {
-                setEmbyBusy(true);
-                try {
-                  const key = makeLibraryKey(embyProvider, embyUrl.trim(), existingKeys);
-                  await createV1Library({
-                    library_key: key,
-                    name: embyProvider === 'emby' ? 'Emby 媒体库' : 'Jellyfin 媒体库',
-                    provider: embyProvider,
-                    root_path: embyUrl.trim(),
-                    read_only: true,
-                    config: {
-                      base_url: embyUrl.trim(),
-                      api_key: embyApiKey.trim(),
-                      username: embyUsername.trim(),
-                      selected_view_ids: embySelectedViewIds,
-                    },
-                  });
-                  setEmbyUrl('');
-                  setEmbyApiKey('');
-                  setEmbyViews([]);
-                  setEmbyOpen(false);
-                  await refetchLibs();
-                  pushToast('已接入，可点击上方刷新图标开始同步', 'accent');
-                } catch (e) {
-                  pushToast(e instanceof Error ? e.message : '接入失败', 'danger');
-                } finally {
-                  setEmbyBusy(false);
-                }
-              }}
+              disabled={!canEmbyPreview || embyBusy || (embyPreview !== null && embySelectedViewIds.length === 0)}
+              onClick={() => void handleEmbySubmit()}
             >
-              确认接入
+              {isEmbySaving
+                ? editingBridgeLib
+                  ? '保存中…'
+                  : '接入中…'
+                : editingBridgeLib
+                  ? '确认保存'
+                  : '确认接入'}
             </PrimaryCta>
           </div>
-          {embyViews.length > 0 ? (
+          {embyPreview ? (
+            <div className="px-3 py-2 rounded-xl bg-white/[0.04] border border-[var(--stroke)] space-y-1 text-[11px]">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-white">
+                <span>已核实账号：{embyPreview.selectedUser}</span>
+                <span className="font-mono text-[var(--text-dim)] break-all">
+                  用户 ID：{embyPreview.selectedUserId}
+                </span>
+                <span className="font-mono text-[var(--text-dim)] break-all">
+                  服务器 ID：{embyPreview.selectedServerId}
+                </span>
+              </div>
+              {embyViews.length === 0 ? (
+                <div className="text-[var(--gold)]">当前账号下无可导入媒体库，无法保存。</div>
+              ) : embySelectedViewIds.length === 0 ? (
+                <div className="text-[var(--gold)]">请至少勾选 1 个媒体库后再保存。</div>
+              ) : null}
+            </div>
+          ) : null}
+          {embyPreview && embyViews.length > 0 ? (
             <div className="flex flex-wrap gap-1.5 pt-1">
               {embyViews.map((v) => {
                 const picked = embySelectedViewIds.includes(v.id);
@@ -1254,6 +1530,7 @@ export const CategorySourceConfigPanel: React.FC<{
                     key={v.id}
                     size="sm"
                     active={picked}
+                    disabled={isEmbySaving}
                     onClick={() =>
                       setEmbySelectedViewIds((prev) =>
                         prev.includes(v.id) ? prev.filter((x) => x !== v.id) : [...prev, v.id],

@@ -553,7 +553,18 @@ export async function previewEmbyViewsV1(payload: {
   library_key?: string;
 }): Promise<{
   ok?: boolean;
-  views?: Array<{ id: string; name: string; collection_type?: string; item_count?: number }>;
+  views?: Array<{
+    id: string;
+    name: string;
+    collection_type?: string;
+    item_count?: number;
+    suggested_nsfw?: boolean;
+    category_hint?: string;
+  }>;
+  users?: string[];
+  selected_user?: string;
+  selected_server_id?: string;
+  selected_user_id?: string;
 }> {
   return transport.request('/api/v1/libraries/emby/preview-views', {
     method: 'POST',
