@@ -328,7 +328,7 @@ def save_bookmark(ctx, uid: int, allowed, iid: int, *, sid: int, kind: str, star
         label, quote = "收藏的片段", ""
         if kind == "chapter":
             from server.ai.chapter_scope import chapter_row
-            current, _ = chapter_row(ctx.db, conn, ck, uid, source_id=sid, allowed=allowed)
+            current, _ = chapter_row(ctx.db, conn, ck, uid, source_id=sid, allowed=allowed, recover=True)
             try:
                 chapters = json.loads(current["chapters_json"]) if current and current["status"] == "ok" else []
                 hits = [

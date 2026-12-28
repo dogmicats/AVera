@@ -35,7 +35,7 @@ from typing import Any, Callable
 import httpx
 
 from server.cache import TTLCache
-from server.ai.chapter_scope import CHOICE_TABLES, bind_chapter, chapter_ids, chapter_row
+from server.ai.chapter_scope import CHOICE_TABLES, bind_chapter, chapter_ids, chapter_row, probe_batch
 from server.ai import chapter_voice, novel, novel_prose, novel_source, story_shelf
 from server.ai.story_jobs import Progress, StoryJobs
 from server.ai.idle import idle_stats, llm_gate
@@ -1430,15 +1430,13 @@ class SubtitlePlotService:
             "summary": f"零 AI 消耗扫描 {films_scanned} 部已拆解影片、核对 {len(target_tags)} 个剧情标签，新增归属 {inserted} 条（耗时 {elapsed_ms}ms）",
         }
 
-    def discover_subtitles(self, canonical_key: str, *, include_cloud: bool = False,
-                           source_ids: set[int] | None = None, local_only: bool = False,
-                           cached_ids: set[str] | None = None) -> list[dict[str, Any]]:
-        """Non-recursive 3-tier discovery: (1) local sidecar (os.scandir, skips cloud mounts unless manual), (2) AVera cached."""
+    @staticmethod
+    def _local_subtitles(db, canonical_key, source_ids, include_cloud=False):
         found: list[dict[str, Any]] = []
         seen: set[str] = set()
-        cloud_keys, cloud_roots = get_cloud_mount_scope(self.db)
+        cloud_keys, cloud_roots = get_cloud_mount_scope(db)
 
-        with self.db.catalog_db() as cconn:
+        with db.catalog_db() as cconn:
             row = cconn.execute("SELECT id FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
             srcs = (
                 cconn.execute(
@@ -1529,6 +1527,14 @@ class SubtitlePlotService:
             except (OSError, RuntimeError):
                 continue
 
+        return found, hardsub
+
+    def discover_subtitles(self, canonical_key: str, *, include_cloud: bool = False,
+                           source_ids: set[int] | None = None, local_only: bool = False,
+                           cached_ids: set[str] | None = None) -> list[dict[str, Any]]:
+        """Non-recursive 3-tier discovery: (1) local sidecar (os.scandir, skips cloud mounts unless manual), (2) AVera cached."""
+        found, hardsub = self._local_subtitles(self.db, canonical_key, source_ids, include_cloud)
+        seen = {sub["path"] for sub in found}
         if local_only:
             return found
         # Tier 2: AVera /data/assets/subtitles/ cached subtitles (from migration, upload, or analysis_only)
@@ -1827,7 +1833,7 @@ class SubtitlePlotService:
         from server.ai.subtitle_access import _tag, reader_tracks
 
         def edition(row):
-            return row["id"], row["library_key"], _tag(row["file_path"])
+            return row["id"], row["library_key"], _tag(row["file_path"], row["file_size"], row["oshash"])
 
         scope = reader_tracks(self.db, canonical_key, user_id, selected=True)
         # 1. Explicit user-pinned subtitle_choice
@@ -1858,7 +1864,7 @@ class SubtitlePlotService:
             row = cconn.execute("SELECT id FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
             srcs = (
                 cconn.execute(
-                    "SELECT id, library_key, file_path, is_online, is_strm FROM catalog_sources WHERE item_id = ?",
+                    "SELECT id, library_key, file_path, is_online, is_strm, file_size, oshash FROM catalog_sources WHERE item_id = ?",
                     (row["id"],),
                 ).fetchall()
                 if row
@@ -2248,29 +2254,28 @@ class SubtitlePlotService:
             "chapters": parsed_data["chapters"],
         }
 
-    def _recover_chapter_track(self, conn, key: str, user_id: int) -> bool:
-        """On a detail miss, prove a legacy timeline using only this cut's local subtitle."""
-        from server.ai.subtitle_access import _catalog, reader_tracks
+    @staticmethod
+    def recover_chapter_track(db, conn, key, user_id, selected, digests_to_check):
+        """Prove one legacy timeline against this reader's selected local cut only."""
+        from server.ai.subtitle_access import _catalog, _replaced
+        from server.ingest.inventory import inventory_scope
 
+        source, library, tag = selected
         drafts = conn.execute(
             "SELECT subtitle_sha256,prompt_ver FROM media_chapters "
             "WHERE canonical_key=? AND status='ok' AND length(subtitle_sha256)=64", (key,),
         ).fetchall()
         if not drafts:
             return False
-        scope = reader_tracks(self.db, key, user_id, selected=True)
-        sources = scope.sources if scope is not None else _catalog(self.db, key, None)[0]
-        if len(sources) != 1:
-            return False
-        source, (library, tag) = next(iter(sources.items()))
+        old_tag = tag if source in _replaced(db, [source]) else tag.split(".")[0]
         pin = conn.execute(
             "SELECT c.subtitle_id FROM subtitle_choice c JOIN subtitle_sidecars s "
             "ON s.canonical_key=c.canonical_key AND s.subtitle_id=c.subtitle_id "
-            "WHERE c.user_id=? AND c.canonical_key=? AND s.source_id=? AND s.library_key=? AND s.path_tag=?",
-            (user_id, key, source, library, tag),
+            "WHERE c.user_id=? AND c.canonical_key=? AND s.source_id=? AND s.library_key=? AND s.path_tag IN (?,?)",
+            (user_id, key, source, library, tag, old_tag),
         ).fetchone()
         matches = set()
-        for sub in self.discover_subtitles(key, source_ids={source}, local_only=True):
+        for sub in SubtitlePlotService._local_subtitles(db, key, {source})[0]:
             path = Path(sub["path"])
             try:
                 if path.is_symlink() or not path.is_file():
@@ -2291,7 +2296,7 @@ class SubtitlePlotService:
             # encoded it as UTF-8 and choice playback decoded that BOM away.
             if text.startswith("\ufeff") and conn.execute(
                 "SELECT 1 FROM subtitle_sidecars WHERE canonical_key=? AND subtitle_id=? "
-                "AND source_id=? AND library_key=? AND path_tag=?", (key, sid, source, library, tag),
+                "AND source_id=? AND library_key=? AND path_tag IN (?,?)", (key, sid, source, library, tag, old_tag),
             ).fetchone():
                 cached_text, _ = decode_subtitle_bytes(encoded)
                 cached_digest = hashlib.sha256(cached_text.encode("utf8")).hexdigest()
@@ -2304,7 +2309,10 @@ class SubtitlePlotService:
         if len(matches) != 1:
             return False
         sid, digest = matches.pop()
-        if _catalog(self.db, key, None, source)[0] != sources:
+        if digest not in digests_to_check:
+            return False
+        allowed = inventory_scope(db, user_id) if user_id else None
+        if _catalog(db, key, allowed, source)[0] != {source: (library, tag)}:
             return False
         for sha, prompt in drafts:
             if sha == digest:
@@ -2313,9 +2321,7 @@ class SubtitlePlotService:
 
     def get_chapters(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any] | None:
         with self.db.user_db() as uconn:
-            row, ambiguous = chapter_row(self.db, uconn, canonical_key, user_id)
-            if row is None and self._recover_chapter_track(uconn, canonical_key, user_id):
-                row, ambiguous = chapter_row(self.db, uconn, canonical_key, user_id)
+            row, ambiguous = chapter_row(self.db, uconn, canonical_key, user_id, recover=True)
             tags = [
                 r["name"]
                 for r in uconn.execute(
@@ -5653,7 +5659,22 @@ class SubtitlePlotService:
                 "SELECT canonical_key FROM media_chapters WHERE status='ok' "
                 "GROUP BY canonical_key ORDER BY max(updated_at) DESC LIMIT 800"
             )]
-            picked, ambiguous = chapter_ids(self.db, uconn, candidates, user_id, allowed=allowed_library_keys)
+            def matching_drafts(missing):
+                scores = {}
+                for ck, raw in uconn.execute(
+                    "SELECT canonical_key,chapters_json FROM media_chapters WHERE status='ok' "
+                    "AND canonical_key IN (SELECT value FROM json_each(?)) ORDER BY updated_at DESC,id DESC",
+                    (json.dumps(sorted(missing)),),
+                ):
+                    for ch in chapter_rows(raw):
+                        score = self._score_chapter_for_tag(ch, want_raw, aliases)
+                        if score >= 4.0:
+                            quote = want_raw.lower() in str(ch.get("quote_text") or "").lower()
+                            scores[ck] = max(scores.get(ck, (False, 0)), (quote, score))
+                return probe_batch(self.db, user_id, scores)
+
+            picked, ambiguous = chapter_ids(self.db, uconn, candidates, user_id, allowed=allowed_library_keys,
+                                             recovery=matching_drafts)
             for ck, raw in uconn.execute(
                 "SELECT canonical_key,chapters_json FROM media_chapters WHERE id IN (SELECT value FROM json_each(?))",
                 (json.dumps(list(picked.values())),),

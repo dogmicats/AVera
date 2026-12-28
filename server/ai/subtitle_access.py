@@ -9,8 +9,22 @@ from fastapi import HTTPException, Response
 from server.rbac import assert_item_allowed, resolve_allowed_library_keys
 
 
-def _tag(path: str) -> str:
-    return hashlib.sha256(path.encode("utf8")).hexdigest()[:24]
+def _tag(path: str, size=0, oshash="") -> str:
+    path_id = hashlib.sha256(path.encode("utf8")).hexdigest()[:24]
+    # Use only already scanned facts. A replacement can reuse both source ID and path.
+    if size or oshash:
+        return f"{path_id}.{int(size or 0)}.{(oshash or '').lower()}"
+    return path_id
+
+
+def _replaced(database, sources):
+    if not sources:
+        return set()
+    with database.catalog_db() as db:
+        return {r[0] for r in db.execute(
+            "SELECT source_id FROM source_observations WHERE replaced_at!='' AND source_id IN ("
+            + ",".join("?" for _ in sources) + ")", tuple(sources),
+        )}
 
 
 @dataclass
@@ -24,10 +38,10 @@ class Tracks:
 def _catalog(database, key, allowed, source_id=0):
     with database.catalog_db() as db:
         rows = db.execute(
-            "SELECT s.id,s.library_key,s.file_path FROM catalog_sources s "
+            "SELECT s.id,s.library_key,s.file_path,s.file_size,s.oshash FROM catalog_sources s "
             "JOIN catalog_items i ON i.id=s.item_id WHERE i.canonical_key=? ORDER BY s.is_online DESC,s.id", (key,)
         ).fetchall()
-    sources = {sid: (library, _tag(path)) for sid, library, path in rows
+    sources = {sid: (library, _tag(path, size, oshash)) for sid, library, path, size, oshash in rows
                if (not source_id or sid == source_id) and (allowed is None or library in allowed)}
     return sources, len(rows)
 
@@ -46,9 +60,13 @@ def _tracks(database, key, sources, count, *, restricted):
         ).fetchall()
     bound = set()
     valid = set()
+    replaced = _replaced(database, sources) if links else set()
     for sid, src, library, tag, filename in links:
         bound.add(sid)
-        if sources.get(src) == (library, tag):
+        current = sources.get(src)
+        if current == (library, tag) or (
+            current and src not in replaced and (current[0], current[1].split(".")[0]) == (library, tag)
+        ):
             valid.add(sid)
             result.local[src, filename] = sid
     for sid, source, analysis in rows:
@@ -78,7 +96,7 @@ def reader_tracks(database, key, user_id, *, selected=False) -> Tracks | None:
         choice = row[0] if row else ""
         sid = next((s for s in sources if choice in (str(s), f"f{s}")), next(iter(sources)))
         sources = {sid: sources[sid]}
-    elif allowed is None:
+    elif allowed is None and not _replaced(database, sources):
         return None
     if not sources:
         return Tracks({}, set(), set(), {})

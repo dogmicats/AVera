@@ -109,6 +109,14 @@ def test_edition_bound_chapters(client, tmp_path, encodings):
         sub_path.write_bytes(b"changed")
         check(reader, "帆船赛", "水杉林", None)
         sub_path.write_bytes(original)
+        # These entry points must work even if neither reader opened the detail page.
+        with ctx.db.user_db() as db:
+            db.execute("DELETE FROM chapter_tracks")
+        assert bookmark(first).is_success
+        with ctx.db.user_db() as db:
+            db.execute("DELETE FROM chapter_tracks")
+        smart = c.post("/api/v1/search/smart", json=dict(q="帆船赛", interpret=False), headers=reader)
+        assert [s["start_ms"] for s in smart.json()["scenes"]] == [30000]
         with ThreadPoolExecutor(2) as pool:
             future = pool.submit(check, reader, "帆船赛", "水杉林", 30000)
             check(admin, "水杉林", "帆船赛", 101000)
@@ -119,6 +127,13 @@ def test_edition_bound_chapters(client, tmp_path, encodings):
     grants()
     assert c.get(endpoint, headers=reader).status_code == 403
     grants("cutone")
+    check(reader, "帆船赛", "水杉林", 30000)
+    # Same name and identical subtitle bytes cannot override a different measured video.
+    with ctx.db.catalog_db() as db:
+        db.execute("UPDATE catalog_sources SET file_size=file_size+10 WHERE id=?", (tracks["cutone"][0],))
+    check(reader, "帆船赛", "水杉林", None)
+    with ctx.db.catalog_db() as db:
+        db.execute("UPDATE catalog_sources SET file_size=file_size-10 WHERE id=?", (tracks["cutone"][0],))
     check(reader, "帆船赛", "水杉林", 30000)
     with ctx.db.catalog_db() as db:
         db.execute("UPDATE catalog_sources SET file_path='replaced' WHERE id=?", (tracks["cutone"][0],))

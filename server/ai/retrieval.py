@@ -12,7 +12,7 @@ import re
 from collections import defaultdict
 
 from server.ai import still_index
-from server.ai.chapter_scope import CHOICE_TABLES, chapter_ids
+from server.ai.chapter_scope import CHOICE_TABLES, chapter_ids, probe_batch
 from server.ai.intent import Planner, build_index
 from server.ai.natural_query import _COMPILATION_KEYWORDS
 from server.ai.palette import classify_palette_mood
@@ -232,7 +232,7 @@ class Retrieval:
         self._hits = TTLCache(120, 36)
         self._evidence = TTLCache(300, 2)
 
-    def _cached_blobs(self, allowed, visual, user_id=1):
+    def _cached_blobs(self, allowed, visual, user_id=1, probes=(), groups=(), ordered=False, anti=()):
         table = "still_attrs" if visual else "media_chapters"
         # DatabaseManager tracks writes in this process. File stamps also pick
         # up changes made by another process, including uncheckpointed WALs.
@@ -265,8 +265,28 @@ class Retrieval:
         rows = self._evidence.get_or_create((table,), load, version=version, shared=True)
         if visual:
             return (row[:4] for row in rows if row[0] in allowed)
+
+        def matching_drafts(missing):
+            scores = {}
+            for ck, summary, flat, data, _ in rows:
+                if ck not in missing or not probes or not (_possible(flat, probes) or _possible(summary, probes)):
+                    continue
+                # Prefer complete dialogue over a partial keyword in a summary.
+                score = len(evidence(summary, groups, ordered, anti)), 0
+                for ch in data:
+                    if isinstance(ch, dict):
+                        text = " ".join(str(ch.get(k) or "") for k in ("title", "detail", "quote_text"))
+                        hits = evidence(text, groups, ordered, anti)
+                        quote = evidence(ch.get("quote_text") or "", groups, ordered, anti)
+                        score = max(score, (len(hits), len(quote)))
+                if score[0]:
+                    scores[ck] = max(score, scores.get(ck, (0, 0)))
+            # Do not store an incomplete miss for two minutes. Keep existing entries.
+            return probe_batch(self.db, user_id, scores, pending=lambda: self._hits.clear(lambda _: False))
+
         with self.db.user_db() as conn:
-            ids, _ = chapter_ids(self.db, conn, {r[0] for r in rows if r[0] in allowed}, user_id)
+            ids, _ = chapter_ids(self.db, conn, {r[0] for r in rows if r[0] in allowed}, user_id,
+                                 recovery=matching_drafts)
         return (row[:4] for row in rows if ids.get(row[0]) == row[4])
 
     def scope(self, builder, user_id, allowed):
@@ -411,7 +431,7 @@ class Retrieval:
         # No chapter can prove that several attributes occur in the same
         # picture. No photograph can establish dialogue or sequence.
         if not want_frame and not moods:
-            for ck, summary, flat, data in self._cached_blobs(works, False, user_id):
+            for ck, summary, flat, data in self._cached_blobs(works, False, user_id, probes, groups, ordered, anti):
                 if (summary and not want_scene and ck not in meta
                         and (not forms or _possible(summary, forms))):
                     hits = evidence(summary, groups, ordered, anti)
