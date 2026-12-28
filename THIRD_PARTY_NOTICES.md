@@ -4,6 +4,8 @@ AVera's own source code is licensed under the [PolyForm Noncommercial License 1.
 
 The project license applies only to AVera code. Redistributed software, codecs, fonts, models and tables retain their respective licenses. Preserve their notices, source and relinking rights. AVera imposes no additional restriction on modifying or reverse engineering library components for debugging those modifications. See [component checks](publishing/NOTICES.md).
 
+**AVera 1.0.0** | The companion file `AVera-1.0.0-third-party.zip` contains a folder for each distributed platform. Choose the folder that matches your download. It includes the original notices, source archives, source locations and instructions for replacing the media libraries. Preserve these materials with the matching packages when redistributing them.
+
 ---
 
 ## 1. Bundled Models & Offline Tables
@@ -44,6 +46,7 @@ The server release payload includes the following frontend license files under s
 ## 4. Desktop Client Dependencies (`apps/desktop`)
 
 - **Rust / Tauri**: the Windows client companion includes upstream license files and the corresponding source for MPL-2.0 crates cssparser, cssparser-macros, dtoa-short, option-ext and selectors. Build dependencies can appear in the inventory even if their code does not ship.
+- **Windows media libraries**: the companion also includes [Subrandr](https://github.com/afishhh/subrandr/tree/76ac4d3) (MPL-2.0), uchardet, FriBidi, libplacebo, libbluray, libudfread, libiconv, libssh, SoX Resampler, [LAME](https://lame.sourceforge.io/) and the Public Suffix List data used by libpsl. Refer to the individual sources for the applicable terms. The specific mpv and FFmpeg versions are listed below.
 
 ---
 
@@ -57,6 +60,8 @@ The server release payload includes the following frontend license files under s
 ## 6. External Process & Dynamic-Link Boundaries (FFmpeg / libmpv)
 
 AVera uses external FFmpeg and FFprobe tools for server tasks. Container builds must also account for the actual FFmpeg package supplied by the Linux distribution. Independently, the native clients use shared libmpv builds that can contain FFmpeg and other libraries.
+
+The Windows, Android and HarmonyOS clients use libraries from [FFmpeg](https://ffmpeg.org/) and [mpv](https://mpv.io/) under the GNU Lesser General Public License. See the platform folders for the LGPL and accompanying GPL texts, upstream changes and corresponding source. AVera uses the listed prebuilt media libraries without modifying their code.
 
 - **Windows x64**: [mpv-winbuild 2026-12-10](https://github.com/zhongfly/mpv-winbuild/releases/tag/2026-12-10-afd386480c), mpv-dev-lgpl-x86_64, mpv afd386480c and FFmpeg 3166f4523. The standard and v3 variants are not interchangeable with this build.
 - **Android**: [media-kit v1.1.7](https://github.com/media-kit/libmpv-android-video-build/tree/v1.1.7), default variant with mpv 78d43740 and FFmpeg n6.0. **HarmonyOS**: [libmpv-ohos-build 20260715](https://github.com/mpv-ohos/libmpv-ohos-build/tree/20260715), FFmpeg n8.0 and the OHOS port of mpv.
