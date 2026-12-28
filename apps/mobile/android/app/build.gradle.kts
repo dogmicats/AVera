@@ -24,7 +24,7 @@ android {
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("debug")
+            // Sign the release APK outside the source tree. Never fall back to a debug key.
             isMinifyEnabled = false
             isShrinkResources = false
         }
