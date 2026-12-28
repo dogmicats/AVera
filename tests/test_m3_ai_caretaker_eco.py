@@ -1049,6 +1049,7 @@ def test_p0_3_local_delete_and_favorite_ingest_starter_plugins(tmp_path: Path) -
             json={"payload": {"canonical_key": "SSIS-406"}},
         ).json()
         assert pv["ok"] is True and pv["result"]["sources"][0]["can_delete_file"] is True
+        preview_token = pv["result"]["sources"][0]["preview_token"]
         assert "文件与版本" in pv["summary"]
         menu = app.state.ctx.plugins.capabilities_summary()["actions"]
         assert [a["id"] for a in menu if a["plugin_id"] == "local_delete"] == ["preview_delete"]
@@ -1072,7 +1073,7 @@ def test_p0_3_local_delete_and_favorite_ingest_starter_plugins(tmp_path: Path) -
                               json={"payload": {"canonical_key": "SSIS-406"}}).json()
         assert not preview["result"]["sources"][0]["can_delete_file"]
         blocked = client.post("/api/v1/plugins/local_delete/actions/delete_source", headers=hdrs,
-                              json={"payload": {"source_id": src_id, "confirm": True}})
+                              json={"payload": {"source_id": src_id, "confirm": True, "preview_token": preview_token}})
         assert (blocked.status_code >= 400 or not blocked.json()["ok"]) and dup_file.is_file()
         with app.state.ctx.db.catalog_db() as cconn:
             cconn.execute("UPDATE libraries SET read_only=0 WHERE library_key='loc-del'")
@@ -1080,11 +1081,15 @@ def test_p0_3_local_delete_and_favorite_ingest_starter_plugins(tmp_path: Path) -
         recycle.mkdir()
         earlier = recycle / f"SSIS-406_{src_id}_{dup_file.name}"
         earlier.write_bytes(b"EARLIER")
+        # A blocked attempt consumes its preview; obtain a fresh one.
+        pv = client.post("/api/v1/plugins/local_delete/actions/preview_delete", headers=hdrs,
+                         json={"payload": {"canonical_key": "SSIS-406"}}).json()
+        preview_token = pv["result"]["sources"][0]["preview_token"]
         # With confirm=true -> moves safely to .avera_recycle/
         yes_cf = client.post(
             "/api/v1/plugins/local_delete/actions/delete_source",
             headers=hdrs,
-            json={"payload": {"source_id": src_id, "confirm": True}},
+            json={"payload": {"source_id": src_id, "confirm": True, "preview_token": preview_token}},
         ).json()
         assert yes_cf["ok"] is True and yes_cf["result"]["applied"] is True
         assert not dup_file.exists() and Path(yes_cf["result"]["recycled_to"]).read_bytes() == b"DUPLICATE_COPY"

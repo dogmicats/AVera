@@ -17,7 +17,8 @@ from tools import build_portable as portable, release_files
 def sources(tmp_path):
     root = tmp_path.resolve() / "export"
     files = release_files.python_files(release_files.ROOT)
-    for key in (*release_files.DATA, *release_files.NOTICES, "LICENSE", "deploy/windows/launcher.py", "apps/web/index.html"):
+    for key in (*release_files.DATA, *release_files.COMPAT_FILES, *release_files.NOTICES,
+                "LICENSE", "deploy/windows/launcher.py", "apps/web/index.html"):
         if not key.startswith("apps/web/dist/"):
             files[key] = release_files.checked(release_files.ROOT, key)
     # CI has no Node checkout. This fixture exercises file selection only.
@@ -94,6 +95,7 @@ def test_clean_docker_context_has_build_inputs_and_no_cached_dist(sources):
     inputs = release_files.docker_context(sources)
     assert {"pyproject.toml", "README.md"} <= inputs.keys() and "AGENTS.md" not in inputs
     assert set(release_files.NOTICES) <= inputs.keys()
+    assert set(release_files.COMPAT_FILES) <= inputs.keys()
     assert "server/phone_releases.py" in inputs and "apps/web/dev.html" in inputs
     assert not any(name.startswith("apps/web/dist/") for name in inputs)
     assert not {"apps/web/.env", "server/unrelated.py"}.intersection(inputs)
