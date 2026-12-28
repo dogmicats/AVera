@@ -216,9 +216,26 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
   const [embyUser, setEmbyUser] = useState('');
   const [embySyncMode, setEmbySyncMode] = useState<'memory_only' | 'full'>('memory_only');
   const [embyJavOnly, setEmbyJavOnly] = useState(true);
-  const [embyViews, setEmbyViews] = useState<Array<{ id: string; name: string; item_count?: number; recommended_nsfw?: boolean }>>([]);
+  const [embyViews, setEmbyViews] = useState<
+    Array<{
+      id: string;
+      name: string;
+      collection_type?: string;
+      item_count?: number;
+      suggested_nsfw?: boolean;
+      category_hint?: string;
+    }>
+  >([]);
   const [embySelectedIds, setEmbySelectedIds] = useState<string[]>([]);
+  const [embyPreview, setEmbyPreview] = useState<{
+    selectedUser: string;
+    selectedUserId: string;
+    selectedServerId: string;
+  } | null>(null);
   const [embyBusy, setEmbyBusy] = useState(false);
+  const embyReqSeqRef = useRef(0);
+  const embySubmitLockRef = useRef(false);
+  const isEmbyImporting = embyBusy && embyPreview !== null;
 
   // --- 本地目录 / NFO (MDCx / JavSP / Kodi) ---
   const [nfoProvider, setNfoProvider] = useState<'local' | 'strm'>('local');
@@ -232,6 +249,14 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
   const [cloudGuideOwner, setCloudGuideOwner] = useState<string | null>(null);
   const nfoSubmitLockRef = useRef(false);
 
+  const invalidateEmbyPreview = () => {
+    embyReqSeqRef.current += 1;
+    setEmbyPreview(null);
+    setEmbyViews([]);
+    setEmbySelectedIds([]);
+    setEmbyBusy(false);
+  };
+
   const resetNfoChoiceState = () => {
     setNfoLocationMode('auto');
     setNfoStrmOnLocalSsd(false);
@@ -242,6 +267,8 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
   const selectPersona = (next: MigrationPersona) => {
     if (next !== persona) {
       resetNfoChoiceState();
+      invalidateEmbyPreview();
+      if (persona === 'emby') setEmbyKey('');
     }
     setPersona(next);
   };
@@ -254,7 +281,13 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
     setNfoPath('');
     setCloudGuideOwner(null);
     resetNfoChoiceState();
+    invalidateEmbyPreview();
+    setEmbyKey('');
   }, [accountKey]);
+
+  useEffect(() => () => {
+    embyReqSeqRef.current += 1;
+  }, []);
 
   useEffect(() => {
     if (bossMode) setCloudGuideOwner(null);
@@ -342,33 +375,88 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
   };
 
   const handleEmbyConnect = async () => {
-    if (!embyUrl.trim() || !embyKey.trim()) {
+    if (embyBusy || embySubmitLockRef.current) return;
+    const trimmedUrl = embyUrl.trim();
+    const trimmedKey = embyKey.trim();
+    if (!trimmedUrl || !trimmedKey) {
       pushToast('请填写 Emby / Jellyfin 服务器地址与 API 密钥', 'danger');
       return;
     }
+    const seq = ++embyReqSeqRef.current;
+    const isSameSession = captureSession();
+    const startAccountKey = accountKey;
+    setEmbyPreview(null);
+    setEmbyViews([]);
+    setEmbySelectedIds([]);
     setEmbyBusy(true);
     try {
-      const res = await previewEmbyViewsV1({
-        base_url: embyUrl.trim(),
-        api_key: embyKey.trim(),
+      const res = (await previewEmbyViewsV1({
+        base_url: trimmedUrl,
+        api_key: trimmedKey,
         username: embyUser.trim() || undefined,
-      });
-      const views = (res.views || []) as Array<{ id: string; name: string; item_count?: number; recommended_nsfw?: boolean }>;
+      })) as {
+        ok?: boolean;
+        views?: Array<{
+          id: string;
+          name: string;
+          collection_type?: string;
+          item_count?: number;
+          suggested_nsfw?: boolean;
+          category_hint?: string;
+        }>;
+        selected_user?: string;
+        selected_server_id?: string;
+        selected_user_id?: string;
+      };
+      if (embyReqSeqRef.current !== seq || !isSameSession() || prevAccountKeyRef.current !== startAccountKey) return;
+      const selectedUser = typeof res.selected_user === 'string' ? res.selected_user.trim() : '';
+      const selectedUserId = typeof res.selected_user_id === 'string' ? res.selected_user_id.trim() : '';
+      const selectedServerId = typeof res.selected_server_id === 'string' ? res.selected_server_id.trim() : '';
+      if (res.ok === false || !selectedUser || !selectedUserId || !selectedServerId) {
+        invalidateEmbyPreview();
+        pushToast('未能核实远端账号或服务器 ID，请检查配置后重试', 'danger');
+        return;
+      }
+      const views = res.views || [];
+      setEmbyPreview({ selectedUser, selectedUserId, selectedServerId });
       setEmbyViews(views);
-      setEmbySelectedIds(views.filter((v) => v.recommended_nsfw).map((v) => v.id));
-      pushToast(`连接成功，发现 ${views.length} 个媒体库，请勾选要导入的成人库`, 'accent');
+      setEmbySelectedIds([]);
+      pushToast(
+        views.length > 0
+          ? `连接成功，已核实账号「${selectedUser}」，发现 ${views.length} 个媒体库，请勾选要导入的成人库`
+          : `连接成功，已核实账号「${selectedUser}」，当前无可导入媒体库`,
+        views.length > 0 ? 'accent' : 'info',
+      );
     } catch (e) {
+      if (embyReqSeqRef.current !== seq || !isSameSession() || prevAccountKeyRef.current !== startAccountKey) return;
+      invalidateEmbyPreview();
       pushToast(e instanceof Error ? e.message : '连接 Emby / Jellyfin 失败', 'danger');
     } finally {
-      setEmbyBusy(false);
+      if (embyReqSeqRef.current === seq) setEmbyBusy(false);
     }
   };
 
   const handleEmbyImport = async () => {
-    if (embySelectedIds.length === 0) {
+    if (embyBusy || embySubmitLockRef.current) return;
+    if (!embyPreview) {
+      pushToast('请先连接并核实远端账号与媒体库', 'danger');
+      return;
+    }
+    const validSelectedIds = embySelectedIds.filter((id) => embyViews.some((v) => v.id === id));
+    if (validSelectedIds.length === 0) {
       pushToast('请至少勾选 1 个要导入的媒体库', 'danger');
       return;
     }
+    const trimmedUrl = embyUrl.trim();
+    const trimmedKey = embyKey.trim();
+    if (!trimmedUrl || !trimmedKey) {
+      pushToast('请填写 Emby / Jellyfin 服务器地址与 API 密钥', 'danger');
+      return;
+    }
+    const seq = ++embyReqSeqRef.current;
+    const isSameSession = captureSession();
+    const startAccountKey = accountKey;
+    embySubmitLockRef.current = true;
     setEmbyBusy(true);
     try {
       const libKey = `${embyProvider}_${Date.now().toString(36)}`;
@@ -376,32 +464,51 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
         library_key: libKey,
         name: embyName.trim() || (embySyncMode === 'memory_only' ? 'Emby 观影记忆同步' : 'Emby 媒体库'),
         provider: embyProvider,
-        root_path: embyUrl.trim(),
+        root_path: trimmedUrl,
         read_only: true,
         config: {
-          base_url: embyUrl.trim(),
-          api_key: embyKey.trim(),
-          username: embyUser.trim(),
-          included_view_ids: embySelectedIds,
-          memory_only: embySyncMode === 'memory_only',
-          jav_only: embyJavOnly,
+          base_url: trimmedUrl,
+          api_key: trimmedKey,
+          username: embyPreview.selectedUser,
+          remote_user_id: embyPreview.selectedUserId,
+          remote_server_id: embyPreview.selectedServerId,
+          selected_view_ids: validSelectedIds,
+          view_selection_explicit: true,
+          sync_mode: embySyncMode,
+          only_jav_pattern: embyJavOnly,
         },
       });
       void qc.invalidateQueries({ queryKey: ['v1-libs'] });
+      if (!isSameSession() || prevAccountKeyRef.current !== startAccountKey || embyReqSeqRef.current !== seq) return;
       try {
         const scanRes = await scanV1Library(libKey);
+        if (!isSameSession() || prevAccountKeyRef.current !== startAccountKey || embyReqSeqRef.current !== seq) return;
         const feedback = evaluateManualScanResult(scanRes, {
           createdPrefix: '已创建只读接入',
           actionWord: '同步',
         });
         pushToast(feedback.message, feedback.tone);
-      } catch {
-        pushToast('已创建只读接入，但本次同步未能完成，请前往「管理片源」手动重试', 'danger');
+      } catch (scanErr) {
+        if (!isSameSession() || prevAccountKeyRef.current !== startAccountKey || embyReqSeqRef.current !== seq) return;
+        const scanDetail = sanitizeUserError(scanErr, '');
+        pushToast(
+          scanDetail
+            ? `已创建只读接入，但本次同步未完成：${scanDetail}`
+            : '已创建只读接入，但本次同步未能完成，请前往「管理片源」手动重试',
+          'danger',
+        );
+      }
+      if (embyReqSeqRef.current === seq) {
+        invalidateEmbyPreview();
+        setEmbyKey('');
       }
     } catch (e) {
+      if (embyReqSeqRef.current !== seq || !isSameSession() || prevAccountKeyRef.current !== startAccountKey) return;
+      invalidateEmbyPreview();
       pushToast(sanitizeUserError(e, 'Emby 导入失败'), 'danger');
     } finally {
-      setEmbyBusy(false);
+      embySubmitLockRef.current = false;
+      if (embyReqSeqRef.current === seq) setEmbyBusy(false);
     }
   };
 
@@ -890,8 +997,12 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
               <span className="text-[11px] text-[var(--text-faint)]">服务器类型</span>
               <select
                 value={embyProvider}
-                onChange={(e) => setEmbyProvider(e.target.value as 'emby' | 'jellyfin')}
-                className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                disabled={isEmbyImporting}
+                onChange={(e) => {
+                  setEmbyProvider(e.target.value as 'emby' | 'jellyfin');
+                  invalidateEmbyPreview();
+                }}
+                className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white disabled:opacity-50"
               >
                 <option value="emby" className="bg-[#16131c]">Emby 服务器</option>
                 <option value="jellyfin" className="bg-[#16131c]">Jellyfin 服务器</option>
@@ -901,8 +1012,9 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
               <span className="text-[11px] text-[var(--text-faint)]">同步方式（防止与本地片库重复）</span>
               <select
                 value={embySyncMode}
+                disabled={isEmbyImporting}
                 onChange={(e) => setEmbySyncMode(e.target.value as 'memory_only' | 'full')}
-                className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white disabled:opacity-50"
               >
                 <option value="memory_only" className="bg-[#16131c]">仅同步多年收藏/已看/进度（推荐：本地已有目录零重复）</option>
                 <option value="full" className="bg-[#16131c]">接入所选成人库并同步观影记忆（同片自动去重）</option>
@@ -910,34 +1022,49 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
             </label>
             <input
               value={embyUrl}
-              onChange={(e) => setEmbyUrl(e.target.value)}
+              disabled={isEmbyImporting}
+              onChange={(e) => {
+                setEmbyUrl(e.target.value);
+                invalidateEmbyPreview();
+              }}
               placeholder="服务器地址（如 http://192.168.1.10:8096）"
-              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white disabled:opacity-50"
             />
             <input
               type="password"
+              autoComplete="new-password"
               value={embyKey}
-              onChange={(e) => setEmbyKey(e.target.value)}
+              disabled={isEmbyImporting}
+              onChange={(e) => {
+                setEmbyKey(e.target.value);
+                invalidateEmbyPreview();
+              }}
               placeholder="API 密钥（在 Emby 后台「API 密钥」新建，只写不回显）"
-              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white disabled:opacity-50"
             />
             <input
               value={embyUser}
-              onChange={(e) => setEmbyUser(e.target.value)}
+              disabled={isEmbyImporting}
+              onChange={(e) => {
+                setEmbyUser(e.target.value);
+                invalidateEmbyPreview();
+              }}
               placeholder="用户名（可选，留空同步首位用户进度与收藏）"
-              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white disabled:opacity-50"
             />
             <input
               value={embyName}
+              disabled={isEmbyImporting}
               onChange={(e) => setEmbyName(e.target.value)}
               placeholder="显示名称（如 Emby 私人精选）"
-              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white disabled:opacity-50"
             />
           </div>
 
           <label className="inline-flex items-center gap-2 text-[11px] text-[var(--text-dim)] cursor-pointer">
             <input
               type="checkbox"
+              disabled={isEmbyImporting}
               checked={embyJavOnly}
               onChange={(e) => setEmbyJavOnly(e.target.checked)}
               className="accent-[var(--accent)]"
@@ -947,16 +1074,35 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
 
           <div className="flex flex-wrap items-center gap-2">
             <PrimaryCta size="sm" disabled={embyBusy} onClick={() => void handleEmbyConnect()}>
-              <Server className="w-3.5 h-3.5" /> {embyBusy ? '连接中…' : '① 连接并精准勾选要导入的媒体库'}
+              <Server className="w-3.5 h-3.5" /> {embyBusy && !embyPreview ? '连接中…' : '① 连接并精准勾选要导入的媒体库'}
             </PrimaryCta>
-            {embyViews.length > 0 ? (
+            {embyPreview && embyViews.length > 0 ? (
               <PrimaryCta size="sm" disabled={embyBusy || embySelectedIds.length === 0} onClick={() => void handleEmbyImport()}>
-                <CheckCircle2 className="w-3.5 h-3.5" /> ② 确认只读同步（已选 {embySelectedIds.length} 个库）
+                <CheckCircle2 className="w-3.5 h-3.5" /> {isEmbyImporting ? '同步中…' : `② 确认只读同步（已选 ${embySelectedIds.length} 个库）`}
               </PrimaryCta>
             ) : null}
           </div>
 
-          {embyViews.length > 0 ? (
+          {embyPreview ? (
+            <div className="px-3 py-2 rounded-xl bg-white/[0.04] border border-[var(--stroke)] space-y-1 text-[11px]">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-white">
+                <span>已核实账号：{embyPreview.selectedUser}</span>
+                <span className="font-mono text-[var(--text-dim)] break-all">
+                  用户 ID：{embyPreview.selectedUserId}
+                </span>
+                <span className="font-mono text-[var(--text-dim)] break-all">
+                  服务器 ID：{embyPreview.selectedServerId}
+                </span>
+              </div>
+              {embyViews.length === 0 ? (
+                <div className="text-[var(--gold)]">当前核实账号下暂无可选媒体库，无法创建同步。</div>
+              ) : embySelectedIds.length === 0 ? (
+                <div className="text-[var(--gold)]">请核对账号并至少勾选 1 个媒体库后再确认同步。</div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {embyPreview && embyViews.length > 0 ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2 pt-2 border-t border-[var(--stroke)]">
               {embyViews.map((v) => {
                 const checked = embySelectedIds.includes(v.id);
@@ -970,18 +1116,24 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
                         : 'bg-white/[0.03] border-[var(--stroke)] text-[var(--text-dim)]',
                     ].join(' ')}
                   >
-                    <span className="inline-flex items-center gap-2 truncate">
+                    <span className="inline-flex items-center gap-2 min-w-0">
                       <input
                         type="checkbox"
+                        disabled={isEmbyImporting}
                         checked={checked}
                         onChange={() =>
                           setEmbySelectedIds((prev) =>
                             prev.includes(v.id) ? prev.filter((x) => x !== v.id) : [...prev, v.id],
                           )
                         }
-                        className="accent-[var(--accent)]"
+                        className="accent-[var(--accent)] shrink-0"
                       />
                       <span className="truncate">{v.name}</span>
+                      {v.suggested_nsfw ? (
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--soft)] text-[10px] text-[var(--ink)] shrink-0">
+                          推荐
+                        </span>
+                      ) : null}
                     </span>
                     <span className="text-[10px] shrink-0 text-[var(--text-faint)] tabular-nums">
                       {typeof v.item_count === 'number' ? `${v.item_count} 部` : ''}
