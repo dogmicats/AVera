@@ -502,18 +502,49 @@ export const CategorySourceConfigPanel: React.FC<{
         return;
       }
       const scanned = Number(res.scanned ?? 0);
+      const isBridge = lib.provider === 'emby' || lib.provider === 'jellyfin';
       const isOffline = res.root_online === false || res.monitor_status === 'offline';
       const isFailed = res.ok === false || res.monitor_status === 'error';
       const isPartial = Boolean(res.partial) || res.monitor_status === 'partial';
       const bridgeErr =
-        (lib.provider === 'emby' || lib.provider === 'jellyfin') &&
-        typeof (res.detail ?? res.error ?? res.last_error) === 'string'
+        isBridge && typeof (res.detail ?? res.error ?? res.last_error) === 'string'
           ? String(res.detail ?? res.error ?? res.last_error).trim()
           : '';
       if (isOffline || isFailed) {
         pushToast(bridgeErr || pathCopy.offlineScanToast, 'danger');
       } else if (isPartial) {
         pushToast('部分文件夹无法读取，已保留可用影片。请检查目录权限后重试。', 'info');
+      } else if (isBridge) {
+        const syncMode = typeof res.sync_mode === 'string' ? res.sync_mode : '';
+        const itemsSynced =
+          typeof res.items_synced === 'number' && Number.isInteger(res.items_synced) && res.items_synced >= 0
+            ? res.items_synced
+            : null;
+        const matchedExisting =
+          typeof res.matched_existing === 'number' && Number.isInteger(res.matched_existing) && res.matched_existing >= 0
+            ? res.matched_existing
+            : null;
+        if (syncMode === 'memory_only') {
+          pushToast(
+            matchedExisting !== null
+              ? `「${lib.name}」同步完成：仅同步观看记录，匹配到 ${matchedExisting} 条`
+              : `「${lib.name}」同步完成：仅同步观看记录`,
+            'accent',
+          );
+        } else if (syncMode === 'full') {
+          pushToast(
+            itemsSynced !== null
+              ? `「${lib.name}」同步完成：已同步 ${itemsSynced} 条`
+              : `「${lib.name}」同步完成`,
+            'accent',
+          );
+        } else if (itemsSynced !== null) {
+          pushToast(`「${lib.name}」同步完成：已同步 ${itemsSynced} 条`, 'accent');
+        } else if (matchedExisting !== null) {
+          pushToast(`「${lib.name}」同步完成：仅同步观看记录，匹配到 ${matchedExisting} 条`, 'accent');
+        } else {
+          pushToast(`「${lib.name}」同步完成`, 'accent');
+        }
       } else {
         pushToast(`「${lib.name}」扫描完成：识别 ${scanned} 个文件`, 'accent');
       }
