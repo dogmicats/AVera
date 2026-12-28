@@ -62,17 +62,21 @@ jobs:
         run: |
           $outDir = "apps/desktop/src-tauri/resources/libmpv"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers @{ "User-Agent" = "AVera-CI" }
-          $asset = $rel.assets | Where-Object { $_.name -like "mpv-dev-x86_64-*.7z" -and $_.name -notlike "*v3*" } | Select-Object -First 1
-          if (-not $asset) { throw "Could not find Windows mpv-dev-x86_64 archive" }
-          $tmp = Join-Path $env:RUNNER_TEMP "mpv-dev"
-          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-          $arc = Join-Path $tmp $asset.name
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $arc
+          # Pin the LGPL build and both digests. Never substitute the regular or v3 build.
+          $name = "mpv-dev-lgpl-x86_64-20261210-git-afd386480c.7z"
+          $tmp = Join-Path $env:RUNNER_TEMP ([Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $tmp | Out-Null
+          $arc = Join-Path $tmp $name
+          Invoke-WebRequest -Uri "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-10-afd386480c/$name" -OutFile $arc
+          if ((Get-FileHash -LiteralPath $arc -Algorithm SHA256).Hash -ne "cbc707c66e3d8f16abca355a2c36b4fcc8feb0f7a7fbe9c75e11419e5dfa9f75") { throw "Unexpected libmpv archive" }
           7z x $arc "-o$tmp" -y | Out-Null
-          $dll = Get-ChildItem -Path $tmp -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1
-          if (-not $dll) { throw "libmpv-2.dll missing from downloaded archive" }
+          if ($LASTEXITCODE -ne 0) { throw "libmpv archive extraction failed" }
+          $files = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter "libmpv-2.dll")
+          if ($files.Count -ne 1) { throw "Expected exactly one libmpv-2.dll" }
+          $dll = $files[0]
+          if ((Get-FileHash -LiteralPath $dll.FullName -Algorithm SHA256).Hash -ne "e20608e3c00a2d4d6329cff1164864cfccbd21ea482832dbbe7fce9989f046d1") { throw "Unexpected libmpv binary" }
           Copy-Item $dll.FullName -Destination (Join-Path $outDir "libmpv-2.dll") -Force
+          Copy-Item -LiteralPath "THIRD_PARTY_NOTICES.md" -Destination $outDir
           Get-Item (Join-Path $outDir "libmpv-2.dll") | Select-Object FullName, Length
 
       - name: Fetch native libmpv.2.dylib (macOS)
