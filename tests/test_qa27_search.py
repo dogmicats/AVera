@@ -36,9 +36,27 @@ def test_spoken_filters_are_complete_and_literal(api):
                     assert keys(text + bound) == expected
         for text in ("没有字幕", "不带字幕", "无字幕", "不要字幕"):
             assert keys(text) == {"FIND-301", "FIND-304"}
+        for text in ("一个半小时以内", "1 个半小时以内", "1小时半以内", "不超过90分钟"):
+            assert keys(text) == {"FIND-301"}
+        assert keys("两小时半以上") == {"FIND-303", "FIND-304"}
+        assert not keys("半小时以内")
         assert keys("带字幕") == {"FIND-302"}
         assert not keys("不要日常")
-        for text in ("“不要把钥匙交给他”", "台词 不要把钥匙交给他", "「不要把钥匙交给他」"):
+        for text in ("只记得“不要把钥匙交给他”", "只记得 台词：不要把钥匙交给他",
+                     "只记得原话是「不要把钥匙交给他」", "“不要把钥匙交给他”", "台词 不要把钥匙交给他", "「不要把钥匙交给他」"):
             assert keys(text) == {"FIND-301", "FIND-304"}
             assert [s["start_ms"] for s in search(text)["scenes"]] == [31100]
         assert keys("台词 只记得在海边看电影") == {"FIND-302"}
+
+
+def test_foreign_subtitles_are_not_absent_and_unknown_is_neither(api):
+    c, ctx = api
+    for i, info in enumerate(({}, {"zh_subtitle": True}, {"zh_subtitle": False}), 1):
+        iid = _movie(ctx, 350 + i, "车站")
+        with ctx.db.catalog_db() as db:
+            db.execute("UPDATE catalog_sources SET has_external_sub=?,media_info_json=? WHERE item_id=?",
+                       (i > 1, json.dumps(info), iid))
+    for text in ("不要中字", "无中字", "无中文字幕", "无字幕"):
+        r = c.post("/api/v1/search/smart", json={"q": text, "interpret": False})
+        assert r.is_success
+        assert {i["canonical_key"] for i in r.json()["films"]} == (set() if text == "无字幕" else {"FIND-353"})

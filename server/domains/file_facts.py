@@ -167,6 +167,7 @@ class Evidence:
                     added_at=(obs["replaced_at"] if obs else "") or row["created_at"] or "",
                     missing=bool(obs and obs["missing_at"] and not row["is_online"]))
         return dict(fact=data, id=sid, library_key=row["library_key"], file_path=row["file_path"], tags=tuple(marks),
+                    no_zh_subtitle=info.get("zh_subtitle") is False,
                     no_subtitle=info.get("zh_subtitle") is False and not subtitles,
                     kind=kind, rel=relative, provider=row["provider"])
 
@@ -210,7 +211,9 @@ def editions(files):
             f["group_bytes"] = combined["bytes"]
             f["group_seconds"] = combined["seconds"]
             f["group_parts"] = len(values)
-        result.append({**group[0], "fact": combined, "no_subtitle": all(e.get("no_subtitle") for e in group)})
+        result.append({**group[0], "fact": combined,
+                       "no_subtitle": all(e.get("no_subtitle") for e in group),
+                       "no_zh_subtitle": all(e.get("no_zh_subtitle") for e in group)})
     return result
 
 
@@ -255,6 +258,8 @@ def choose(info, limits, sort, *, marks=(), sub="", stock="", online=False, libs
         if stock == "remote" and src["kind"] not in ("remote", "strm"):
             continue
         if marks and not all(m in src["tags"] for m in marks):
+            continue
+        if sub == "zh_absent" and not src.get("no_zh_subtitle"):
             continue
         if sub == "confirmed_absent" and not src.get("no_subtitle"):
             continue

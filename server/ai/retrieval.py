@@ -77,6 +77,8 @@ def eligible(db, index, snapshot, spec, user_id):
     compilation = tuple(norm_query(t) for t in _COMPILATION_KEYWORDS) + ("best", "総集編")
     marks = set(cons.get("marks", []))
     sub = "confirmed_absent" if cons.get("has_subtitle") is False else ""
+    if cons.get("has_zh_subtitle") is False:
+        sub = "zh_absent"
     need_person = any(k.startswith(("age_", "height_", "cup_")) for k in cons)
     watched, fav = set(), set()
     with db.user_db() as conn:
