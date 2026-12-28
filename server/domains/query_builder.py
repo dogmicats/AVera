@@ -289,15 +289,23 @@ class UnifiedQueryBuilder:
 
     invalidate_catalog = invalidate_snapshot
 
-    def _visual_term_index(self):
+    def _visual_term_index(self, wanted=None):
+        from server.ai.gallery.library import StillChecks
+        checks = StillChecks(self.db)
+        index = {term: frozenset(ck for ck, proof in rows if checks.valid(proof))
+                 for term, rows in self._visual_candidates().items() if not wanted or term in wanted}
+        return index, frozenset(ck for cks in index.values() for ck in cks)
+
+    def _visual_candidates(self):
+        from server.ai.gallery.library import still_proof
         version = self.db.version("still_attrs")
         with self._visual_index_lock:
             cached = self._visual_index_cache
             if cached is not None and cached[0] == version:
-                return cached[1], cached[2]
+                return cached[1]
             terms = {}
             with self.db.user_db() as conn:
-                for ck, raw in conn.execute("SELECT canonical_key, attrs_json FROM still_attrs WHERE canonical_key != '_dims'"):
+                for ck, ref, raw in conn.execute("SELECT canonical_key, still_ref, attrs_json FROM still_attrs WHERE canonical_key != '_dims'"):
                     try:
                         data = json.loads(raw or "{}")
                     except (ValueError, TypeError):
@@ -312,11 +320,9 @@ class UnifiedQueryBuilder:
                     values = labels + [t for subject in subjects if isinstance(subject, list) for t in subject]
                     for term in values:
                         if isinstance(term, str) and term in TERMS and term not in ACTIVE_ONLY and term not in LAYOUT:
-                            terms.setdefault(term, set()).add(str(ck))
-            index = {term: frozenset(cks) for term, cks in terms.items()}
-            all_cks = frozenset(ck for cks in index.values() for ck in cks)
-            self._visual_index_cache = (version, index, all_cks)
-            return index, all_cks
+                            terms.setdefault(term, set()).add((str(ck), still_proof(ref, data)))
+            self._visual_index_cache = (version, terms)
+            return terms
 
     def _catalog_ver_token(self) -> tuple[int, ...]:
         return self.db.version(
@@ -879,6 +885,8 @@ class UnifiedQueryBuilder:
             )
 
         sort = str(params.get("sort") or params.get("sort_by") or "").strip().lower()
+        if any(params.get(k) for k in ("visual_terms", "exclude_visual_terms", "has_visual")):
+            return load()
         if sort == "random" and not params.get("random_seed"):
             return load()
         libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
@@ -929,7 +937,8 @@ class UnifiedQueryBuilder:
         excluded_visual = _parse_str_csv(str(params.get("exclude_visual_terms") or ""), max_items=12)
         has_visual = str(params.get("has_visual") or "").lower()
         if visual or excluded_visual or has_visual in ("1", "true", "0", "false"):
-            index, all_visual = self._visual_term_index()
+            wanted = None if has_visual else set(visual) | set(excluded_visual)
+            index, all_visual = self._visual_term_index(wanted)
             if visual:
                 sets = [set(index.get(t, ())) for t in visual]
                 _intersect_cks(set.union(*sets) if str(params.get("visual_mode") or "").lower() == "or" else set.intersection(*sets))

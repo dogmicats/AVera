@@ -164,6 +164,50 @@ def _indexed_proof(data, proof, stamp):
         return False
 
 
+def still_proof(ref, data):
+    """Keep legacy metadata without a byte claim separate from verified stills."""
+    proof = data.get("gallery_v1") or {}
+    digest = proof.get("sha256", data.get("content_sha256"))
+    if digest is None and proof.get("method") != "verified_still":
+        return None
+    if not isinstance(digest, str) or digest != data.get("content_sha256", digest):
+        digest = ""
+    return ref, digest
+
+
+class StillChecks:
+    """Recheck managed local bytes independently of the lifetime of a DB snapshot."""
+
+    def __init__(self, db):
+        self.locations = {}
+        self.folders = set()
+        self.root = db.backups_dir.parent.absolute()
+        try:
+            _, self.clouds = get_cloud_mount_scope(db)
+            if (is_path_on_cloud_mount(self.root, self.clouds) or self.root.is_symlink()
+                    or self.root.resolve() != self.root):
+                self.root = None
+        except (OSError, TypeError, ValueError, RuntimeError):
+            self.root = None
+
+    def locate(self, ref):
+        if ref not in self.locations:
+            self.locations[ref] = self.root and _picture(self.root, ref, self.clouds, self.folders)
+        return self.locations[ref]
+
+    def valid(self, proof):
+        if proof is None:
+            return True
+        ref, digest = proof
+        if not re.fullmatch("[0-9a-f]{64}", digest):
+            return False
+        location = self.locate(ref)
+        try:
+            return bool(location) and _sha(*location) == digest
+        except OSError:
+            return False
+
+
 def _evidence(data, path, stamp, *, direct):
     # Older cues can combine film metadata and pixel colour. They do not
     # establish an outfit, a setting, a person, an identity or a camera motion.

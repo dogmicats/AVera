@@ -1919,12 +1919,26 @@ class VisionIntelligenceService:
 
     def build_actor_wardrobe(self, actor_id: int, *, user_id: int = 1, allowed_library_keys=None):
         scope = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
-        return self._wardrobe_cache.get_or_create(
-            (actor_id, user_id, scope), lambda: self._build_wardrobe(actor_id, user_id=user_id, scope=scope),
-            version=self.db.version("actors", "catalog_items", "catalog_sources", "item_actors", "actor_gallery", "actor_photos", "still_attrs", "gallery_links", "gallery_runs", "users", "smart_groups", "group_members", "personal_works"),
-        )
+        from server.ai.gallery.library import StillChecks
 
-    def _build_wardrobe(self, actor_id: int, *, user_id: int, scope=None):
+        def load():
+            checks = StillChecks(self.db)
+            result = self._build_wardrobe(actor_id, user_id=user_id, scope=scope, checks=checks)
+            return result, checks.locations
+
+        key = (actor_id, user_id, scope)
+        version = self.db.version("actors", "catalog_items", "catalog_sources", "item_actors", "actor_gallery",
+                                  "actor_photos", "still_attrs", "gallery_links", "gallery_runs", "users",
+                                  "smart_groups", "group_members", "personal_works", "libraries")
+        result, stamps = self._wardrobe_cache.get_or_create(key, load, version=version)
+        if stamps:
+            current = StillChecks(self.db)
+            if any(current.locate(ref) != stamp for ref, stamp in stamps.items()):
+                self._wardrobe_cache.clear(lambda entry: entry == key)
+                result, _ = self._wardrobe_cache.get_or_create(key, load, version=version)
+        return result
+
+    def _build_wardrobe(self, actor_id: int, *, user_id: int, scope=None, checks=None):
         with self.db.catalog_db() as conn:
             ar = conn.execute("SELECT canonical_name,gender,avatar_path,updated_at FROM actors WHERE id=?",
                               (actor_id,)).fetchone()
@@ -2127,7 +2141,7 @@ class VisionIntelligenceService:
         for item in outfits:
             profile = profiles.get(item["name"], {})
             item.update(group="outfit", term_ids=list(WARDROBE_GALLERY_TERMS.get(profile.get("key", ""), ())))
-        dimensions = self._wardrobe_dimensions(actor_id, name, outfits, scope, user_id, ref)
+        dimensions = self._wardrobe_dimensions(actor_id, name, outfits, scope, user_id, ref, checks)
         return {"ok": True, "actor_id": actor_id, "actor_name": name,
                 "outfits": outfits, "items": outfits, "dimensions": dimensions}
 
@@ -2173,7 +2187,9 @@ class VisionIntelligenceService:
             films.append(f)
         return films
 
-    def _wardrobe_observations(self, films, *, user_id=1, scope=None):
+    def _wardrobe_observations(self, films, *, user_id=1, scope=None, checks=None):
+        from server.ai.gallery.library import StillChecks, still_proof
+        checks = checks or StillChecks(self.db)
         from server.ai.gallery.terms import ACTIVE_ONLY, FIXED, TERMS
         from server.ai.gallery.curation import LAYOUT
         by_key = {f["canonical_key"]: f for f in films}
@@ -2206,7 +2222,7 @@ class VisionIntelligenceService:
                               (t in _RELAXED_GALLERY_OUTFITS or skin_ratio <= 0.38)))}
                 except (ValueError, TypeError, AttributeError):
                     continue
-                if found:
+                if found and checks.valid(still_proof(ref, attrs)):
                     observations.append((f, ref, found))
         # Reuse the gallery's owner, album, proof and current-file checks for
         # supplemental classifications; raw gallery_links alone are not proof.
@@ -2233,6 +2249,7 @@ class VisionIntelligenceService:
                     found = {t for t in terms if t in TERMS and TERMS[t].group in ("look", "state", "scene", "angle")
                              and t not in ACTIVE_ONLY and t not in FIXED and t not in LAYOUT}
                     if found:
+                        checks.locate(picture.original)
                         observations.append((f, picture.original, found))
         return observations
 
@@ -2270,12 +2287,12 @@ class VisionIntelligenceService:
                 if raw:
                     yield f, raw, terms, is_poster
 
-    def _wardrobe_dimensions(self, actor_id, name, outfits, scope, user_id, ref):
+    def _wardrobe_dimensions(self, actor_id, name, outfits, scope, user_id, ref, checks):
         from server.ai.gallery.terms import TERMS
         films = [f for f in self._wardrobe_solo_films(scope, user_id) if f["actor_id"] == actor_id]
         observed = {}
         observed_alternatives = {}
-        for f, raw, terms in self._wardrobe_observations(films, user_id=user_id, scope=scope):
+        for f, raw, terms in self._wardrobe_observations(films, user_id=user_id, scope=scope, checks=checks):
             for term in terms:
                 by_film = observed.setdefault(term, {})
                 observed_alternatives.setdefault((term, f["id"]), []).append((1.0, raw))

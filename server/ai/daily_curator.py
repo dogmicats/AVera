@@ -27,8 +27,18 @@ def load_visual_signals(db, user_id: int, candidate_cks) -> dict:
     version = db.version("still_attrs", "still_likes", "favorites", "user_ratings", "history", "app_settings")
     signals = cache.get_or_create((user_id,), lambda: _load_visual_signals(db, user_id, None), version=version, shared=True)
     relevant = keys | signals["_positive_cks"] | signals["liked_cks"]
-    return {**{k: v.copy() for k, v in signals.items() if k not in ("ck_terms", "_positive_cks")},
-            "ck_terms": {k: set(v) for k, v in signals["ck_terms"].items() if k in relevant}}
+    from server.ai.gallery.library import StillChecks
+    checks = StillChecks(db)
+    weights = signals["user_term_weights"].copy()
+    terms = defaultdict(set)
+    for ck in relevant:
+        for proof, tags, positive in signals["observations"].get(ck, ()):
+            if checks.valid(proof):
+                terms[ck].update(tags)
+                if positive:
+                    weights.update(tags)
+    return {"ck_terms": dict(terms), "user_term_weights": weights,
+            "liked_cks": signals["liked_cks"].copy(), "reduced_terms": signals["reduced_terms"].copy()}
 
 
 def _load_visual_signals(db, user_id: int, candidate_cks) -> dict:
@@ -36,7 +46,8 @@ def _load_visual_signals(db, user_id: int, candidate_cks) -> dict:
     from server.ai.gallery.terms import ACTIVE_ONLY, FIXED, GROUPS, TERMS
 
     valid = {k for k, term in TERMS.items() if term.group in GROUPS and k not in ACTIVE_ONLY | FIXED}
-    ck_terms = defaultdict(set)
+    from server.ai.gallery.library import still_proof
+    observations = defaultdict(list)
     weights = Counter()
     with db.user_db() as conn:
         likes = list(conn.execute("SELECT canonical_key,url FROM still_likes WHERE user_id=?", (user_id,)))
@@ -46,7 +57,8 @@ def _load_visual_signals(db, user_id: int, candidate_cks) -> dict:
         positives -= {r[0] for r in conn.execute("SELECT canonical_key FROM user_ratings WHERE user_id=? AND score<=2", (user_id,))}
         for ck, ref, raw in conn.execute("SELECT canonical_key,still_ref,attrs_json FROM still_attrs"):
             try:
-                proof = json.loads(raw).get("gallery_v1", {})
+                data = json.loads(raw)
+                proof = data.get("gallery_v1", {})
                 labels = proof.get("labels", [])
                 subjects = proof.get("subjects", [])
                 values = list(labels) if isinstance(labels, list) else []
@@ -57,9 +69,8 @@ def _load_visual_signals(db, user_id: int, candidate_cks) -> dict:
                 terms = {v for v in values if isinstance(v, str) and v in valid}
             except (ValueError, TypeError, AttributeError):
                 continue
-            ck_terms[ck].update(terms)
-            if ck in positives or (ck, ref) in liked_refs:
-                weights.update(terms)
+            if terms:
+                observations[ck].append((still_proof(ref, data), terms, ck in positives or (ck, ref) in liked_refs))
         row = conn.execute("SELECT value_json,is_secret FROM app_settings WHERE key=?", (f"visual_gallery_v1:{user_id}",)).fetchone()
         try:
             state = json.loads(row[0]) if row else {}
@@ -83,7 +94,7 @@ def _load_visual_signals(db, user_id: int, candidate_cks) -> dict:
                     for group in groups if isinstance(groups, list) else []:
                         if isinstance(group, list):
                             weights.update({v for v in group if isinstance(v, str) and v in valid})
-    return {"ck_terms": {k: frozenset(v) for k, v in ck_terms.items()}, "_positive_cks": positives, "liked_cks": liked_cks,
+    return {"observations": observations, "_positive_cks": positives, "liked_cks": liked_cks,
             "user_term_weights": weights, "reduced_terms": reduced}
 
 
