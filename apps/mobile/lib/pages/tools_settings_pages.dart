@@ -506,7 +506,7 @@ class SettingsHubPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
-    final ver = app.capabilities.version.isNotEmpty ? app.capabilities.version : '0.4.0';
+    final ver = app.capabilities.version.isNotEmpty ? app.capabilities.version : '1.0.0';
 
     return Scaffold(
       backgroundColor: AveraTokens.bgRoot,

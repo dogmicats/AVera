@@ -15,7 +15,7 @@ export interface CapabilityPluginInfo {
 
 export class AppConfig {
   static readonly CHANNEL: string = 'open';
-  static readonly APP_VERSION: string = '0.4.0-m4';
+  static readonly APP_VERSION: string = '1.0.0';
   static readonly MIN_SERVER: string = '0.3.5';
   static readonly DEFAULT_AMANE: string = '';
   static readonly DEFAULT_USER: string = '';

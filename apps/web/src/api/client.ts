@@ -2572,15 +2572,15 @@ export async function fetchUpgradeStatus(): Promise<{
   state?: string;
   note?: string;
 }> {
-  if (demo()) return { version: '0.4.0', latest: '0.4.0', state: 'idle', note: '已是最新版本' };
+  if (demo()) return { version: '1.0.0', latest: '1.0.0', state: 'idle', note: '已是最新版本' };
   const res = await transport.request<{
     server?: { version?: string; latest?: string };
     client?: { latest?: string };
     checked_at?: string;
   }>('/api/v1/update/manifest');
   return {
-    version: res.server?.version || '0.3.5-m3.5.1',
-    latest: res.server?.latest || res.client?.latest || res.server?.version || '0.4.0',
+    version: res.server?.version || '1.0.0',
+    latest: res.server?.latest || res.client?.latest || res.server?.version || '1.0.0',
     state: 'ok',
     note: res.checked_at ? `最近检查：${res.checked_at}` : '已对接统一版本清单',
   };

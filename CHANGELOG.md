@@ -3,6 +3,10 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
+## [1.0.0] - 2026-12-28 09:41:21 +08:00
+
+本地封版候选。服务端和四个客户端统一版本，最低兼容服务端仍为 0.3.5。补登记色卡读取与视觉频道更新权限。继承媒体库连接、字幕匹配、备份恢复与插件授权修复。正式发布和升级验收另行确认。
+
 ## 开发中 · 2026-12-24 01:05:00 香港 · 设置台重组、追更高清封面与全员计数、多端同步及 GitHub 公开前代码与交付件收口
 
 > 影响前序版本：系统设置重组为白话标签页并补齐 180 张数据表中文明细；追更雷达所有关注演员在未选中状态下即展示真实拥有/缺片数并优先高清封面；片库挑选筛选栏折叠收纳；鸿蒙客户端新增数据库占用明细并清理旧占位地址与过时署名；仓库恢复并同步 `README.md`、`publishing/`、`showcase/` 与根级 `THIRD_PARTY_NOTICES.md`。

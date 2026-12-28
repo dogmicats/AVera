@@ -1,6 +1,6 @@
 [package]
 name = "avera-desktop"
-version = "0.4.0"
+version = "1.0.0"
 description = "AVera Desktop Client (Tauri 2 + Native libmpv + OS Keyring)"
 authors = ["AVera Contributors"]
 license = "PolyForm-Noncommercial-1.0.0"

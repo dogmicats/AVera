@@ -3,7 +3,7 @@
   "info": {
     "title": "AVera Server API",
     "description": "AVera unified private media management & AI curation brain (PolyForm Noncommercial 1.0.0).",
-    "version": "0.3.5-m3.5.1"
+    "version": "1.0.0"
   },
   "paths": {
     "/api/v1/preview-limits": {

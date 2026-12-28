@@ -632,7 +632,7 @@ class TransportAdapterImpl {
   async fetchCapabilities(): Promise<ServerCapabilities> {
     if (this.isDemoMode()) {
       return {
-        version: '0.4.0-preview',
+        version: '1.0.0-preview',
         setup_required: false,
         extensions: [
           'actors', 'collections', 'facets', 'highlights', 'plot_chapters',
@@ -664,7 +664,7 @@ class TransportAdapterImpl {
     }>('/api/v1/capabilities', { timeoutMs: 6000 });
 
     return {
-      version: raw.version || '0.4.0',
+      version: raw.version || '1.0.0',
       setup_required: Boolean(raw.setup_required),
       extensions: [
         'actors', 'collections', 'facets', 'highlights', 'plot_chapters',
