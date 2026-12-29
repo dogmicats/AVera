@@ -10,6 +10,11 @@ on:
         description: "Release tag to publish (e.g. v1.0.2)"
         required: true
         type: string
+      docker_only:
+        description: "Only export/push Docker image and attach tarball to existing Release"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -57,9 +62,29 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Export multi-arch Docker tarball for Release Assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.ver }}"
+          mkdir -p dist
+          docker buildx build \
+            --file deploy/Dockerfile \
+            --platform linux/amd64,linux/arm64 \
+            --tag "ghcr.io/dogmicats/avera:${VER}" \
+            --cache-from type=gha \
+            --output "type=oci,dest=dist/AVera-${VER}-docker.tar" \
+            .
+          gzip -1 "dist/AVera-${VER}-docker.tar"
+          ls -lh "dist/AVera-${VER}-docker.tar.gz"
+          gh release upload "${{ steps.ver.outputs.tag }}" "dist/AVera-${VER}-docker.tar.gz" --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   windows-server:
     name: Build Windows Server (x64)
     runs-on: windows-latest
+    if: github.event.inputs.docker_only != 'true'
     steps:
       - uses: actions/checkout@v4
 
@@ -111,6 +136,7 @@ jobs:
   desktop-windows:
     name: Build Windows Desktop Installer (x64 NSIS)
     runs-on: windows-latest
+    if: github.event.inputs.docker_only != 'true'
     steps:
       - uses: actions/checkout@v4
 
@@ -168,6 +194,7 @@ jobs:
     name: Attach Lean Assets to GitHub Release
     runs-on: ubuntu-latest
     needs: [windows-server, desktop-windows]
+    if: github.event.inputs.docker_only != 'true' && always() && (needs.windows-server.result == 'success' || needs.desktop-windows.result == 'success')
     steps:
       - uses: actions/checkout@v4
 
@@ -201,7 +228,7 @@ jobs:
 
           - **Windows 电脑直接用（首次建库 / 本机运行）**：下载下方 `AVera-{ver}-Windows-Server-x64.zip`，解压后双击 `AVera.exe` 即可打开网页使用。
           - **Windows 桌面客户端（连接 NAS 或已有服务端）**：下载下方 `AVera_{ver}_x64-setup.exe` 安装。
-          - **NAS / Docker 部署与升级**：直接拉取镜像 `ghcr.io/dogmicats/avera:{ver}`（同时更新 `:latest`，支持 `amd64` / `arm64`），无需下载本地镜像包：
+          - **NAS / Docker 部署与升级**：直接拉取镜像 `ghcr.io/dogmicats/avera:{ver}`（同步更新 `:latest`，支持 `amd64` / `arm64`），也可直接下载下方 `AVera-{ver}-docker.tar.gz` 离线导入：
             ```bash
             docker compose pull && docker compose up -d
             ```
