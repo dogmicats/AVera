@@ -197,15 +197,15 @@ jobs:
 
           {bullets}
 
-          ## Docker / NAS 升级
+          ## 怎么选下载包？
 
-          ```bash
-          docker compose pull && docker compose up -d
-          ```
-
-          镜像：`ghcr.io/dogmicats/avera:{ver}`（同时更新 `:latest`，支持 `linux/amd64` 与 `linux/arm64`）。
-
-          > Windows 服务端、桌面客户端与移动端安装包见下方 **Assets**（GitHub 已原生提供每个文件的 SHA-256 校验值；源码与许可证见仓库本身）。
+          - **Windows 电脑直接用（首次建库 / 本机运行）**：下载下方 `AVera-{ver}-Windows-Server-x64.zip`，解压后双击 `AVera.exe` 即可打开网页使用。
+          - **Windows 桌面客户端（连接 NAS 或已有服务端）**：下载下方 `AVera_{ver}_x64-setup.exe` 安装。
+          - **NAS / Docker 部署与升级**：直接拉取镜像 `ghcr.io/dogmicats/avera:{ver}`（同时更新 `:latest`，支持 `amd64` / `arm64`），无需下载本地镜像包：
+            ```bash
+            docker compose pull && docker compose up -d
+            ```
+          - **Android / 鸿蒙客户端**：如本版本包含移动端更新，安装包会直接附在下方 **Assets** 中（Android 选 `.apk`，鸿蒙选 `.hap`）。
           """
           out.write_text("\n".join(line[10:] if line.startswith("          ") else line for line in body.splitlines()) + "\n", encoding="utf-8")
           PY

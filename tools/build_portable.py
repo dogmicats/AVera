@@ -267,7 +267,7 @@ def build(output: Path, *, archive: bool = True, managed=None, media_source: Pat
                     "assert Path(server.app.__file__).resolve()==Path('app/server/app.py').resolve()"],
                    check=True, cwd=output)
     if archive:
-        target = output.with_suffix(".zip")
+        target = output.parent / f"{output.name}.zip"
         with zipfile.ZipFile(target, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as z:
             for f in sorted(output.rglob("*")):
                 if f.is_file():
@@ -282,7 +282,7 @@ def build(output: Path, *, archive: bool = True, managed=None, media_source: Pat
                         shutil.copyfileobj(src, out, length=1024 * 1024)
         with target.open("rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
-        with target.with_suffix(".sha256").open("x", encoding="utf-8") as stream:
+        with (output.parent / f"{output.name}.sha256").open("x", encoding="utf-8") as stream:
             stream.write(f"{digest}  {target.name}\n")
         print(f"{target.name} {target.stat().st_size} bytes sha256 {digest}")
 
