@@ -214,6 +214,35 @@ class AveraStorage {
 
   // --- Offline Downloads & Quota ---
 
+  String _offlineProgressKey(String scope, String canonicalKey, String fileKey) =>
+      'offline_progress_v1_${base64Url.encode(utf8.encode(jsonEncode([scope, canonicalKey, fileKey])))}';
+
+  Map<String, double>? readOfflineProgress({required String scope, required String canonicalKey, required String fileKey}) {
+    if (scope.isEmpty || canonicalKey.isEmpty) return null;
+    final raw = _prefs?.getString(_offlineProgressKey(scope, canonicalKey, fileKey));
+    if (raw == null) return null;
+    try {
+      final value = jsonDecode(raw) as Map<String, dynamic>;
+      final position = ((value['positionSec'] ?? value['position']) as num).toDouble();
+      final duration = ((value['durationSec'] ?? value['duration']) as num).toDouble();
+      final updatedAtMs = (value['updatedAtMs'] as num?)?.toDouble() ?? 0;
+      if (!position.isFinite || !duration.isFinite || position < 0 || duration <= 0) return null;
+      return {'position': position, 'duration': duration, 'updatedAtMs': updatedAtMs};
+    } catch (_) { return null; }
+  }
+
+  final Map<String, Future<void>> _offlineProgressWrites = {};
+  Future<void> saveOfflineProgress({required String scope, required String canonicalKey, required String fileKey, required double position, required double duration}) async {
+    if (scope.isEmpty || canonicalKey.isEmpty || !position.isFinite || !duration.isFinite || position < 0 || duration <= 0) return;
+    final key = _offlineProgressKey(scope, canonicalKey, fileKey);
+    final previous = _offlineProgressWrites[key] ?? Future<void>.value();
+    final write = previous.catchError((_) {}).then((_) async {
+      await _prefs?.setString(key, jsonEncode({'positionSec': position, 'durationSec': duration, 'updatedAtMs': DateTime.now().millisecondsSinceEpoch}));
+    });
+    _offlineProgressWrites[key] = write;
+    try { await write; } finally { if (identical(_offlineProgressWrites[key], write)) _offlineProgressWrites.remove(key); }
+  }
+
   bool get offlineWifiOnly => _prefs?.getBool(_kWifiOnly) ?? true;
   Future<void> setOfflineWifiOnly(bool v) async => _prefs?.setBool(_kWifiOnly, v);
 

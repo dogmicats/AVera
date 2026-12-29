@@ -3,7 +3,7 @@
   "info": {
     "title": "AVera Server API",
     "description": "AVera unified private media management & AI curation brain (PolyForm Noncommercial 1.0.0).",
-    "version": "1.0.0"
+    "version": "1.0.2"
   },
   "paths": {
     "/api/v1/preview-limits": {
@@ -14254,6 +14254,44 @@
         }
       }
     },
+    "/api/v1/local-copy/jobs": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Local Copy Jobs",
+        "operationId": "local_copy_jobs_api_v1_local_copy_jobs_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/local-copy/jobs/clear-failed": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Clear Failed Local Copy Jobs",
+        "operationId": "clear_failed_local_copy_jobs_api_v1_local_copy_jobs_clear_failed_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/ai/llm/config": {
       "get": {
         "tags": [
@@ -18470,6 +18508,186 @@
         }
       }
     },
+    "/api/v1/feedback/snapshot": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Feedback Snapshot",
+        "operationId": "feedback_snapshot_api_v1_feedback_snapshot_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/feedback/draft": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Feedback Draft",
+        "operationId": "feedback_draft_api_v1_feedback_draft_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeedbackDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/feedback/submit": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Feedback Submit",
+        "operationId": "feedback_submit_api_v1_feedback_submit_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeedbackSubmit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/feedback/history": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Feedback History",
+        "operationId": "feedback_history_api_v1_feedback_history_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 30,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/feedback/reports/{report_id}": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Feedback Report",
+        "operationId": "feedback_report_api_v1_feedback_reports__report_id__get",
+        "parameters": [
+          {
+            "name": "report_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Report Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/pool/intake": {
       "get": {
         "tags": [
@@ -18501,8 +18719,106 @@
               "default": 20,
               "title": "Limit"
             }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "single",
+                "multi",
+                "none"
+              ],
+              "type": "string",
+              "default": "all",
+              "title": "Kind"
+            }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pool/intake/dismiss": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Dismiss Work",
+        "operationId": "dismiss_work_api_v1_pool_intake_dismiss_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Payload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pool/intake/batch": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Batch Work",
+        "operationId": "batch_work_api_v1_pool_intake_batch_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Payload"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -45364,6 +45680,136 @@
         ],
         "title": "FeedAction"
       },
+      "FeedbackDraft": {
+        "properties": {
+          "category": {
+            "type": "string",
+            "maxLength": 80,
+            "title": "Category",
+            "default": "问题反馈"
+          },
+          "user_note": {
+            "type": "string",
+            "maxLength": 10000,
+            "title": "User Note",
+            "default": ""
+          },
+          "page_route": {
+            "type": "string",
+            "maxLength": 1000,
+            "title": "Page Route",
+            "default": ""
+          },
+          "page_title": {
+            "type": "string",
+            "maxLength": 300,
+            "title": "Page Title",
+            "default": ""
+          },
+          "client_errors": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Client Errors"
+          },
+          "include_logs": {
+            "type": "boolean",
+            "title": "Include Logs",
+            "default": true
+          },
+          "use_ai": {
+            "type": "boolean",
+            "title": "Use Ai",
+            "default": true
+          },
+          "omitted_error_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Omitted Error Count",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "FeedbackDraft"
+      },
+      "FeedbackSubmit": {
+        "properties": {
+          "category": {
+            "type": "string",
+            "maxLength": 80,
+            "title": "Category",
+            "default": "问题反馈"
+          },
+          "user_note": {
+            "type": "string",
+            "maxLength": 10000,
+            "title": "User Note",
+            "default": ""
+          },
+          "page_route": {
+            "type": "string",
+            "maxLength": 1000,
+            "title": "Page Route",
+            "default": ""
+          },
+          "page_title": {
+            "type": "string",
+            "maxLength": 300,
+            "title": "Page Title",
+            "default": ""
+          },
+          "client_errors": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Client Errors"
+          },
+          "include_logs": {
+            "type": "boolean",
+            "title": "Include Logs",
+            "default": true
+          },
+          "use_ai": {
+            "type": "boolean",
+            "title": "Use Ai",
+            "default": true
+          },
+          "omitted_error_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Omitted Error Count",
+            "default": 0
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 500,
+            "title": "Title"
+          },
+          "markdown": {
+            "type": "string",
+            "maxLength": 100000,
+            "title": "Markdown"
+          },
+          "screenshots": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 3,
+            "title": "Screenshots"
+          }
+        },
+        "type": "object",
+        "required": [
+          "title",
+          "markdown"
+        ],
+        "title": "FeedbackSubmit"
+      },
       "FieldPreviewRequest": {
         "properties": {
           "fields": {
@@ -46653,7 +47099,9 @@
             "enum": [
               "manual",
               "sniff",
-              "discovery"
+              "discovery",
+              "creator",
+              "drama"
             ],
             "title": "Origin",
             "default": "manual"
@@ -50543,7 +50991,8 @@
               "recheck_all",
               "confirm_arrivals",
               "dismiss_failed",
-              "move_to_backup"
+              "move_to_backup",
+              "reconcile_owned"
             ],
             "title": "Action"
           }

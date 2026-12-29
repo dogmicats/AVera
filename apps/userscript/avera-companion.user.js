@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AVera Browser Companion (浏览器伴侣)
 // @namespace    https://github.com/dogmicats/AVera
-// @version      1.0.0
+// @version      1.0.2
 // @description  在 JavDB / JavBus / AVBase / JavLibrary / DMM / MissAV 实时叠加 AVera 库内状态与统一画质徽章（已在库 / 可洗版 / 订阅池 / 已忽略），支持动态懒加载补徽章、隐藏已有、可视化连接配置、单片一键建档刮削入库、直达 AVera 详情与多页温和导入。
 // @author       AVera Contributors
 // @license      PolyForm-Noncommercial-1.0.0
@@ -358,6 +358,19 @@
     }
   }
 
+  function importSummary(r) {
+    if (!r.ok) return "导入未完成，请核对后重试";
+    const labels = [["inserted_new", "新增"], ["marked_wanted", "设为想看"], ["already_wanted", "已有想看"],
+      ["merged_links", "合并线索"], ["upgrade_available", "可洗版"], ["skipped_owned", "已有片源"],
+      ["skipped_tombstoned", "已忽略"], ["skipped_deferred", "已暂缓"], ["filtered_items", "已过滤"]];
+    const parts = labels
+      .filter(([key]) => Number(r[key] || 0) > 0)
+      .map(([key, label]) => `${label} ${Number(r[key] || 0)}`);
+    const other = (r.results || []).filter((item) => item.outcome !== "skipped_filtered" && !labels.some(([key]) => key === item.outcome)).length;
+    if (other) parts.push(`未更改或待核对 ${other}`);
+    return parts.length ? parts.join(" · ") : "本次无新增变更";
+  }
+
   async function mountFloatingBar(cards) {
     const oldBar = document.getElementById("avera-float-bar");
     if (oldBar) oldBar.remove();
@@ -416,9 +429,8 @@
             source_channel: "userscript_import",
             items: [{ number: detailCode, title: pageTitle, links: magnets, state: "wanted" }],
           });
-          if (r.skipped_owned && !r.upgrade_available) poolBtn.textContent = "✓ 库内已有片源";
-          else if (r.upgrade_available) poolBtn.textContent = "↑ 已入池（可洗版）";
-          else poolBtn.textContent = `✓ 已加想看${magnets.length ? `（带 ${magnets.length} 条磁链）` : ""}`;
+          const item = (r.results || []).find((entry) => (entry.number || entry.canonical_key || "").toUpperCase() === detailCode.toUpperCase());
+          poolBtn.textContent = r.ok && item?.message ? item.message : "未确认加入，请到 AVera 核对";
         } catch (err) {
           poolBtn.textContent = `失败: ${err.message}`;
         } finally {
@@ -457,7 +469,7 @@
             source_channel: "userscript_import",
             items: latestCards.map((c) => ({ number: c.code, title: c.title, state: "wanted" })),
           });
-          batchBtn.textContent = `✓ 新增 ${r.inserted_new} · 可洗版 ${r.upgrade_available} · 跳过 ${r.skipped_owned}`;
+          batchBtn.textContent = importSummary(r);
         } catch (err) {
           batchBtn.textContent = `失败: ${err.message}`;
         } finally {
@@ -530,7 +542,7 @@
               source_channel: "userscript_import",
               items,
             });
-            multiBtn.textContent = `✓ ${pageNo} 页完成：新增 ${r.inserted_new} · 可洗版 ${r.upgrade_available} · 跳过 ${r.skipped_owned}`;
+            multiBtn.textContent = `${pageNo} 页：${importSummary(r)}`;
           } catch (err) {
             multiBtn.textContent = `中断: ${err.message}`;
           } finally {

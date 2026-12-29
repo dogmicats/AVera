@@ -46,6 +46,7 @@ class AveraPlayerPage extends StatefulWidget {
     this.sourceTitle = '',
     this.isPart = false,
     this.startPositionSec = 0,
+    this.startPositionExplicit = false,
     this.chapters = const [],
     this.itemId,
     this.reusedPlayer,
@@ -63,6 +64,7 @@ class AveraPlayerPage extends StatefulWidget {
   final String sourceTitle;
   final bool isPart;
   final double startPositionSec;
+  final bool startPositionExplicit;
   final List<PlotChapter> chapters;
   final int? itemId;
   final Player? reusedPlayer;
@@ -85,6 +87,9 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   String _boundDisplayName = '';
   String _boundLocalScope = '';
   bool get _isOffline => widget.offline || OfflinePlayback.looksLocal(widget.streamUrl);
+  bool _verifiedOffline = false;
+  bool _saveAfterSeek = false;
+  int _offlineSeekTargetMs = 0;
   late PlaybackProgressStateMachine _progressMachine;
   int _opGeneration = 0;
   bool _exiting = false;
@@ -222,6 +227,10 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
         nowMs: _nowMs(),
       );
       _handleProgressUpdate(update, gen);
+      if (_saveAfterSeek && (d.inMilliseconds - _offlineSeekTargetMs).abs() <= 2000 && _progressMachine.canWriteHistory) {
+        _saveAfterSeek = false;
+        unawaited(_saveProgress(true));
+      }
       if (_requireVideoOutputReady &&
           !_progressMachine.isPlaybackReady &&
           !_progressMachine.isFailed) {
@@ -270,6 +279,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
       }
       if (!mounted || _progressMachine.isFailed) return;
       setState(() => _playing = p);
+      if (!p) unawaited(_saveProgress(true));
       WakelockPlus.toggle(enable: p);
       _syncPlaybackFocus();
     }));
@@ -366,6 +376,8 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
       if (previous != null) {
         unawaited(_submitProgressSnapshot(previous, force: true, owner: oldWidget));
       }
+      _verifiedOffline = false;
+      _saveAfterSeek = false;
       _opGeneration++;
       _stopAndroidVoProbeLoop();
       _voProbeInFlight = false;
@@ -420,8 +432,10 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     }
   }
 
-  bool _canWriteHistory() {
-    if (_isOffline) return false;
+  bool _canWriteHistory([AveraPlayerPage? owner]) {
+    final media = owner ?? widget;
+    final offline = media.offline || OfflinePlayback.looksLocal(media.streamUrl);
+    if (offline) return _verifiedOffline && _isBoundSessionValid() && media.canonicalKey.isNotEmpty;
     final app = _boundApp;
     final api = _boundApi;
     if (app == null || api == null) return false;
@@ -433,7 +447,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
         app.displayName != _boundDisplayName) {
       return false;
     }
-    if (widget.canonicalKey.trim().isEmpty) return false;
+    if (media.canonicalKey.trim().isEmpty) return false;
     return true;
   }
 
@@ -454,7 +468,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     if (!_isOpActive(gen)) return;
 
     // Pre-arm system PiP ONLY if user explicitly enabled it in settings (default OFF)
-    if (app.playerPipAuto) {
+    if (app.pipSupported && app.playerPipAuto) {
       await PlaybackPlatformBridge.instance.setAutoPip(true);
       if (!_isOpActive(gen)) return;
     }
@@ -486,6 +500,13 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
         _handleProgressUpdate(_progressMachine.onError('file not found'), gen);
         return;
       }
+      if (_isOffline) {
+        _verifiedOffline = true;
+        final progress = app.offlineProgress(widget.canonicalKey, widget.fileKey);
+        _progressMachine = _createProgressMachine(startPositionSec: OfflinePlayback.resumePosition(
+          progress, explicitStart: widget.startPositionExplicit ? widget.startPositionSec : null,
+        ));
+      }
       final start = _progressMachine.initialMediaStart;
       final shouldPlay = !_screenLockedOff && !_backgroundSafePaused;
       try {
@@ -493,6 +514,12 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
           Media(url, httpHeaders: source.headers, start: start),
           play: shouldPlay,
         );
+        if (_isOffline) {
+          final subtitle = await OfflinePlayback.sidecarUri(url);
+          if (subtitle != null && _isOpActive(gen)) {
+            await _player.setSubtitleTrack(SubtitleTrack.uri(subtitle, title: '本地外挂字幕'));
+          }
+        }
       } catch (e) {
         if (_isOpActive(gen)) {
           _handleProgressUpdate(_progressMachine.onError('$e'), gen);
@@ -710,6 +737,11 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
         : (target.inMilliseconds < 0 ? 0 : target.inMilliseconds);
     final clamped = Duration(milliseconds: clampedMs);
     _progressMachine.onUserSeekIntent(targetSec: clampedMs / 1000.0);
+    if (_isOffline) {
+      _saveAfterSeek = true;
+      _offlineSeekTargetMs = clampedMs;
+      unawaited(_saveProgress(true));
+    }
     if (mounted) {
       setState(() => _position = clamped);
     }
@@ -831,7 +863,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
         }
         // Mutual exclusion & default-off policy:
         // If neither PiP nor bgPlay is enabled, pause immediately on background!
-        if (!app.playerPipAuto && !app.playerBgPlay) {
+        if (!(app.pipSupported && app.playerPipAuto) && !app.playerBgPlay) {
           _backgroundSafePaused = true;
           _progressMachine.cancelCompensatorySeekByLifecycle();
           if (_playing) {
@@ -885,8 +917,9 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     required bool force,
     AveraPlayerPage? owner,
   }) async {
-    if (!_canWriteHistory()) return false;
     final media = owner ?? widget;
+    if (!_canWriteHistory(media)) return false;
+    final offline = media.offline || OfflinePlayback.looksLocal(media.streamUrl);
     final saveKey = _snapshotKey(media, snapshot);
     if (_inFlightSave != null && _inFlightSaveKey == saveKey) {
       return await _inFlightSave!;
@@ -899,6 +932,14 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     _inFlightSaveKey = saveKey;
     final future = () async {
       try {
+        if (offline) {
+          final app = _boundApp;
+          if (app == null) return false;
+          await app.saveOfflineProgress(_boundLocalScope, media.canonicalKey, media.fileKey, snapshot.positionSec, snapshot.durationSec);
+          _lastSavedKey = saveKey;
+          _anyProgressSaved = true;
+          return true;
+        }
         await api.upsertHistory(
           canonicalKey: media.canonicalKey,
           position: snapshot.positionSec,
@@ -929,12 +970,21 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   Future<bool> _saveProgress(bool force, {bool completedOverride = false}) async {
     if (!force && !mounted) return false;
     if (!_canWriteHistory()) return false;
-    final snapshot = _progressMachine.buildSaveSnapshot(
+    final snapshot = _buildProgressSnapshot(
       force: force,
       completedOverride: completedOverride,
     );
     if (snapshot == null) return false;
     return _submitProgressSnapshot(snapshot, force: force);
+  }
+
+  PlaybackProgressSnapshot? _buildProgressSnapshot({required bool force, bool completedOverride = false}) {
+    final snapshot = _progressMachine.buildSaveSnapshot(force: force, completedOverride: completedOverride);
+    if (snapshot != null) return snapshot;
+    if (_isOffline && force && _progressMachine.canWriteHistory && _progressMachine.positionSec == 0 && _progressMachine.durationSec > 0) {
+      return PlaybackProgressSnapshot(positionSec: 0, durationSec: _progressMachine.durationSec, finished: false);
+    }
+    return null;
   }
 
   void _finalizeOnExit() {
@@ -967,7 +1017,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
       return;
     }
 
-    final snapshot = _progressMachine.buildSaveSnapshot(force: true);
+    final snapshot = _buildProgressSnapshot(force: true);
     _progressMachine.close();
     unawaited(_player.pause().catchError((_) {}));
 
@@ -1693,7 +1743,10 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
                 IconButton(
                   tooltip: '系统画中画',
                   icon: const Icon(Icons.branding_watermark_outlined, size: 18, color: Colors.white),
-                  onPressed: () => PlaybackPlatformBridge.instance.enterPip(),
+                  onPressed: () async {
+                    final ok = await PlaybackPlatformBridge.instance.enterPip();
+                    if (!ok && mounted) _flashHud('当前系统暂不支持或无法进入系统画中画');
+                  },
                 ),
               ],
             ),
@@ -2501,15 +2554,15 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
                         const cap = BoxConstraints(maxWidth: 220);
                         return Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
                           Wrap(spacing: 8, runSpacing: 8, children: [
-                            GlassCapsule(label: '关闭字幕', active: _captions.disabled, onTap: busy ? null : () => _captions.turnOff()),
+                            GlassCapsule(label: '关闭字幕', active: _isOffline ? currentId == 'no' : _captions.disabled, onTap: busy ? null : () { if (_isOffline) { _player.setSubtitleTrack(SubtitleTrack.no()); setModal(() {}); } else { _captions.turnOff(); } }),
                             for (final t in tracks)
                               if (t.id != 'no' && t.id != 'auto' && !_captions.owns(t))
                                 ConstrainedBox(
                                   constraints: cap,
                                   child: GlassCapsule(
                                     label: t.title ?? t.language ?? '轨道 ${t.id}',
-                                    active: !_captions.disabled && _captions.selectedId.isEmpty && currentId == t.id,
-                                    onTap: busy ? null : () => _captions.internal(t),
+                                    active: (_isOffline || (!_captions.disabled && _captions.selectedId.isEmpty)) && currentId == t.id,
+                                    onTap: busy ? null : () { if (_isOffline) { _player.setSubtitleTrack(t); setModal(() {}); } else { _captions.internal(t); } },
                                   ),
                                 ),
                             for (final s in _captions.items)
@@ -2527,7 +2580,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
                               padding: const EdgeInsets.only(top: 6),
                               child: Text(_captions.problem, style: const TextStyle(fontSize: 11.5, color: AveraTokens.textFaint)),
                             ),
-                          if ((widget.itemId ?? 0) > 0) ...[
+                          if (!_isOffline && (widget.itemId ?? 0) > 0) ...[
                             const SizedBox(height: 10),
                             Wrap(
                               spacing: 8,

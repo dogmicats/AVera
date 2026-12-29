@@ -99,12 +99,21 @@ class KeywordMatch:
         self.probe = None if any_word else next((v for t, _, more in self.terms if (v := spellings((t, *more)))), None)
 
     def possible(self, row, linked, override):
-        if not self.probe or "_keywords" in row or override:
+        if "_keywords" in row or override:
+            return True
+        ascii_term = None if self.any_word else next(
+            ((word, compacts) for word, compacts, aliases in self.terms
+             if word.isascii() and word.isalnum() and not aliases), None)
+        if not self.probe and not ascii_term:
             return True
         text = " ".join([row["title"] or "", row["original_title"] or "", row["canonical_key"],
                          row["number"] or "", row["studio"] or "", row["series"] or "", row["director"] or "",
                          *row["_actors"], *linked, *row["_tags"]])
-        return any(s in text for s in self.probe)
+        if self.probe:
+            return any(s in text for s in self.probe)
+        word, compacts = ascii_term
+        return (word in norm_query(text) or
+                any(c in _NON_CODE.sub("", norm_query(row["number"] or "")) for c in compacts))
 
     def match(self, index, override=None) -> tuple[int, tuple[str, ...]] | None:
         num, title, cast, series, hay = index

@@ -25,6 +25,7 @@ import '../widgets/poster_card.dart';
 import '../widgets/saved_range.dart';
 import '../widgets/stills_wall.dart';
 import 'image_viewer_page.dart';
+import 'field_refresh_page.dart';
 import 'library_page.dart';
 import 'player_page.dart';
 
@@ -366,51 +367,78 @@ class _DetailPageState extends State<DetailPage> {
     });
     try {
       final previewId = widget.previewItem?.id ?? 0;
-      final results = await Future.wait<dynamic>([
-        app.api.getItemDetail(reqKey),
-        app.api.getChapters(reqKey).catchError((_) => <PlotChapter>[]),
-        app.api.getSimilarItems(reqKey).catchError((_) => <MediaItem>[]),
-        app.api.getStreamChoice(reqKey).catchError((_) => ''),
-        if (previewId > 0)
-          app.api
+      bool isStillActive() {
+        if (!mounted) return false;
+        final cur = AveraAppScope.of(context);
+        return seq == _loadSeq &&
+            !_metadataRemoved &&
+            widget.canonicalKey == reqKey &&
+            _scopeKey(cur) == reqScope &&
+            cur.isLoggedIn;
+      }
+
+      // Start auxiliary calls in parallel, but render the detail body as soon as getItemDetail resolves.
+      final detailFuture = app.api.getItemDetail(reqKey);
+      final chaptersFuture = app.api.getChapters(reqKey).catchError((_) => <PlotChapter>[]);
+      final similarFuture = app.api.getSimilarItems(reqKey).catchError((_) => <MediaItem>[]);
+      final choiceFuture = app.api.getStreamChoice(reqKey).catchError((_) => '');
+      final previewCapFuture = previewId > 0
+          ? app.api
               .getExperienceCapabilities(previewId)
               .then<Map<String, dynamic>?>((v) => v)
-              .catchError((_) => null),
-      ]);
-      final d = results[0] as MediaDetail;
-      Map<String, dynamic>? expCap =
-          previewId > 0 ? results[4] as Map<String, dynamic>? : null;
-      if (d.item.id > 0 && d.item.id != previewId) {
-        expCap = await app.api
-            .getExperienceCapabilities(d.item.id)
-            .then<Map<String, dynamic>?>((v) => v)
-            .catchError((_) => null);
-      }
-      if (!mounted) return;
+              .catchError((_) => null)
+          : null;
+
+      final d = await detailFuture;
+      if (!isStillActive()) return;
       final currentApp = AveraAppScope.of(context);
-      if (seq != _loadSeq ||
-          _metadataRemoved ||
-          widget.canonicalKey != reqKey ||
-          _scopeKey(currentApp) != reqScope ||
-          !currentApp.isLoggedIn) {
-        return;
-      }
-      final choice = normalizeMediaFileKey(results[3] as String);
-      final parsedCap = _parseStoryCapabilities(expCap);
       setState(() {
         _detail = d;
         _loadedCanonicalKey = reqKey;
-        _chapters = results[1] as List<PlotChapter>;
-        _similar = results[2] as List<MediaItem>;
-        _defaultFileKey = choice.isNotEmpty
-            ? choice
-            : (d.sourceByKey(_defaultFileKey)?.fileKey ?? '');
-        _storyCapKnown = parsedCap.known;
-        _storyCapEnabled = parsedCap.storyEnabled;
-        _cachedStoryStyles = parsedCap.cachedStyles;
+        _defaultFileKey = d.sourceByKey(_defaultFileKey)?.fileKey ?? '';
         _loading = false;
       });
       _syncDetailFocus(currentApp);
+
+      void applyCap(Map<String, dynamic>? expCap) {
+        if (!isStillActive()) return;
+        final parsedCap = _parseStoryCapabilities(expCap);
+        setState(() {
+          _storyCapKnown = parsedCap.known;
+          _storyCapEnabled = parsedCap.storyEnabled;
+          _cachedStoryStyles = parsedCap.cachedStyles;
+        });
+      }
+
+      if (d.item.id > 0 && d.item.id != previewId) {
+        unawaited(
+          app.api
+              .getExperienceCapabilities(d.item.id)
+              .then<Map<String, dynamic>?>((v) => v)
+              .catchError((_) => null)
+              .then(applyCap),
+        );
+      } else if (previewCapFuture != null) {
+        unawaited(previewCapFuture.then(applyCap));
+      } else {
+        applyCap(null);
+      }
+
+      unawaited(chaptersFuture.then((rows) {
+        if (!isStillActive()) return;
+        setState(() => _chapters = rows);
+      }));
+      unawaited(similarFuture.then((rows) {
+        if (!isStillActive()) return;
+        setState(() => _similar = rows);
+      }));
+      unawaited(choiceFuture.then((rawChoice) {
+        if (!isStillActive()) return;
+        final choice = normalizeMediaFileKey(rawChoice);
+        if (choice.isNotEmpty) {
+          setState(() => _defaultFileKey = choice);
+        }
+      }));
       if (!_autoPlayConsumed && _routeCurrent && widget.focusSourceId > 0) {
         _autoPlayConsumed = true;
         final found =
@@ -752,6 +780,7 @@ class _DetailPageState extends State<DetailPage> {
               sourceTitle: src.displaySourceTitle,
               isPart: src.isPart,
               startPositionSec: startPos,
+              startPositionExplicit: explicitStart >= 0,
               chapters: _chapters,
               itemId: d.item.id > 0 ? d.item.id : null,
               exitSync: exitSync,
@@ -2587,6 +2616,28 @@ class _DetailPageState extends State<DetailPage> {
                                                 padH: 9,
                                                 padV: 4,
                                                 onTap: _quickRescrape,
+                                              ),
+                                              if (app.isAdmin && (d?.item.id ?? 0) > 0) GlassCapsule(
+                                                label: '按字段更新',
+                                                fontSize: 10.5,
+                                                padH: 9,
+                                                padV: 4,
+                                                onTap: () async {
+                                                  final scope = _scopeKey(app);
+                                                  final itemId = d!.item.id;
+                                                  final applied = await Navigator.of(context).push<bool>(
+                                                    MaterialPageRoute(builder: (_) => FieldRefreshPage(itemId: itemId)),
+                                                  );
+                                                  if (!mounted || applied != true) return;
+                                                  if (_scopeKey(AveraAppScope.of(this.context)) != scope) return;
+                                                  await _load();
+                                                  if (!mounted || _scopeKey(AveraAppScope.of(this.context)) != scope) return;
+                                                  ScaffoldMessenger.of(this.context).showSnackBar(SnackBar(content: Text(
+                                                    _error.isEmpty && _detail?.item.id == itemId
+                                                        ? '已保存，资料已重新加载'
+                                                        : '已收到保存回执，但重新加载失败，请刷新核对',
+                                                  )));
+                                                },
                                               ),
                                             ],
                                           ),

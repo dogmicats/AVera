@@ -17,6 +17,7 @@ import {
   Layers,
   LogOut,
   Maximize2,
+  MessageSquarePlus,
   Minus,
   Palette,
   PanelLeftClose,
@@ -43,6 +44,7 @@ import { isTauriRuntime, transport } from '@/adapters/transport';
 import { desktopBridge } from '@/adapters/desktop';
 import { useNavigationWarmup } from '@/api/warmRoutes';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
+import { installGlobalErrorCapture, recordRouteVisit } from '@/state/diagnosticsBuffer';
 import { fetchClientConfig, setMyRating, toggleFavorite } from '@/api/client';
 import { GlassIconButton } from '@/components/ui/GlassKit';
 import { GlobalConfirmHost } from '@/components/ui/ConfirmDialog';
@@ -87,6 +89,7 @@ const NAV_GROUPS: Array<{
       { to: '/radar', label: '订阅雷达', icon: Radar },
       { to: '/downloads', label: '下载中心', icon: Download },
       { to: '/mine', label: '我的', icon: User },
+      { to: '/feedback', label: '问题反馈', icon: MessageSquarePlus },
     ],
   },
 ];
@@ -138,6 +141,14 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   } = useApp();
   useNavigationWarmup(connected && authUser && !bossMode && !transport.isDemoMode()
     ? getAccountSessionKey(authUser, transportCfg) : '', location.pathname);
+
+  useEffect(() => {
+    installGlobalErrorCapture();
+  }, []);
+
+  useEffect(() => {
+    if (!bossMode) recordRouteVisit(location.pathname);
+  }, [location.pathname, bossMode]);
 
   const [paletteMenuOpen, setPaletteMenuOpen] = useState(false);
   const paletteMenuRef = useRef<HTMLDivElement | null>(null);
@@ -1019,6 +1030,34 @@ const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                   open={writingMenuOpen}
                   onToggle={toggleWritingMenu}
                 />
+              )}
+              {!bossMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    tonight.closeDrawer();
+                    setPaletteMenuOpen(false);
+                    setAccountMenuOpen(false);
+                    setWritingMenuOpen(false);
+                    if (location.pathname.startsWith('/feedback')) {
+                      navigate('/feedback');
+                    } else {
+                      const from = location.pathname;
+                      navigate(`/feedback?from=${encodeURIComponent(from)}`);
+                    }
+                  }}
+                  title="反馈问题并自动附带脱敏运行日志"
+                  aria-label="问题反馈"
+                  className={[
+                    'inline-flex items-center gap-1.5 h-9 px-2.5 sm:px-3 rounded-full text-xs font-medium transition-colors cursor-pointer shrink-0',
+                    location.pathname.startsWith('/feedback')
+                      ? 'bg-[rgba(var(--accent-rgb),0.22)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)]'
+                      : 'glass-capsule text-white/80 hover:text-white',
+                  ].join(' ')}
+                >
+                  <MessageSquarePlus className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden sm:inline">反馈</span>
+                </button>
               )}
               {/* 成员头像与账号菜单（移动端同样可达，收纳我的/切号/快捷键/退出登录） */}
               <div ref={accountMenuRef} className="relative">

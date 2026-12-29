@@ -23,6 +23,7 @@ import { formatBytes } from '@/adapters/player';
 import { transport, TransportError } from '@/adapters/transport';
 import {
   cancelLocalCopy,
+  clearFailedLocalCopies,
   controlLocalCopies,
   discardLocalCopy,
   forgetLocalCopy,
@@ -37,6 +38,7 @@ import {
   type LocalCopyBucket,
   type LocalCopyJob,
 } from '@/api/localCopies';
+import { transfersChanged } from '@/api/downloads';
 import {
   canCancelLocalCopy,
   savePercent, saveProgressText,
@@ -1158,6 +1160,31 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
     }
   };
 
+  const [clearingFailed, setClearingFailed] = useState(false);
+
+  const handleClearAllFailed = async () => {
+    if (!canManage || clearingFailed) return;
+    const isSameSession = captureSession();
+    setClearingFailed(true);
+    try {
+      const res = await clearFailedLocalCopies();
+      if (!isSameSession()) return;
+      transfersChanged();
+      pushToast(
+        res.cleared > 0
+          ? `已清除 ${res.cleared} 条转存失败记录（原影片文件不受影响）`
+          : '暂无可清除的失败记录',
+        'accent',
+      );
+      await qc.invalidateQueries({ queryKey: ['local-copies', 'manage', userScope] });
+    } catch (e) {
+      if (!isSameSession()) return;
+      pushToast(formatLocalCopyError(e, '清除失败记录未完成，请稍后重试'), 'danger');
+    } finally {
+      if (mountedRef.current) setClearingFailed(false);
+    }
+  };
+
   const handleDiscardJob = async (job: LocalCopyJob): Promise<boolean> => {
     if (!canManage || (!job.can_discard && !job.can_forget) || job.state === 'ready' || discardingRef.current.has(job.job_id)) {
       return false;
@@ -1600,6 +1627,17 @@ const AccountCopyQueue: React.FC<{ onGoSources: () => void }> = ({ onGoSources }
                 >
                   需核对 {queueFailed}
                 </button>
+                {canManage && queueFailed > 0 && !bossMode ? (
+                  <button
+                    type="button"
+                    disabled={clearingFailed}
+                    onClick={() => void handleClearAllFailed()}
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-[rgba(239,68,68,0.4)] bg-[rgba(239,68,68,0.12)] text-[11px] font-medium text-rose-200 hover:bg-[rgba(239,68,68,0.2)] disabled:opacity-50 cursor-pointer"
+                  >
+                    {clearingFailed ? <Loader2 className="w-3 h-3 animate-spin" /> : null}
+                    {clearingFailed ? '清除中…' : `一键清除失败记录 (${queueFailed})`}
+                  </button>
+                ) : null}
               </div>
             </div>
           </div>

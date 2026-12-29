@@ -398,6 +398,7 @@ class DiscoveryDomainService:
         self.db = db
         self.assets_dir = Path(assets_dir)
         self._actors_base = TTLCache(60, 1)
+        self._similar_index_cache = TTLCache(300, 1)
         self._actors_gallery = TTLCache(60, 16)
         self._actors_pages = TTLCache(60, 128)
         self.photos_dir = self.assets_dir / "photos"
@@ -3341,6 +3342,32 @@ class DiscoveryDomainService:
             sorted(allowed),
         )
 
+    def _similar_index(self):
+        def load():
+            index = {kind: {} for kind in ("series", "studio", "year", "actor", "tag")}
+            rows = {}
+            with self.db.catalog_db() as conn:
+                linked = {}
+                for iid, name in conn.execute("SELECT ia.item_id,a.canonical_name FROM item_actors ia JOIN actors a ON a.id=ia.actor_id"):
+                    linked.setdefault(int(iid), set()).add(str(name))
+                for r in conn.execute("SELECT id,canonical_key,series,studio,release_date,actors_json,tags_json FROM catalog_items"):
+                    iid = int(r["id"])
+                    series = str(r["series"] or "").strip()
+                    studio = str(r["studio"] or "").strip()
+                    release = str(r["release_date"] or "")
+                    actors = frozenset(json.loads(r["actors_json"] or "[]"))
+                    tags = frozenset(json.loads(r["tags_json"] or "[]"))
+                    rows[iid] = (str(r["canonical_key"]), series, studio, release, actors, tags)
+                    values = {"series": (series,), "studio": (studio,), "year": (release[:4],),
+                              "actor": actors | linked.get(iid, set()), "tag": tags}
+                    for kind, terms in values.items():
+                        for term in terms:
+                            if term:
+                                index[kind].setdefault(term, set()).add(iid)
+            return index, rows
+        return self._similar_index_cache.get_or_create(
+            (), load, version=self.db.version("catalog_items", "actors", "item_actors"), shared=True)
+
     def get_item_similar(
         self,
         canonical_key: str,
@@ -3365,49 +3392,30 @@ class DiscoveryDomainService:
             base_studio = str(base["studio"] or "").strip()
             base_year = str(base["release_date"] or "")[:4]
 
-            filters = []
-            params: list[Any] = [canonical_key, *keys]
-            for column, value in (("series", base_series), ("studio", base_studio)):
+        index, compact_rows = self._similar_index()
+        candidate_ids = set()
+        for kind, values in (("series", (base_series,)), ("studio", (base_studio,)),
+                             ("year", (base_year,)), ("actor", base_actors), ("tag", base_tags)):
+            for value in values:
                 if value:
-                    filters.append(f"trim({column}, ?) = ?")
-                    params.extend([_STRIP_CHARS, value])
-            if base_year:
-                filters.append("substr(release_date, 1, 4) = ?")
-                params.append(base_year)
-            if base_tags:
-                filters.append("tags_json != '[]'")
-            if base_actors:
-                # Some imports/manual edits have actors_json without item_actors.
-                marks = ",".join("?" * len(base_actors))
-                filters.append(
-                    "id IN (SELECT ia.item_id FROM item_actors ia JOIN actors a ON a.id=ia.actor_id "
-                    f"WHERE a.canonical_name IN ({marks})) OR "
-                    f"EXISTS (SELECT 1 FROM json_each(actors_json) WHERE value IN ({marks}))"
-                )
-                params.extend([*base_actors, *base_actors])
-            if not filters:
-                return {"items": []}
-            candidates = cconn.execute(
-                "SELECT id, series, studio, release_date, actors_json, tags_json FROM catalog_items "
-                f"WHERE canonical_key != ?{scope} AND ({' OR '.join(filters)})",
-                params,
-            ).fetchall()
-
+                    candidate_ids.update(index[kind].get(value, ()))
+        if allowed_library_keys is not None and candidate_ids:
+            with self.db.catalog_db() as cconn:
+                visible = {int(r[0]) for r in cconn.execute(
+                    "SELECT DISTINCT item_id FROM catalog_sources WHERE library_key IN (SELECT value FROM json_each(?))",
+                    (json.dumps(sorted(allowed_library_keys)),))}
+            candidate_ids.intersection_update(visible)
         scored: list[tuple[int, str, int]] = []
-        for r in candidates:
-            actors = set(json.loads(r["actors_json"] or "[]"))
-            tags = set(json.loads(r["tags_json"] or "[]"))
-            sc = 0
-            if base_series and str(r["series"] or "").strip() == base_series:
-                sc += 40
-            if base_studio and str(r["studio"] or "").strip() == base_studio:
-                sc += 6
-            if base_year and str(r["release_date"] or "")[:4] == base_year:
-                sc += 2
-            sc += 12 * len(base_actors & actors)
-            sc += 3 * len(base_tags & tags)
-            if sc > 0:
-                scored.append((sc, str(r["release_date"] or ""), int(r["id"])))
+        for iid in candidate_ids:
+            ck, series, studio, release, actors, tags = compact_rows[iid]
+            if ck == canonical_key:
+                continue
+            score = (40 * bool(base_series and series == base_series)
+                     + 6 * bool(base_studio and studio == base_studio)
+                     + 2 * bool(base_year and release[:4] == base_year)
+                     + 12 * len(base_actors & actors) + 3 * len(base_tags & tags))
+            if score:
+                scored.append((score, release, iid))
 
         ids = [iid for _, _, iid in sorted(scored, reverse=True)[:lim]]
         if not ids:

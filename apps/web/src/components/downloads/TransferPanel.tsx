@@ -358,6 +358,11 @@ export function TransferPanel({
                 const detailText = row.detail.trim();
                 const showBar = pct !== null && row.bucket !== 'done';
 
+                const isCalmQueueRow =
+                  !failed &&
+                  row.bucket === 'active' &&
+                  /(?:排队|等额度|等配额)/.test(statusLabel);
+
                 return (
                   <article key={rowKey} className="space-y-1.5 px-3.5 py-2.5">
                     {/* Line 1: title + restrained inline action(s) */}
@@ -413,14 +418,14 @@ export function TransferPanel({
                           style={{
                             color: failed
                               ? 'var(--danger)'
-                              : row.bucket === 'done'
+                              : row.bucket === 'done' || isCalmQueueRow
                                 ? 'var(--text-dim)'
                                 : 'var(--gold)',
                           }}
                         >
                           {failed ? (
                             <AlertTriangle className="h-3 w-3 shrink-0" />
-                          ) : row.bucket === 'attention' ? (
+                          ) : row.bucket === 'attention' || isCalmQueueRow ? (
                             <Clock className="h-3 w-3 shrink-0" />
                           ) : row.bucket === 'done' && row.kind === 'local' ? (
                             <CheckCircle2 className="h-3 w-3 shrink-0 text-[var(--gold)]" />
@@ -437,7 +442,7 @@ export function TransferPanel({
                           </span>
                         ) : hasDone ? (
                           <span>已传 {formatBytes(row.bytes_done)}</span>
-                        ) : row.bucket === 'active' && pct === null ? (
+                        ) : row.bucket === 'active' && pct === null && !isCalmQueueRow ? (
                           <span>未报进度</span>
                         ) : null}
                         {pct !== null && row.bucket !== 'done' && (

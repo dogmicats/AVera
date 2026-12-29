@@ -42,6 +42,30 @@ def test_clean_candidate_name_filters_noise_and_keeps_real_influencers():
         assert live_mod._clean_candidate_name(good), f"should accept clean creator: {good}"
 
 
+def test_dirty_live_names_and_two_dimensional_titles_are_filtered():
+    for name in ('fantia-4208396', '同人アキバ出版', 'SexSyndRome', 'COSPLAYTALES🦄', 'ブルームーン-BLUE MOON'):
+        assert not live_mod._clean_candidate_name(name)
+    assert all(query[0] != 'Fantia' for query in live_mod._LIVE_QUERIES)
+    rss = '<rss><channel><item><title>3DCG anime collection</title></item><item><title>Fansly - Example - portrait</title></item></channel></rss>'
+    assert len(live_mod.parse_sukebei_rss_items(rss)) == 1
+
+
+def test_visuals_rank_before_pagination_and_directory_state(api, monkeypatch):
+    from server.ingest import cn_directory, cn_identity
+    _, ctx = api
+    ingest_creator_trends(ctx.db, [
+        {'canonical_name': 'AlphaCreator', 'kind': 'onlyfans', 'trend_score': 99},
+        {'canonical_name': 'BetaCreator', 'kind': 'onlyfans', 'trend_score': 50},
+    ], source_kind='plugin', source_plugin='test_ranking')
+    monkeypatch.setattr(cn_identity, 'image_map', lambda conn, visuals, items: {
+        p['canonical_key']: '/api/example-image' for p in items if p['canonical_name'] == 'BetaCreator'})
+    with ctx.db.user_db() as conn:
+        cn_directory.put(conn, 'cn_public_portraits_enabled', True)
+    result = discover_popular_creators(ctx.db, source='test_ranking', mode='hot', limit=1)
+    assert result['items'][0]['canonical_name'] == 'BetaCreator'
+    assert result['directory_sources']['portraits'] is True
+
+
 def test_sukebei_rss_and_view_image_extraction_and_fansly_api():
     rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
     <rss version="2.0" xmlns:nyaa="https://sukebei.nyaa.si/xmlns/nyaa">

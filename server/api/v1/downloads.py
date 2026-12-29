@@ -80,7 +80,7 @@ class TaskAction(_Payload):
 
 
 class ReviewBatch(_Payload):
-    action: Literal["recheck_all", "confirm_arrivals", "dismiss_failed", "move_to_backup"]
+    action: Literal["recheck_all", "confirm_arrivals", "dismiss_failed", "move_to_backup", "reconcile_owned"]
 
 
 class CancelRemote(_Payload):
@@ -167,7 +167,7 @@ class LinkInput(_Payload):
     item_id: int | None = Field(default=None, ge=1, le=2**53 - 1)
     catalog_id: int | None = Field(default=None, ge=1, le=2**53 - 1)
     canonical_key: str = Field(default="", max_length=180)
-    origin: Literal["manual", "sniff", "discovery"] = "manual"
+    origin: Literal["manual", "sniff", "discovery", "creator", "drama"] = "manual"
     title: str = Field(default="", max_length=240)
 
 

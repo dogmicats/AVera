@@ -49,6 +49,7 @@ import {
   SHORTCUT_META,
   type ShortcutAction,
 } from '@/design/shortcuts';
+import { setSearchOverlayBusy } from '@/api/warmRoutes';
 import {
   addSearchAlias,
   createCollection,
@@ -76,7 +77,7 @@ import { AmbientBackdrop, GlassCapsule, PrimaryCta } from '@/components/ui/Glass
 import { LightboxModal } from './LightboxModal';
 import { MiniPlayerBar } from './MiniPlayerBar';
 import { ServerPathGuide, useServerEnvironment } from '@/components/admin/ServerPathGuide';
-import type { PublicLoginUser, SmartSearchResponse } from '@/types/amane';
+import type { MediaItem, PublicLoginUser, SmartSearchResponse } from '@/types/amane';
 
 function PrivacyScreen({ restore }: { restore: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -280,8 +281,18 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
   const [confirmClearHist, setConfirmClearHist] = useState(false);
   const sugSeqRef = useRef(0);
   const searchSeqRef = useRef(0);
+  const sugAbortRef = useRef<AbortController | null>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
   const inFlightRef = useRef<InFlightSearch | null>(null);
   const keywordSnapshotRef = useRef<KeywordSnapshot | null>(null);
+  const [smartExtras, setSmartExtras] = useState<MediaItem[]>([]);
+
+  useEffect(() => {
+    setSearchOverlayBusy(searchOpen || loading || sugLoading || enrichingSmart);
+    return () => {
+      setSearchOverlayBusy(false);
+    };
+  }, [searchOpen, loading, sugLoading, enrichingSmart]);
 
   const { data: recs = [] } = useQuery({
     queryKey: ['search-recs'],
@@ -317,6 +328,8 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
     if (!searchOpen) return;
     const trimmed = query.trim();
     if (!trimmed || result || wandOn || resultIsSpoken || loading) {
+      sugAbortRef.current?.abort();
+      sugAbortRef.current = null;
       setSugs([]);
       setSugTotals({});
       setSugLoading(false);
@@ -325,28 +338,43 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
     }
     const timer = window.setTimeout(async () => {
       const seq = ++sugSeqRef.current;
+      sugAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      sugAbortRef.current = ctrl;
       setSugLoading(true);
       setSugError('');
       try {
-        const res = await fetchSearchSuggest(trimmed, scope, 4);
-        if (seq !== sugSeqRef.current) return;
+        const res = await fetchSearchSuggest(trimmed, scope, 4, { signal: ctrl.signal });
+        if (seq !== sugSeqRef.current || ctrl.signal.aborted) return;
         setSugs(res.items);
         setSugTotals(res.totals);
         setSugPinyin(res.q_pinyin || '');
       } catch (e) {
-        if (seq !== sugSeqRef.current) return;
+        if (seq !== sugSeqRef.current || ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return;
         setSugs([]);
         setSugError(e instanceof Error ? e.message : '联想请求失败');
       } finally {
-        if (seq === sugSeqRef.current) setSugLoading(false);
+        if (seq === sugSeqRef.current) {
+          if (sugAbortRef.current === ctrl) sugAbortRef.current = null;
+          setSugLoading(false);
+        }
       }
     }, 220);
-    return () => { window.clearTimeout(timer); ++sugSeqRef.current; };
+    return () => {
+      window.clearTimeout(timer);
+      ++sugSeqRef.current;
+      sugAbortRef.current?.abort();
+      sugAbortRef.current = null;
+    };
   }, [query, scope, searchOpen, result, wandOn, resultIsSpoken, loading]);
 
   const reset = (value: string) => {
     ++searchSeqRef.current;
     ++sugSeqRef.current;
+    searchAbortRef.current?.abort();
+    searchAbortRef.current = null;
+    sugAbortRef.current?.abort();
+    sugAbortRef.current = null;
     inFlightRef.current = null;
     keywordSnapshotRef.current = null;
     setQuery(value);
@@ -356,6 +384,7 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
     setPendingMode(null);
     setFailure('');
     setResult(null);
+    setSmartExtras([]);
     setResultScopeHasFilm(scope.includes('film'));
     setSugs([]);
     setNearRows([]);
@@ -369,6 +398,10 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
     if (!searchOpen) {
       ++searchSeqRef.current;
       ++sugSeqRef.current;
+      searchAbortRef.current?.abort();
+      searchAbortRef.current = null;
+      sugAbortRef.current?.abort();
+      sugAbortRef.current = null;
       inFlightRef.current = null;
       keywordSnapshotRef.current = null;
       setLoading(false);
@@ -376,6 +409,7 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
       setWandOn(false);
       setMode('words');
       setResult(null);
+      setSmartExtras([]);
       setResultScopeHasFilm(true);
       setEnrichingSmart(false);
       setFailure('');
@@ -406,29 +440,37 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
     ) {
       return;
     }
-    const useDescription = effectiveNext === 'spoken' || effectiveNext === 'ai';
     const hadPrevResult = Boolean(result);
     const prevMode = mode;
     const seq = ++searchSeqRef.current;
     ++sugSeqRef.current;
+    searchAbortRef.current?.abort();
+    sugAbortRef.current?.abort();
+    sugAbortRef.current = null;
+    const ctrl = new AbortController();
+    searchAbortRef.current = ctrl;
     inFlightRef.current = { seq, mode: effectiveNext, query: trimmed, start, dropsKey, scopeKey: reqScopeKey };
     setLoading(true);
     setEnrichingSmart(false);
     setPendingMode(effectiveNext);
     setFailure('');
     setSugs([]);
+    if (!start) {
+      setSmartExtras([]);
+    }
     if (!start && !drops.length && effectiveNext !== 'any' && !(effectiveNext === 'ai' && hadPrevResult)) {
       void recordSearchHistory(trimmed).then(() => refetchHistory()).catch(() => {});
     }
     try {
       const entities = reqScope.filter((k) => k !== 'film');
       const hits = !start && entities.length
-        ? fetchSearchSuggest(trimmed, entities, 8).then((r) => r.items).catch(() => [])
+        ? fetchSearchSuggest(trimmed, entities, 8, { signal: ctrl.signal }).then((r) => r.items).catch(() => [])
         : Promise.resolve([]);
       let response: SmartSearchResponse;
+      let alreadyPainted = false;
       if (effectiveNext === 'ai' || (effectiveNext === 'spoken' && drops.length > 0)) {
-        response = await runSmartSearch(trimmed, drops, effectiveNext === 'ai');
-        if (seq !== searchSeqRef.current) return;
+        response = await runSmartSearch(trimmed, drops, effectiveNext === 'ai', { signal: ctrl.signal });
+        if (seq !== searchSeqRef.current || ctrl.signal.aborted) return;
         if (!response.ok) throw new Error('search unavailable');
         if (effectiveNext === 'ai' && result && !response.parsed?.llm_decomposed &&
             response.notice && (response.movies.length === 0 || /未能|未就绪|太长/.test(response.notice))) {
@@ -436,24 +478,40 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
           return;
         }
       } else {
-        // 两阶段无阻塞极速搜索：先在 ~30ms 内立显片名/番号/演员结果，同时后台静默合并剧情与剧照匹配
+        // 两阶段无阻塞极速搜索：先立显片名/番号/演员结果与实体直达，后台静默补充剧情与剧照，不重排翻页且不重置滚动
         const browsePromise = reqScopeHasFilm
-          ? fetchBrowse({ q: trimmed, qmode: effectiveNext === 'any' ? 'or' : 'and', limit: searchPage, offset: start })
-              .catch(() => null)
+          ? fetchBrowse(
+              { q: trimmed, qmode: effectiveNext === 'any' ? 'or' : 'and', limit: searchPage, offset: start },
+              { signal: ctrl.signal },
+            ).catch(() => null)
           : Promise.resolve({ items: [] as SmartSearchResponse['movies'], total: 0 });
         const wantSmart = !start && reqScopeHasFilm;
         const smartPromise = wantSmart
-          ? runSmartSearch(trimmed, drops, false).catch(() => null)
+          ? runSmartSearch(trimmed, drops, false, { signal: ctrl.signal }).catch(() => null)
           : Promise.resolve(null);
 
+        // Start filling secondary entity chips as soon as they arrive without waiting for smart search.
+        if (!start) {
+          setEntityHits([]);
+          setNearRows([]);
+          void hits.then((rows) => {
+            if (seq !== searchSeqRef.current || ctrl.signal.aborted) return;
+            setEntityHits(rows);
+            if (keywordSnapshotRef.current && keywordSnapshotRef.current.query === trimmed && keywordSnapshotRef.current.scopeKey === reqScopeKey) {
+              keywordSnapshotRef.current.entityHits = rows;
+            }
+          });
+        }
+
         const page = await browsePromise;
-        if (seq !== searchSeqRef.current) return;
+        if (seq !== searchSeqRef.current || ctrl.signal.aborted) return;
 
         const baseMovies: SmartSearchResponse['movies'] = [...(page?.items ?? [])];
+        const baseTotal = Math.max(page?.total ?? 0, baseMovies.length);
         const baseResponse: SmartSearchResponse = {
           ok: true,
           q: trimmed,
-          total: Math.max(page?.total ?? 0, baseMovies.length),
+          total: baseTotal,
           movies: baseMovies,
           stills: [],
           scenes: [],
@@ -462,39 +520,65 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
         };
 
         if (wantSmart) {
-          // Immediately paint browse hits if we already have them (or non-film scope) so users never wait on smart search
-          if (baseMovies.length > 0) {
-            setMode(effectiveNext);
-            setOffset(start);
-            setDropChips(drops);
-            setResultScopeHasFilm(reqScopeHasFilm);
-            setResult(baseResponse);
-            setActiveTab('movies');
-            setLoading(false);
-            setPendingMode(null);
-            setEnrichingSmart(true);
-            resultsPane.current?.scrollTo(0, 0);
-          }
+          // Paint browse result immediately (including 0-hit staged status) so users never wait on smart search
+          setMode(effectiveNext);
+          setOffset(start);
+          setDropChips(drops);
+          setResultScopeHasFilm(reqScopeHasFilm);
+          setResult(baseResponse);
+          setActiveTab('movies');
+          setLoading(false);
+          setPendingMode(null);
+          setEnrichingSmart(true);
+          resultsPane.current?.scrollTo(0, 0);
+          alreadyPainted = true;
 
           const smart = await smartPromise;
-          if (seq !== searchSeqRef.current) return;
+          if (seq !== searchSeqRef.current || ctrl.signal.aborted) return;
           setEnrichingSmart(false);
           if (!page && !smart) throw new Error('search unavailable');
-          const seenIds = new Set<number>();
-          const mergedMovies: SmartSearchResponse['movies'] = [];
-          for (const m of baseMovies) {
-            if (!seenIds.has(m.id)) {
-              seenIds.add(m.id);
-              mergedMovies.push(m);
-            }
-          }
+
+          const smartById = new Map<number, MediaItem>();
           for (const m of smart?.movies ?? []) {
-            if (!seenIds.has(m.id)) {
-              seenIds.add(m.id);
-              mergedMovies.push(m);
-            }
+            if (!smartById.has(m.id)) smartById.set(m.id, m);
           }
-          const mergedTotal = Math.max(page?.total ?? 0, smart?.total ?? 0, mergedMovies.length);
+
+          // Enrich reasons/chapters onto already-matched browse cards without disturbing page order.
+          const enrichedBase: MediaItem[] = baseMovies.map((m) => {
+            const sm = smartById.get(m.id);
+            if (!sm) return m;
+            const reasons = Array.from(new Set([...(m.match_reasons ?? []), ...(sm.match_reasons ?? [])]));
+            return {
+              ...m,
+              ai_reason: m.ai_reason || sm.ai_reason,
+              match_reasons: reasons.length ? reasons : m.match_reasons,
+            };
+          });
+          const baseIds = new Set(enrichedBase.map((m) => m.id));
+          const uniqueSmartExtras = (smart?.movies ?? []).filter((m) => !baseIds.has(m.id));
+
+          // Preserve strict browse pagination when browse has multiple pages (> searchPage) so page 2 never duplicates page 1.
+          // Only fold unique smart extras directly into result.movies when browse has 0 hits or fits within a single page.
+          let mergedMovies: MediaItem[];
+          let mergedTotal: number;
+          let extraStrip: MediaItem[] = [];
+          if (baseTotal === 0) {
+            mergedMovies = uniqueSmartExtras;
+            mergedTotal = Math.max(smart?.total ?? 0, uniqueSmartExtras.length);
+          } else if (baseTotal <= searchPage) {
+            mergedMovies = [...enrichedBase, ...uniqueSmartExtras];
+            mergedTotal = mergedMovies.length;
+          } else {
+            mergedMovies = enrichedBase;
+            mergedTotal = baseTotal;
+            extraStrip = uniqueSmartExtras.filter(
+              (m) =>
+                Boolean((m as MediaItem & { matched_chapter?: unknown }).matched_chapter) ||
+                Boolean(m.match_reasons?.some((r) => /剧照|章节|台词|剧情/.test(r))),
+            );
+          }
+          setSmartExtras(extraStrip);
+
           response = {
             ok: true,
             q: trimmed,
@@ -512,22 +596,23 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
           response = baseResponse;
         }
       }
-      if (seq !== searchSeqRef.current) return;
+      if (seq !== searchSeqRef.current || ctrl.signal.aborted) return;
       setMode(effectiveNext);
       setOffset(start);
       setDropChips(drops);
       setResultScopeHasFilm(reqScopeHasFilm);
       setResult(response);
-      resultsPane.current?.scrollTo(0, 0);
+      if (!alreadyPainted) {
+        resultsPane.current?.scrollTo(0, 0);
+      }
       const hasStillsOrScenes = (response.stills?.length ?? 0) > 0 || (response.scenes?.length ?? 0) > 0;
-      setActiveTab(
-        hasStillsOrScenes
-          ? (response.movies.length ? 'movies' : response.stills.length ? 'stills' : response.scenes?.length ? 'scenes' : 'movies')
-          : 'movies',
-      );
-      // Entity suggestions are secondary and must not block an exact film.
-      setEntityHits([]);
-      setNearRows([]);
+      if (!alreadyPainted || response.movies.length === 0) {
+        setActiveTab(
+          hasStillsOrScenes
+            ? (response.movies.length ? 'movies' : response.stills.length ? 'stills' : response.scenes?.length ? 'scenes' : 'movies')
+            : 'movies',
+        );
+      }
       if (effectiveNext !== 'ai') {
         const snap: KeywordSnapshot = {
           query: trimmed,
@@ -540,20 +625,23 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
           nearRows: [],
         };
         keywordSnapshotRef.current = snap;
-        void hits.then((rows) => {
-          if (seq !== searchSeqRef.current) return;
-          setEntityHits(rows);
-          if (keywordSnapshotRef.current === snap) snap.entityHits = rows;
-        });
+        if (start || !reqScopeHasFilm) {
+          void hits.then((rows) => {
+            if (seq !== searchSeqRef.current || ctrl.signal.aborted) return;
+            setEntityHits(rows);
+            if (keywordSnapshotRef.current === snap) snap.entityHits = rows;
+          });
+        }
         if (effectiveNext === 'words' && !start && reqScopeHasFilm && response.movies.length && !/\s/.test(trimmed) && nearMuted !== trimmed) {
-          void fetchSearchExpand(trimmed).then((rows) => {
-            if (seq !== searchSeqRef.current) return;
+          void fetchSearchExpand(trimmed, { signal: ctrl.signal }).then((rows) => {
+            if (seq !== searchSeqRef.current || ctrl.signal.aborted) return;
             setNearRows(rows);
             if (keywordSnapshotRef.current === snap) snap.nearRows = rows;
           }).catch(() => {});
         }
       }
-    } catch {
+    } catch (err) {
+      if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
       if (seq === searchSeqRef.current) {
         if (effectiveNext === 'ai') {
           setFailure(
@@ -573,6 +661,7 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
       }
     } finally {
       if (seq === searchSeqRef.current) {
+        if (searchAbortRef.current === ctrl) searchAbortRef.current = null;
         setLoading(false);
         setEnrichingSmart(false);
         setPendingMode(null);
@@ -583,8 +672,11 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
 
   const restoreKeywordOrClear = () => {
     ++searchSeqRef.current;
+    searchAbortRef.current?.abort();
+    searchAbortRef.current = null;
     inFlightRef.current = null;
     setLoading(false);
+    setEnrichingSmart(false);
     setPendingMode(null);
     setFailure('');
     const trimmed = query.trim();
@@ -1399,6 +1491,11 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
                           : '可更换关键词，或调整搜索范围后再试'}
                       </div>
                     </div>
+                  ) : enrichingSmart ? (
+                    <div className="py-10 text-center space-y-2" role="status">
+                      <div className="text-sm text-[var(--text-primary)]">片名和编号暂无匹配，正在查找剧情与剧照…</div>
+                      <div className="text-xs text-[var(--text-dim)]">可继续修改搜索词或点击上方直达实体</div>
+                    </div>
                   ) : (
                     <div className="py-10 text-center space-y-2">
                       <div className="text-sm text-white">
@@ -1448,6 +1545,33 @@ const SmartSearchModal: React.FC<{ searchOpen: boolean }> = ({ searchOpen }) => 
                       ) : null}
                     </div>
                   )}
+
+                  {!offset && smartExtras.length > 0 ? (
+                    <div className="pt-4 mt-4 border-t border-white/[0.06] space-y-2.5">
+                      <div className="text-xs font-semibold text-[var(--text-dim)]">
+                        剧情与剧照补充命中（{smartExtras.length}）
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+                        {smartExtras.map((m) => (
+                          <div
+                            key={`extra-${m.id}`}
+                            onClick={() => {
+                              navigate(`/item/${m.id}`);
+                            }}
+                            className="glass-card p-2 cursor-pointer group"
+                          >
+                            <div className="text-xs font-bold text-[var(--ink)] tabular-nums">{m.number}</div>
+                            <div className="text-xs text-[var(--text-primary)] line-clamp-1">{m.title}</div>
+                            {!!m.match_reasons?.length && (
+                              <div className="mt-1 text-[10.5px] leading-relaxed text-[var(--text-dim)] line-clamp-2">
+                                {m.match_reasons.join(' · ')}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
 
                   {total < 2 && fewResultsAction}
                 </>

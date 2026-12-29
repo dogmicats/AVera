@@ -185,6 +185,7 @@ class Dispatch:
         # or while this service is down. Reconcile receipts without dispatch.
         try:
             self.reconcile_indexed()
+            self.heal_failed_tasks()
         except Exception as exc:
             log.warning("Arrival check deferred (%s)", type(exc).__name__)
         while not self._stop.wait(15):
@@ -234,9 +235,52 @@ class Dispatch:
                 continue
         return completed
 
+    def heal_failed_tasks(self, *, limit=100):
+        if not self.enabled or self.upgrades_only or self._stop.is_set():
+            return dict(moved=0, reconciled=0)
+        moved = reconciled = 0
+        with self.db.user_db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            rows = c.execute(
+                "SELECT * FROM download_tasks WHERE state='failed' AND provider!='bridge' "
+                "AND migration_hold=0 AND legacy_order IS NULL AND id>? ORDER BY id LIMIT ?",
+                (getattr(self, "_heal_cursor", 0), max(1, int(limit))),
+            ).fetchall()
+            groups = {}
+            for row in rows:
+                groups.setdefault(row["user_id"], []).append(row)
+            for uid, user_rows in groups.items():
+                owned = self.center._owned_online_map(c, uid, [r["canonical_key"] for r in user_rows])
+                for row in user_rows:
+                    current = q.get_task(c, uid, row["task_id"])
+                    if current["revision"] != row["revision"]:
+                        continue
+                    if (c.execute("SELECT 1 FROM download_order_routes WHERE user_id=? AND task_id=?",
+                                  (uid, current["task_id"])).fetchone()
+                            or c.execute("SELECT 1 FROM download_confirmations WHERE user_id=? AND task_id=?",
+                                         (uid, current["task_id"])).fetchone()):
+                        continue
+                    if self.center._target_owned(owned, current)[1]:
+                        action = "dismiss" if current["remote_id"] else "cancel"
+                        if action in q.actions(current):
+                            try:
+                                q.mutate(c, user_id=uid, task_id=current["task_id"],
+                                         revision=current["revision"], action=action)
+                                reconciled += 1
+                            except (ValueError, PermissionError):
+                                continue
+                    elif (current["provider"] == "thunder" and current["issue"] in ("remote_timeout", "remote_failed")
+                          and not current["paused"]):
+                        moved += bool(order_routes.failover_thunder_to_115(self.center, c, current, current["issue"]))
+        # Advance past permanent manual-review failures so they cannot starve
+        # later rows. The next empty pass restarts the bounded scan.
+        self._heal_cursor = rows[-1]["id"] if rows else 0
+        return dict(moved=moved, reconciled=reconciled)
+
     def tick(self, limit=12, *, background=False):
         if not (self.enabled or self.upgrades_only) or self._stop.is_set():
             return 0
+        self.heal_failed_tasks()
         self.center.upgrades.poll()
         if self.upgrades_only:
             if background:
@@ -627,6 +671,12 @@ class Dispatch:
                         return current
                     if not query and response.get("state") in ("not_accepted", "failed") and current["revision"] == task["revision"]:
                         next_task = order_routes.handle_rejection(self.center, c, current, response)
+                        if (not next_task and self.enabled and not self.upgrades_only and not current["remote_id"]
+                                and not response.get("remote_id") and response.get("accepted") is False
+                                and response.get("file_created", False) is False and obs.settled(response)
+                                and obs.matches_order(current, response)):
+                            next_task = order_routes.failover_thunder_to_115(
+                                self.center, c, current, response.get("reason") or response.get("issue") or "add_failed")
                         if next_task:
                             return next_task
                     delay = {"waiting_quota": 1800, "waiting_space": 900, "waiting_login": 300,
@@ -717,6 +767,9 @@ class Dispatch:
                     c.execute("DELETE FROM download_queue_evidence WHERE user_id=? AND provider=?", (uid, pid))
             if effective == "failed" and changes.get("issue") in order_routes.REMOTE_FAILURES:
                 moved = order_routes.handle_remote_failure(self.center, c, current, changes["issue"], automatic=True)
+                if (not moved and self.enabled and not self.upgrades_only
+                        and changes["issue"] in ("remote_timeout", "remote_failed")):
+                    moved = order_routes.failover_thunder_to_115(self.center, c, current, changes["issue"])
                 if moved:
                     return moved
             return _delay(c, current, delay, **changes)

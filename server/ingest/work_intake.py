@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import Counter
 import hashlib
 
+from server.db.canonical import codes_equivalent
 from server.db.connection import utc_now_iso
 from server.domains.radar_shelf import number_key
 from server.ingest import work_records as works
@@ -230,23 +231,99 @@ def filtered_counts(view, channel):
     return counts
 
 
-def describe(ctx, uid, offset, limit):
+def extract_intake_candidates(title: str, raw_suggested: str = "") -> list[str]:
+    from server.ingest.pool import extract_all_numbers
+    normalized = number_key(raw_suggested)
+    candidates = extract_all_numbers(f"{normalized} {raw_suggested} {title}")
+    result = []
+    for candidate in candidates:
+        key = number_key(candidate)
+        if key and not any(codes_equivalent(key, existing) for existing in result):
+            result.append(key)
+    return result
+
+
+def describe(ctx, uid, offset, limit, *, kind="all"):
+    if kind not in ("all", "single", "multi", "none"):
+        raise ValueError("无效的核对类型。")
     with ctx.db.user_db() as c:
         c.execute("BEGIN")
         can = works.can_archive(works.account(c, uid))
         view = index(ctx.pool, c, uid)
-        total = c.execute("SELECT count(*) " + _ISSUES, (uid,)).fetchone()[0]
+        rows = c.execute(_COLUMNS + _ISSUES + " ORDER BY i.seen_at DESC,i.reference", (uid,)).fetchall()
+        prepared = []
+        counts = Counter()
+        for row in rows:
+            candidates = extract_intake_candidates(row["title"] or "", row["suggested"] or "")
+            rkind = "single" if len(candidates) == 1 else "multi" if candidates else "none"
+            counts[rkind] += 1
+            if kind == "all" or kind == rkind:
+                prepared.append((row, candidates, rkind))
+        total = len(prepared)
         items = []
-        for row in c.execute(_COLUMNS + _ISSUES + " ORDER BY i.seen_at DESC,i.reference LIMIT ? OFFSET ?",
-                             (uid, limit, offset)):
+        for row, candidates, rkind in prepared[offset:offset + limit]:
             items.append(dict(ref=row["reference"], revision=_rev(uid, row), seen_at=row["seen_at"],
                               title=works.text(row["title"], 180) or "缺少可靠作品编号",
                               source=works.text(row["origin"], 80) or works.label(row["channel"]),
-                              suggested=row["suggested"] or "", can_confirm=can,
-                              message=_MESSAGES.get(row["reason"], "请核对作品编号后再收录。")))
+                              suggested=row["suggested"] or (candidates[0] if rkind == "single" else ""), can_confirm=can,
+                              candidates=candidates[:5], resolution_kind=rkind, can_dismiss=True,
+                              message=(_MESSAGES["permission"] if row["reason"] == "permission" else
+                                       f"已自动识别番号 {candidates[0]}，可一键采纳收录" if rkind == "single" else
+                                       "标题含多个番号，点选需要的一部即可收录，或直接忽略" if rkind == "multi" else
+                                       "未检测到标准番号（多为特典、合集或活动帖），不需要可直接忽略")))
         feeds = _attach_sync_status(ctx, c, uid, source_groups(c, uid, view), view)
         return dict(feeds=feeds, items=items, total=total, has_more=offset + len(items) < total,
-                    history_conflicts=view.counts["needs_review"])
+                    history_conflicts=view.counts["needs_review"], summary=dict(total=len(rows), single_count=counts["single"], multi_count=counts["multi"], none_count=counts["none"]))
+
+
+def dismiss(ctx, uid, reference, revision=""):
+    with ctx.db.user_db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row = c.execute(_COLUMNS + _ISSUES + " AND i.reference=?", (uid, reference)).fetchone()
+        if not row or revision and _rev(uid, row) != revision:
+            raise ValueError("线索已更新或已处理，请刷新后再核对。")
+        c.execute("INSERT INTO work_issue_details VALUES(?,?,?,'',?,?) ON CONFLICT(user_id,reference) DO UPDATE SET resolved_key=excluded.resolved_key,resolved_at=excluded.resolved_at",
+                  (uid, reference, works.text(row["origin"], 80), "__dismissed__", utc_now_iso()))
+    return dict(ok=True, dismissed=True, ref=reference)
+
+
+def batch_resolve(ctx, uid, action, targets):
+    if action not in ("confirm_single", "dismiss_none", "dismiss_all"):
+        raise ValueError("无效的批量操作。")
+    if not isinstance(targets, list) or len(targets) > 80:
+        raise ValueError("请提供当前预览的线索及版本。")
+    seen = set()
+    for target in targets:
+        if (not isinstance(target, dict) or not isinstance(target.get("id"), str)
+                or not target["id"] or not isinstance(target.get("revision"), str)
+                or not target["revision"] or target["id"] in seen):
+            raise ValueError("线索目标或版本无效，请刷新后重试。")
+        seen.add(target["id"])
+    with ctx.db.user_db() as c:
+        rows = {row["reference"]: row for row in c.execute(_COLUMNS + _ISSUES, (uid,))
+                if row["reference"] in seen}
+    resolved = skipped = dismissed = 0
+    for target in targets:
+        row = rows.get(target["id"])
+        if not row or _rev(uid, row) != target["revision"]:
+            skipped += 1
+            continue
+        candidates = extract_intake_candidates(row["title"] or "", row["suggested"] or "")
+        try:
+            if action == "confirm_single" and len(candidates) == 1:
+                confirm(ctx, uid, row["reference"], _rev(uid, row), candidates[0])
+                resolved += 1
+            elif action == "dismiss_all" or action == "dismiss_none" and not candidates:
+                dismiss(ctx, uid, row["reference"], _rev(uid, row))
+                dismissed += 1
+            else:
+                skipped += 1
+        except (ValueError, PermissionError):
+            skipped += 1
+    with ctx.db.user_db() as c:
+        remaining = c.execute("SELECT count(*) " + _ISSUES, (uid,)).fetchone()[0]
+    return dict(ok=True, action=action, resolved=resolved, confirmed=resolved,
+                dismissed=dismissed, skipped=skipped, remaining=remaining)
 
 
 def confirm(ctx, uid, reference, revision, number):
@@ -264,10 +341,10 @@ def confirm(ctx, uid, reference, revision, number):
             raise ValueError("线索已更新或已处理，请刷新后再核对。")
         if (row["suggested"] and row["reason"] == "permission" and key != row["suggested"]):
             raise ValueError("这条线索已有确定的作品编号，请按原编号重试。")
-        if key in denied_keys(ctx.db, uid) or c.execute(
-                "SELECT 1 FROM personal_hidden_metadata WHERE user_id=? AND canonical_key=? "
-                "UNION SELECT 1 FROM tombstone_ledger WHERE user_id=? AND canonical_key=?",
-                (uid, key, uid, key)).fetchone():
+        denied = denied_keys(ctx.db, uid)
+        hidden = c.execute("SELECT canonical_key FROM personal_hidden_metadata WHERE user_id=? "
+                           "UNION SELECT canonical_key FROM tombstone_ledger WHERE user_id=?", (uid, uid))
+        if any(codes_equivalent(key, value) for value in denied) or any(codes_equivalent(key, row[0]) for row in hidden):
             raise ValueError("无法收录这部作品。请检查本人的隐藏或跳过记录及可访问的片库。")
         with ctx.db.catalog_db() as cat:
             reused = cat.execute("SELECT 1 FROM catalog_items WHERE canonical_key=?", (key,)).fetchone() is not None

@@ -4,7 +4,7 @@
 
 ## 普通问题
 
-遇到问题请先在 [Issues](https://github.com/dogmicats/AVera/issues) 搜索同类讨论，若暂无记录可按下方格式提交。
+仓库公开后，使用 [Issues](https://github.com/dogmicats/AVera/issues) 搜索同类问题。没有现成讨论时，可以按下面的格式提交。
 
 ```text
 标题　[平台] 在哪个页面做什么时发生了什么

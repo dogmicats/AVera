@@ -140,12 +140,13 @@ class SearchStatsTierService:
         self.backups_dir = Path(backups_dir)
         self.play_cache = play_cache
         self._storage_lock = threading.RLock()
+        self._stats_rebuild_lock = threading.Lock()
         self._pinyin_map: dict[str, tuple[str, str]] = {}
         self._builtin_aliases: list[tuple[str, str, str]] = []
         self.image_url_fn: Callable[[str], str] | None = None
         self.query_builder: UnifiedQueryBuilder | None = None
-        self._suggest_sig: tuple[Any, ...] | None = None
-        self._suggest_cache: dict[str, Any] | None = None
+        self._suggest_sig: dict[bool, tuple[Any, ...]] = {}
+        self._suggest_cache: dict[bool, dict[str, Any]] = {}
         self._load_dictionaries()
 
     def _pub_url(self, raw: str) -> str:
@@ -154,18 +155,19 @@ class SearchStatsTierService:
             return ""
         return str(self.image_url_fn(s)) if callable(self.image_url_fn) else s
 
-    def _suggest_snapshot(self) -> dict[str, Any]:
+    def _suggest_snapshot(self, *, include_films: bool = True) -> dict[str, Any]:
         """P2-1: Version-stamped lightweight suggest index avoiding repeated full-table SQL scans."""
         with self.db.catalog_db() as cconn:
             sig = self.db.version("catalog_items", "catalog_sources", "actors", "item_actors")
-            if self._suggest_sig == sig and self._suggest_cache is not None:
-                return self._suggest_cache
+            if self._suggest_sig.get(include_films) == sig:
+                return self._suggest_cache[include_films]
 
             item_libs: dict[int, set[str]] = {}
             for sr in cconn.execute("SELECT item_id, library_key FROM catalog_sources").fetchall():
                 item_libs.setdefault(int(sr["item_id"]), set()).add(str(sr["library_key"] or ""))
 
             films: list[dict[str, Any]] = []
+            entities: list[dict[str, Any]] = []
             counts_by_kind: dict[str, Counter[str]] = {
                 "actor": Counter(),
                 "tag": Counter(),
@@ -189,27 +191,34 @@ class SearchStatsTierService:
                     v = str(r[col] or "").strip()
                     if v:
                         counts_by_kind[col][v] += 1
-                num_u = str(r["number"] or "").upper()
-                films.append({
-                    "id": iid,
-                    "canonical_key": str(r["canonical_key"]),
-                    "number": str(r["number"] or r["canonical_key"]),
-                    "num_c": num_u.replace("-", ""),
-                    "title": str(r["title"] or ""),
-                    "title_l": norm_query(f"{r['title'] or ''} {r['original_title'] or ''}"),
-                    "actors": acts,
-                    "tags": tags,
-                    "series": str(r["series"] or "").strip(),
-                    "studio": str(r["studio"] or "").strip(),
-                    "director": str(r["director"] or "").strip(),
-                    "actors_l": norm_query(" ".join(acts)).lower(),
-                    "series_l": norm_query(str(r["series"] or "")).lower(),
-                    "studio_l": norm_query(str(r["studio"] or "")).lower(),
-                    "tags_l": norm_query(" ".join(tags)).lower(),
-                    "release": str(r["release_date"] or ""),
-                    "has_poster": bool(r["poster_path"]),
-                    "libs": item_libs.get(iid, set()),
-                })
+                if not include_films:
+                    entities.append({"id": iid, "actors": acts, "tags": tags,
+                                     "series": str(r["series"] or "").strip(),
+                                     "studio": str(r["studio"] or "").strip(),
+                                     "director": str(r["director"] or "").strip(),
+                                     "libs": item_libs.get(iid, set())})
+                if include_films:
+                    num_u = str(r["number"] or "").upper()
+                    films.append({
+                        "id": iid,
+                        "canonical_key": str(r["canonical_key"]),
+                        "number": str(r["number"] or r["canonical_key"]),
+                        "num_c": num_u.replace("-", ""),
+                        "title": str(r["title"] or ""),
+                        "title_l": norm_query(f"{r['title'] or ''} {r['original_title'] or ''}"),
+                        "actors": acts,
+                        "tags": tags,
+                        "series": str(r["series"] or "").strip(),
+                        "studio": str(r["studio"] or "").strip(),
+                        "director": str(r["director"] or "").strip(),
+                        "actors_l": norm_query(" ".join(acts)).lower(),
+                        "series_l": norm_query(str(r["series"] or "")).lower(),
+                        "studio_l": norm_query(str(r["studio"] or "")).lower(),
+                        "tags_l": norm_query(" ".join(tags)).lower(),
+                        "release": str(r["release_date"] or ""),
+                        "has_poster": bool(r["poster_path"]),
+                        "libs": item_libs.get(iid, set()),
+                    })
             # P1-11 + Alias Indexing: Real actors primary key, gender, avatar_path & aliases_json map
             actors_by_name: dict[str, dict[str, Any]] = {}
             actor_aliases_index: list[tuple[str, str, str]] = []  # (raw_alias, norm_alias_low, canonical_name)
@@ -231,12 +240,13 @@ class SearchStatsTierService:
                         actor_aliases_index.append((al, al_low, cname))
         snap = {
             "films": films,
+            "entities": entities,
             "counts": counts_by_kind,
             "actors_by_name": actors_by_name,
             "actor_aliases_index": actor_aliases_index,
         }
-        self._suggest_sig = sig
-        self._suggest_cache = snap
+        self._suggest_cache[include_films] = snap
+        self._suggest_sig[include_films] = sig
         return snap
 
     def _load_dictionaries(self) -> None:
@@ -369,7 +379,7 @@ class SearchStatsTierService:
         items_out: list[dict[str, Any]] = []
         totals: dict[str, int] = {}
 
-        snap = self._suggest_snapshot()
+        snap = self._suggest_snapshot(include_films="film" in kinds)
         actors_by_name = snap["actors_by_name"]
         # Automatically expand actors.aliases_json (both exact match and substring fuzzy match!)
         seen_actor_alias: set[str] = {t for _, k, t in alias_targets if k == "actor"}
@@ -396,7 +406,7 @@ class SearchStatsTierService:
             counts_by_kind = snap["counts"]
         else:
             all_films = [
-                f for f in snap["films"]
+                f for f in (snap["films"] if "film" in kinds else snap["entities"])
                 if f["id"] not in private_hidden_ids
                 and (allowed_library_keys is None or (f.get("libs") and (f["libs"] & allowed_library_keys)))
             ]
@@ -962,6 +972,12 @@ class SearchStatsTierService:
         return quality
 
     def ensure_stats(self, *, user_id: int = 1) -> dict[str, Any]:
+        # Recheck the persisted generation inside the lock: concurrent requests
+        # should reuse the first rebuild, including across different endpoints.
+        with self._stats_rebuild_lock:
+            return self._ensure_stats_locked(user_id=user_id)
+
+    def _ensure_stats_locked(self, *, user_id: int = 1) -> dict[str, Any]:
         with self.db.user_db() as uconn:
             meta = {str(r["key"]): str(r["value"]) for r in uconn.execute("SELECT key, value FROM stats_meta WHERE user_id = ?", (user_id,))}
             max_id = int(uconn.execute("SELECT COALESCE(MAX(id), 0) FROM play_progress WHERE user_id = ?", (user_id,)).fetchone()[0])

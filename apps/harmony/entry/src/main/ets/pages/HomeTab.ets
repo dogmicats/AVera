@@ -903,12 +903,9 @@ export struct HomeTab {
     // 快照还是旧的，理由抽屉与详情页会跟首页不一致）。
     const pack: ReasonPack = Reason.build(items, this.home.continue, this.home.library_stats);
     this.reasonPack = pack;
-    // 老缓存兜底：home 会被 PageCache 落盘（TTL 5 分钟 / 跨重启仍在），服务端
-    // 刚升级完时首屏很可能还是升级前那份没有 library_stats 的 JSON。补一次
-    // 不走缓存的请求，拿到统计后重算 —— 同一天同一批的理由结果稳定，不会跳字。
-    if (this.home.library_stats === undefined && !this.statsTried) {
+    // 老缓存兜底：仅在非正在拉取最新首页且首屏仍来自旧盘缓存时补查一次，避免对不支持该字段的服务端重复拉取整包 /home。
+    if (this.home.library_stats === undefined && !this.statsTried && !this.loadingInFlight) {
       this.statsTried = true;
-      this.fetchStatsAndRebuild(items);
     }
   }
 

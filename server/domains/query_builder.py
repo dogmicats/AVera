@@ -271,6 +271,8 @@ class UnifiedQueryBuilder:
         self.image_url_fn: Callable[[str], str] | None = None
         self._snapshots = TTLCache(300, 16)
         self._results = TTLCache(20, 128)
+        self._ordered = TTLCache(45, 64)
+        self._library_counts = TTLCache(60, 2)
         self._visual_index_cache = None
         self._visual_index_lock = threading.Lock()
 
@@ -286,6 +288,8 @@ class UnifiedQueryBuilder:
     def invalidate_snapshot(self) -> None:
         self._snapshots.clear()
         self._results.clear()
+        self._ordered.clear()
+        self._library_counts.clear()
 
     invalidate_catalog = invalidate_snapshot
 
@@ -334,11 +338,94 @@ class UnifiedQueryBuilder:
             "search_alias", "name_pinyin", "name_variant", "personal_tags", "scrape_raw_cache", "personal_hidden_metadata", "personal_works", "personal_cast", "users",
         )
 
+    def _ordered_ver_token(self, params: dict[str, Any]) -> tuple[int, ...]:
+        # Dependencies which can change membership, order, or collapsed metadata.
+        tables = ["catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
+                  "source_observations", "catalog_metadata_changes", "local_copy_proofs",
+                  "smart_groups", "group_members", "meta_override", "search_alias", "name_pinyin",
+                  "name_variant", "personal_hidden_metadata", "personal_works", "personal_cast", "users"]
+        def has(*names):
+            return any(params.get(name) not in (None, "", False) for name in names)
+        state = str(params.get("state") or "").strip().lower()
+        collection = str(params.get("collection") or "").strip()
+        sort = str(params.get("sort") or params.get("sort_by") or "").strip().lower()
+        if collection in ("any", "none") or state == "fav": tables.append("favorites")
+        if collection and collection != "any": tables.append("collection_items")
+        if state in ("watched", "unfinished", "unwatched") or str(params.get("series_collapse") or "").strip().lower() in ("1", "true", "yes"):
+            tables.append("history")
+        if has("myrating") or state == "rated" or sort in ("myrating", "rated_at"): tables.append("user_ratings")
+        if has("watchlater"): tables.append("watch_later")
+        if has("visual_terms", "exclude_visual_terms", "has_visual"): tables.append("still_attrs")
+        if has("plot_tags", "exclude_plot_tags"): tables.append("media_plot_tags")
+        if has("has_story"): tables.append("story_scripts")
+        if has("has_chapters"): tables.append("media_chapters")
+        if has("satisfied", "min_satisfaction"): tables.append("user_satisfactions")
+        if has("has_picks"): tables.append("frame_picks")
+        if str(params.get("facet_kind") or "").strip().lower() in ("user_tag", "user_tag_id"): tables.append("personal_tags")
+        # Source metadata may be consulted by file predicates.
+        if has("source", "provider"): tables.append("scrape_raw_cache")
+        return self.db.version(*tables)
+
+    def _snapshot_ver_token(self):
+        return self.db.version("catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
+                               "source_observations", "catalog_metadata_changes", "local_copy_proofs",
+                               "personal_works", "personal_cast", "users")
+
+    def patch_item_online(self, item_id: int, online_source_ids: set[int], *, previous_version=None) -> None:
+        """Refresh a single source slot only when no other catalog write intervened."""
+        self._results.clear()
+        self._ordered.clear()
+        self._library_counts.clear()
+        current = self._snapshot_ver_token()
+        if (previous_version is None
+                or any(current[i] != previous_version[i] for i in range(len(current)) if i not in (1, 5))
+                or current[1] != previous_version[1] + 1
+                or current[5] != previous_version[5] + 1):
+            self._snapshots.clear()
+            return
+        with self._snapshots._lock:
+            entries = [(key, entry) for key, entry in self._snapshots._entries.items() if entry[1] == previous_version]
+        refreshed = {}
+        for key, entry in entries:
+            scope, owner, lazy = key
+            allowed = set(scope) if scope is not None else None
+            if owner is None:
+                fresh = self._load_snapshot(focus=item_id, allowed=allowed, lazy=lazy)
+            else:
+                with self.db.catalog_for_user(owner) as conn:
+                    fresh = self._load_snapshot(connection=conn, focus=item_id, allowed=allowed, lazy=lazy)
+            slot = fresh["src_info"].get(item_id)
+            if slot is not None and lazy:
+                fresh["hydrate_sources"](slot)
+            refreshed[key] = slot
+        with self._snapshots._lock:
+            if self._snapshot_ver_token() != current:
+                self._snapshots._generation += 1
+                self._snapshots._entries.clear()
+                return
+            self._snapshots._generation += 1
+            for key, entry in entries:
+                if self._snapshots._entries.get(key) is not entry:
+                    continue
+                snap = entry[2]
+                old = snap["src_info"].get(item_id)
+                new = refreshed[key]
+                counts = snap["lib_item_counts"]
+                for lib in (old or {}).get("libs", set()) - (new or {}).get("libs", set()):
+                    counts[lib] -= 1
+                    if not counts[lib]:
+                        counts.pop(lib)
+                for lib in (new or {}).get("libs", set()) - (old or {}).get("libs", set()):
+                    counts[lib] = counts.get(lib, 0) + 1
+                if new is None:
+                    snap["src_info"].pop(item_id, None)
+                else:
+                    snap["src_info"][item_id] = new
+                self._snapshots._entries[key] = (entry[0], current, snap)
+
     def _catalog_snapshot(self, excluded_directors: tuple[str, ...] = (), allowed: set[str] | None = None,
                           *, owner: int | None = None, lazy: bool = False) -> dict[str, Any]:
-        version = self.db.version("catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
-                                  "source_observations", "catalog_metadata_changes", "local_copy_proofs",
-                                  "personal_works", "personal_cast", "users")
+        version = self._snapshot_ver_token()
         scope = tuple(sorted(allowed)) if allowed is not None else None
 
         def load():
@@ -547,7 +634,20 @@ class UnifiedQueryBuilder:
 
     def library_item_counts(self) -> dict[str, int]:
         """Return exact item count per library_key (including virtual folder/rule Media Libraries)."""
-        return dict(self._catalog_snapshot().get("lib_item_counts") or {})
+        version = self.db.version("catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
+                                  "source_observations", "catalog_metadata_changes", "local_copy_proofs",
+                                  "personal_works", "personal_cast", "users")
+
+        def load():
+            with self.db.catalog_db() as conn:
+                if conn.execute("SELECT 1 FROM libraries WHERE provider = 'virtual' LIMIT 1").fetchone():
+                    return dict(self._catalog_snapshot().get("lib_item_counts") or {})
+                return {str(row[0]): int(row[1]) for row in conn.execute(
+                    "SELECT library_key, COUNT(DISTINCT item_id) FROM catalog_sources "
+                    "WHERE library_key != '' GROUP BY library_key"
+                )}
+
+        return dict(self._library_counts.get_or_create("counts", load, version=version))
 
     # ------------------------------------------------------------------
     # Override overlay helpers (`meta_override` in user.db)
@@ -894,35 +994,9 @@ class UnifiedQueryBuilder:
         key = (user_id, card_style, libs, exclude_director, options, self._catalog_ver_token())
         return self._results.get_or_create(key, load, version=sign_fn is not None)
 
-    def _query_items_uncached(
-        self,
-        params: dict[str, Any],
-        *,
-        user_id: int = 1,
-        exclude_director: str = "",
-        sign_fn: Callable[[int], dict[str, Any]] | None = None,
-        card_style: str = "compat",  # "compat" | "v1"
-        allowed_library_keys: set[str] | None = None,
-        snapshot: dict | None = None,
-    ) -> dict[str, Any]:
-        """Execute unified multi-dimensional catalog query across catalog.db + user.db."""
-        q_raw = str(params.get("q") or params.get("search") or "").strip()
-        q_norm = norm_query(q_raw) if q_raw else ""
-        qmode = "or" if str(params.get("qmode") or "and").lower() == "or" else "and"
-        sort_key = str(params.get("sort") or params.get("sort_by") or "recent").strip().lower()
-        if sort_key not in CORE_SORTS:
-            sort_key = "recent"
-        default_order = CORE_SORTS[sort_key][1]
-        order = str(params.get("order") or default_order).strip().lower()
-        order = "asc" if order == "asc" else "desc"
-        cast_age_gender = "male" if str(params.get("cast_age_gender") or "female").lower() == "male" else "female"
-
-        try:
-            limit = max(1, min(int(params.get("limit") or 40), 200))
-            offset = max(0, int(params.get("offset") or 0))
-        except (TypeError, ValueError) as exc:
-            raise BadFilterError("limit/offset 必须为整数") from exc
-
+    def _build_ordered(self, params, *, user_id, exclude_director, card_style,
+                       allowed_library_keys, snapshot, q_raw, q_norm, qmode, sort_key,
+                       order, cast_age_gender, limit, offset):
         # 1. Cross-DB user filters (collection / watchlater / myrating / state)
         allowed_cks: set[str] | None = None
         excluded_cks: set[str] = set()
@@ -1001,9 +1075,11 @@ class UnifiedQueryBuilder:
                     "SELECT canonical_key FROM personal_tags WHERE user_id=? AND name=? AND removed=0",
                     (user_id, name),
                 )})
-            for r in uconn.execute("SELECT canonical_key, score, updated_at FROM user_ratings WHERE user_id = ?", (user_id,)):
-                rated_at[str(r["canonical_key"])] = str(r["updated_at"] or "")
-                user_ratings_map[str(r["canonical_key"])] = int(r["score"])
+            if (params.get("myrating") or str(params.get("state") or "").strip().lower() == "rated"
+                    or sort_key in ("myrating", "rated_at") or card_style == "membership"):
+                for r in uconn.execute("SELECT canonical_key, score, updated_at FROM user_ratings WHERE user_id = ?", (user_id,)):
+                    rated_at[str(r["canonical_key"])] = str(r["updated_at"] or "")
+                    user_ratings_map[str(r["canonical_key"])] = int(r["score"])
 
             coll_raw = str(params.get("collection") or "").strip()
             if coll_raw:
@@ -1735,7 +1811,63 @@ class UnifiedQueryBuilder:
                     collection_info = {}
 
         total = len(matched)
-        page = matched[offset : offset + limit]
+        return (matched, total, series_meta_by_ck, collection_info, user_override_fields,
+                snap, lazy, facts_limits, req_marks_filter, sub_raw, stock, online_only,
+                req_lib_keys, folder_scopes_parsed)
+
+    def _query_items_uncached(
+        self,
+        params: dict[str, Any],
+        *,
+        user_id: int = 1,
+        exclude_director: str = "",
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+        card_style: str = "compat",  # "compat" | "v1"
+        allowed_library_keys: set[str] | None = None,
+        snapshot: dict | None = None,
+    ) -> dict[str, Any]:
+        """Execute unified multi-dimensional catalog query across catalog.db + user.db."""
+        q_raw = str(params.get("q") or params.get("search") or "").strip()
+        q_norm = norm_query(q_raw) if q_raw else ""
+        qmode = "or" if str(params.get("qmode") or "and").lower() == "or" else "and"
+        sort_key = str(params.get("sort") or params.get("sort_by") or "recent").strip().lower()
+        if sort_key not in CORE_SORTS:
+            sort_key = "recent"
+        default_order = CORE_SORTS[sort_key][1]
+        order = str(params.get("order") or default_order).strip().lower()
+        order = "asc" if order == "asc" else "desc"
+        cast_age_gender = "male" if str(params.get("cast_age_gender") or "female").lower() == "male" else "female"
+
+        try:
+            limit = max(1, min(int(params.get("limit") or 40), 200))
+            offset = max(0, int(params.get("offset") or 0))
+        except (TypeError, ValueError) as exc:
+            raise BadFilterError("limit/offset 必须为整数") from exc
+
+        def build_ordered():
+            return self._build_ordered(
+                params, user_id=user_id, exclude_director=exclude_director, card_style=card_style,
+                allowed_library_keys=allowed_library_keys, snapshot=snapshot, q_raw=q_raw, q_norm=q_norm,
+                qmode=qmode, sort_key=sort_key, order=order, cast_age_gender=cast_age_gender,
+                limit=limit, offset=offset)
+
+        can_cache = (snapshot is None and card_style != "membership"
+                     and not (sort_key == "random" and not params.get("random_seed"))
+                     and not any(params.get(k) for k in ("visual_terms", "exclude_visual_terms", "has_visual")))
+        if can_cache:
+            libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
+            options = tuple(sorted((k, repr(v)) for k, v in params.items() if k not in ("offset", "limit")))
+            key = (user_id, card_style, libs, exclude_director, options, self._ordered_ver_token(params))
+            result = self._ordered.get_or_create(key, build_ordered, shared=True)
+        else:
+            result = build_ordered()
+        if isinstance(result, dict):
+            return {**result, "offset": offset, "limit": limit}
+        (matched, total, series_meta_by_ck, collection_info, user_override_fields,
+         snap, lazy, facts_limits, req_marks_filter, sub_raw, stock, online_only,
+         req_lib_keys, folder_scopes_parsed) = result
+        # Page entries are request-local; lazy hydration must not mutate cached entries.
+        page = [dict(entry) for entry in matched[offset : offset + limit]]
 
         if lazy:
             for e in page:
@@ -1760,11 +1892,20 @@ class UnifiedQueryBuilder:
         hist_map: dict[str, dict[str, Any]] = {}
         cover_ov_map: dict[str, tuple[str, str, str]] = {}
         temp_cov_map: dict[str, str] = {}
+        rated_at = {}
         if page_cks:
             with self.db.user_db() as uconn:
                 for i in range(0, len(page_cks), _SQLITE_IN_BATCH):
                     chunk = page_cks[i : i + _SQLITE_IN_BATCH]
                     ph = ",".join("?" * len(chunk))
+                    ratings = {str(r["canonical_key"]): (int(r["score"]), str(r["updated_at"] or ""))
+                               for r in uconn.execute(
+                                   f"SELECT canonical_key, score, updated_at FROM user_ratings WHERE user_id = ? AND canonical_key IN ({ph})",
+                                   (user_id, *chunk))}
+                    for e in page:
+                        ck = str(e["row"]["canonical_key"])
+                        if ck in chunk:
+                            e["my_rating"], rated_at[ck] = ratings.get(ck, (0, ""))
                     for cr in uconn.execute(
                         f"SELECT DISTINCT canonical_key, collection_id FROM collection_items "
                         f"WHERE user_id = ? AND canonical_key IN ({ph})",

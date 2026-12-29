@@ -451,6 +451,9 @@ export interface AveraLibrary {
   source_count?: number;
   last_scan_at?: string;
   monitor_status?: string;
+  last_scan_status?: string;
+  scan_stop_reason?: string;
+  scan_scanned_count?: number;
   last_error?: string;
   fix_hint?: string;
   last_check_at?: string;
@@ -1370,6 +1373,13 @@ export interface CreatorDiscoverSourceOption {
   kind?: string;
 }
 
+export interface CreatorDiscoverDirectorySources {
+  portraits?: boolean;
+  identity?: boolean;
+  x?: boolean;
+  bluesky?: boolean;
+}
+
 export interface CreatorDiscoverResponse {
   ok: boolean;
   items: CreatorDiscoverProfile[];
@@ -1379,6 +1389,7 @@ export interface CreatorDiscoverResponse {
   unowned_total: number;
   plugin_total?: number;
   visuals_warming?: boolean;
+  directory_sources?: CreatorDiscoverDirectorySources;
   styles: string[];
   categories: Array<{ key: string; label: string }>;
   sources?: CreatorDiscoverSourceOption[];
@@ -1393,6 +1404,7 @@ export interface CreatorDiscoverSourcesInfo {
   total_entries: number;
   visuals_cached_count: number;
   visuals_warming?: boolean;
+  directory_sources?: CreatorDiscoverDirectorySources;
 }
 
 export async function fetchCreatorDiscoverV1(params?: {
@@ -1422,6 +1434,16 @@ export async function fetchCreatorDiscoverV1(params?: {
 
 export async function fetchCreatorDiscoverSourcesV1(): Promise<CreatorDiscoverSourcesInfo> {
   return transport.request('/api/v1/creators/discover/sources');
+}
+
+export async function setCreatorDiscoverDirectorySourceV1(
+  source: 'portraits' | 'identity' | 'x' | 'bluesky',
+  enabled: boolean,
+): Promise<{ ok: boolean; source?: string; enabled?: boolean; directory_sources?: CreatorDiscoverDirectorySources }> {
+  return transport.request('/api/v1/creators/discover/directory', {
+    method: 'POST',
+    body: JSON.stringify({ source, enabled }),
+  });
 }
 
 export async function refreshCreatorDiscoverV1(payload?: {

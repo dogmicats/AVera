@@ -482,6 +482,8 @@ struct SearchPage {
   }
 
   aboutToDisappear(): void {
+    this.seq++;
+    this.sugSeq++;
     if (this.sugTimer >= 0) {
       clearTimeout(this.sugTimer);
       this.sugTimer = -1;
@@ -1291,21 +1293,25 @@ struct SearchPage {
         this.items = [];
         this.total = 0;
       }
-
-      const entList: SuggestItem[] = await entTask;
-      if (mine !== this.seq) {
-        return;
-      }
-      this.ents = entList;
+      this.ents = [];
       this.searched = true;
       this.hasKeywordResult = true;
       this.lastKeywordQuery = query;
+      this.loading = false;
       // 有结果才值得问「是不是还漏了谁」：一条都没有的情况走「待处理」那条线
       if (this.total > 0 && this.filmOn()) {
         this.probeNear(query);
       } else {
         this.nearRows = [];
       }
+
+      // 实体联想异步补充，不再阻塞影片结果呈现
+      entTask.then((entList: SuggestItem[]) => {
+        if (mine !== this.seq) {
+          return;
+        }
+        this.ents = entList;
+      });
     } catch (err) {
       if (mine !== this.seq) {
         return;

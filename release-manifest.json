@@ -1,11 +1,11 @@
 {
   "channel": "release",
-  "server": "1.0.0",
+  "server": "1.0.2",
   "min_server": "0.3.5",
   "clients": {
-    "web": "1.0.0",
-    "desktop": "1.0.0",
-    "mobile": "1.0.0",
-    "harmony": "1.0.0"
+    "web": "1.0.2",
+    "desktop": "1.0.2",
+    "mobile": "1.0.2",
+    "harmony": "1.0.2"
   }
 }

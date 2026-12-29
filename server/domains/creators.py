@@ -2397,6 +2397,9 @@ def ingest_creator_trends(
 ) -> dict[str, Any]:
     if source_kind not in ("plugin", "curated", "live_trend") or not isinstance(items, list):
         raise ValueError("请检查榜单类型和数据格式")
+    if source_kind == "live_trend":
+        from server.domains.creator_trends_live import purge_invalid_live_trends
+        purge_invalid_live_trends(db)
     default_source_name = (
         "站内精选" if source_kind == "curated"
         else ("全网实时热度" if source_kind == "live_trend" else "外部热榜")
@@ -2689,10 +2692,13 @@ def discover_popular_creators(
     source: str = "", q: str = "", only_unowned: bool = False, limit: int = 48, offset: int = 0,
     allowed_library_keys: set[str] | None = None, visuals=None, mode: str = "recommended",
 ) -> dict[str, Any]:
+    from server.domains.creator_trends_live import purge_invalid_live_trends
+    purge_invalid_live_trends(db)
     with db.user_db() as conn:
         from server.domains.cn_discovery import pin_key, uid
         from server.ingest.cn_directory import get
         pinned = get(conn, pin_key(user_id), {})
+        directory_sources = _directory_sources(conn)
         profiles = [_discovery_row(r) for r in conn.execute(
             "SELECT * FROM creator_discover_entries WHERE dismissed=0 ORDER BY rowid")]
         subscribed = creator_subscription_ids(conn, user_id)
@@ -2796,24 +2802,6 @@ def discover_popular_creators(
             items = [x for x in items if not x["owned_count"]]
         elif scope == "owned":
             items = [x for x in items if x["owned_count"]]
-        if mode == "hot":
-            items.sort(key=lambda x: (
-                0 if x["source_kind"] in ("live_trend", "plugin") else 1,
-                -float(x.get("trend_score") or 0),
-                -x["_rank"],
-                x["canonical_key"],
-            ))
-        elif mode == "recent":
-            items.sort(key=lambda x: x.get("last_seen_at") or "", reverse=True)
-        elif mode == "random":
-            import random as _rand
-            _rand.shuffle(items)
-        else:
-            items.sort(key=lambda x: (-x["_rank"], bool(x["owned_count"]), -_TIER_SCORE.get(x["tier"], 0),
-                                      x["canonical_key"]))
-        offset, limit = max(0, offset), max(1, limit)
-        page = items[offset:offset + limit]
-
         def cached(url: str, owner: str) -> bool:
             return qualified_image(url, owner) and (not visuals or not hasattr(visuals, "cached_path")
                                           or bool(visuals.cached_path(url)))
@@ -2823,16 +2811,15 @@ def discover_popular_creators(
         from server.ingest.cn_identity import image_map
         from server.ingest.cn_portraits import pictures
         with db.user_db() as user_conn:
-            archive = image_map(user_conn, visuals, page)
-            secondary = pictures(user_conn, visuals, page)
-            work_previews = visuals.work_previews(user_conn, page) if hasattr(visuals, "work_previews") else {}
+            archive = image_map(user_conn, visuals, items)
+            secondary = pictures(user_conn, visuals, items)
+            work_previews = visuals.work_previews(user_conn, items) if hasattr(visuals, "work_previews") else {}
             recent_public = [r for r in creator_public.recent(user_conn) if allowed_listing(r)]
 
-        for item in page:
+        for item in items:
             owners = item.pop("_merged_keys", [item["canonical_key"]])
             item["_owners"] = owners
             cached_any = lambda u: any(cached(u, k) for k in owners)
-            item.pop("_rank")
             item["pin_key"] = uid("person", item["canonical_key"])
             item["pinned"] = item["pin_key"] in pinned
             local_avatar = item.pop("_avatar")
@@ -2840,6 +2827,13 @@ def discover_popular_creators(
             item["avatar_url"] = art if art.startswith(ASSET_PREFIX + "c5") else local_avatar or art or next((archive[k] for k in owners if archive.get(k)), "")
             previews = dict.fromkeys([*item["preview_images"], *(u for k in owners for u in work_previews.get(k, []))])
             item["preview_images"] = [u for u in previews if cached_any(u)][:3]
+            for fallback in (secondary[k] for k in owners if secondary.get(k)):
+                kind, image = fallback
+                if kind == "avatar" and not item["avatar_url"]:
+                    item["avatar_url"] = image
+                elif kind == "cover" and not item["preview_images"] and image != item["avatar_url"]:
+                    item["preview_images"] = [image]
+            item["_has_visual"] = bool(item["owned_count"] or item["avatar_url"] or item["preview_images"])
             # Attach instant cached public releases so users can download right from the profile sheet
             terms = [t for t in dict.fromkeys([item["canonical_name"], *(item.get("aliases") or [])[:3],
                                                *(h.lstrip("@") for h in (item.get("handles") or [])[:2])]) if len(t.strip()) >= 2]
@@ -2856,6 +2850,27 @@ def discover_popular_creators(
             ]
             item["ready_release_count"] = len(matched_rels)
             item["sample_releases"] = matched_rels[:4]
+        warm_candidates = [p["canonical_key"] for p in sorted(items, key=lambda x: -x["_rank"])
+                           if not p["owned_count"] and (not p["avatar_url"] or len(p["preview_images"]) < 2)]
+        board = not q and mode != "following"
+        if board:
+            items = [x for x in items if not (x["source_kind"] == "live_trend" and not x["_has_visual"]
+                     and not x["subscribed"] and not x["pinned"] and x["ready_release_count"] <= 1
+                     and float(x.get("trend_score") or 0) < 45)]
+        if mode == "hot":
+            items.sort(key=lambda x: (0 if not board or x["_has_visual"] else 1,
+                       0 if x["source_kind"] in ("live_trend", "plugin") else 1,
+                       -float(x.get("trend_score") or 0), -x["_rank"], x["canonical_key"]))
+        elif mode == "recent":
+            items.sort(key=lambda x: (bool(x["_has_visual"]) if board else True, x.get("last_seen_at") or ""), reverse=True)
+        elif mode == "random":
+            import random as _rand
+            _rand.shuffle(items)
+        else:
+            items.sort(key=lambda x: (0 if not board or x["_has_visual"] else 1, -x["_rank"],
+                       bool(x["owned_count"]), -_TIER_SCORE.get(x["tier"], 0), x["canonical_key"]))
+        offset, limit = max(0, offset), max(1, limit)
+        page = items[offset:offset + limit]
         if any(p["_works"] for p in page):
             from server.media.cloud_guard import get_cloud_mount_scope
             _, roots = get_cloud_mount_scope(db)
@@ -2866,26 +2881,32 @@ def discover_popular_creators(
             for item in page:
                 item.pop("_works", None)
     for item in page:
-        owners = item.pop("_owners")
-        for fallback in (secondary[k] for k in owners if secondary.get(k)):
-            kind, image = fallback
-            if kind == "avatar" and not item["avatar_url"]:
-                item["avatar_url"] = image
-            elif kind == "cover" and not item["preview_images"] and image != item["avatar_url"]:
-                item["preview_images"] = [image]
+        item.pop("_owners", None)
+        item.pop("_has_visual", None)
+        item.pop("_rank", None)
     if visuals:
         missing = [p["canonical_key"] for p in page if not p["owned_count"] and
                    (not p["avatar_url"] or len(p["preview_images"]) < 2)]
-        if missing:
-            visuals.schedule_warmup(missing, limit=12)
+        if missing or warm_candidates:
+            visuals.schedule_warmup(list(dict.fromkeys([*missing, *warm_candidates])), limit=12)
     return {
         "ok": True, "items": page, "total": len(items), "has_more": offset + len(page) < len(items),
         "owned_total": owned, "unowned_total": considered - owned,
         "plugin_total": sum(p["source_kind"] in ("plugin", "live_trend") for p in selected),
         "visuals_warming": bool(visuals and visuals.is_warming()), "sources": sources,
+        "directory_sources": directory_sources,
         "styles": styles, "user_taste_tags": top,
         "categories": [{"key": k, "label": label} for k, label in _DISCOVER_CATEGORIES.items()],
     }
+
+
+def _directory_sources(conn):
+    from server.ingest import cn_archive, cn_directory, cn_identity, cn_portraits
+    get = cn_directory.get
+    return {"portraits": get(conn, cn_portraits.ENABLED, False),
+            "identity": get(conn, cn_identity.ENABLED, False),
+            "x": get(conn, cn_archive.ENABLED, False),
+            "bluesky": get(conn, cn_directory.ENABLED, False)}
 
 
 def get_creator_discover_sources(db: DatabaseManager, plugin_manager=None, visuals=None) -> dict:
@@ -2893,9 +2914,10 @@ def get_creator_discover_sources(db: DatabaseManager, plugin_manager=None, visua
         rows = [dict(r) for r in conn.execute(
             "SELECT canonical_key,source_kind,source_plugin,source_name,last_seen_at,avatar_url "
             "FROM creator_discover_entries WHERE dismissed=0")]
+        directory_sources = _directory_sources(conn)
     sources = _source_options(rows)
     return {
-        "ok": True, "active_sources": sources, "sources": sources, "total_entries": len(rows),
+        "ok": True, "active_sources": sources, "sources": sources, "total_entries": len(rows), "directory_sources": directory_sources,
         "registered_plugins": plugin_manager.list_creator_trend_providers() if plugin_manager else [],
         "last_refresh_at": max((r["last_seen_at"] for r in rows if r["source_kind"] in ("plugin", "live_trend")), default=""),
         "visuals_cached_count": sum(qualified_image(r["avatar_url"], r["canonical_key"]) and

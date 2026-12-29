@@ -116,7 +116,9 @@ def add_clue(conn, user_id: int, key: str, origin: str, links: list[str], note: 
             "WHERE user_id=? AND id=?",
             (json.dumps(updated, ensure_ascii=False), state, row["ingest_note"] or note, now, user_id, row["id"]),
         )
-    return {"status": state, "linked": True, "canonical_key": key}
+    return {"status": state, "linked": True, "canonical_key": key,
+            "links_added": updated["links"] != meta.get("links", []),
+            "marked_wanted": state == "wanted" and row["decision"] != "wanted"}
 
 
 def public_notes(meta: dict, note: str) -> list[str]:

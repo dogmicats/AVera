@@ -27,6 +27,7 @@ from server.auth import SESSION_COOKIE_NAME, AuthPrincipal, is_lan_ip
 from server.config import DEFAULT_PORT, FINISH_RATIO, MDNS_SERVICE_TYPE, VERSION, ProxyChannelsConfig
 from server.context import AppContext
 from server.db.canonical import normalize_number
+from server.db.backup import BackupSpaceError
 from server.db.connection import utc_now_iso
 from server.db.text_norm import norm_query
 from server.media.classifier import get_valid_content_types
@@ -1127,7 +1128,7 @@ def build_v1_router() -> APIRouter:
                 else is_mount_read_only(d.get("root_path") or "")
             )
             d["is_cloud_mount"] = configured_cloud_mount(provider, d["name"], d["root_path"], cfg)
-            if principal.role == "admin" and provider in ("local", "strm") and not d["is_cloud_mount"]:
+            if principal.role == "admin" and provider in ("local", "strm"):
                 d.update(ctx.ingest_pipeline.local_scan_status(d["library_key"]))
             out.append(d)
         return {"items": out}
@@ -1397,6 +1398,8 @@ def build_v1_router() -> APIRouter:
                                     (payload.library_key, payload.provider)).fetchone()
             root_path_val = local_path(payload.root_path, ctx, prev["root_path"] if prev else "")
         cfg_data = dict(payload.config or {})
+        from server.providers.volume_identity import CONFIG_KEY, identify
+        cfg_data.pop(CONFIG_KEY, None)
         if payload.provider in ("emby", "jellyfin"):
             confirm_remote(ctx, cfg_data, root_path_val, payload.config)
         if payload.provider == "virtual":
@@ -1420,6 +1423,17 @@ def build_v1_router() -> APIRouter:
         with ctx.db.catalog_db() as conn:
             existing = conn.execute("SELECT root_path, provider, config_json FROM libraries WHERE library_key=?",
                                     (payload.library_key,)).fetchone()
+            previous_config = json.loads(existing["config_json"] or "{}") if existing else {}
+            identity = previous_config.get(CONFIG_KEY)
+            if identity:
+                if existing["root_path"] != root_path_val or existing["provider"] != payload.provider:
+                    raise HTTPException(409, "该片库已绑定磁盘，请先核对磁盘身份，不能直接更改目录。")
+                cfg_data[CONFIG_KEY] = identity
+            elif not existing and payload.provider == "local" and not cfg_data["is_cloud_mount"]:
+                try:
+                    cfg_data[CONFIG_KEY] = identify(root_path_val)
+                except OSError:
+                    pass  # Existing and unavailable locations are never silently enrolled later.
             from server.ingest.mounted_exports import configure_request
             configure_request(ctx, cfg_data, json.loads(existing["config_json"] or "{}") if existing else {},
                               payload.config, library_key=payload.library_key, owner=_admin.user_id,
@@ -1508,8 +1522,11 @@ def build_v1_router() -> APIRouter:
                 raise HTTPException(status_code=404, detail="Library not found")
             provider = str(row["provider"] or "local")
             cfg = json.loads(row["config_json"] or "{}")
+            from server.providers.volume_identity import CONFIG_KEY
             if isinstance(payload.config, dict):
                 for ck, cv in payload.config.items():
+                    if ck == CONFIG_KEY:
+                        continue
                     if ck == "api_key" and (not cv or str(cv).strip() == "****"):
                         continue
                     if ck == "folder_prefixes" and isinstance(cv, list):
@@ -1534,6 +1551,8 @@ def build_v1_router() -> APIRouter:
             if payload.root_path is not None and payload.root_path.strip():
                 rp = payload.root_path.strip()
                 new_root = local_path(rp, ctx, row["root_path"]) if provider in ("local", "strm") else rp
+                if cfg.get(CONFIG_KEY) and new_root != row["root_path"]:
+                    raise HTTPException(409, "该片库已绑定磁盘，请先核对磁盘身份，不能直接更改目录。")
                 if provider in ("emby", "jellyfin"):
                     cfg["base_url"] = new_root
             if provider in ("emby", "jellyfin"):
@@ -1614,6 +1633,7 @@ def build_v1_router() -> APIRouter:
         try:
             with ctx.db.user_db() as uconn:
                 uconn.execute("DELETE FROM app_settings WHERE key = ?", (f"ingest_dir_mtimes:{library_key}",))
+                uconn.execute("DELETE FROM app_settings WHERE key = ?", (f"library_scan_result:{library_key}",))
         except Exception:
             pass
         ctx.previews.refresh_registry()
@@ -1666,19 +1686,17 @@ def build_v1_router() -> APIRouter:
                         ctx.ingest_pipeline._save_dir_mtimes(library_key, res["dir_mtimes"])
                     enq = ctx.ingest_pipeline.enqueue_from_scan(res)
                     res["pipeline_enqueued"] = int(enq["enqueued"])
-                    if not is_cloud:
-                        ctx.ingest_pipeline.record_local_result(library_key, res)
+                    ctx.ingest_pipeline.record_local_result(library_key, res, update_monitor=not is_cloud)
                     try:
                         if res.get("new_canonical_keys") or res.get("healed_moved_files"):
                             ctx.smart_groups.recompute_all()
                     except Exception:
                         pass
                     return res
-                except Exception as exc:
-                    if not is_cloud:
-                        ctx.ingest_pipeline._monitor_update(
-                            library_key, "local_realtime", "error", error=f"本地扫描失败：{exc}",
-                        )
+                except Exception:
+                    ctx.ingest_pipeline.record_local_result(
+                        library_key, {"ok": False, "root_online": False}, update_monitor=not is_cloud,
+                    )
                     raise
                 finally:
                     if not is_cloud:
@@ -2590,6 +2608,9 @@ def build_v1_router() -> APIRouter:
             resolved = img_path.resolve()
         except OSError:
             return False
+        private_feedback = (ctx.settings.assets_dir / "feedback_reports").resolve()
+        if resolved == private_feedback or private_feedback in resolved.parents:
+            return False
         allowed_roots: list[Path] = [ctx.settings.assets_dir]
         with ctx.db.catalog_db() as cconn:
             for r in cconn.execute("SELECT root_path FROM libraries WHERE root_path != ''").fetchall():
@@ -3275,7 +3296,10 @@ def build_v1_router() -> APIRouter:
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.backup.create_hot_backup(kind="manual", note=note)
+        try:
+            return ctx.backup.create_hot_backup(kind="manual", note=note)
+        except BackupSpaceError as exc:
+            raise HTTPException(status_code=507, detail=str(exc)) from exc
 
     @router.get("/backup/export")
     def backup_export(

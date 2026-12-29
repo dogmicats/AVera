@@ -81,6 +81,13 @@ def local_server(app, settings):
     ))
 
 
+def use_bundled_media_tools(root: Path) -> None:
+    """Make the complete bundled pair available to existing subprocess callers."""
+    folder = root / "runtime" / "media-tools"
+    if folder.is_dir() and all((folder / name).is_file() for name in ("ffmpeg.exe", "ffprobe.exe")):
+        os.environ["PATH"] = str(folder) + os.pathsep + os.environ.get("PATH", "")
+
+
 def _legacy_layout(data: Path) -> None:
     """Older portable backups with no extensions may contain only db and assets."""
     try:
@@ -98,6 +105,7 @@ def _legacy_layout(data: Path) -> None:
 
 def main() -> int:
     root = Path(__file__).resolve().parents[3]
+    use_bundled_media_tools(root)
     restore = os.environ.pop("AVERA_RESTORE_FROM", "") if "--restore" in sys.argv else ""
     # Do not inherit deployment paths, credentials or a LAN binding from another installation.
     for name in list(os.environ):

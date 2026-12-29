@@ -58,6 +58,7 @@ class AveraAppState extends ChangeNotifier {
 
   // Playback continuity settings (BOTH DEFAULT OFF per DESIGN_CLIENTS_PARITY §4.4)
   bool playerPipAuto = false;
+  bool pipSupported = false;
   bool playerBgPlay = false;
   bool shortsPosterBg = true;
   SubStyleConfig subStyle = const SubStyleConfig();
@@ -114,7 +115,8 @@ class AveraAppState extends ChangeNotifier {
       stillColumns: storage.stillColumns,
     );
 
-    playerPipAuto = storage.playerPipAuto;
+    pipSupported = await PlaybackPlatformBridge.instance.isPipSupported();
+    playerPipAuto = pipSupported && storage.playerPipAuto;
     playerBgPlay = storage.playerBgPlay;
     shortsPosterBg = storage.shortsPosterBg;
     subStyle = storage.subStyle;
@@ -499,7 +501,8 @@ class AveraAppState extends ChangeNotifier {
   // --- Playback Continuity (Mutual exclusion: PiP priority when both toggled) ---
 
   Future<void> setPlayerPipAuto(bool enabled) async {
-    playerPipAuto = enabled;
+    playerPipAuto = enabled && pipSupported;
+    enabled = playerPipAuto;
     if (enabled && playerBgPlay) {
       playerBgPlay = false;
       await storage.setPlayerBgPlay(false);
@@ -582,6 +585,14 @@ class AveraAppState extends ChangeNotifier {
   int _quotaUsedExcluding(String key) => offlineTasks.fold<int>(
       0, (acc, t) => _taskKey(t.canonicalKey, t.fileKey) == key ? acc : acc + _taskFootprint(t));
   String offlineTaskError(OfflineTask task) => _offlineErrors[_taskKey(task.canonicalKey, task.fileKey)] ?? '';
+
+  Map<String, double>? offlineProgress(String canonicalKey, String fileKey) =>
+      storage.readOfflineProgress(scope: _localScope, canonicalKey: canonicalKey, fileKey: fileKey);
+
+  Future<void> saveOfflineProgress(String scope, String canonicalKey, String fileKey, double position, double duration) async {
+    await storage.saveOfflineProgress(scope: scope, canonicalKey: canonicalKey, fileKey: fileKey, position: position, duration: duration);
+    if (_localScope == scope) notifyListeners();
+  }
 
   bool hasValidOfflineFile(OfflineTask t) {
     if (t.status != 'done' || t.localPath.isEmpty || t.doneBytes <= 0) return false;
@@ -666,6 +677,8 @@ class AveraAppState extends ChangeNotifier {
     bool isActive() => _isCurrentSession(gen, scope, account) && _activeRuns[slotKey] == runId;
     final client = http.Client();
     IOSink? sink;
+    Timer? wifiTimer;
+    bool wifiInterrupted = false, wifiCheckInFlight = false;
     bool sinkOpened = false;
     int startByte = 0, received = 0, total = 0;
     String filePath = '';
@@ -704,6 +717,21 @@ class AveraAppState extends ChangeNotifier {
     }
     _activeRuns[slotKey] = runId;
     _cancelDownloads[runId] = false;
+    Future<bool> wifiAllowed() async {
+      if (!offlineWifiOnly) return true;
+      final onWifi = await PlaybackPlatformBridge.instance.isOnWifi();
+      return !offlineWifiOnly || onWifi;
+    }
+    wifiTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
+      if (wifiCheckInFlight || !isActive()) return;
+      wifiCheckInFlight = true;
+      try {
+        if (!await wifiAllowed() && isActive()) {
+          wifiInterrupted = true;
+          client.close();
+        }
+      } finally { wifiCheckInFlight = false; }
+    });
     try {
       final dir = await getApplicationDocumentsDirectory();
       final dlDir = Directory('${dir.path}/avera_offline/$scope');
@@ -716,6 +744,8 @@ class AveraAppState extends ChangeNotifier {
       startByte = await file.exists() ? await file.length() : 0;
       if (!isActive()) return;
       if (_cancelDownloads[runId] == true) { await stop('pause', startByte); return; }
+      if (!await wifiAllowed()) { await stop('pause', startByte, err: 'Wi-Fi 已断开，下载已暂停；已保存的部分会保留，请连接 Wi-Fi 后继续'); return; }
+      if (!isActive()) return;
       _runningBytes[runId] = startByte;
 
       final req = http.Request('GET', Uri.parse(task.url));
@@ -771,9 +801,23 @@ class AveraAppState extends ChangeNotifier {
 
       int bodyReceived = 0;
       DateTime lastNotify = DateTime.now();
+      DateTime lastWifiCheck = DateTime.now();
+      int bytesSinceWifiCheck = 0;
       await for (final chunk in resp.stream) {
         if (!isActive()) return;
         if (_cancelDownloads[runId] == true) { await stop('pause', sinkOpened ? received : startByte); return; }
+        final checkWifi = offlineWifiOnly && (bytesSinceWifiCheck + chunk.length >= 2 * 1024 * 1024 ||
+            DateTime.now().difference(lastWifiCheck) >= const Duration(seconds: 2));
+        if (wifiInterrupted || (checkWifi && !await wifiAllowed())) {
+          await stop('pause', sinkOpened ? received : startByte, err: 'Wi-Fi 已断开，下载已暂停；已保存的部分会保留，请连接 Wi-Fi 后继续');
+          return;
+        }
+        if (checkWifi) {
+          bytesSinceWifiCheck = 0;
+          lastWifiCheck = DateTime.now();
+        }
+        if (!isActive()) return;
+        if (wifiInterrupted) { await stop('pause', sinkOpened ? received : startByte, err: 'Wi-Fi 已断开，下载已暂停；已保存的部分会保留，请连接 Wi-Fi 后继续'); return; }
         if (chunk.isEmpty) continue;
         if (sink == null && _looksLikeNonMedia(chunk)) {
           await stop('fail', startByte, err: '服务端返回登录页或错误内容，请重试');
@@ -794,6 +838,7 @@ class AveraAppState extends ChangeNotifier {
         sinkOpened = true;
         received = nextReceived;
         bodyReceived += chunk.length;
+        bytesSinceWifiCheck += chunk.length;
         if (total == 0 || received > total) _runningBytes[runId] = received;
         activeSink.add(chunk);
         if (bodyReceived == chunk.length || DateTime.now().difference(lastNotify).inMilliseconds > 350) {
@@ -805,6 +850,12 @@ class AveraAppState extends ChangeNotifier {
       }
 
       if (!isActive()) return;
+      if (wifiInterrupted || !await wifiAllowed()) {
+        await stop('pause', sinkOpened ? received : startByte, err: 'Wi-Fi 已断开，下载已暂停；已保存的部分会保留，请连接 Wi-Fi 后继续');
+        return;
+      }
+      if (!isActive()) return;
+      if (_cancelDownloads[runId] == true) { await stop('pause', sinkOpened ? received : startByte); return; }
       if (bodyReceived <= 0) { await stop('fail', startByte, err: '下载响应为空，请重试'); return; }
       if ((expectedBodyLen != null && bodyReceived != expectedBodyLen) || (total > 0 && received != total)) {
         await stop('fail', received, err: '下载未完整结束，请重试');
@@ -813,9 +864,10 @@ class AveraAppState extends ChangeNotifier {
       await stop('done', received, tot: received);
     } catch (_) {
       final saved = sinkOpened ? received : startByte;
-      await stop(_cancelDownloads[runId] == true ? 'pause' : 'fail', saved,
-          err: _cancelDownloads[runId] == true ? null : '网络中断或下载失败，请重试');
+      await stop(wifiInterrupted || _cancelDownloads[runId] == true ? 'pause' : 'fail', saved,
+          err: wifiInterrupted ? 'Wi-Fi 已断开，下载已暂停；已保存的部分会保留，请连接 Wi-Fi 后继续' : (_cancelDownloads[runId] == true ? null : '网络中断或下载失败，请重试'));
     } finally {
+      wifiTimer.cancel();
       final s = sink; sink = null;
       if (s != null) {
         try { await s.flush(); } catch (_) {}

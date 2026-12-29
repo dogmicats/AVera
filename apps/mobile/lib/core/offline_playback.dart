@@ -23,6 +23,13 @@ class PlaybackSource {
 
 /// Only a completed task in the current account/server store may open a local file.
 class OfflinePlayback {
+  static double resumePosition(Map<String, double>? progress, {double? explicitStart}) {
+    if (explicitStart != null) return explicitStart.isFinite && explicitStart > 0 ? explicitStart : 0;
+    final position = progress?['position'] ?? 0;
+    final duration = progress?['duration'] ?? 0;
+    return position.isFinite && duration.isFinite && position > 5 && duration > 0 && position < duration * .95 ? position : 0;
+  }
+
   static bool looksLocal(String raw) {
     final value = raw.trim();
     return value.startsWith('file:') ||
@@ -64,5 +71,22 @@ class OfflinePlayback {
     } catch (_) {
       throw const FormatException('离线文件不存在或已损坏，请重新下载');
     }
+  }
+
+  static Future<String?> sidecarUri(String mediaUri) async {
+    final media = File.fromUri(Uri.parse(mediaUri));
+    final name = media.path;
+    final dot = name.lastIndexOf('.');
+    final stem = dot > media.parent.path.length ? name.substring(0, dot) : name;
+    for (final ext in ['srt', 'ass', 'ssa', 'vtt']) {
+      final file = File('$stem.$ext');
+      try {
+        if (await file.exists() && await file.length() > 0 &&
+            File(await file.resolveSymbolicLinks()).parent.path == media.parent.path) {
+          return file.uri.toString();
+        }
+      } catch (_) {}
+    }
+    return null;
   }
 }

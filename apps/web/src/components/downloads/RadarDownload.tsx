@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
-import { Download } from 'lucide-react';
+import { AlertTriangle, Download, FolderOpen } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
 import { resolveDefaultDownloadRoute } from './defaultRoute';
@@ -25,7 +25,13 @@ function statusLabel(task: Status) {
   return '已加入下载';
 }
 
-export function CreatorDownload({ item }: {item: CreatorSniffItem}) {
+export function CreatorDownload({
+  item,
+  origin = 'creator',
+}: {
+  item: CreatorSniffItem;
+  origin?: 'creator' | 'drama' | 'discovery';
+}) {
   const { authUser, bossMode, transportCfg } = useApp();
   const enabled = !!authUser && !bossMode && !transport.isDemoMode() &&
     (authUser.role === 'admin' || authUser.can_download !== false);
@@ -35,14 +41,15 @@ export function CreatorDownload({ item }: {item: CreatorSniffItem}) {
   });
   if (!enabled) return null;
   if (!item.download_ticket || !data || isError) return <SaveResource compact resource={{
-    selected_uri: item.uri, title: item.title?.slice(0, 240), origin:'discovery',
+    selected_uri: item.uri, title: item.title?.slice(0, 240), origin,
   }}/>;
-  return <RadarDownload key={item.download_ticket} discovery={item} uri={item.uri} number=""
+  return <RadarDownload key={item.download_ticket} discovery={item} origin={origin} uri={item.uri} number=""
     choices={data} route={resolveDefaultDownloadRoute(data, item.uri)} />;
 }
 
-export function RadarDownload({ number, uri, owned, multiple, route, choices, discovery }: {
+export function RadarDownload({ number, uri, owned, multiple, route, choices, discovery, origin }: {
   discovery?: CreatorSniffItem;
+  origin?: 'manual' | 'discovery' | 'sniff' | 'creator' | 'drama';
   number: string; uri: string; owned?: boolean; multiple?: boolean; route: Route | null; choices?: DownloadChoices;
 }) {
   const { authUser, bossMode, captureSession, transportCfg, pushToast } = useApp();
@@ -66,7 +73,10 @@ export function RadarDownload({ number, uri, owned, multiple, route, choices, di
     refetchInterval: q => q.state.data?.task && q.state.data.task.state !== 'completed' ? 15000 : false,
   });
   if (!allowed) return null;
-  const resource = discovery ? { selected_uri: uri, title: discovery.title?.slice(0,240), origin:'discovery' as const } : { selected_uri: uri, canonical_key: number, origin: 'sniff' as const };
+  const effectiveOrigin = origin ?? (discovery ? 'creator' : 'sniff');
+  const resource = discovery
+    ? { selected_uri: uri, title: discovery.title?.slice(0, 240), origin: effectiveOrigin }
+    : { selected_uri: uri, canonical_key: number, origin: effectiveOrigin };
   const task = status.data?.task;
   const canSelect = !!choices && !choices.restricted && choices.services.length > 0;
   const selected = canSelect && service ? choices.services.find(x => x.id === service) : undefined;
@@ -138,19 +148,78 @@ export function RadarDownload({ number, uri, owned, multiple, route, choices, di
         </GlassCapsule>
       </>}
     {(!discovery || options) && <SaveResource resource={resource} compact />}
-    {!task && !owned && (options || plan) && <div className="flex w-full flex-wrap items-center gap-2 py-1">
-      {options && canSelect && <select className="max-w-full rounded-xl bg-[var(--bg-root)] p-2" aria-label="本次下载器" value={service} disabled={busy}
-        onChange={e => {setPlan(undefined);setService(e.target.value);}}>
-        <option value="">{route?.serviceName || '请选择下载器'}</option>
-        {choices.services.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-      </select>}
-      {plan ? <>
-        <span>{[plan.item.service, plan.item.folder, plan.item.note, plan.item.fallback].filter(Boolean).join(' · ')}</span>
-        {plan.item.destinations?.length > 1 && <select className="max-w-full rounded-xl bg-[var(--bg-root)] p-2" aria-label="本次目标目录" disabled={busy} value={plan.item.folder_key}
-          onChange={e => void run(false,e.target.value)}>
-          {plan.item.destinations.map(x => <option key={x.key} value={x.key}>{x.name || x.label}</option>)}
-        </select>}
-      </> : <span>只更改本次去向，预览时会保存此链接。确认后才加入下载。</span>}
-    </div>}
+    {!task && !owned && (options || plan) && (
+      <div className="mt-1.5 flex w-full flex-col gap-2 rounded-2xl border border-white/[0.1] bg-black/35 px-3 py-2 text-xs backdrop-blur-md">
+        <div className="flex flex-wrap items-center gap-2">
+          {options && canSelect && (
+            <select
+              className="max-w-full rounded-xl border border-white/15 bg-[#15111D] px-2.5 py-1.5 text-xs text-white focus:border-[var(--ink)] focus:outline-none"
+              aria-label="本次下载器"
+              value={service}
+              disabled={busy}
+              onChange={e => { setPlan(undefined); setService(e.target.value); }}
+            >
+              <option value="">{route?.serviceName || '请选择下载器'}</option>
+              {choices.services.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          )}
+          {plan ? (
+            <div className="flex flex-wrap items-center gap-1.5 text-white/90">
+              <span className="inline-flex items-center gap-1 text-[var(--text-dim)]">
+                <FolderOpen className="size-3.5 text-[var(--ink)]" />
+                <span>保存至：</span>
+              </span>
+              <span className="font-medium text-white">
+                {plan.item.service || route?.serviceName || '云盘'}
+              </span>
+              <span className="text-white/40">→</span>
+              {plan.item.destinations?.length > 1 ? (
+                <select
+                  className="max-w-[16rem] rounded-xl border border-[rgba(var(--ink-rgb),0.45)] bg-[#171222] px-2.5 py-1 text-xs font-semibold text-white focus:border-[var(--ink)] focus:outline-none cursor-pointer"
+                  aria-label="本次目标目录"
+                  disabled={busy}
+                  value={plan.item.folder_key}
+                  onChange={e => void run(false, e.target.value)}
+                >
+                  {plan.item.destinations.map(x => (
+                    <option key={x.key} value={x.key} className="bg-[#171222] text-white">
+                      {x.name || x.label}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="rounded-lg border border-white/15 bg-white/[0.08] px-2 py-0.5 font-semibold text-white">
+                  {plan.item.folder || '默认目录'}
+                </span>
+              )}
+              {[plan.item.note, plan.item.fallback].filter(Boolean).length > 0 && (
+                <span className="text-[11px] text-[var(--text-dim)]">
+                  · {[plan.item.note, plan.item.fallback].filter(Boolean).join(' · ')}
+                </span>
+              )}
+            </div>
+          ) : (
+            <span className="text-[var(--text-dim)]">只更改本次去向，预览时会保存此链接，确认后才加入下载。</span>
+          )}
+        </div>
+        {plan?.item.category_mismatch && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/35 bg-amber-500/12 px-2.5 py-1.5 text-[11.5px] text-amber-200">
+            <span className="inline-flex items-center gap-1.5">
+              <AlertTriangle className="size-3.5 shrink-0 text-amber-300" />
+              <span>
+                {plan.item.rule}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => navigate('/downloads?settings=1')}
+              className="shrink-0 font-medium text-amber-100 underline hover:text-white cursor-pointer"
+            >
+              去下载设置 ›
+            </button>
+          </div>
+        )}
+      </div>
+    )}
   </>;
 }

@@ -122,3 +122,36 @@ def test_runtime_wheel_digests_are_required(tmp_path):
     path.write_bytes(b"changed")
     with pytest.raises(RuntimeError, match="Wheel content changed"):
         portable.verify_wheel_file(path, digest)
+
+
+def test_media_tools_require_complete_inputs_and_check_both_executables(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    source, target = tmp_path / "input", tmp_path / "runtime/media-tools"
+    source.mkdir()
+    for name in ("ffmpeg.exe", "ffprobe.exe", "LICENSE.txt", "SOURCE.txt"):
+        (source / name).write_bytes(name.encode())
+    calls = []
+    def version(args, **kwargs):
+        calls.append(Path(args[0]).name)
+        return SimpleNamespace(stdout=Path(args[0]).stem.encode() + b" version fixture")
+    monkeypatch.setattr(portable.subprocess, "run", version)
+    portable.media_tools(source, target)
+    assert calls == ["ffmpeg.exe", "ffprobe.exe"]
+    assert {p.name for p in target.iterdir()} == {"ffmpeg.exe", "ffprobe.exe", "LICENSE.txt", "SOURCE.txt"}
+    (source / "SOURCE.txt").unlink()
+    with pytest.raises(RuntimeError, match="SOURCE.txt"):
+        portable.media_tools(source, tmp_path / "missing")
+    assert not (tmp_path / "missing").exists()
+
+
+def test_bundled_media_tools_precede_path_only_when_pair_exists(tmp_path, monkeypatch):
+    from deploy.windows.launcher import use_bundled_media_tools
+    monkeypatch.setenv("PATH", "system-path")
+    folder = tmp_path / "runtime/media-tools"
+    folder.mkdir(parents=True)
+    (folder / "ffmpeg.exe").touch()
+    use_bundled_media_tools(tmp_path)
+    assert os.environ["PATH"] == "system-path"
+    (folder / "ffprobe.exe").touch()
+    use_bundled_media_tools(tmp_path)
+    assert os.environ["PATH"].split(os.pathsep) == [str(folder), "system-path"]

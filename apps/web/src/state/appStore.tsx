@@ -1,3 +1,4 @@
+import { clearClientDiagnostics } from '@/state/diagnosticsBuffer';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { applyThemeToDom, DEFAULT_THEME_KEY, getPaletteByKey, type ThemePalette } from '@/design/palettes';
@@ -375,6 +376,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const clearSessionCache = useCallback(
     (mode: 'wipe' | 'switch') => {
+      clearClientDiagnostics();
       clearTransientOverlays();
       void qc.cancelQueries();
       if (mode === 'wipe') {
@@ -448,6 +450,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const connectServer = useCallback(
     async (patch: Partial<TransportConfig> = {}): Promise<boolean> => {
       const seq = nextSessionSeq();
+      if (patch.serverBase && patch.serverBase !== transport.getConfig().serverBase) clearClientDiagnostics();
       const wasDemo = transport.isDemoMode();
       if (Object.keys(patch).length > 0) {
         transport.setConfig(patch);
@@ -511,24 +514,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         const me = await transport.fetchMe();
         if (!isCurrentSession(seq)) return false;
-        const clientCfg = await fetchClientConfig().catch(() => null);
-        if (!isCurrentSession(seq)) return false;
         const nextIdentity = getAccountSessionKey(me, transport.getConfig());
-        if (activeSessionKeyRef.current !== nextIdentity) {
+        const identityChanged = activeSessionKeyRef.current !== nextIdentity;
+        if (identityChanged) {
           clearSessionCache('switch');
         }
         activeSessionKeyRef.current = nextIdentity;
         setAuthUser(me);
         const role = me.role === 'admin' ? 'admin' : 'viewer';
         setCapabilities({ ...caps, role });
+        if (identityChanged) {
+          await qc.resetQueries();
+        }
+        if (!isCurrentSession(seq)) return false;
         setConnected(true);
         setConnectModalOpen(false);
         void hydrateCloudPrefs(seq);
-        await qc.resetQueries();
-        if (clientCfg) {
-          qc.setQueryData(['client-config', nextIdentity], clientCfg);
-          qc.setQueryData(['client-config'], clientCfg);
-        }
+        void fetchClientConfig()
+          .then((clientCfg) => {
+            if (!isCurrentSession(seq) || !clientCfg) return;
+            qc.setQueryData(['client-config', nextIdentity], clientCfg);
+            qc.setQueryData(['client-config'], clientCfg);
+          })
+          .catch(() => {});
         return true;
       } catch (err) {
         if (!isCurrentSession(seq)) return false;
@@ -832,6 +840,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => events.forEach(type => document.removeEventListener(type, guard, true));
   }, [silence]);
   const toggleBossMode = useCallback(() => {
+    clearClientDiagnostics();
     masked.current = !masked.current;
     setBossMode(masked.current);
     if (!masked.current) return;

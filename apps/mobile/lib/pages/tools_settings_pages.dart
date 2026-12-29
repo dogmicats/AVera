@@ -258,7 +258,8 @@ class OfflinePage extends StatelessWidget {
                         builder: (context) {
                           final playable = app.hasValidOfflineFile(t);
                           final err = app.offlineTaskError(t);
-                          final showErr = t.status == 'fail' || (t.status == 'done' && !playable);
+                          final showErr = t.status == 'fail' || (t.status == 'pause' && err.isNotEmpty) || (t.status == 'done' && !playable);
+                          final progress = app.offlineProgress(t.canonicalKey, t.fileKey);
                           final label = t.status == 'done' && !playable ? '文件失效' : (_statusText[t.status] ?? '等待中');
                           return Container(
                             margin: const EdgeInsets.only(bottom: 10),
@@ -279,6 +280,9 @@ class OfflinePage extends StatelessWidget {
                                       const SizedBox(height: 4),
                                       Text('状态：$label · ${sizeText(t.doneBytes)}${t.totalBytes > 0 ? " / ${sizeText(t.totalBytes)}" : ""}',
                                           style: const TextStyle(fontSize: 11, color: AveraTokens.textDim)),
+                                      if (playable && progress != null)
+                                        Text('本机观看进度：${Duration(seconds: progress['position']!.floor()).toString().split('.').first}',
+                                            style: const TextStyle(fontSize: 11, color: AveraTokens.textDim)),
                                       if (showErr) ...[
                                         const SizedBox(height: 3),
                                         Text(err.isNotEmpty ? err : (t.status == 'done' ? '本地文件已丢失或无效，请重新下载' : '下载未完成，请点击重试'),
@@ -506,7 +510,7 @@ class SettingsHubPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
-    final ver = app.capabilities.version.isNotEmpty ? app.capabilities.version : '1.0.0';
+    final ver = app.capabilities.version.isNotEmpty ? app.capabilities.version : '1.0.1';
 
     return Scaffold(
       backgroundColor: AveraTokens.bgRoot,
@@ -1169,10 +1173,10 @@ class _SettingsPageState extends State<SettingsPage> {
                           SwitchListTile(
                             contentPadding: EdgeInsets.zero,
                             title: const Text('退后台自动系统画中画（PiP）', style: TextStyle(fontSize: 13.5, color: AveraTokens.textPrimary)),
-                            subtitle: const Text('默认关闭；开启后与后台音频自动互斥', style: TextStyle(fontSize: 11, color: AveraTokens.textFaint)),
-                            value: app.playerPipAuto,
+                            subtitle: Text(app.pipSupported ? '默认关闭；开启后与后台音频自动互斥' : '当前系统暂不支持系统画中画，已保留后台音频播放', style: const TextStyle(fontSize: 11, color: AveraTokens.textFaint)),
+                            value: app.pipSupported && app.playerPipAuto,
                             activeThumbColor: pal.accent,
-                            onChanged: (v) => app.setPlayerPipAuto(v),
+                            onChanged: app.pipSupported ? (v) => app.setPlayerPipAuto(v) : null,
                           ),
                           const Divider(color: AveraTokens.stroke, height: 1),
                           SwitchListTile(

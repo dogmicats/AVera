@@ -15,6 +15,7 @@ import '../widgets/poster_card.dart';
 import '../widgets/radar_shelf.dart';
 import '../widgets/download_center.dart';
 import '../widgets/stills_wall.dart';
+import '../widgets/visual_gallery.dart';
 import '../widgets/stored_links.dart';
 import '../widgets/transfer_tray.dart';
 import 'detail_page.dart';
@@ -2207,10 +2208,15 @@ class _DiscoverPageState extends State<DiscoverPage> with WidgetsBindingObserver
         color: aiOn ? pal.ink.withValues(alpha: 0.55) : AveraTokens.stroke,
       ),
     );
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, AveraTokens.bottomSafe),
-      children: [
-        Row(
+    return CustomScrollView(
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+          sliver: SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
           children: [
             Expanded(
               child: TextField(
@@ -2375,67 +2381,83 @@ class _DiscoverPageState extends State<DiscoverPage> with WidgetsBindingObserver
                         : _aiAvailable
                             ? '输入演员和片名片段，默认全部词符合；也可点魔法棒开启 AI 细读，或用本地按描述找。'
                             : '输入演员和片名片段，默认全部词符合；也可点「本地按描述找」在本地识别条件与剧照。',
-          )
-        else ...[
-          if (_searchFilms.isNotEmpty) ...[
-            SectionHead(
-              title: _aiUsed ? 'AI 细读' : '命中影片',
-              count: _resultMode != _SearchMode.keyword && _searchTotal > _searchFilms.length
-                  ? '前 ${_searchFilms.length} / $_searchTotal 部'
-                  : '${_searchFilms.length} 部',
+          ),
+        if (_searchFilms.isNotEmpty) ...[
+          SectionHead(
+            title: _aiUsed ? 'AI 细读' : '命中影片',
+            count: _resultMode != _SearchMode.keyword && _searchTotal > _searchFilms.length
+                ? '前 ${_searchFilms.length} / $_searchTotal 部'
+                : '${_searchFilms.length} 部',
+          ),
+          const SizedBox(height: 8),
+        ],
+              ],
             ),
-            const SizedBox(height: 8),
-            GridView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              itemCount: _searchFilms.length,
+          ),
+        ),
+        if (_searchFilms.isNotEmpty)
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            sliver: SliverGrid(
               gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: AveraAppScope.of(context).preferences.gridColumns.clamp(2, 4),
                 crossAxisSpacing: 10,
                 mainAxisSpacing: 12,
                 childAspectRatio: 0.49,
               ),
-              itemBuilder: (_, i) {
-                final it = _searchFilms[i];
-                return PosterCard(
-                  item: it,
-                  onTap: () => Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (_) => DetailPage(
-                        canonicalKey: it.canonicalKey,
-                        previewItem: it,
-                        initialStartSec: it.matchedChapterMs > 0 ? it.matchedChapterMs / 1000.0 : -1,
+              delegate: SliverChildBuilderDelegate(
+                (_, i) {
+                  final it = _searchFilms[i];
+                  return PosterCard(
+                    item: it,
+                    onTap: () => Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => DetailPage(
+                          canonicalKey: it.canonicalKey,
+                          previewItem: it,
+                          initialStartSec: it.matchedChapterMs > 0 ? it.matchedChapterMs / 1000.0 : -1,
+                        ),
                       ),
                     ),
-                  ),
-                );
-              },
-            ),
-          ],
-          if (_resultMode == _SearchMode.keyword && _searchFilms.length < _searchTotal)
-            TextButton(
-              onPressed: _searching
-                  ? null
-                  : () => _search(mode: _SearchMode.keyword, more: true, any: _anyWord),
-              child: const Text('加载更多'),
-            ),
-          if (_searchStills.isNotEmpty) ...[
-            const SizedBox(height: 18),
-            SectionHead(title: '命中剧照瀑布流', count: '${_searchStills.length} 张'),
-            const SizedBox(height: 8),
-            StillsWall(
-              urls: _searchStills.map((e) => '${e['url'] ?? ''}').toList(),
-              onPick: (i) {
-                final ck = '${_searchStills[i]['canonical_key'] ?? ''}';
-                if (ck.isNotEmpty) {
-                  Navigator.of(context).push(
-                    MaterialPageRoute(builder: (_) => DetailPage(canonicalKey: ck)),
                   );
-                }
-              },
+                },
+                childCount: _searchFilms.length,
+              ),
             ),
-          ],
-        ],
+          ),
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, AveraTokens.bottomSafe),
+          sliver: SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (_resultMode == _SearchMode.keyword && _searchFilms.length < _searchTotal)
+                  TextButton(
+                    onPressed: _searching
+                        ? null
+                        : () => _search(mode: _SearchMode.keyword, more: true, any: _anyWord),
+                    child: const Text('加载更多'),
+                  ),
+                if (_searchStills.isNotEmpty) ...[
+                  const SizedBox(height: 18),
+                  SectionHead(title: '命中剧照瀑布流', count: '${_searchStills.length} 张'),
+                  const SizedBox(height: 8),
+                  StillsWall(
+                    urls: _searchStills.map((e) => '${e['url'] ?? ''}').toList(),
+                    onPick: (i) {
+                      final ck = '${_searchStills[i]['canonical_key'] ?? ''}';
+                      if (ck.isNotEmpty) {
+                        Navigator.of(context).push(
+                          MaterialPageRoute(builder: (_) => DetailPage(canonicalKey: ck)),
+                        );
+                      }
+                    },
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
       ],
     );
   }
@@ -2445,6 +2467,10 @@ class _DiscoverPageState extends State<DiscoverPage> with WidgetsBindingObserver
   }
 
   Widget _buildVisualChannels() {
+    return VisualGallery(legacy: _buildLegacyVisualChannels);
+  }
+
+  Widget _buildLegacyVisualChannels() {
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
     return ListView(

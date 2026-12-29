@@ -265,8 +265,11 @@ def is_allowed_local_image(
         return False
     assets_root = ctx.settings.assets_dir.resolve()
     if resolved == assets_root or assets_root in resolved.parents:
+        rel_parts = resolved.relative_to(assets_root).parts
+        # Feedback attachments are served only through their owner-scoped report.
+        if rel_parts and rel_parts[0].lower() == "feedback_reports":
+            return False
         if allowed_library_keys is not None:
-            rel_parts = resolved.relative_to(assets_root).parts
             top = rel_parts[0].lower() if rel_parts else ""
             if top in _RESTRICTED_ASSET_DIRS:
                 return False
@@ -450,6 +453,9 @@ def fetch_remote_image_cached(
                     ctype = (resp.headers.get("content-type") or "").lower()
                     ext = _detect_verified_image_ext(buf, ctype)
                     if ext is None:
+                        return None
+                    from server.media.disk_headroom import has_headroom
+                    if not has_headroom(cache_dir, len(buf)):
                         return None
                     out_path = cache_dir / f"p_{digest}{ext}"
                     tmp = out_path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")

@@ -840,6 +840,7 @@
       "GET /api/v1/local-copies/batch",
       "GET /api/v1/local-copies/batch-history",
       "GET /api/v1/local-copies/candidates",
+      "GET /api/v1/local-copy/jobs",
       "GET /api/v1/migration/auto-detect",
       "GET /api/v1/migration/progress",
       "GET /api/v1/organizer/ledger",
@@ -871,6 +872,7 @@
       "POST /api/v1/local-copies/{job_id}/discard",
       "POST /api/v1/local-copies/{job_id}/pause",
       "POST /api/v1/local-copies/{job_id}/retry",
+      "POST /api/v1/local-copy/jobs/clear-failed",
       "POST /api/v1/migration/cancel",
       "POST /api/v1/migration/dry-run",
       "POST /api/v1/migration/incremental",
@@ -1624,6 +1626,21 @@
       "POST /api/v1/pool/wanted/dispatch-ready",
       "POST /api/v1/satisfaction/{canonical_key}",
       "PUT /api/v1/settings/trailers"
+    ]
+  },
+  {
+    "subject": "???????",
+    "access": "owner",
+    "tools": [],
+    "reason": "????????????????????????????",
+    "methods": [
+      "GET /api/v1/feedback/snapshot",
+      "POST /api/v1/feedback/draft",
+      "POST /api/v1/feedback/submit",
+      "GET /api/v1/feedback/history",
+      "GET /api/v1/feedback/reports/{report_id}",
+      "POST /api/v1/pool/intake/dismiss",
+      "POST /api/v1/pool/intake/batch"
     ]
   }
 ]

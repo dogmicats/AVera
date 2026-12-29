@@ -271,7 +271,7 @@ internal static class AVera {
                             if (legacy && !quiet) tray.ShowBalloonTip(6000, "AVera",
                                 "已打开这份资料。未接管旧安装，仍可按原方式更新。", ToolTipIcon.Info);
                             if (missingTools && !quiet) tray.ShowBalloonTip(6500, "AVera",
-                                "未找到 FFmpeg 或 FFprobe。直接播放仍可用，部分封面提取和视频转换暂不可用。",
+                                "未找到 FFmpeg 或 FFprobe。截帧、读取时长或转封装可能受影响，请检查程序目录或安装相应工具。",
                                 ToolTipIcon.Info);
                         }
                         if (phase != last) {

@@ -39,6 +39,23 @@ def copy(src: Path, dst: Path):
     shutil.copyfile(src, dst)
 
 
+def media_tools(source: Path, dst: Path):
+    """Package explicitly supplied Windows tools and their distribution notices."""
+    source = source.resolve(strict=True)
+    for name in ("ffmpeg.exe", "ffprobe.exe", "LICENSE.txt", "SOURCE.txt"):
+        path = source / name
+        if not path.is_file() or path.is_symlink() or path.resolve() != path:
+            raise RuntimeError(f"Missing regular media tool input: {name}")
+        if not path.stat().st_size:
+            raise RuntimeError(f"Empty media tool input: {name}")
+    for name in ("ffmpeg.exe", "ffprobe.exe"):
+        result = subprocess.run([str(source / name), "-version"], capture_output=True, timeout=15, check=True)
+        if not result.stdout.lower().startswith(name[:-4].encode("ascii") + b" version "):
+            raise RuntimeError(f"Unexpected media tool: {name}")
+    for name in ("ffmpeg.exe", "ffprobe.exe", "LICENSE.txt", "SOURCE.txt"):
+        copy(source / name, dst / name)
+
+
 def interpreter(dst: Path):
     home = Path(sys.base_prefix)
     dll = "python%d%d" % sys.version_info[:2]
@@ -200,7 +217,7 @@ def compile_launcher(folder: Path, *, managed=False):
                         *resource, str(ROOT / "deploy/windows/AVera.cs")], check=True, cwd=ROOT)
 
 
-def build(output: Path, *, archive: bool = True, managed=None):
+def build(output: Path, *, archive: bool = True, managed=None, media_source: Path | None = None):
     if os.name != "nt" or sys.maxsize <= 2**32 or sys.version_info < (3, 12):
         raise RuntimeError("Build on Windows with 64-bit CPython 3.12 or later")
     if output.resolve() != output or output.exists() or (archive and any(
@@ -217,6 +234,8 @@ def build(output: Path, *, archive: bool = True, managed=None):
     interpreter(runtime)
     wheels(runtime / "vendor")
     copy(ROOT / "THIRD_PARTY_NOTICES.md", runtime / "THIRD_PARTY_NOTICES.md")
+    if media_source is not None:
+        media_tools(media_source, runtime / "media-tools")
     compile_launcher(output, managed=managed is not None)
     update = (
         "首次启动会配置本机更新服务。用管理员账号打开「版本与更新」即可安排升级或查看恢复结果。\r\n"
@@ -235,7 +254,7 @@ def build(output: Path, *, archive: bool = True, managed=None):
         "请将整个文件夹解压到可写位置，双击 AVera.exe。首次打开请自己创建管理员账号。\r\n"
         "从「管理片源」添加本机文件夹，切到「片库」即可边看边整理。无需填写大模型密钥。\r\n"
         "默认仅本机访问。用管理员账号在「管理与设置 → 网络与共享」打开家庭共享，手机连接同一专用网络即可发现或扫码登录。仅在可信网络使用。关闭网页后仍可从右下角托盘打开或退出。\r\n"
-        "程序使用系统中的 FFmpeg 和 FFprobe。缺少它们会影响截帧、探测和转封装。\r\n\r\n"
+        "程序优先使用随包的视频工具；缺少时会尝试系统工具。视频工具损坏或缺失会影响截帧、读取时长和转封装。\r\n\r\n"
         "data 文件夹保留账号、进度、缓存和私密信息，请勿分享。更换或还原程序前先从托盘退出。\r\n"
         + update + "手动升级或恢复请先退出旧程序，解压到新文件夹。首次运行前把旧 data 文件夹拖到新的 AVera.exe，确认后会复制、检查并打开。只使用自己的可信备份，保留原目录备用。\r\n"
         "回退时退出新程序，再从原目录启动旧程序。新版本期间产生的记录仍在新目录中。\r\n",
@@ -272,6 +291,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--no-archive", action="store_true")
+    parser.add_argument("--media-tools", type=Path,
+                        help="Audited Windows ffmpeg.exe and ffprobe.exe, with LICENSE.txt and SOURCE.txt")
     parser.add_argument("--repository", type=Path, help="Directory with the signed initial edition")
     parser.add_argument("--public-key", type=Path, help="Pinned raw Ed25519 verification key")
     parser.add_argument("--edition", help="Digest of the signed initial edition")
@@ -286,4 +307,4 @@ if __name__ == "__main__":
         sys.path.insert(0, str(ROOT))
         options = dict(repo=args.repository.resolve(strict=True), target=args.edition,
                        key=args.public_key.read_bytes(), zone=args.zone, feed=args.feed)
-    build(args.output.resolve(), archive=not args.no_archive, managed=options)
+    build(args.output.resolve(), archive=not args.no_archive, managed=options, media_source=args.media_tools)

@@ -12,7 +12,7 @@ from server.ingest.pool import radar_paused
 from server.scraper.normalizer import normalize_iso_date
 
 _JAV = re.compile(
-    r"(?:[A-Z]{1,9}-\d{2,6}|[0-9]{3}[A-Z]{2,6}-?[0-9]{2,6}|FC2-PPV-\d{5,9}"
+    r"(?:[A-Z]{1,9}-\d{2,6}|[0-9]{1,2}[A-Z]{2,7}-[0-9]{2,5}|[0-9]{3}[A-Z]{2,6}-?[0-9]{2,6}|FC2-PPV-\d{5,9}"
     r"|(?:1PONDO|CARIB|PACO|10MUSUME)-\d{6}-\d{2,4}|\d{6}[-_]\d{2,4})"
 )
 _EXCLUDED_PREFIXES = {"WSC", "BGM", "CR", "LEGACY", "LOCAL", "TEMP", "WEST"}

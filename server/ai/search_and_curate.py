@@ -245,6 +245,7 @@ class SearchAndCurateService:
         self.db = db
         self._daily_cache = TTLCache(60, 64)
         self._daily_snapshot_cache = TTLCache(60, 16)
+        self._daily_catalog_cache = TTLCache(60, 1)
         self._retrieval = Retrieval(db)
         self.query_builder = None
         self.palettes = palettes
@@ -521,15 +522,20 @@ class SearchAndCurateService:
                     except (ValueError, TypeError):
                         item[field] = default
                 return item
-            with self.db.catalog_db() as conn:
-                rows = [parse(row) for row in conn.execute("SELECT " + columns + " FROM catalog_items ORDER BY id DESC")]
-            with self.db.user_db() as conn:
+            def load_catalog():
+                with self.db.catalog_db() as conn:
+                    rows = [parse(row) for row in conn.execute("SELECT " + columns + " FROM catalog_items ORDER BY id DESC")]
                 chapters = {}
-                for ck, raw in conn.execute("SELECT canonical_key,chapters_json FROM media_chapters WHERE status='ok'"):
-                    try:
-                        chapters[ck] = max(chapters.get(ck, 0), len(json.loads(raw or '[]')))
-                    except (ValueError, TypeError):
-                        pass
+                with self.db.user_db() as conn:
+                    for ck, raw in conn.execute("SELECT canonical_key,chapters_json FROM media_chapters WHERE status='ok'"):
+                        try:
+                            chapters[ck] = max(chapters.get(ck, 0), len(json.loads(raw or '[]')))
+                        except (ValueError, TypeError):
+                            pass
+                return rows, chapters
+            rows, chapters = self._daily_catalog_cache.get_or_create(
+                (), load_catalog, version=self.db.version("catalog_items", "media_chapters"), shared=True)
+            with self.db.user_db() as conn:
                 personal_keys = [r[0] for r in conn.execute("SELECT canonical_key FROM personal_works WHERE user_id=?", (user_id,))]
                 favs = {r[0] for r in conn.execute("SELECT canonical_key FROM favorites WHERE user_id=?", (user_id,))}
                 hist = [dict(r) for r in conn.execute("SELECT canonical_key,position,duration,finished,plays,played_at FROM history WHERE user_id=?", (user_id,))]
@@ -541,7 +547,7 @@ class SearchAndCurateService:
                         "SELECT " + columns + " FROM catalog_items WHERE canonical_key IN (SELECT value FROM json_each(?))",
                         (json.dumps(personal_keys),))]
             return rows, chapters, personal_rows, favs, hist, ratings
-        return self._daily_snapshot_cache.get_or_create((user_id,), load, version=version)
+        return self._daily_snapshot_cache.get_or_create((user_id,), load, version=version, shared=True)
 
     def build_daily_decks(self, *, user_id=1, mode="all", batch=0, date_iso="", allowed_library_keys=None, limit_decks=4):
         from server.ai.daily_curator import build_daily_decks, daily_dismissals, load_visual_signals
@@ -604,6 +610,8 @@ class SearchAndCurateService:
                 today = dt.date.fromisoformat(day)
                 days = {(today + dt.timedelta(days=i)).strftime("%m-%d") for i in range(8)}
                 birthday = [r[0] for r in conn.execute("SELECT canonical_name,birthday FROM actors") if str(r[1] or "")[-5:] in days]
+                male_names = {str(name).strip() for name, gender in conn.execute("SELECT canonical_name,gender FROM actors")
+                              if str(gender or "").strip().lower() in ("male", "m", "男")}
             seen = {r["canonical_key"] for r in hist}
             positive = favs | seen | {k for k, v in ratings.items() if v >= 4}
             actor_w, studio_w, director_w, plot_w = Counter(), Counter(), Counter(), Counter()
@@ -614,9 +622,10 @@ class SearchAndCurateService:
                 tags, has_sub = sources.get(r["id"], (set(), False))
                 versions[ck] = tags
                 if has_sub or "中字" in tags: subs.add(ck)
-                if ck in seen: watched_actors.update(r["actors"])
+                actresses = [a for a in r["actors"] if a and a.strip() not in male_names]
+                if ck in seen: watched_actors.update(actresses)
                 if ck in positive:
-                    actor_w.update(r["actors"]); studio_w.update([r["studio"]] if r["studio"] else [])
+                    actor_w.update(actresses); studio_w.update([r["studio"]] if r["studio"] else [])
                     director_w.update([r["director"]] if r["director"] else []); plot_w.update(r["ptags"])
             context = {"favs": favs, "seen": seen, "hist_rows": hist, "ratings": ratings, "watch_later_dates": later,
                        "actor_w": actor_w, "studio_w": studio_w, "director_w": director_w, "plot_w": plot_w,
@@ -2749,32 +2758,34 @@ class SearchAndCurateService:
             (uid, rule["id"], rule["updated_at"]),
         ).fetchone() is not None
 
-    def _due_targets(self, now: dt.datetime) -> set[tuple[int, str, str]]:
+    def _due_targets(self, now: dt.datetime, *, existing_before: dt.datetime | None = None) -> set[tuple[int, str, str]]:
         # Retry interrupted checks after an hour. Slow providers must not cause
         # every watchdog tick to enqueue the same pending work.
         success_before = (now - dt.timedelta(hours=12)).timestamp()
         retry_before = (now - dt.timedelta(hours=1)).timestamp()
         with self.db.user_db() as conn:
             rows = conn.execute(
-                "WITH targets AS (SELECT user_id,kind,target_value FROM radar_subscriptions "
-                "UNION SELECT user_id,'actor',actor_key FROM radar_follows "
-                "UNION SELECT user_id,'creator',canonical_key FROM subscription_pool_items "
+                "WITH targets AS (SELECT user_id,kind,target_value,created_at FROM radar_subscriptions "
+                "UNION SELECT user_id,'actor',actor_key,created_at FROM radar_follows "
+                "UNION SELECT user_id,'creator',canonical_key,created_at FROM subscription_pool_items "
                 "WHERE channel='creator_selfie' AND decision='following') "
                 "SELECT t.user_id,t.kind,t.target_value FROM targets t JOIN users u ON u.id=t.user_id "
                 "LEFT JOIN radar_checks c USING(user_id,kind,target_value) "
                 "WHERE NOT u.is_disabled AND (t.kind!='creator' OR u.role='admin') "
+                "AND (? IS NULL OR julianday(t.created_at) <= julianday(?)) "
                 "AND (coalesce(c.last_attempt,'')='' OR "
                 "cast(strftime('%s',c.last_attempt) AS INTEGER) < "
                 "CASE WHEN c.last_status IN ('error','continuing') THEN ? ELSE ? END)",
-                (retry_before, success_before),
+                (existing_before.isoformat() if existing_before else None,
+                 existing_before.isoformat() if existing_before else None, retry_before, success_before),
             ).fetchall()
         return {tuple(row) for row in rows}
 
-    def due_radar_users(self, now: dt.datetime) -> list[int]:
-        return sorted(uid for uid in {r[0] for r in self._due_targets(now)} if not self.sync_state(uid)["running"])
+    def due_radar_users(self, now: dt.datetime, *, existing_before: dt.datetime | None = None) -> list[int]:
+        return sorted(uid for uid in {r[0] for r in self._due_targets(now, existing_before=existing_before)} if not self.sync_state(uid)["running"])
 
     def start_radar_sync_bg(self, actor_id=0, mode="incremental", pool_service=None, user_id=1,
-                            *, manual=False, actor_name="", due_at=None, selected_names=None):
+                            *, manual=False, actor_name="", due_at=None, selected_names=None, existing_before=None):
         if actor_id:
             scope = inventory_scope(self.db, user_id)
             with self.db.catalog_db() as conn:
@@ -2789,7 +2800,7 @@ class SearchAndCurateService:
             actor_name = row[0]
         rules = self.list_radar_subscriptions(user_id=user_id)["items"]
         if due_at is not None:
-            due = self._due_targets(due_at)
+            due = self._due_targets(due_at, existing_before=existing_before)
             rules = [r for r in rules if (user_id, r["kind"], r.get("creator_key") or r["target_value"]) in due]
         if actor_name:
             rules = [dict(r, _fill_card_media=manual) for r in rules

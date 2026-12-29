@@ -32,11 +32,34 @@ interface ReviewBatchResp {
   moved?: number;
   confirmed?: number;
   dismissed?: number;
+  reconciled?: number;
   rechecked?: number;
   skipped?: number;
   failed?: number;
   error?: string;
 }
+
+const CARD_STATES: Record<string, string> = {
+  'queued': '排队中',
+  'waiting_login': '等待连接账号',
+  'waiting_destination': '待选目录',
+  'waiting_quota': '排队等额度',
+  'waiting_space': '空间不足',
+  'waiting_resource': '等待资源',
+  'sending': '正在提交',
+  'submitted': '已提交',
+  'running': '下载中',
+  'downloaded': '云端完成待入库',
+  'needs_review': '待核对',
+  'failed': '失败',
+  'completed': '已入库',
+  'cancelled': '已取消',
+};
+
+const CARD_PROVIDERS: Record<string, string> = {
+  '115': '115 网盘',
+  'thunder': '迅雷云盘',
+};
 
 /**
  * 移动端下载中心（同步 Web 端下载队列、失败转备用、批量核对）：
@@ -46,9 +69,10 @@ interface ReviewBatchResp {
  */
 @Component
 export struct DownloadsCenterCard {
-  @State tab: string = 'review'; // 'active' | 'review' | 'completed'
+  @State tab: string = 'active'; // 'active' | 'review' | 'completed'
   @State tasks: DownloadTaskItem[] = [];
   @State totalCount: number = 0;
+  @State tabCounts: Record<string, number> = {};
   @State loading: boolean = true;
   @State busyId: string = '';
   @State batchBusy: boolean = false;
@@ -73,21 +97,54 @@ export struct DownloadsCenterCard {
   }
 
   private taskActionsOf(t: DownloadTaskItem): string[] {
-    if (Array.isArray(t.actions) && t.actions.length > 0) {
-      return t.actions;
+    const out: string[] = [];
+    if (t.can_move_to_backup === true) {
+      out.push('move_to_backup');
     }
-    return [];
+    if (Array.isArray(t.actions)) {
+      for (let i = 0; i < t.actions.length; i++) {
+        const a: string = t.actions[i];
+        if (out.indexOf(a) < 0) {
+          out.push(a);
+        }
+      }
+    }
+    return out;
+  }
+
+  private stateLabelOf(t: DownloadTaskItem): string {
+    if (t.status_label !== undefined && t.status_label.trim().length > 0) {
+      return t.status_label.trim();
+    }
+    const st: string = t.state !== undefined ? t.state.trim() : '';
+    const mapped: string | undefined = CARD_STATES[st];
+    return mapped !== undefined ? mapped : st;
+  }
+
+  private providerLabelOf(t: DownloadTaskItem): string {
+    if (t.provider_label !== undefined && t.provider_label.trim().length > 0) {
+      return t.provider_label.trim();
+    }
+    const pid: string = t.provider !== undefined ? t.provider.trim() : '';
+    const mapped: string | undefined = CARD_PROVIDERS[pid];
+    return mapped !== undefined ? mapped : (pid.length > 0 ? pid : '下载服务');
+  }
+
+  private isProblemTask(t: DownloadTaskItem): boolean {
+    const st: string = t.state !== undefined ? t.state.trim() : '';
+    return st === 'failed' || st === 'needs_review';
   }
 
   private actionLabel(act: string): string {
     if (act === 'check') { return '核对'; }
-    if (act === 'move_to_backup') { return '转备用'; }
+    if (act === 'move_to_backup') { return '转备用排队'; }
     if (act === 'dismiss') { return '移除'; }
     if (act === 'pause') { return '暂停'; }
     if (act === 'resume') { return '继续'; }
     if (act === 'cancel') { return '取消'; }
     if (act === 'prioritize') { return '优先'; }
-    if (act === 'confirm_arrival') { return '确认入库'; }
+    if (act === 'normalize') { return '恢复顺序'; }
+    if (act === 'confirm_arrival' || act === 'mark_arrived') { return '确认入库'; }
     return act;
   }
 
@@ -104,6 +161,7 @@ export struct DownloadsCenterCard {
         ? data.items
         : (Array.isArray(data.tasks) ? data.tasks : []);
       this.tasks = list;
+      this.tabCounts = data.counts !== undefined ? data.counts : {};
       this.totalCount = data.total !== undefined && data.total > list.length ? data.total : list.length;
     } catch (_err) {
       this.tasks = [];
@@ -157,9 +215,11 @@ export struct DownloadsCenterCard {
       const res: ReviewBatchResp = JSON.parse(raw) as ReviewBatchResp;
       const count: number = action === 'move_to_backup'
         ? (res.moved || 0)
-        : (action === 'confirm_arrivals'
-          ? (res.confirmed || 0)
-          : (action === 'dismiss_failed' ? (res.dismissed || 0) : (res.rechecked || 0)));
+        : (action === 'reconcile_owned'
+          ? (res.reconciled || res.dismissed || 0)
+          : (action === 'confirm_arrivals'
+            ? (res.confirmed || 0)
+            : (action === 'dismiss_failed' ? (res.dismissed || 0) : (res.rechecked || 0))));
       const skipped: number = res.skipped || 0;
       const failed: number = res.failed || 0;
       if (res.ok === false) {
@@ -181,20 +241,32 @@ export struct DownloadsCenterCard {
     Column({ space: 10 }) {
       Row({ space: 8 }) {
         ForEach(['active', 'review', 'completed'], (k: string) => {
-          Text(k === 'active' ? '进行中' : (k === 'review' ? '待核对' : '已完成'))
-            .fontSize(12.5)
-            .fontWeight(this.tab === k ? FontWeight.Bold : FontWeight.Normal)
-            .fontColor(this.tab === k ? Theme.ON_ACCENT : Theme.TEXT_DIM)
-            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-            .backgroundColor(this.tab === k ? Theme.ACCENT : Theme.CARD)
-            .borderRadius(Theme.R_PILL)
-            .onClick(() => {
-              if (this.tab !== k) {
-                this.tab = k;
-                this.load();
-              }
-            })
-        }, (k: string) => `dtab-${k}-${this.tab}`)
+          Row({ space: 4 }) {
+            Text(k === 'active' ? '进行中' : (k === 'review' ? '失败/待核' : '已完成'))
+              .fontSize(12.5)
+              .fontWeight(this.tab === k ? FontWeight.Bold : FontWeight.Normal)
+              .fontColor(this.tab === k ? Theme.ON_ACCENT : Theme.TEXT_DIM)
+            if (k === 'review' && (this.tabCounts['review'] || 0) > 0) {
+              Text(`${this.tabCounts['review']}`)
+                .fontSize(10.5)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.tab === k ? Theme.ON_ACCENT : '#FF8FA0')
+            } else if (k === 'active' && (this.tabCounts['active'] || 0) > 0) {
+              Text(`${this.tabCounts['active']}`)
+                .fontSize(10.5)
+                .fontColor(this.tab === k ? Theme.ON_ACCENT : Theme.TEXT_FAINT)
+            }
+          }
+          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+          .backgroundColor(this.tab === k ? Theme.ACCENT : Theme.CARD)
+          .borderRadius(Theme.R_PILL)
+          .onClick(() => {
+            if (this.tab !== k) {
+              this.tab = k;
+              this.load();
+            }
+          })
+        }, (k: string) => `dtab-${k}-${this.tab}-${this.tabCounts[k] || 0}`)
         Blank()
         Text('刷新')
           .fontSize(12)
@@ -217,6 +289,14 @@ export struct DownloadsCenterCard {
             .borderRadius(10)
             .margin({ right: 6, bottom: 6 })
             .onClick(() => { this.runReviewBatch('recheck_all', '全部重查'); })
+          Text('核销已入库')
+            .fontSize(11.5)
+            .fontColor('#9EF0C8')
+            .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+            .backgroundColor('#2234D399')
+            .borderRadius(10)
+            .margin({ right: 6, bottom: 6 })
+            .onClick(() => { this.runReviewBatch('reconcile_owned', '核销已入库记录'); })
           Text('失败转备用')
             .fontSize(11.5)
             .fontColor('#E6BC7B')
@@ -279,15 +359,15 @@ export struct DownloadsCenterCard {
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .layoutWeight(1)
-                Text(t.status_label || t.state || '')
+                Text(this.stateLabelOf(t))
                   .fontSize(10.5)
-                  .fontColor(Theme.ACCENT_INK)
+                  .fontColor(this.isProblemTask(t) ? '#FF8FA0' : Theme.TEXT_DIM)
               }
               .width('100%')
 
-              Text(`${t.provider_label || t.provider || '下载服务'}${this.taskReasonOf(t).length > 0 ? ' · ' + this.taskReasonOf(t) : ''}`)
+              Text(`${this.providerLabelOf(t)}${this.taskReasonOf(t).length > 0 ? ' · ' + this.taskReasonOf(t) : ''}`)
                 .fontSize(11)
-                .fontColor(this.taskReasonOf(t).length > 0 ? '#FF8FA0' : Theme.TEXT_DIM)
+                .fontColor(this.isProblemTask(t) && this.taskReasonOf(t).length > 0 ? '#FF8FA0' : Theme.TEXT_DIM)
                 .maxLines(2)
                 .width('100%')
 

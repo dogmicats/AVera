@@ -1729,38 +1729,58 @@ class AutoIngestPipeline:
                     return
                 self._scan_local_directory(key, root, start_async=True, progressive=True)
         except Exception:
-            self._monitor_update(key, "local_realtime", "error", error="首次扫描未能完成",
-                                 hint="请检查片库设置后重试扫描")
+            self.record_local_result(key, {"ok": False, "root_online": False})
         finally:
             self.release_local_scan(key)
 
-    def local_scan_status(self, key: str) -> dict[str, str]:
-        # Do not forward raw filesystem exceptions or private paths to clients.
+    def local_scan_status(self, key: str) -> dict[str, Any]:
+        # Store only safe, human-readable summaries, never raw filesystem exceptions.
+        with self.db.user_db() as conn:
+            row = conn.execute("SELECT value_json FROM app_settings WHERE key=?",
+                               ("library_scan_result:" + key,)).fetchone()
+        try:
+            saved = json.loads(row[0]) if row else {}
+            if not isinstance(saved, dict):
+                saved = {}
+        except (TypeError, ValueError):
+            saved = {}
         health = self._monitor_health.get(key, {})
-        if health.get("mode") != "local_realtime":
-            return {}
-        status = health["status"]
-        error = {"offline": "无法读取片库目录", "partial": "部分子目录无法读取",
-                 "error": "片库扫描未能完成"}.get(status, "")
-        if status == "partial":
-            error = health.get("last_error") or error
-        return {"monitor_status": status, "last_error": error, "fix_hint": health["fix_hint"]}
+        status = health.get("status") if health.get("mode") == "local_realtime" else None
+        return {**saved, "monitor_status": status or saved.get("last_scan_status", "watching")} if saved or status else {}
 
-    def record_local_result(self, key: str, result: dict[str, Any]) -> None:
-        if not result.get("ok") or not result.get("root_online", True):
-            status = "offline"
-        elif result.get("partial"):
-            status = "partial"
+    def record_local_result(self, key: str, result: dict[str, Any], *, update_monitor: bool = True) -> None:
+        scanned = int(result.get("scanned") or 0)
+        if result.get("mount_status") == "identity_mismatch":
+            status, reason = "offline", "identity_mismatch"
+            error = "磁盘身份与原片库不一致，扫描已停止，原记录已保留"
+            hint = "请连接原磁盘并确认片库路径后重试"
+        elif not result.get("ok") or not result.get("root_online", True):
+            status, reason = "offline", "offline"
+            error = "无法读取片库目录，扫描已停止，原记录已保留"
+            hint = "请检查磁盘连接、挂载和目录读取权限后重试"
+        elif result.get("truncated"):
+            status, reason = "partial", "truncated"
+            error = "上次扫描达到单批上限，未扫描的记录已保留"
+            hint = "请调整扫描范围或上限后重试"
+        elif result.get("partial") or result.get("interrupted"):
+            status, reason = "partial", "partial"
+            error = "上次扫描未完成，原记录已保留"
+            hint = "请检查目录读取权限后重试"
         else:
-            status = "watching"
-        self._monitor_update(key, "local_realtime", status, changed=bool(result.get("scanned")),
-                             error=result.get("note", "") if status != "watching" else "",
-                             hint="请检查挂载和目录读取权限后重试扫描" if status != "watching" else "")
-        if status == "partial":
-            self._monitor_health[key].update(
-                unreadable_dirs=result.get("unreadable_dirs", 0),
-                unreadable_paths=[p for p in result.get("unreadable_paths", ()) if safe_monitor_path(p)][:10],
-            )
+            status, reason, error, hint = "watching", "", "", ""
+        summary = {"last_scan_status": status, "scan_stop_reason": reason,
+                   "scan_scanned_count": scanned, "last_error": error, "fix_hint": hint}
+        with self.db.user_db() as conn:
+            conn.execute("INSERT INTO app_settings(key,value_json,is_secret,updated_at) VALUES(?,?,0,?) "
+                         "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                         ("library_scan_result:" + key, json.dumps(summary, ensure_ascii=False), utc_now_iso()))
+        if update_monitor:
+            self._monitor_update(key, "local_realtime", status, changed=bool(scanned), error=error, hint=hint)
+            if status == "partial":
+                self._monitor_health[key].update(
+                    unreadable_dirs=result.get("unreadable_dirs", 0),
+                    unreadable_paths=[p for p in result.get("unreadable_paths", ()) if safe_monitor_path(p)][:10],
+                )
 
     def _auto_bind_creator_folders_after_scan(self, library_key: str, result: dict[str, Any]) -> None:
         """Offline folder->creator binding after a cn_selfie scan (pure DB/string, never raises)."""
@@ -1814,10 +1834,11 @@ class AutoIngestPipeline:
                 self._last_auto_scan_ts.pop(key, None)
                 if not progressive:
                     enq = self.enqueue_from_scan(result, start_async=False)
-                self._monitor_update(key, mode, "watching")
+                self.record_local_result(key, result)
                 return result, enq
             if not result.get("ok") or not result.get("root_online", True):
-                raise OSError(result.get("note") or "目录不可用")
+                self.record_local_result(key, result)
+                return result, enq
             if result.get("dir_mtimes"):
                 self._save_dir_mtimes(key, result["dir_mtimes"])
             if not progressive:
@@ -1825,12 +1846,8 @@ class AutoIngestPipeline:
             self.record_local_result(key, result)
             self._auto_bind_creator_folders_after_scan(key, result)
             return result, enq
-        except OSError as exc:
-            self._monitor_update(key, mode, "offline", error=f"本地目录暂不可用：{exc}",
-                                 hint="请检查磁盘连接和目录读取权限后重试扫描")
-        except Exception as exc:
-            self._monitor_update(key, mode, "error", error=f"本地扫描失败：{exc}",
-                                 hint="请检查媒体库路径和权限后重试扫描")
+        except Exception:
+            self.record_local_result(key, {"ok": False, "root_online": False})
         return None
 
     def run_incremental_local_scans(self, *, force: bool = False, start_async: bool = True,

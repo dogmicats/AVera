@@ -46,9 +46,7 @@
 **AVera** 是一款运行在你自己 Windows 电脑或 NAS 上的私人成人影音库——把散落硬盘的视频收拢成完整的作品档案，让收藏、挑片与重温都成为享受。
 
 > [!NOTE]
-> **[下载 AVera 1.0.0](https://github.com/dogmicats/AVera/releases/tag/v1.0.0)** · [安装指南](https://dogmicats.github.io/AVera/guide.html) · [交给 AI 安装](https://github.com/dogmicats/AVera/releases/download/v1.0.0/AVera-install.txt)
->
-> 本地克隆仓库后，也可直接用浏览器打开 `showcase/index.html` 离线浏览完整官网导览。
+> 当前首版安装包暂未开放下载；本地克隆仓库后，也可直接用浏览器打开 `showcase/index.html` 离线浏览完整官网导览。
 
 ---
 
@@ -359,7 +357,7 @@ NSFW 内容的公开资料天然残缺——影片标签笼统、各站信息零
 <a name="availability"></a>
 ## 安装、搬家与发布进度
 
-按你的片库位置选一条路即可开始，**原影片全程留在原目录**：
+首版发布后，按你的片库位置选一条路即可开始，**原影片全程留在原目录**：
 
 | 你的影片在哪儿 | 怎么上手 | 说明 |
 | :--- | :--- | :--- |
@@ -367,7 +365,7 @@ NSFW 内容的公开资料天然残缺——影片标签笼统、各站信息零
 | **家里的 NAS** | [用 Docker Compose 只读挂载 →](https://dogmicats.github.io/AVera/guide.html#nas) | 媒体目录 `:ro` 只读挂载；支持多用户分账号独立收藏、进度与推荐 |
 | **已有旧片库** | [三步搬家 →](https://dogmicats.github.io/AVera/features.html#migration) · [升级与回退 →](https://dogmicats.github.io/AVera/guide.html#upgrade) | 支持从 **Emby / Jellyfin / Jvedio / Amane** 迁入已有记录；已接入更新助手的片库可预约今晚空闲时升级 |
 
-- **在线与离线预览**：你可以直接访问 [AVera 官网导览](https://dogmicats.github.io/AVera/) 或查看 [各平台下载](https://dogmicats.github.io/AVera/release.html)（克隆仓库后也可直接用浏览器打开本地 `showcase/index.html` 离线浏览）。
+- **在线与离线预览**：当前首版安装包暂未开放下载；你可以直接访问 [AVera 官网导览](https://dogmicats.github.io/AVera/) 或查看 [发布进度](https://dogmicats.github.io/AVera/release.html)（克隆仓库后也可直接用浏览器打开本地 `showcase/index.html` 离线浏览）。
 - **按需开启大模型玩法**：建库、检索、播放、收藏与跨端续看即装即用；想体验简介补译、剧情拆章与视觉小说时，再在设置中接入你自己的大语言模型。
 
 ---
@@ -377,7 +375,7 @@ NSFW 内容的公开资料天然残缺——影片标签笼统、各站信息零
 <summary><strong>English Overview</strong></summary>
 <br>
 
-**AVera** is a private local adult media library running right on your own Windows PC or NAS — bringing videos scattered across your drives into complete work archives, so collecting, choosing, and revisiting every film becomes a pleasure.
+**AVera** is a self-hosted private adult media library running right on your own Windows PC or NAS — bringing videos scattered across your drives into complete work archives, so collecting, choosing, and revisiting every film becomes a pleasure.
 
 Longtime favorites like Emby, Jellyfin, Stash, Jvedio, Amane, MDCx, and JavSP — along with the wave of newer AI-assisted tools — have all pushed local collecting forward, and **AVera stands on their shoulders**. Today, spinning up a "scan folders + fetch posters + play video" browser is no longer a barrier — even an AI can build one in days. What sets AVera apart is **redefining what a private cinema actually is**: starting from works and metadata to unify wishlists, tracking, gap-finding, upgrades, and multi-version files; enriching performer profiles (photos, verified socials, still walls) and using AI to read stills and subtitles so outfits, story chapters, visual links, wardrobes, career arcs, and co-star webs emerge organically from the films themselves; **turning browsing itself into an alluring prelude to watching** — helping collectors rediscover hidden gems across a growing archive with visual novels, blind-box discovery, a local clip feed, and side-by-side frame previews; and opening the entire library to your own AI assistant to manage and extend. Built for **both first-time builders and multi-TB veterans**, AVera brings it together in one place:
 
@@ -387,7 +385,7 @@ Longtime favorites like Emby, Jellyfin, Stash, Jvedio, Amane, MDCx, and JavSP �
 - **Understand the film, and grow with your taste**: Experience stories before and during playback through AI chapters, extracted scenes, and literary **Visual Novels** gathered on your Story Bookshelf and illustrated with frames from the film (supporting multi-perspective rereading, seamless playback entry, and side-by-side companion reading). Browse themed daily picks, combine a look with a plot detail in a live playlist, or swipe through unwatched clips. Capture your own memories as you watch — ratings, reviews, timeline highlights, frame captures (`S`), and GIF clips tied to the exact version — while shaping tunable recommendations.
 - **AI-Native via MCP**: Connect your favorite AI assistant over Streamable HTTP MCP with three scoped permission tiers (Read-only, Curate, Admin) to search, build dynamic smart playlists, track missing works, diagnose scraping, or even author private plugins — with per-item undo for recent changes to favorites, Watch Later, and ratings.
 
-> AVera 1.0.0 is now available on [GitHub Releases](https://github.com/dogmicats/AVera/releases/tag/v1.0.0). You can also open `showcase/index.html` locally in your browser to explore real NAS screenshots and play three non-explicit excerpts linked directly from Chapter 1 of the interactive visual novel.
+> First release downloads are not public yet. Open `showcase/index.html` locally in your browser to explore real NAS screenshots and play three non-explicit excerpts linked directly from Chapter 1 of the interactive visual novel.
 
 </details>
 

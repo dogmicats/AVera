@@ -33,6 +33,7 @@ import {
 } from 'lucide-react';
 import { LocalCopyManager } from '@/components/admin/LocalCopyManager';
 import { changeDownload, chooseTaskFolder, enableDownloadReceiver, listDownloads, remoteCancelDownload, reviewBatchDownloads, TRANSFERS_CHANGED, transfersChanged } from '@/api/downloads';
+import { clearFailedLocalCopies, fetchFailedLocalCopyCount } from '@/api/localCopies';
 import type {
   BatchChoice,
   Destination,
@@ -154,7 +155,7 @@ function getStateMeta(state: DownloadState): {
     case 'waiting_destination':
       return { label: '待选目录', actionHint: '请选择保存文件夹', tone: 'gold' };
     case 'waiting_quota':
-      return { label: '等配额', tone: 'gold' };
+      return { label: '排队等额度', tone: 'neutral' };
     case 'waiting_space':
       return { label: '空间不足', tone: 'gold' };
     case 'waiting_resource':
@@ -377,14 +378,16 @@ function summarizeProviders(data: DownloadList): {
   let hasUnavailable = false;
   let hasWaitingLogin = false;
   let hasMissingDest = false;
-  let hasResourceWait = false;
+  let hasSpaceWait = false;
+  let hasQuotaWait = false;
 
   for (const p of scope) {
     const st = p.state.trim().toLowerCase();
     const defaultDests = p.destinations.filter((d) => !d.custom);
     if (st === 'unavailable') hasUnavailable = true;
     else if (st === 'waiting_login') hasWaitingLogin = true;
-    else if (st === 'waiting_quota' || st === 'waiting_space') hasResourceWait = true;
+    else if (st === 'waiting_space') hasSpaceWait = true;
+    else if (st === 'waiting_quota') hasQuotaWait = true;
 
     if (
       st !== 'unavailable' &&
@@ -397,7 +400,14 @@ function summarizeProviders(data: DownloadList): {
   if (hasWaitingLogin) return { label: '需要连接服务账号', tone: 'gold', needsSetup: true };
   if (hasMissingDest) return { label: '需选定保存目录', tone: 'gold', needsSetup: true };
   if (hasUnavailable) return { label: '原工具暂不可用', tone: 'danger', needsSetup: false };
-  if (hasResourceWait) return { label: '配额或空间待恢复', tone: 'gold', needsSetup: false };
+  if (hasSpaceWait) return { label: '网盘空间不足', tone: 'gold', needsSetup: false };
+  if (hasQuotaWait) {
+    return {
+      label: readyCount > 0 ? '服务已就绪 · 排队等额度' : '排队等额度',
+      tone: 'neutral',
+      needsSetup: false,
+    };
+  }
   return {
     label:
       readyCount === providers.length
@@ -429,7 +439,14 @@ function TransferSections({ active, showLinks, showLocal, showFinished, savedCou
             (active === id ? 'bg-[var(--soft)] font-medium text-[var(--ink)]' : 'text-[var(--text-dim)] hover:bg-[var(--hover)]')}>
           <Icon className="size-4 shrink-0" />
           {label}
-          {id === 'cloud' && !!cloudCount && <span className="text-[11px] tabular-nums text-[var(--gold)]">{cloudCount > 99 ? '99+' : cloudCount}</span>}
+          {id === 'cloud' && !!cloudCount && (
+            <span
+              title={`${cloudCount} 笔下载失败待处理`}
+              className="text-[11px] font-semibold tabular-nums text-[var(--danger)]"
+            >
+              {cloudCount > 99 ? '99+' : cloudCount}
+            </span>
+          )}
           {id === 'links' && !!savedCount && <span className="text-[11px] tabular-nums">{savedCount > 99 ? '99+' : savedCount}</span>}
         </Link>
       ))}
@@ -453,7 +470,7 @@ export function DownloadsPage({ onBack }: { onBack: () => void }) {
     const enabled = data.can_download && data.link_shelf === true;
     const finished = data.can_download && data.completed_view === true;
     const count = data.saved_count;
-    const cloudCount = (data.counts?.active ?? 0) + (data.counts?.review ?? 0);
+    const cloudCount = data.review_counts?.failed ?? 0;
     setShelfMeta(prev => prev?.scope === scope && prev.enabled === enabled && prev.finished === finished &&
       prev.count === count && prev.cloudCount === cloudCount ? prev : { scope, enabled, finished, count, cloudCount });
   }, [scope]);
@@ -537,6 +554,8 @@ function CloudDownloads({
   } | null>(null);
   const [remoteCancelBusyId, setRemoteCancelBusyId] = useState<string | null>(null);
   const [batchReviewBusy, setBatchReviewBusy] = useState<ReviewBatchAction | null>(null);
+  const [clearingLocalCopies, setClearingLocalCopies] = useState<boolean>(false);
+  const [failedLocalCopyCount, setFailedLocalCopyCount] = useState<number>(0);
   const [confirmDismissFailed, setConfirmDismissFailed] = useState<boolean>(false);
   const [cancelTarget, setCancelTarget] = useState<{ task: DownloadTask; action: 'cancel' | 'dismiss' } | null>(null);
   const [remoteCancelTarget, setRemoteCancelTarget] = useState<DownloadTask | null>(null);
@@ -548,7 +567,12 @@ function CloudDownloads({
   const [arrivalOpenId, setArrivalOpenId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const shownSettings = useRef<string>('');
-  const anyBusy = busyAction !== null || remoteCancelBusyId !== null || batchReviewBusy !== null;
+  const autoSwitchedToReviewRef = useRef<string>('');
+  const anyBusy =
+    busyAction !== null ||
+    remoteCancelBusyId !== null ||
+    batchReviewBusy !== null ||
+    clearingLocalCopies;
 
   const mountedRef = useRef(true);
   const listSeqRef = useRef(0);
@@ -739,6 +763,43 @@ function CloudDownloads({
       queue: tab === 'active' || tab === 'review' ? activeQueue : null,
     });
   }, [authUser, sessionKey, tab, offset, activeQueue, fetchList]);
+
+  // 首次进入下载中心（未显式指定 Tab）时，若进行中为 0 且有待处理任务，自动定位到「待处理」。
+  useEffect(() => {
+    if (!data || urlTab || tab !== 'active') return;
+    const key = `${sessionKey}|${routeKey}`;
+    if (autoSwitchedToReviewRef.current === key) return;
+    autoSwitchedToReviewRef.current = key;
+    if ((data.counts.active ?? 0) === 0 && (data.counts.review ?? 0) > 0) {
+      setTab('review');
+      setOffset(0);
+      setActiveQueue(null);
+    }
+  }, [data, urlTab, tab, sessionKey, routeKey]);
+
+  const refreshFailedLocalCopies = useCallback(async (signal?: AbortSignal) => {
+    if (!isAdmin || !authUser || isBossMode || transportCfg.mode === 'demo') {
+      setFailedLocalCopyCount(0);
+      return;
+    }
+    const count = await fetchFailedLocalCopyCount(signal);
+    if (mountedRef.current && !signal?.aborted) {
+      setFailedLocalCopyCount(count);
+    }
+  }, [isAdmin, authUser, isBossMode, transportCfg.mode]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void refreshFailedLocalCopies(controller.signal);
+    const onChanged = () => {
+      if (!document.hidden) void refreshFailedLocalCopies();
+    };
+    window.addEventListener(TRANSFERS_CHANGED, onChanged);
+    return () => {
+      controller.abort();
+      window.removeEventListener(TRANSFERS_CHANGED, onChanged);
+    };
+  }, [sessionKey, refreshFailedLocalCopies]);
 
   const activeQueueAlerts = useMemo(() => {
     if (isBossMode || tab !== 'active' || !Array.isArray(data?.queue_alerts)) return [];
@@ -1062,6 +1123,14 @@ function CloudDownloads({
             res.moved ? `已将 ${res.moved} 条失败任务转入备用网盘队列` : '暂无可转入备用网盘的任务',
             'accent',
           );
+        } else if (action === 'reconcile_owned') {
+          const reconciled = res.reconciled ?? res.dismissed ?? 0;
+          pushToast(
+            reconciled
+              ? `已核销 ${reconciled} 条片库已在线记录（影片文件未改动）`
+              : '暂无可核销的已入库记录',
+            'accent',
+          );
         } else {
           pushToast(
             res.dismissed ? `已清理 ${res.dismissed} 条失败记录（媒体文件未改动）` : '暂无可清理的失败记录',
@@ -1084,6 +1153,31 @@ function CloudDownloads({
     },
     [authUser, isBossMode, transportCfg.mode, captureSession, pushToast, fetchList],
   );
+
+  const handleClearFailedLocalCopies = useCallback(async () => {
+    if (!isAdmin || !authUser || actionLockRef.current || isBossMode || transportCfg.mode === 'demo') return;
+    const isSameSession = captureSession();
+    actionLockRef.current = true;
+    setClearingLocalCopies(true);
+    try {
+      const res = await clearFailedLocalCopies();
+      if (!mountedRef.current || !isSameSession()) return;
+      transfersChanged();
+      pushToast(
+        res.cleared > 0
+          ? `已清除 ${res.cleared} 条本地转存失败记录（未删除任何影片文件）`
+          : '暂无可清除的本地转存失败记录',
+        'accent',
+      );
+      await refreshFailedLocalCopies();
+    } catch {
+      if (!mountedRef.current || !isSameSession()) return;
+      pushToast('清除本地转存失败记录未完成，请稍后重试', 'danger');
+    } finally {
+      actionLockRef.current = false;
+      if (mountedRef.current) setClearingLocalCopies(false);
+    }
+  }, [isAdmin, authUser, isBossMode, transportCfg.mode, captureSession, pushToast, refreshFailedLocalCopies]);
 
   const executeRemoteCancel = useCallback(
     async (task: DownloadTask) => {
@@ -1365,7 +1459,7 @@ function CloudDownloads({
                   showFinished={Boolean(data?.completed_view)}
                   showLocal={isAdmin}
                   savedCount={data?.saved_count}
-                  cloudCount={(data?.counts?.active ?? 0) + (data?.counts?.review ?? 0)}
+                  cloudCount={data?.review_counts?.failed ?? 0}
                 />
               )}
               {canDownload && !isLinksView && !showOnboarding && (
@@ -2017,6 +2111,96 @@ function CloudDownloads({
                   </div>
                 )}
 
+                {/* 待处理顶部人话诊断与一键清理栏 */}
+                {!isBossMode && tab === 'review' && data.can_download && transportCfg.mode !== 'demo' && (() => {
+                  const ownedReviewCount =
+                    typeof data.already_in_library_review_count === 'number'
+                      ? data.already_in_library_review_count
+                      : data.items.filter((t) => t.library_owned === true).length;
+                  const clearableCount = data.clearable_review_count ?? data.review_counts?.failed ?? 0;
+                  if (ownedReviewCount <= 0 && clearableCount <= 0 && failedLocalCopyCount <= 0) {
+                    return null;
+                  }
+                  return (
+                    <div className="space-y-2 rounded-xl border border-white/[0.09] bg-black/25 p-3 text-xs">
+                      {ownedReviewCount > 0 && (
+                        <div className="flex flex-wrap items-center justify-between gap-2.5">
+                          <div className="flex items-center gap-2 text-emerald-200/95">
+                            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                            <span>
+                              检测到 <strong className="font-semibold text-white tabular-nums">{ownedReviewCount}</strong> 条失败记录对应的影片其实已在片库在线（网盘端任务移除后遗留）
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={loading || anyBusy}
+                            onClick={() => void executeReviewBatch('reconcile_owned')}
+                            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl bg-emerald-400 px-3 text-xs font-semibold text-slate-950 hover:bg-emerald-300 disabled:opacity-50 cursor-pointer"
+                          >
+                            {batchReviewBusy === 'reconcile_owned' ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                            )}
+                            <span>
+                              {batchReviewBusy === 'reconcile_owned'
+                                ? '核销中…'
+                                : `一键核销已入库记录 (${ownedReviewCount})`}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+
+                      {clearableCount > 0 && (
+                        <div className={`flex flex-wrap items-center justify-between gap-2.5 ${ownedReviewCount > 0 ? 'pt-2 border-t border-white/[0.06]' : ''}`}>
+                          <div className="text-[var(--text-dim)] leading-relaxed">
+                            当前有 <strong className="text-white tabular-nums">{clearableCount}</strong> 条失败或缺失的下载记录可清理
+                            <span className="ml-1.5 text-white/45">· 仅移除失败记录，绝不删除任何已下载影片</span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={loading || anyBusy}
+                            onClick={() => void executeReviewBatch('dismiss_failed')}
+                            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-[rgba(239,68,68,0.4)] bg-[rgba(239,68,68,0.12)] px-3 text-xs font-medium text-rose-200 hover:bg-[rgba(239,68,68,0.2)] disabled:opacity-50 cursor-pointer"
+                          >
+                            {batchReviewBusy === 'dismiss_failed' ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-3.5 w-3.5" />
+                            )}
+                            <span>
+                              {batchReviewBusy === 'dismiss_failed'
+                                ? '清理中…'
+                                : `一键清理全部失败记录 (${clearableCount})`}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+
+                      {failedLocalCopyCount > 0 && (
+                        <div className={`flex flex-wrap items-center justify-between gap-2.5 ${(ownedReviewCount > 0 || clearableCount > 0) ? 'pt-2 border-t border-white/[0.06]' : ''}`}>
+                          <div className="text-amber-200/90">
+                            另有 <strong className="font-semibold text-white tabular-nums">{failedLocalCopyCount}</strong> 条历史本地转存失败记录占用了待处理提醒
+                          </div>
+                          <button
+                            type="button"
+                            disabled={loading || anyBusy}
+                            onClick={() => void handleClearFailedLocalCopies()}
+                            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/15 px-3 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50 cursor-pointer"
+                          >
+                            {clearingLocalCopies ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-3.5 w-3.5" />
+                            )}
+                            <span>{clearingLocalCopies ? '清除中…' : '一键清除转存失败记录'}</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {/* Ready-to-confirm arrivals banner on Active tab */}
                 {!isBossMode && tab === 'active' && data.can_download && transportCfg.mode !== 'demo' && (data.arrival_candidates ?? 0) > 0 && (
                   <div
@@ -2396,6 +2580,14 @@ function CloudDownloads({
                                   >
                                     {stateMeta.label}
                                   </span>
+                                  {!isBossMode && task.library_owned && (
+                                    <span
+                                      title={task.library_summary || '该影片已在片库在线，可直接播放'}
+                                      className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/18 border border-emerald-400/35 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-300"
+                                    >
+                                      ✓ 片库已在线
+                                    </span>
+                                  )}
                                   {task.priority > 0 && (
                                     <span
                                       title="优先下载"
@@ -2409,6 +2601,16 @@ function CloudDownloads({
                                 {/* Compact single metadata + inline hint line */}
                                 <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11.5px] text-[var(--text-dim)]">
                                   {!isBossMode && <span className="text-white/65">{routeSummary}</span>}
+                                  {!isBossMode && task.intent?.rule && /(?:自动|切入|转入|备用)/.test(task.intent.rule) && (
+                                    <span className="rounded-md bg-white/[0.06] px-1.5 py-0.2 text-[10.5px] text-white/70">
+                                      {task.intent.rule}
+                                    </span>
+                                  )}
+                                  {!isBossMode && task.library_summary && (
+                                    <span className="text-emerald-300/90 font-medium">
+                                      · {task.library_summary}
+                                    </span>
+                                  )}
                                   {(checkedAtLabel || updatedLabel) && (
                                     <span className="tabular-nums text-white/35">
                                       {checkedAtLabel || updatedLabel}
@@ -2421,7 +2623,9 @@ function CloudDownloads({
                                       className={`max-w-full truncate text-left hover:underline cursor-pointer ${
                                         stateMeta.tone === 'danger' || isProviderUnavailable
                                           ? 'text-[var(--danger)]'
-                                          : 'text-[var(--gold)]/90'
+                                          : task.state === 'waiting_quota'
+                                            ? 'text-[var(--text-dim)]'
+                                            : 'text-[var(--gold)]/90'
                                       }`}
                                       title={shortHint}
                                     >

@@ -115,7 +115,7 @@ import {
   selectFocusedIntakeFeed,
 } from '@/components/FeedSyncStatus';
 
-type MainMode = 'radar' | 'pool' | 'tombstones';
+type MainMode = 'radar' | 'pool' | 'manage' | 'tombstones';
 type PoolView = 'cards' | 'swipe';
 type PoolDecision = 'want' | 'tombstone' | 'defer' | 'cancel' | 'undo' | 'revert' | 'promote';
 type PoolLink = NonNullable<PoolItem['links']>[number] & {
@@ -1667,22 +1667,33 @@ export const RadarPage: React.FC = () => {
   const facetKey = [gapParam ?? '-', age, period].join('|');
   const hasActorParam = Boolean(Number(searchParams.get('actor_id') || 0));
   const rawUrlMode = searchParams.get('mode');
+  const rawUrlTab = searchParams.get('tab');
   const parsedUrlState = parsePoolStateParam(searchParams.get('state'));
   const urlChannelParam = searchParams.get('channel');
   const focusKey = searchParams.get('key')?.trim().slice(0, 96);
   const initialMode: MainMode = hasActorParam
     ? 'radar'
-    : (rawUrlMode === 'radar' || rawUrlMode === 'pool' || rawUrlMode === 'tombstones')
+    : (rawUrlMode === 'radar' || rawUrlMode === 'pool' || rawUrlMode === 'manage' || rawUrlMode === 'tombstones')
       ? rawUrlMode
-      : parsedUrlState !== undefined
-        ? 'pool'
-        : isPicksRoute
-          ? 'pool'
-          : 'radar';
+      : rawUrlTab === 'manage'
+        ? 'manage'
+        : rawUrlTab === 'tombstones'
+          ? 'tombstones'
+          : rawUrlTab === 'radar'
+            ? 'radar'
+            : rawUrlTab === 'pool' || rawUrlTab === 'wanted'
+              ? 'pool'
+              : parsedUrlState !== undefined
+                ? 'pool'
+                : isPicksRoute
+                  ? 'pool'
+                  : 'radar';
   const rawSnap = authUser && !hasActorParam && navType === 'POP' && poolViewCache.get(authKey)?.facetKey === facetKey ? poolViewCache.get(authKey) : undefined;
-  const initialStateFilter = parsedUrlState !== undefined
-    ? parsedUrlState
-    : (rawSnap && rawSnap.mode === 'pool' ? rawSnap.stateFilter : 'review');
+  const initialStateFilter = rawUrlTab === 'wanted'
+    ? 'wanted'
+    : parsedUrlState !== undefined
+      ? parsedUrlState
+      : (rawSnap && rawSnap.mode === 'pool' ? rawSnap.stateFilter : 'review');
   const initialChannel = urlChannelParam !== null
     ? urlChannelParam
     : (rawSnap && rawSnap.stateFilter === initialStateFilter ? rawSnap.channel : '');
@@ -1721,6 +1732,7 @@ export const RadarPage: React.FC = () => {
   const [dispatchingReadyWanted, setDispatchingReadyWanted] = useState<'' | 'page' | 'all'>('');
   const [batchDispatchProvider, setBatchDispatchProvider] = useState('');
   const [actorStripExpanded, setActorStripExpanded] = useState(false);
+  const [manageActorSearch, setManageActorSearch] = useState('');
   const [syncingFeedKey, setSyncingFeedKey] = useState('');
   const [checkingFeedStatus, setCheckingFeedStatus] = useState(false);
   const feedSyncReqRef = React.useRef(0);
@@ -1834,7 +1846,7 @@ export const RadarPage: React.FC = () => {
     queryKey: ['v1-pool-intake', authKey, transportCfg.serverBase, 0],
     queryFn: ({ signal }) =>
       transport.request<PoolIntakeResponse>('/api/v1/pool/intake?offset=0&limit=20', { signal }),
-    enabled: (mode === 'pool' || mode === 'radar') && canOpenShelf && !bossMode,
+    enabled: (mode === 'pool' || mode === 'radar' || mode === 'manage') && canOpenShelf && !bossMode,
     retry: false,
     staleTime: 15_000,
     gcTime: 0,
@@ -1991,9 +2003,10 @@ export const RadarPage: React.FC = () => {
   const syncPicksUrl = (nextMode: MainMode, nextState: string, nextChannel: string) => {
     const next = new URLSearchParams();
     if (nextMode === 'radar') {
-      if (isPicksRoute) next.set('mode', 'radar');
-      else next.set('mode', 'radar');
+      next.set('mode', 'radar');
       if (actorId > 0) next.set('actor_id', String(actorId));
+    } else if (nextMode === 'manage') {
+      next.set('mode', 'manage');
     } else if (nextMode === 'tombstones') {
       next.set('mode', 'tombstones');
     } else {
@@ -2017,23 +2030,32 @@ export const RadarPage: React.FC = () => {
     const params = new URLSearchParams(location.search);
     const nextHasActor = Boolean(Number(params.get('actor_id') || 0));
     const nextUrlMode = params.get('mode');
+    const nextUrlTab = params.get('tab');
     const nextUrlState = parsePoolStateParam(params.get('state'));
     const nextUrlChannel = params.get('channel');
     const nextMode: MainMode = nextHasActor
       ? 'radar'
-      : (nextUrlMode === 'radar' || nextUrlMode === 'pool' || nextUrlMode === 'tombstones')
+      : (nextUrlMode === 'radar' || nextUrlMode === 'pool' || nextUrlMode === 'manage' || nextUrlMode === 'tombstones')
         ? nextUrlMode
-        : nextUrlState !== undefined
-          ? 'pool'
-          : location.pathname.startsWith('/library/picks')
-            ? 'pool'
-            : 'radar';
+        : nextUrlTab === 'manage'
+          ? 'manage'
+          : nextUrlTab === 'tombstones'
+            ? 'tombstones'
+            : nextUrlTab === 'radar'
+              ? 'radar'
+              : nextUrlTab === 'pool' || nextUrlTab === 'wanted'
+                ? 'pool'
+                : nextUrlState !== undefined
+                  ? 'pool'
+                  : location.pathname.startsWith('/library/picks')
+                    ? 'pool'
+                    : 'radar';
     setMode(nextMode);
     if (nextHasActor) {
       setActorId(Number(params.get('actor_id') || 0) || 0);
     }
     if (nextMode === 'pool') {
-      const targetState = nextUrlState !== undefined ? nextUrlState : 'review';
+      const targetState = nextUrlTab === 'wanted' ? 'wanted' : (nextUrlState !== undefined ? nextUrlState : 'review');
       const targetChannel = nextUrlChannel !== null ? nextUrlChannel : '';
       const snap = authUser && navType === 'POP' ? poolViewCache.get(authKey) : undefined;
       const matchedSnap = snap && snap.facetKey === facetKey && snap.stateFilter === targetState && snap.channel === targetChannel ? snap : undefined;
@@ -4182,7 +4204,30 @@ export const RadarPage: React.FC = () => {
                 {Boolean(poolSearch) && <span className="size-1.5 rounded-full bg-[var(--ink)]" aria-hidden="true" />}
               </GlassCapsule>
             </>
-          ) : mode === 'tombstones' ? null : (
+          ) : mode === 'tombstones' ? null : mode === 'manage' ? (
+            <>
+              <GlassCapsule
+                size="sm"
+                active={drawer === 'subscribe'}
+                aria-expanded={drawer === 'subscribe'}
+                disabled={saving}
+                onClick={() => {
+                  setRadarMenuOpen(false);
+                  openDrawer('subscribe');
+                }}
+              >
+                <Plus className="size-3.5" /> 添加订阅
+              </GlassCapsule>
+              <GlassCapsule
+                size="sm"
+                disabled={checkingFeedStatus || Boolean(syncingFeedKey) || transport.isDemoMode()}
+                onClick={() => void handleCheckIntakeStatus()}
+              >
+                <RefreshCw className={`size-3.5 ${checkingFeedStatus || fetchingPoolIntake ? 'animate-spin' : ''}`} />
+                检查来源状态
+              </GlassCapsule>
+            </>
+          ) : (
             <>
               <GlassCapsule size="sm" active={drawer === 'subscribe'} aria-expanded={drawer === 'subscribe'} disabled={saving}
                 onClick={() => { setRadarMenuOpen(false); openDrawer('subscribe'); }}>
@@ -4276,19 +4321,23 @@ export const RadarPage: React.FC = () => {
         </div>
       </header>
 
-      {/* 订阅工作台主导航：新片动态 / 我的订阅 / 想看清单 + 右侧跳过历史 */}
+      {/* 订阅工作台主导航：待挑片单 / 演员查缺 / 想看清单 / 订阅管理 + 右侧跳过历史 */}
       {(() => {
         const reviewBadge = typeof poolSummary?.review === 'number' ? poolSummary.review : pendingCount;
-        const followBadge = actors.size + workSubscriptions.length + creatorSubscriptions.length;
+        const actorCountBadge = actors.size;
         const wantedBadge =
           typeof poolSummary?.wanted === 'number'
             ? poolSummary.wanted
             : typeof poolRes?.counts?.wanted === 'number'
               ? poolRes.counts.wanted
               : undefined;
+        const extFeedCount = quickFeeds.filter((f) => f.channel !== 'actor_radar').length;
+        const totalManageCount =
+          extFeedCount + actors.size + workSubscriptions.length + creatorSubscriptions.length;
         const isReviewTabActive = mode === 'pool' && stateFilter !== 'wanted';
         const isRadarTabActive = mode === 'radar';
         const isWantedTabActive = mode === 'pool' && stateFilter === 'wanted';
+        const isManageTabActive = mode === 'manage';
         const isTombstoneTabActive = mode === 'tombstones';
         return (
           <nav
@@ -4316,7 +4365,7 @@ export const RadarPage: React.FC = () => {
                     : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06]'
                 }`}
               >
-                <span>新片动态</span>
+                <span>待挑片单</span>
                 {typeof reviewBadge === 'number' && reviewBadge > 0 ? (
                   <span
                     className={`rounded-full px-1.5 py-0.2 text-[11px] tabular-nums ${
@@ -4338,14 +4387,14 @@ export const RadarPage: React.FC = () => {
                     : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06]'
                 }`}
               >
-                <span>我的订阅</span>
-                {followBadge > 0 ? (
+                <span>演员查缺</span>
+                {actorCountBadge > 0 ? (
                   <span
                     className={`rounded-full px-1.5 py-0.2 text-[11px] tabular-nums ${
                       isRadarTabActive ? 'bg-black/20 text-white' : 'bg-white/10 text-white/80'
                     }`}
                   >
-                    {followBadge}
+                    {actorCountBadge}
                   </span>
                 ) : null}
               </button>
@@ -4368,6 +4417,28 @@ export const RadarPage: React.FC = () => {
                     }`}
                   >
                     {wantedBadge}
+                  </span>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={isManageTabActive}
+                onClick={() => switchTab('manage')}
+                className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition-all whitespace-nowrap ${
+                  isManageTabActive
+                    ? 'bg-[var(--accent)] text-[var(--on-accent)] shadow-sm'
+                    : 'text-[var(--text-dim)] hover:text-white hover:bg-white/[0.06]'
+                }`}
+              >
+                <span>订阅管理</span>
+                {totalManageCount > 0 ? (
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 text-[11px] tabular-nums ${
+                      isManageTabActive ? 'bg-black/20 text-white' : 'bg-white/10 text-white/80'
+                    }`}
+                  >
+                    {totalManageCount}
                   </span>
                 ) : null}
               </button>
@@ -5097,6 +5168,9 @@ export const RadarPage: React.FC = () => {
                 onConfirmed={() => {
                   void refreshPoolAndRadar();
                 }}
+                onMutated={() => {
+                  void refreshPoolAndRadar();
+                }}
                 pushToast={pushToast}
               />
             </div>
@@ -5237,6 +5311,9 @@ export const RadarPage: React.FC = () => {
                   });
                 }}
                 onConfirmed={() => {
+                  void refreshPoolAndRadar();
+                }}
+                onMutated={() => {
                   void refreshPoolAndRadar();
                 }}
                 pushToast={pushToast}
@@ -5715,48 +5792,503 @@ export const RadarPage: React.FC = () => {
         </section>
       )}
 
+      {mode === 'manage' && (
+        <section className="relative space-y-5 scroll-mt-24">
+          {subscriptionError && (
+            <GlassCapsule onClick={() => void reloadSubscriptions()}>订阅读取失败，点击重试</GlassCapsule>
+          )}
+
+          {/* ① 外部订阅源与频道 */}
+          <div className="glass-card p-4 sm:p-5 space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-white">外部订阅源与频道</h2>
+                <p className="text-xs text-[var(--text-dim)] mt-0.5">
+                  已接入的 RSS、榜单及插件推送来源，新片会自动进入「待挑片单」
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <GlassCapsule
+                  size="sm"
+                  disabled={checkingFeedStatus || Boolean(syncingFeedKey) || transport.isDemoMode()}
+                  onClick={() => void handleCheckIntakeStatus()}
+                >
+                  <RefreshCw className={`size-3.5 ${checkingFeedStatus || fetchingPoolIntake ? 'animate-spin' : ''}`} />
+                  核对状态
+                </GlassCapsule>
+                {isAdmin && (
+                  <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=plugins')}>
+                    管理订阅插件 ›
+                  </GlassCapsule>
+                )}
+              </div>
+            </div>
+
+            {(() => {
+              const extFeeds = quickFeeds.filter((f) => f.channel !== 'actor_radar');
+              if (extFeeds.length === 0) {
+                return (
+                  <div className="rounded-2xl border border-white/[0.07] bg-white/[0.02] px-4 py-6 text-center text-xs text-[var(--text-dim)] space-y-2">
+                    <p>暂未接入外部 RSS 或插件订阅源。</p>
+                    {isAdmin && (
+                      <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=plugins')}>
+                        前往插件与订阅源设置 ›
+                      </GlassCapsule>
+                    )}
+                  </div>
+                );
+              }
+              return (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {extFeeds.map((feed) => {
+                    const sync = feed.sync;
+                    const health = normalizeSourceHealth(sync?.health);
+                    const healthDesc = health ? describeSourceHealth(health) : null;
+                    const isFeedBusy = syncingFeedKey === feed.key;
+                    const lastTime = formatHealthClock(sync?.last_sync_at || sync?.last_ok_at || feed.last_seen);
+                    const relTime = formatHealthRelativeTime(sync?.last_sync_at || sync?.last_ok_at || feed.last_seen);
+                    const enabled = sync?.enabled !== false;
+                    return (
+                      <div
+                        key={feed.key}
+                        className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-3.5 flex flex-col justify-between gap-3"
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <strong className="text-sm font-semibold text-white truncate">
+                                  {sanitizeSourceLabel(feed.label)}
+                                </strong>
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10.5px] font-medium ${
+                                    !enabled
+                                      ? 'bg-white/10 text-white/50'
+                                      : healthDesc?.tone === 'danger'
+                                        ? 'bg-[var(--danger)]/15 text-[var(--danger)]'
+                                        : healthDesc?.tone === 'warn'
+                                          ? 'bg-[var(--gold)]/15 text-[var(--gold)]'
+                                          : 'bg-emerald-500/15 text-emerald-300'
+                                  }`}
+                                >
+                                  {!enabled ? '已停用' : healthDesc?.statusLabel || '已启用'}
+                                </span>
+                              </div>
+                              <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-[var(--text-dim)] tabular-nums">
+                                <span>待挑 {feed.review ?? 0} 部 · 累计 {feed.total ?? 0} 部</span>
+                                {(relTime || lastTime) && (
+                                  <span title={lastTime || undefined}>
+                                    上次同步 {relTime || lastTime}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                          {sync?.last_summary ? (
+                            <p className="text-[11px] text-white/60 line-clamp-1">
+                              {sanitizeHealthText(sync.last_summary)}
+                            </p>
+                          ) : null}
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
+                          <div className="flex items-center gap-1.5">
+                            {sync?.can_sync && !transport.isDemoMode() && (
+                              <GlassCapsule
+                                size="sm"
+                                disabled={Boolean(syncingFeedKey) || checkingFeedStatus}
+                                onClick={() => void handleSyncIntakeFeed(feed)}
+                              >
+                                <RefreshCw className={`size-3 ${isFeedBusy ? 'animate-spin' : ''}`} />
+                                {isFeedBusy ? '同步中…' : '立即同步'}
+                              </GlassCapsule>
+                            )}
+                            {sync?.can_configure && !transport.isDemoMode() && (
+                              <button
+                                type="button"
+                                disabled={Boolean(syncingFeedKey) || checkingFeedStatus}
+                                onClick={() => void handleToggleFeedSchedule(feed)}
+                                className="px-2.5 py-1 rounded-full border border-white/[0.08] bg-white/[0.03] text-[11px] text-[var(--text-dim)] hover:text-white cursor-pointer disabled:opacity-50"
+                              >
+                                {formatFeedScheduleLabel(sync.schedule_mode)}
+                              </button>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOffset(0);
+                              setChannel(feed.channel || '');
+                              setStateFilter('review');
+                              setReviewedIds([]);
+                              exitBatch();
+                              setMode('pool');
+                              syncPicksUrl('pool', 'review', feed.channel || '');
+                            }}
+                            className="text-xs font-medium text-[var(--ink)] hover:underline cursor-pointer"
+                          >
+                            查看待挑片单 →
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+          </div>
+
+          {/* ② 追更女优名单 */}
+          <div className="glass-card p-4 sm:p-5 space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div>
+                <h2 className="text-sm font-semibold text-white">
+                  追更女优名单 <span className="ml-1 text-xs font-normal text-[var(--text-dim)] tabular-nums">({actors.size} 位)</span>
+                </h2>
+                <p className="text-xs text-[var(--text-dim)] mt-0.5">
+                  点击任意女优即可进入「演员查缺」查看她的全部新作与缺片
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {actorEntries.length > 0 && (
+                  <label className="flex items-center gap-1.5 rounded-full border border-[var(--stroke)] bg-[var(--bg-root)]/55 px-3 py-1.5 text-xs focus-within:border-[var(--ink)]">
+                    <Search className="size-3.5 text-[var(--text-dim)]" />
+                    <input
+                      type="search"
+                      aria-label="筛选已追更女优"
+                      placeholder="搜已追更女优…"
+                      value={manageActorSearch}
+                      onChange={(e) => setManageActorSearch(e.target.value)}
+                      className="w-32 sm:w-40 bg-transparent text-xs text-white outline-none placeholder:text-[var(--text-faint)]"
+                    />
+                    {manageActorSearch && (
+                      <button
+                        type="button"
+                        aria-label="清空女优搜索"
+                        onClick={() => setManageActorSearch('')}
+                        className="text-[var(--text-dim)] hover:text-white cursor-pointer"
+                      >
+                        <X className="size-3" />
+                      </button>
+                    )}
+                  </label>
+                )}
+                <GlassCapsule
+                  size="sm"
+                  disabled={saving}
+                  onClick={() => {
+                    setKind('actor');
+                    openDrawer('subscribe');
+                  }}
+                >
+                  <Plus className="size-3.5" /> 添加追更女优
+                </GlassCapsule>
+              </div>
+            </div>
+
+            {(() => {
+              const needle = manageActorSearch.trim().toLowerCase();
+              const filteredActors = needle
+                ? actorEntries.filter(({ name }) => name.toLowerCase().includes(needle))
+                : actorEntries;
+              if (actorEntries.length === 0) {
+                return (
+                  <div className="rounded-2xl border border-white/[0.07] bg-white/[0.02] px-4 py-6 text-center text-xs text-[var(--text-dim)]">
+                    还没有追更的女优，点右上角「添加追更女优」开始追踪新作与缺片。
+                  </div>
+                );
+              }
+              if (filteredActors.length === 0) {
+                return (
+                  <div className="rounded-2xl border border-white/[0.07] bg-white/[0.02] px-4 py-6 text-center text-xs text-[var(--text-dim)]">
+                    没有找到匹配「{manageActorSearch.trim()}」的追更女优。
+                  </div>
+                );
+              }
+              return (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {filteredActors.map(({ name, follow: f, subscription }) => (
+                    <div
+                      key={name}
+                      className="flex items-center justify-between gap-2.5 rounded-2xl border border-white/[0.08] bg-white/[0.025] hover:border-[var(--stroke-hi)] px-3 py-2.5 transition-colors"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActorId(f.actor_id, name);
+                          setRadarTab('all');
+                          switchTab('radar');
+                        }}
+                        className="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer"
+                      >
+                        <span className="relative grid size-9 shrink-0 place-items-center rounded-full bg-[var(--bg-root)]/70 text-xs font-medium text-white/90">
+                          {name.slice(0, 1)}
+                          {f.avatar && !failedAvatars.has(f.avatar) && (
+                            <img
+                              src={transport.resolveMediaUrl(f.avatar)}
+                              loading="lazy"
+                              alt=""
+                              className="absolute inset-0 size-full rounded-full object-cover object-top"
+                              onError={() => setFailedAvatars((prev) => new Set(prev).add(f.avatar!))}
+                            />
+                          )}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <strong className="block truncate text-xs font-semibold text-white">
+                            {name}
+                          </strong>
+                          <span className="block truncate text-[11px] text-[var(--text-dim)] tabular-nums mt-0.5">
+                            {f.total_count > 0
+                              ? `已收 ${f.owned_count} · 缺 ${f.missing_count} · 去查缺 →`
+                              : f.owned_count > 0
+                                ? `已收 ${f.owned_count} 部 · 去查缺 →`
+                                : '点击进入演员查缺 →'}
+                          </span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving || transport.isDemoMode()}
+                        aria-label={`取消追更 ${name}`}
+                        title="取消追更"
+                        onClick={() => void cancelFollow(name, subscription, f.actor_id)}
+                        className="shrink-0 rounded-full border border-white/[0.08] px-2.5 py-1 text-[11px] text-[var(--text-dim)] hover:border-[var(--danger)]/40 hover:bg-[var(--danger)]/15 hover:text-rose-200 cursor-pointer disabled:opacity-50"
+                      >
+                        取消追更
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
+          </div>
+
+          {/* ③ 系列 / 片商 / 关键词追更 & 网黄创作者关注 */}
+          <div className="glass-card p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-white">
+                  系列 / 片商 / 关键词追更与网黄关注
+                  <span className="ml-1.5 text-xs font-normal text-[var(--text-dim)] tabular-nums">
+                    ({workSubscriptions.length + creatorSubscriptions.length} 项)
+                  </span>
+                </h2>
+                <p className="text-xs text-[var(--text-dim)] mt-0.5">
+                  按系列、片商、关键词或国产/网黄创作者自动发现新片，推送到「待挑片单」
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <GlassCapsule
+                  size="sm"
+                  disabled={saving}
+                  onClick={() => {
+                    setKind('series');
+                    openDrawer('subscribe');
+                  }}
+                >
+                  <Plus className="size-3.5" /> 添加规则追更
+                </GlassCapsule>
+                <GlassCapsule size="sm" onClick={() => navigate('/influencers')}>
+                  国产/网黄管理 ›
+                </GlassCapsule>
+              </div>
+            </div>
+
+            {workSubscriptions.length === 0 && creatorSubscriptions.length === 0 ? (
+              <div className="rounded-2xl border border-white/[0.07] bg-white/[0.02] px-4 py-6 text-center text-xs text-[var(--text-dim)]">
+                暂无系列、片商、关键词追更或网黄关注。
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {!!workSubscriptions.length && (
+                  <div className="space-y-2">
+                    <div className="text-xs font-medium text-white/75">
+                      系列 / 片商 / 关键词（{workSubscriptions.length}）
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 min-[390px]:grid-cols-2 lg:grid-cols-3">
+                      {workSubscriptions.map((sub) => {
+                        const meta = resolveSubStatus(sub.kind, sub);
+                        const cardSyncing = syncing && syncTargetActorId === 0;
+                        const attemptText = formatSyncTime(meta.lastAttempt);
+                        const okTimeText = formatSyncTime(meta.lastAttempt || meta.lastSync);
+                        return (
+                          <div
+                            key={sub.id}
+                            className={`flex min-w-0 flex-col gap-1 rounded-2xl border px-3 py-2.5 text-xs ${
+                              cardSyncing
+                                ? 'border-[var(--stroke-hi)] bg-[var(--soft)]'
+                                : meta.status === 'error'
+                                  ? 'border-[var(--danger)]/35 bg-[var(--danger)]/10'
+                                  : meta.status === 'partial'
+                                    ? 'border-[var(--gold)]/35 bg-[var(--gold)]/10'
+                                    : 'border-[var(--stroke)] bg-white/[0.025]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                                <span className="shrink-0 rounded-full bg-[var(--soft)] px-2 py-0.5 text-[11px] text-[var(--ink)]">
+                                  {kindLabel(sub.kind)}
+                                </span>
+                                <strong className="truncate text-[var(--text-primary)]" title={sub.target_value}>
+                                  {sub.target_value}
+                                </strong>
+                                <span className="shrink-0 text-[11px] text-[var(--text-dim)]">
+                                  {sub.mode === 'new_only' ? '新作' : '历史'}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={saving || transport.isDemoMode()}
+                                aria-label={`取消追更 ${sub.target_value}`}
+                                title="取消追更"
+                                className="grid size-6 shrink-0 place-items-center rounded-full text-[var(--text-dim)] hover:bg-[var(--danger)]/25 hover:text-[var(--text-primary)] cursor-pointer"
+                                onClick={() => void cancelFollow(sub.target_value, sub)}
+                              >
+                                <X className="size-3.5" />
+                              </button>
+                            </div>
+                            <div className="min-w-0 text-[11px] leading-4 tabular-nums">
+                              {cardSyncing ? (
+                                <span className="inline-flex items-center gap-1 text-[var(--ink)]">
+                                  <RefreshCw className="size-3 animate-spin shrink-0" /> 正在检查…
+                                </span>
+                              ) : meta.status === 'never' ? (
+                                <span className="text-[var(--text-dim)]">未检查</span>
+                              ) : meta.status === 'ok' ? (
+                                <span className="block truncate text-[var(--text-dim)]">
+                                  {okTimeText ? `上次 ${okTimeText}` : '已完成'}
+                                  {meta.lastAdded
+                                    ? ` · +${meta.lastAdded} 待挑`
+                                    : meta.lastFetched != null
+                                      ? ` · 本轮返回 ${meta.lastFetched} 条`
+                                      : ''}
+                                </span>
+                              ) : meta.status === 'partial' ? (
+                                <span className="block truncate text-[var(--gold)]">
+                                  部分结果{attemptText ? ` · ${attemptText}` : ''}
+                                </span>
+                              ) : (
+                                <span className="block truncate text-[var(--danger)]">
+                                  检查失败{attemptText ? ` · ${attemptText}` : ''}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {!!creatorSubscriptions.length && (
+                  <div className="space-y-2">
+                    <div className="text-xs font-medium text-white/75">
+                      国产/网黄关注（{creatorSubscriptions.length} 位）
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                      {creatorSubscriptions.map((sub) => {
+                        const meta = resolveSubStatus('creator', sub);
+                        const cardSyncing = syncing && syncTargetActorId === 0;
+                        const attemptText = formatSyncTime(meta.lastAttempt);
+                        const okTimeText = formatSyncTime(meta.lastAttempt || meta.lastSync);
+                        return (
+                          <div
+                            key={`manage-creator-${sub.id}-${sub.target_value}`}
+                            className={`flex min-w-0 flex-col gap-1 rounded-2xl border px-3 py-2.5 text-xs ${
+                              cardSyncing
+                                ? 'border-[var(--stroke-hi)] bg-[var(--soft)]'
+                                : meta.status === 'error'
+                                  ? 'border-[var(--danger)]/35 bg-[var(--danger)]/10'
+                                  : meta.status === 'partial'
+                                    ? 'border-[var(--gold)]/35 bg-[var(--gold)]/10'
+                                    : 'border-[var(--stroke)] bg-white/[0.025]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span className="shrink-0 rounded-full bg-white/[0.08] px-2 py-0.5 text-[10px] text-[var(--text-dim)]">
+                                  网黄创作者
+                                </span>
+                                <strong className="truncate text-[var(--text-primary)]" title={sub.target_value}>
+                                  {sub.target_value}
+                                </strong>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {isAdmin && (meta.status === 'error' || meta.status === 'partial') && meta.unconfiguredCreator && (
+                                  <button
+                                    type="button"
+                                    className="cursor-pointer text-[11px] text-[var(--ink)] hover:underline"
+                                    onClick={() => navigate('/admin?tab=plugins')}
+                                  >
+                                    去配置
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={saving || transport.isDemoMode()}
+                                  aria-label={`取消关注 ${sub.target_value}`}
+                                  title="取消关注"
+                                  className="grid size-6 place-items-center rounded-full text-[var(--text-dim)] hover:bg-[var(--danger)]/25 hover:text-[var(--text-primary)] cursor-pointer"
+                                  onClick={() => void cancelFollow(sub.target_value, sub)}
+                                >
+                                  <X className="size-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                            <div className="min-w-0 text-[11px] leading-4 tabular-nums">
+                              {cardSyncing ? (
+                                <span className="inline-flex items-center gap-1 text-[var(--ink)]">
+                                  <RefreshCw className="size-3 animate-spin shrink-0" /> 正在检查…
+                                </span>
+                              ) : meta.status === 'never' ? (
+                                <span className="text-[var(--text-dim)]">未检查</span>
+                              ) : meta.status === 'ok' ? (
+                                <span className="block truncate text-[var(--text-dim)]">
+                                  {okTimeText ? `上次 ${okTimeText}` : '已完成'}
+                                  {meta.lastAdded
+                                    ? ` · +${meta.lastAdded} 待挑`
+                                    : meta.lastFetched != null
+                                      ? ` · 本轮返回 ${meta.lastFetched} 条`
+                                      : ''}
+                                </span>
+                              ) : meta.status === 'partial' ? (
+                                <span className="block truncate text-[var(--gold)]">
+                                  部分结果{attemptText ? ` · ${attemptText}` : ''}
+                                </span>
+                              ) : (
+                                <span className="block truncate text-[var(--danger)]">
+                                  {meta.unconfiguredCreator ? '未配置来源' : '检查失败'}
+                                  {attemptText ? ` · ${attemptText}` : ''}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* ④ 跳过历史 */}
+          <div className="glass-card p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-white">跳过历史</h2>
+              <p className="text-xs text-[var(--text-dim)] mt-0.5">
+                在「待挑片单」或「演员查缺」中跳过的作品会记录在这里，不会重复推送，随时可恢复
+              </p>
+            </div>
+            <GlassCapsule size="sm" onClick={() => switchTab('tombstones')}>
+              查看跳过历史 →
+            </GlassCapsule>
+          </div>
+        </section>
+      )}
+
       {mode === 'radar' && (
         <section className="relative space-y-2.5 scroll-mt-24">
-          {/* 订阅源动态 1 行状态横幅：打通我的订阅与新片动态 */}
-          {(() => {
-            const activeExtFeeds = quickFeeds.filter((f) => f.channel !== 'actor_radar');
-            const waitingReviewCount =
-              typeof poolSummary?.review === 'number' ? poolSummary.review : (pendingCount ?? 0);
-            if (activeExtFeeds.length === 0 && waitingReviewCount <= 0) return null;
-            const feedNamesPreview = activeExtFeeds
-              .slice(0, 3)
-              .map((f) => sanitizeSourceLabel(f.label))
-              .filter(Boolean)
-              .join(' · ');
-            return (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/[0.08] bg-white/[0.03] px-3.5 py-2 text-xs">
-                <div className="flex min-w-0 flex-wrap items-center gap-2 text-[var(--text-dim)]">
-                  <span className="rounded-full bg-[var(--soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink)] shrink-0">
-                    订阅源动态
-                  </span>
-                  {activeExtFeeds.length > 0 ? (
-                    <span className="truncate">
-                      已接入 {activeExtFeeds.length} 个订阅源
-                      {feedNamesPreview ? `（${feedNamesPreview}${activeExtFeeds.length > 3 ? ' 等' : ''}）` : ''}
-                    </span>
-                  ) : null}
-                  {waitingReviewCount > 0 ? (
-                    <span className="text-white/90">
-                      {activeExtFeeds.length > 0 ? '· ' : ''}
-                      已有 <strong className="text-[var(--ink)] tabular-nums">{waitingReviewCount}</strong> 部新片进入待挑选
-                    </span>
-                  ) : null}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => switchTab('pool', 'review')}
-                  className="shrink-0 inline-flex items-center gap-1 rounded-full bg-[var(--soft)] hover:brightness-110 px-3 py-1 text-[11px] font-medium text-[var(--ink)] transition-all cursor-pointer"
-                >
-                  {waitingReviewCount > 0 ? '去挑选 →' : '查看挑选列表 →'}
-                </button>
-              </div>
-            );
-          })()}
           {subscriptionError && <GlassCapsule onClick={() => void reloadSubscriptions()}>订阅读取失败，点击重试</GlassCapsule>}
           {activeJustSaved && (() => {
             const savedModeText = activeJustSaved.kind === 'actor' ? '全部作品' : activeJustSaved.mode === 'full_backfill' ? '补齐历史' : '仅追新作';
@@ -5805,12 +6337,12 @@ export const RadarPage: React.FC = () => {
                 <GlassCapsule
                   active={!actorId && !actorName}
                   className="shrink-0"
-                  title={`全部追更（${actors.size} 位演员${workSubscriptions.length + creatorSubscriptions.length > 0 ? ` · ${workSubscriptions.length + creatorSubscriptions.length} 项其他订阅` : ''}）`}
+                  title={`全部追更女优（${actors.size} 位）`}
                   onClick={() => { setActorId(0); setRadarTab('all'); }}
                 >
-                  <span>全部追更</span>
+                  <span>全部女优</span>
                   <span className="tabular-nums opacity-75">
-                    {actors.size}{workSubscriptions.length + creatorSubscriptions.length > 0 ? `+${workSubscriptions.length + creatorSubscriptions.length}` : ''}
+                    {actors.size}
                   </span>
                 </GlassCapsule>
                 {actorEntries.map(({ name, follow: f, subscription, meta }) => {
@@ -5958,148 +6490,6 @@ export const RadarPage: React.FC = () => {
               </div>
             );
           })()}
-
-          {!!workSubscriptions.length && (
-            <div className="grid grid-cols-1 gap-2 min-[390px]:grid-cols-2 lg:grid-cols-3">
-              {workSubscriptions.map(sub => {
-                const meta = resolveSubStatus(sub.kind, sub);
-                const cardSyncing = syncing && syncTargetActorId === 0;
-                const attemptText = formatSyncTime(meta.lastAttempt);
-                const okTimeText = formatSyncTime(meta.lastAttempt || meta.lastSync);
-                return (
-                  <div key={sub.id} className={`flex min-w-0 flex-col gap-1 rounded-2xl border px-3 py-2 text-xs ${
-                    cardSyncing
-                      ? 'border-[var(--stroke-hi)] bg-[var(--soft)]'
-                      : meta.status === 'error'
-                        ? 'border-[var(--danger)]/35 bg-[var(--danger)]/10'
-                        : meta.status === 'partial'
-                          ? 'border-[var(--gold)]/35 bg-[var(--gold)]/10'
-                          : 'border-[var(--stroke)] bg-[var(--card)]/70'
-                  }`}>
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="grid min-w-0 flex-1 grid-cols-[auto_1fr] items-center gap-x-1.5 gap-y-1 sm:flex">
-                        <span className="shrink-0 rounded-full bg-[var(--soft)] px-2 py-0.5 text-[11px] text-[var(--ink)]">
-                          {kindLabel(sub.kind)}
-                        </span>
-                        <strong className="col-span-2 row-start-1 line-clamp-2 break-all text-[var(--text-primary)] sm:block sm:truncate" title={sub.target_value}>{sub.target_value}</strong>
-                        <span className="shrink-0 text-[11px] text-[var(--text-dim)]">
-                          {sub.mode === 'new_only' ? '新作' : '历史'}
-                        </span>
-                      </div>
-                      <button type="button" disabled={saving || transport.isDemoMode()} aria-label={`取消追更 ${sub.target_value}`}
-                        title="取消追更"
-                        className="grid size-7 sm:size-6 shrink-0 place-items-center rounded-full text-[var(--text-dim)] hover:bg-[var(--danger)]/25 hover:text-[var(--text-primary)] cursor-pointer"
-                        onClick={() => void cancelFollow(sub.target_value, sub)}>
-                        <X className="size-3.5 sm:size-3" />
-                      </button>
-                    </div>
-                    <div className="min-w-0 text-[11px] leading-4 tabular-nums">
-                      {cardSyncing ? (
-                        <span className="inline-flex items-center gap-1 text-[var(--ink)]">
-                          <RefreshCw className="size-3 animate-spin shrink-0" /> 正在检查（全部追更）…
-                        </span>
-                      ) : meta.status === 'never' ? (
-                        <span className="text-[var(--text-dim)]">未检查</span>
-                      ) : meta.status === 'ok' ? (
-                        <span className="block truncate text-[var(--text-dim)]" title={meta.lastAttempt || meta.lastSync || undefined}>
-                          {okTimeText ? `上次 ${okTimeText}` : '已完成'}
-                          {meta.lastAdded
-                            ? ` · +${meta.lastAdded} 待审`
-                            : meta.lastFetched != null
-                              ? ` · 本轮返回 ${meta.lastFetched} 条`
-                              : ''}
-                        </span>
-                      ) : meta.status === 'partial' ? (
-                        <span className="block truncate text-[var(--gold)]">
-                          部分结果{attemptText ? ` · ${attemptText}` : ''}
-                          {meta.lastFetched != null ? ` · 本轮返回 ${meta.lastFetched} 条` : ''}
-                        </span>
-                      ) : (
-                        <span className="block truncate text-[var(--danger)]">
-                          检查失败{attemptText ? ` · ${attemptText}` : ''}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {!!creatorSubscriptions.length && (
-            <div className="space-y-2 rounded-2xl border border-[var(--stroke)] bg-[var(--card)]/50 p-3">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="text-[var(--text-dim)]">
-                  国产/网黄关注（<strong className="font-medium text-[var(--text-primary)]">{creatorSubscriptions.length}</strong> 位）
-                </span>
-                <button type="button" className="cursor-pointer text-[var(--ink)] hover:underline"
-                  onClick={() => navigate('/influencers')}>
-                  前往国产/网黄管理 ›
-                </button>
-              </div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                {creatorSubscriptions.map(sub => {
-                  const meta = resolveSubStatus('creator', sub);
-                  const cardSyncing = syncing && syncTargetActorId === 0;
-                  const attemptText = formatSyncTime(meta.lastAttempt);
-                  const okTimeText = formatSyncTime(meta.lastAttempt || meta.lastSync);
-                  return (
-                    <div key={`creator-${sub.id}-${sub.target_value}`} className={`flex min-w-0 flex-col gap-1 rounded-xl border px-3 py-2 text-xs ${
-                      cardSyncing
-                        ? 'border-[var(--stroke-hi)] bg-[var(--soft)]'
-                        : meta.status === 'error'
-                          ? 'border-[var(--danger)]/35 bg-[var(--danger)]/10'
-                          : meta.status === 'partial'
-                            ? 'border-[var(--gold)]/35 bg-[var(--gold)]/10'
-                            : 'border-[var(--stroke)] bg-[var(--bg-root)]/45'
-                    }`}>
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          <span className="shrink-0 rounded-full bg-[var(--stroke)] px-2 py-0.5 text-[10px] text-[var(--text-dim)]">
-                            来自国产/网黄
-                          </span>
-                          <strong className="truncate text-[var(--text-primary)]" title={sub.target_value}>{sub.target_value}</strong>
-                        </div>
-                        {isAdmin && (meta.status === 'error' || meta.status === 'partial') && meta.unconfiguredCreator && (
-                          <button type="button" className="shrink-0 cursor-pointer text-[11px] text-[var(--ink)] hover:underline"
-                            onClick={() => navigate('/admin?tab=plugins')}>
-                            去配置
-                          </button>
-                        )}
-                      </div>
-                      <div className="min-w-0 text-[11px] leading-4 tabular-nums">
-                        {cardSyncing ? (
-                          <span className="inline-flex items-center gap-1 text-[var(--ink)]">
-                            <RefreshCw className="size-3 animate-spin shrink-0" /> 正在检查（全部追更）…
-                          </span>
-                        ) : meta.status === 'never' ? (
-                          <span className="text-[var(--text-dim)]">未检查</span>
-                        ) : meta.status === 'ok' ? (
-                          <span className="block truncate text-[var(--text-dim)]" title={meta.lastAttempt || meta.lastSync || undefined}>
-                            {okTimeText ? `上次 ${okTimeText}` : '已完成'}
-                            {meta.lastAdded
-                              ? ` · +${meta.lastAdded} 待审`
-                              : meta.lastFetched != null
-                                ? ` · 本轮返回 ${meta.lastFetched} 条`
-                                : ''}
-                          </span>
-                        ) : meta.status === 'partial' ? (
-                          <span className="block truncate text-[var(--gold)]">
-                            部分结果{attemptText ? ` · ${attemptText}` : ''}
-                            {meta.lastFetched != null ? ` · 本轮返回 ${meta.lastFetched} 条` : ''}
-                          </span>
-                        ) : (
-                          <span className="block truncate text-[var(--danger)]">
-                            {meta.unconfiguredCreator ? '未配置来源' : '检查失败'}{attemptText ? ` · ${attemptText}` : ''}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
 
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             {collection && <span className="inline-flex flex-wrap items-center gap-2 text-sm font-medium tabular-nums">

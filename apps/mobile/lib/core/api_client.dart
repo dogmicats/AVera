@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:http/http.dart' as http;
@@ -432,6 +433,7 @@ class SelectionPreviewItem {
     this.canChooseFolder = false,
     this.serviceState = '',
     this.autoSubmit,
+    this.historyObservedAt,
   });
 
   final DownloadIntentInfo intent;
@@ -447,6 +449,8 @@ class SelectionPreviewItem {
   final bool canChooseFolder;
   final String serviceState;
   final bool? autoSubmit;
+  /// Present only when the server permits an explicit review of a legacy record.
+  final String? historyObservedAt;
 
   static SelectionPreviewItem? fromJson(Object? raw) {
     if (raw is! Map) return null;
@@ -471,6 +475,9 @@ class SelectionPreviewItem {
       canChooseFolder: raw['can_choose_folder'] == true,
       serviceState: '${raw['service_state'] ?? ''}'.trim().toLowerCase(),
       autoSubmit: raw['auto_submit'] is bool ? raw['auto_submit'] as bool : null,
+      historyObservedAt: raw['history_review'] is Map
+          ? '${(raw['history_review'] as Map)['observed_at'] ?? ''}'.trim()
+          : null,
     );
   }
 }
@@ -906,6 +913,8 @@ class AveraApiClient {
       : _client = httpClient ?? http.Client();
 
   final http.Client _client;
+  final Set<String> _uncertainDownloadLinks = {};
+  static final Set<String> _inFlightDownloadLinks = {};
 
   String lanUrl = '';
   String wanUrl = '';
@@ -1098,6 +1107,15 @@ class AveraApiClient {
       ),
       timeout: timeout,
     );
+    return _decode(resp);
+  }
+
+  /// For writes whose outcome must be checked before any retry.
+  Future<Map<String, dynamic>> postJsonOnce(String path, {Map<String, dynamic>? body}) async {
+    final resp = await _client.post(
+      _uri(path), headers: _headers(jsonBody: true),
+      body: jsonEncode(body ?? const {}),
+    ).timeout(const Duration(seconds: 20));
     return _decode(resp);
   }
 
@@ -1910,20 +1928,105 @@ class AveraApiClient {
     return SelectionPreviewResponse.fromJson(res);
   }
 
+  String _downloadGuardKey(String linkId) {
+    final hasPair = lanUrl.isNotEmpty || wanUrl.isNotEmpty;
+    final sameServerBase =
+        activeBase.isEmpty || activeBase == lanUrl || activeBase == wanUrl;
+    final server = hasPair && sameServerBase
+        ? '$lanUrl|$wanUrl'
+        : '$lanUrl|$wanUrl|$activeBase';
+    var h1 = 0x811c9dc5;
+    var h2 = 0x9e3779b9;
+    for (final b in utf8.encode(token)) {
+      h1 = ((h1 ^ b) * 0x01000193) & 0xffffffff;
+      h2 = ((h2 ^ (b + 31)) * 0x27d4eb2d) & 0xffffffff;
+    }
+    final acct = '${h1.toRadixString(16).padLeft(8, '0')}${h2.toRadixString(16).padLeft(8, '0')}';
+    return 'download_unconfirmed_${base64Url.encode(utf8.encode('$server|$acct|$linkId'))}';
+  }
+
   Future<DownloadSelectionResult> confirmDownloadSelection(
     SelectionDraft draft,
-    String planRevision,
+    String planRevision, {
+    bool confirmHistory = false,
+  }
   ) async {
     final onceId = draft.onceFolderId?.trim() ?? '';
-    final res = await postJson(
-      '/api/v1/downloads/selections',
-      body: {
+    // A timeout does not establish whether the server accepted the request.
+    // Never replay a submission through automatic LAN-to-WAN failover.
+    final linkId = draft.linkId?.trim() ?? '';
+    final uncertaintyKey = '$sessionKey|$linkId';
+    final initialSession = sessionKey;
+    final guardKey = _downloadGuardKey(linkId);
+    if (linkId.isNotEmpty && (_uncertainDownloadLinks.contains(uncertaintyKey) ||
+        !_inFlightDownloadLinks.add(linkId))) {
+      throw StateError('提交结果未明，请先核对原任务');
+    }
+    try {
+      SharedPreferences? guard;
+      if (linkId.isNotEmpty) {
+        guard = await SharedPreferences.getInstance();
+        if (guard.getBool(guardKey) == true) throw StateError('提交结果未明，请先核对原任务');
+        // Persist before sending, including across process exit or client replacement.
+        if (!await guard.setBool(guardKey, true)) throw StateError('无法保存核对状态');
+        if (sessionKey != initialSession) {
+          await guard.remove(guardKey);
+          throw StateError('账号已切换，请重新预览');
+        }
+      }
+      final resp = await _client.post(
+        _uri('/api/v1/downloads/selections'),
+        headers: _headers(jsonBody: true),
+        body: jsonEncode({
         ...draft.toJson(),
         'plan_revision': planRevision.trim(),
+        if (confirmHistory) 'confirm_history': true,
         if (onceId.isEmpty && (draft.folderKey?.trim().isEmpty ?? true)) 'folder_key': '',
-      },
-    );
-    return DownloadSelectionResult.fromJson(res);
+        }),
+      ).timeout(const Duration(seconds: 20));
+      if (resp.statusCode >= 500 && linkId.isNotEmpty) _uncertainDownloadLinks.add(uncertaintyKey);
+      if ([400, 403, 409, 422].contains(resp.statusCode)) await guard?.remove(guardKey);
+      final res = _decode(resp);
+      if (res['created'] is! bool || res['task'] is! Map) {
+        throw const FormatException('下载确认缺少有效回执');
+      }
+      await guard?.remove(guardKey);
+      return DownloadSelectionResult.fromJson(res);
+    } on ApiException {
+      rethrow;
+    } catch (_) {
+      if (linkId.isNotEmpty) _uncertainDownloadLinks.add(uncertaintyKey);
+      rethrow;
+    } finally {
+      if (linkId.isNotEmpty) _inFlightDownloadLinks.remove(linkId);
+    }
+  }
+
+  /// Clear a persisted uncertain-submission lock only after the user explicitly
+  /// reconciled the order in the download center.
+  Future<bool> isUncertainDownloadLink(String linkId) async {
+    final clean = linkId.trim();
+    if (clean.isEmpty) return false;
+    final session = sessionKey;
+    final key = _downloadGuardKey(clean);
+    final guard = await SharedPreferences.getInstance();
+    return _uncertainDownloadLinks.contains('$session|$clean') || guard.getBool(key) == true;
+  }
+
+  Future<void> clearUncertainDownloadLink(String linkId) async {
+    final clean = linkId.trim();
+    if (clean.isEmpty) return;
+    if (!_inFlightDownloadLinks.add(clean)) throw StateError('提交仍在进行，请稍后核对');
+    final session = sessionKey;
+    final key = _downloadGuardKey(clean);
+    try {
+      final guard = await SharedPreferences.getInstance();
+      if (sessionKey != session) throw StateError('账号已切换，请重新核对');
+      if (!await guard.remove(key)) throw StateError('无法解除核对状态');
+      _uncertainDownloadLinks.remove('$session|$clean');
+    } finally {
+      _inFlightDownloadLinks.remove(clean);
+    }
   }
 
   Future<DownloadSelectionResult> selectDownloadWithOnceFolder({

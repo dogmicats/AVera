@@ -1,8 +1,8 @@
 """Scoped download routes. Existing orders retain the approval they were given.
 
-A backup is opt-in, pinned before the first attempt and never tried on an
-uncertain receipt or a transport timeout. A policy update cannot
-grant new users or import any old work into the dispatch loop.
+Upgrade-only backups are opt-in and pinned before the first attempt.
+Ordinary dispatch has a separate Thunder-to-115 failure path; neither path
+retries an uncertain transport result or imports protected old work.
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import time
 from server.db.connection import utc_now_iso
 from server.downloads import queue as q
 from server.downloads.queue import digest
-from server.downloads.providers import BOUND, Unavailable, account, destination
+from server.downloads.providers import BOUND, PROTOCOLS, Unavailable, account, destination
 
 
 def choices(routes):
@@ -146,6 +146,102 @@ def handle_rejection(center, c, task, response):
 
 
 REMOTE_FAILURES = ("remote_failed", "remote_timeout", "remote_deleted")
+
+
+def _already_switched(c, uid, tid):
+    return bool(c.execute(
+        "SELECT 1 FROM download_receipts WHERE user_id=? AND task_id=? "
+        "AND event IN ('explicit_refusal','backup_after_stop','auto_failover') "
+        "UNION ALL SELECT 1 FROM download_recoveries WHERE user_id=? AND task_id=? LIMIT 1",
+        (uid, tid, uid, tid),
+    ).fetchone())
+
+
+def resolve_115_failover_target(center, c, task, *, automatic=False):
+    from server.downloads.selections import protocol
+
+    uid, tid = task["user_id"], task["task_id"]
+    if (not center.dispatch.enabled or center.dispatch.upgrades_only or task["provider"] != "thunder"
+            or task["migration_hold"] or task["legacy_order"] is not None or (automatic and task["paused"])
+            or not center.dispatch._can_send(task, c)
+            or c.execute("SELECT 1 FROM download_order_routes WHERE user_id=? AND task_id=?", (uid, tid)).fetchone()
+            or c.execute("SELECT 1 FROM download_confirmations WHERE user_id=? AND task_id=?", (uid, tid)).fetchone()
+            or task["issue"] in ("cancel_pending", "cancel_unknown", "stopped_verified")
+            or _already_switched(c, uid, tid)
+            or c.execute("SELECT 1 FROM download_cancel_requests WHERE task_id=? "
+                         "AND status NOT IN ('confirmed','downloaded')", (tid,)).fetchone()):
+        return None
+    entry = center.plugins._download_providers.get("115")
+    bound = account(c, uid, "115")
+    if (not entry or not q.matches(c, uid, "115", entry) or not bound.get("account_ref")
+            or bound.get("state") not in BOUND or not task["uri"]):
+        return None
+    try:
+        q.check_user(c, uid)
+        if (entry.get("authorization") == "account" and
+                c.execute("SELECT role FROM users WHERE id=?", (uid,)).fetchone()[0] != "admin"):
+            return None
+        if (q.resource_key(task["uri"]) != task["resource_id"]
+                or protocol(task["uri"]) not in entry.get("protocols", PROTOCOLS)):
+            return None
+    except (ValueError, PermissionError):
+        return None
+    owned = center._owned_online_map(c, uid, [task["canonical_key"]])
+    if center._target_owned(owned, task)[1]:
+        return None
+    ref = bound["account_ref"]
+    rows = c.execute(
+        "SELECT d.destination_key,d.folder_id,d.name,COALESCE(p.label,'') AS place_label "
+        "FROM download_destinations d LEFT JOIN download_places p ON p.user_id=d.user_id "
+        "AND p.provider=d.provider AND p.account_ref=d.account_ref AND p.destination_key=d.destination_key "
+        "WHERE d.user_id=? AND d.provider='115' AND d.account_ref=? AND d.folder_id<>'' AND d.name<>''",
+        (uid, ref),
+    ).fetchall()
+    dests = {r["destination_key"]: dict(r) for r in rows}
+    if not dests:
+        return None
+    intent = c.execute("SELECT * FROM download_intents WHERE user_id=? AND task_id=?", (uid, tid)).fetchone()
+    key = intent["folder_key"] if intent and intent["folder_key"] in dests else None
+    if not key and task["destination_key"] in dests:
+        key = task["destination_key"]
+    if not key and intent and intent["folder_name"]:
+        name = intent["folder_name"].strip().casefold()
+        matches = [r for r in rows if r["name"].strip().casefold() == name]
+        if matches:
+            key = min(matches, key=lambda r: r["destination_key"].startswith("place-"))["destination_key"]
+    if not key and (task["target_mark"] or (intent and any(mark in (intent["marks_json"] or "") for mark in ("破解", "LTX")))):
+        key = "pojie" if "pojie" in dests else next((r["destination_key"] for r in rows if "破解" in r["name"]), None)
+    key = key or ("manual" if "manual" in dests else "default" if "default" in dests else next(iter(dests)))
+    selected = dests[key]
+    return dict(provider="115", plugin_id=entry["plugin_id"], revision=entry.get("revision", ""),
+                account_ref=ref, key=key, folder_id=selected["folder_id"], folder_name=selected["name"],
+                label=selected["place_label"] or key, service=q.safe_text(entry.get("name"), 48) or "115")
+
+
+def can_failover_thunder_to_115(center, c, task, *, automatic=False):
+    return bool(resolve_115_failover_target(center, c, task, automatic=automatic))
+
+
+def failover_thunder_to_115(center, c, task, reason, *, automatic=True):
+    target = resolve_115_failover_target(center, c, task, automatic=automatic)
+    if not target:
+        return None
+    uid, tid = task["user_id"], task["task_id"]
+    rule = "迅雷添加或下载失败，已自动切入 115 队列排队" if automatic else "已从迅雷转入 115 队列排队"
+    c.execute("UPDATE download_intents SET folder_key=?,folder_name=?,label=?,rule=?,service=? WHERE user_id=? AND task_id=?",
+              (target["key"], target["folder_name"], target["label"], rule, target["service"], uid, tid))
+    c.execute("DELETE FROM download_matches WHERE user_id=? AND task_id=?", (uid, tid))
+    c.execute("DELETE FROM download_observations WHERE task_id=?", (tid,))
+    if target["revision"]:
+        c.execute("INSERT OR REPLACE INTO download_receiver_pins(task_id,provider,revision) VALUES(?,?,?)",
+                  (tid, "115", target["revision"]))
+    else:
+        c.execute("DELETE FROM download_receiver_pins WHERE task_id=?", (tid,))
+    return q.update(c, task, "auto_failover" if automatic else "backup_after_stop", provider="115",
+                    provider_plugin=target["plugin_id"], destination_key=target["key"], account_ref=target["account_ref"],
+                    folder_id=target["folder_id"], remote_id="", request_id="", progress=None, paused=0,
+                    state=q.prerequisite(c, uid, "115", target["key"]), issue="", checked_at=int(time.time()),
+                    not_before=int(time.time()) + 15)
 
 
 def _remote_target(center, c, task, *, automatic=False):

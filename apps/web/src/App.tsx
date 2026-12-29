@@ -25,6 +25,7 @@ const DownloadsPage = lazy(() => import('@/components/downloads/DownloadsPage').
 const SourceReview = lazy(() => import('@/components/media/SourceReview').then((m) => ({ default: m.SourceReview })));
 const DramasPage = lazy(() => import('@/pages/DramasPage').then((m) => ({ default: m.DramasPage })));
 const InfluencersPage = lazy(() => import('@/pages/InfluencersPage').then((m) => ({ default: m.InfluencersPage })));
+const FeedbackPage = lazy(() => import('@/pages/FeedbackPage').then((m) => ({ default: m.FeedbackPage })));
 
 const RouteFallback: React.FC = () => (
   <div className="min-h-[45vh] flex items-center justify-center text-xs text-white/45">
@@ -88,6 +89,7 @@ export const App: React.FC = () => (
                 <Route path="/play/:id" element={<PlayerPage />} />
                 <Route path="/story/:id" element={<StoryModePage />} />
                 <Route path="/admin" element={<AdminConsolePage />} />
+                <Route path="/feedback" element={<FeedbackPage />} />
                 <Route path="/advanced-filter" element={<AdvancedFilterPage />} />
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>

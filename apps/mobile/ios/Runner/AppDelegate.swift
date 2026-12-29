@@ -1,8 +1,12 @@
 import Flutter
 import UIKit
+import Network
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  private let wifiMonitor = NWPathMonitor()
+  private let wifiLock = NSLock()
+  private var wifiAvailable = false
   private var playbackChannel: FlutterMethodChannel?
   private var storyExportChannel: FlutterMethodChannel?
   private var storyExportCoordinator: StoryHtmlExportCoordinator?
@@ -11,6 +15,13 @@ import UIKit
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    wifiMonitor.pathUpdateHandler = { [weak self] path in
+      guard let self = self else { return }
+      self.wifiLock.lock()
+      self.wifiAvailable = path.status == .satisfied && path.usesInterfaceType(.wifi) && !path.isExpensive
+      self.wifiLock.unlock()
+    }
+    wifiMonitor.start(queue: DispatchQueue(label: "io.github.dogmicats.avera.wifi"))
     NotificationCenter.default.addObserver(
       self,
       selector: #selector(handleScreenLock),
@@ -27,12 +38,18 @@ import UIKit
       binaryMessenger: engineBridge.applicationRegistrar.messenger()
     )
     playbackChannel = channel
-    channel.setMethodCallHandler { call, result in
+    channel.setMethodCallHandler { [weak self] call, result in
       switch call.method {
       case "isScreenOff":
         result(!UIApplication.shared.isProtectedDataAvailable)
       case "isOnWifi":
-        result(true)
+        guard let self = self else { result(false); return }
+        self.wifiLock.lock()
+        let available = self.wifiAvailable
+        self.wifiLock.unlock()
+        result(available)
+      case "isPipSupported":
+        result(false)
       case "setAutoPip", "enterPip":
         result(false)
       default:

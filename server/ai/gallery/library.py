@@ -41,6 +41,13 @@ _INODE_CHANGE_TIME = os.name == "posix"
 _EXT = {".png", ".jpg", ".jpeg", ".webp", ".avif"}
 
 
+@lru_cache(maxsize=65536)
+def _parsed_still(raw):
+    # The cached object is read-only; callers copy the top-level mapping before
+    # adding their per-load metadata.
+    return json.loads(raw)
+
+
 def _stamp(info):
     if not stat.S_ISREG(info.st_mode) or not 1 <= info.st_size <= 32 * 1024 * 1024:
         raise OSError("invalid image")
@@ -366,9 +373,10 @@ def _rows(ctx, scope, iid=None):
                 "WHERE canonical_key IN (SELECT value FROM json_each(?)) ORDER BY canonical_key,still_ref",
                 (json.dumps(list(albums)),)):
             try:
-                data = json.loads(raw)
+                data = _parsed_still(raw)
                 if not isinstance(data, dict):
                     continue
+                data = data.copy()
                 # Imported attributes are not a trusted owner-specific overlay.
                 data.pop("_overlay", None)
                 original = still_index.resolve(ref, data, refs(key))
@@ -456,6 +464,12 @@ def _load(ctx, scope, iid=None):
     _, clouds = get_cloud_mount_scope(ctx.db)
     if is_path_on_cloud_mount(root, clouds) or root.is_symlink() or root.resolve() != root:
         return {}
+    previous = getattr(ctx.vision, "_picture_observations", None) if iid is None else None
+    saved_signatures = getattr(ctx.vision, "_picture_signatures", None)
+    prior_signatures = (saved_signatures[1] if previous and saved_signatures and
+                        previous[2] is saved_signatures[0] and previous[0][0][0] == scope[0] else {})
+    old_photos = previous[2] if prior_signatures else {}
+    signatures = {}
     folders, seen, photos, represented = set(), set(), {}, set()
     for mid, key, title, number, raw, ref, attr, solo_actor in _rows(ctx, scope, iid):
         if attr.get("_sample") and mid in represented:
@@ -473,6 +487,15 @@ def _load(ctx, scope, iid=None):
                 ref, attr = prior
             else:
                 supplement = (uid, model, source)
+        key_material = [scope[0], key, raw, stamp]
+        pid = hashlib.sha256(json.dumps(key_material).encode()).hexdigest()[:32]
+        signature = (mid, key, title, number, raw, ref, attr, solo_actor, path, stamp, supplement)
+        if prior_signatures.get(pid) == signature and pid in old_photos:
+            photos[pid] = old_photos[pid]
+            signatures[pid] = signature
+            seen.add((mid, location))
+            represented.add(mid)
+            continue
         try:
             # Never open every image to count a shelf. Use indexed geometry
             # when current and validate headers only when serving a real picture.
@@ -480,15 +503,16 @@ def _load(ctx, scope, iid=None):
             quality = float(attr.get("clean_score", .65))
         except (ValueError, OSError, TypeError, ArithmeticError):
             continue
-        key_material = [scope[0], key, raw, stamp]
-        pid = hashlib.sha256(json.dumps(key_material).encode()).hexdigest()[:32]
         photos[pid] = Photo(pid, mid, key, str(title or ""), str(number or key), raw, path, stamp,
                             flags, quality, str(attr.get("content_sha256") or ""), ref,
                             attr.get("semantic_proof") if isinstance(attr.get("semantic_proof"), dict) else {},
                             observed, solo_actor, pending,
                             attr["gallery_v1"]["sha256"] if observed > 0 else "", "_index_time" in attr or bool(supplement), stale, supplement)
+        signatures[pid] = signature
         seen.add((mid, location))
         represented.add(mid)
+    if iid is None:
+        ctx.vision._picture_signatures = (photos, signatures)
     return photos
 
 

@@ -1,9 +1,24 @@
 import { useEffect } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
-  browseParams, fetchActorDetail, fetchActors, fetchBrowse, fetchClientConfig, fetchItemDetail,
+  browseParams, fetchActorDetail, fetchActors, fetchBrowse, fetchClientConfig,
   type BrowseQueryParams,
 } from '@/api/client';
+
+let interactiveBusyCount = 0;
+let searchOverlayBusy = false;
+
+export function setSearchOverlayBusy(busy: boolean) {
+  searchOverlayBusy = busy;
+}
+
+export function setInteractiveBusy(delta: 1 | -1) {
+  interactiveBusyCount = Math.max(0, interactiveBusyCount + delta);
+}
+
+export function isInteractiveBusy() {
+  return searchOverlayBusy || interactiveBusyCount > 0;
+}
 
 // Only the lightweight, permission-filtered first response. Never preflight a
 // file, stream, preview or gallery, and never queue an entire row on hover.
@@ -18,6 +33,7 @@ export const defaultActors = {
 } as const;
 
 function available() {
+  if (isInteractiveBusy()) return false;
   const network = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
   return document.visibilityState === 'visible' && navigator.onLine && !network?.saveData
     && !network?.effectiveType?.includes('2g');
@@ -31,7 +47,12 @@ function warmShelf(qc: ReturnType<typeof useQueryClient>, route: string) {
     });
   }
   if (route === '/library') {
-    const params: BrowseQueryParams = { criteria: { stock: 'owned' }, sort: 'recent', order: 'desc' };
+    const params: BrowseQueryParams = {
+      criteria: { stock: 'owned' },
+      seriesCollapse: true,
+      sort: 'recent',
+      order: 'desc',
+    };
     try {
       const sort = localStorage.getItem('avera_lib_sort');
       if (sort === 'random') return;
@@ -61,12 +82,12 @@ export function useNavigationWarmup(scope: string, route: string) {
     };
     const plan = (e: Event) => {
       if (!(e.target instanceof Element)) return;
-      const el = e.target.closest<HTMLElement>('[data-item-id],[data-actor-id],nav a[href]');
+      const el = e.target.closest<HTMLElement>('[data-actor-id],nav a[href]');
       if (el === target && e.type === 'pointerover') return;
       cancel();
       if (!el || !available()) return;
       target = el;
-      const id = Number(el.dataset.actorId || el.dataset.itemId);
+      const id = Number(el.dataset.actorId || 0);
       const next = el.getAttribute('href')?.split('#').at(-1) ?? '';
       const begin = async () => {
         if (active || !available() || !el.isConnected) return;
@@ -74,9 +95,7 @@ export function useNavigationWarmup(scope: string, route: string) {
         try {
           if (id > 0 && el.dataset.actorId) {
             await qc.prefetchQuery({ queryKey: ['actor', id], queryFn: () => fetchActorDetail(id), retry: false });
-          } else if (id > 0) {
-            await qc.prefetchQuery({ queryKey: ['item', id], queryFn: () => fetchItemDetail(id), retry: false });
-          } else if (next !== route) {
+          } else if (next && next !== route) {
             await warmShelf(qc, next);
           }
         } finally {

@@ -5,6 +5,7 @@ import android.app.KeyguardManager
 import android.app.PictureInPictureParams
 import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
@@ -132,7 +133,7 @@ class MainActivity : FlutterActivity() {
                 }
                 "isOnWifi" -> {
                     val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                    var wifi = true
+                    var wifi = false
                     if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                         val active = cm.activeNetwork
                         val caps = if (active != null) cm.getNetworkCapabilities(active) else null
@@ -140,6 +141,10 @@ class MainActivity : FlutterActivity() {
                                caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
                     }
                     result.success(wifi)
+                }
+                "isPipSupported" -> {
+                    result.success(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                        packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE))
                 }
                 "setAutoPip" -> {
                     val enabled = call.argument<Boolean>("enabled") ?: false

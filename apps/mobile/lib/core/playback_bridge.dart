@@ -38,9 +38,17 @@ class PlaybackPlatformBridge {
   Future<bool> isOnWifi() async {
     try {
       final res = await _channel.invokeMethod<bool>('isOnWifi');
-      return res ?? true;
+      return res ?? false;
     } catch (_) {
-      return true;
+      return false;
+    }
+  }
+
+  Future<bool> isPipSupported() async {
+    try {
+      return await _channel.invokeMethod<bool>('isPipSupported') ?? false;
+    } catch (_) {
+      return false;
     }
   }
 

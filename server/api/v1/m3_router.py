@@ -34,6 +34,23 @@ class StoryRequest(BaseModel):
     regenerate: bool = False
 
 
+class FeedbackDraft(BaseModel):
+    category: str = Field(default="问题反馈", max_length=80)
+    user_note: str = Field(default="", max_length=10000)
+    page_route: str = Field(default="", max_length=1000)
+    page_title: str = Field(default="", max_length=300)
+    client_errors: list[dict[str, Any]] = Field(default_factory=list)
+    include_logs: bool = True
+    use_ai: bool = True
+    omitted_error_count: int = Field(default=0, ge=0)
+
+
+class FeedbackSubmit(FeedbackDraft):
+    title: str = Field(max_length=500)
+    markdown: str = Field(max_length=100000)
+    screenshots: list[str] = Field(default_factory=list, max_length=3)
+
+
 class DailyDismissPayload(BaseModel):
     canonical_key: str = Field(default="", max_length=512)
     item_id: int | None = Field(default=None, gt=0)
@@ -477,6 +494,18 @@ def _creator_profile(ctx: AppContext, principal: AuthPrincipal, creator_id: int)
 
 def build_m3_router() -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["v1-m3-ai-caretaker-eco"])
+
+    @router.get("/local-copy/jobs")
+    def local_copy_jobs(user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        return ctx.local_copies.list(user.user_id, 0, admin=True, allowed=resolve_allowed_library_keys(ctx, user))
+
+    @router.post("/local-copy/jobs/clear-failed")
+    def clear_failed_local_copy_jobs(user: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
+        from server.ingest.local_copies import CopyIssue
+        try:
+            return ctx.local_copies.clear_failed(user.user_id)
+        except CopyIssue:
+            raise HTTPException(403, "当前账号无法管理保存任务。") from None
 
     mount_ai_routes(router)
 
@@ -1680,15 +1709,84 @@ def build_m3_router() -> APIRouter:
         response.headers["Cache-Control"] = "private, no-store"
         return ctx.pool.summary(principal.user_id)
 
+    def feedback_owner(principal):
+        if principal.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请登录自己的账号使用反馈中心。")
+
+    @router.get("/feedback/snapshot")
+    def feedback_snapshot(response: Response, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        from server.domains.feedback_center import collect_snapshot
+        feedback_owner(principal)
+        response.headers["Cache-Control"] = "private, no-store"
+        return collect_snapshot(ctx, principal)
+
+    @router.post("/feedback/draft")
+    def feedback_draft(payload: FeedbackDraft, response: Response, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        from server.domains.feedback_center import draft_issue
+        feedback_owner(principal)
+        response.headers["Cache-Control"] = "private, no-store"
+        return draft_issue(ctx, principal, **payload.model_dump())
+
+    @router.post("/feedback/submit")
+    def feedback_submit(payload: FeedbackSubmit, response: Response, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        from server.domains.feedback_center import submit_report
+        feedback_owner(principal)
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            return submit_report(ctx, principal, **payload.model_dump(exclude={"page_title", "use_ai"}))
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+
+    @router.get("/feedback/history")
+    def feedback_history(response: Response, limit: int = Query(30, ge=1, le=100), principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        from server.domains.feedback_center import list_reports
+        feedback_owner(principal)
+        response.headers["Cache-Control"] = "private, no-store"
+        return list_reports(ctx, principal, limit)
+
+    @router.get("/feedback/reports/{report_id}")
+    def feedback_report(report_id: str, response: Response, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        from server.domains.feedback_center import get_report
+        feedback_owner(principal)
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            return get_report(ctx, principal, report_id)
+        except FileNotFoundError as error:
+            raise HTTPException(404, "未找到反馈记录。") from error
+
     @router.get("/pool/intake")
     def work_intake(response: Response, offset: int = Query(0, ge=0, le=2147483647),
-                    limit: int = Query(20, ge=1, le=80), principal: AuthPrincipal = Depends(require_user),
+                    limit: int = Query(20, ge=1, le=80), kind: Literal["all", "single", "multi", "none"] = Query("all"), principal: AuthPrincipal = Depends(require_user),
                     ctx: AppContext = Depends(get_ctx)):
         from server.ingest.work_intake import describe
         if principal.auth_mode not in ("cookie", "bearer"):
             raise HTTPException(403, "请登录自己的账号查看来源。")
         response.headers["Cache-Control"] = "private, no-store"
-        return describe(ctx, principal.user_id, offset, limit)
+        return describe(ctx, principal.user_id, offset, limit, kind=kind)
+
+    @router.post("/pool/intake/dismiss")
+    def dismiss_work(response: Response, payload: dict[str, Any] = Body(...),
+                     principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        from server.ingest.work_intake import dismiss
+        if principal.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请登录自己的账号操作。")
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            return dismiss(ctx, principal.user_id, str(payload.get("ref") or ""), str(payload.get("revision") or ""))
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+
+    @router.post("/pool/intake/batch")
+    def batch_work(response: Response, payload: dict[str, Any] = Body(...),
+                   principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        from server.ingest.work_intake import batch_resolve
+        if principal.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请登录自己的账号操作。")
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            return batch_resolve(ctx, principal.user_id, str(payload.get("action") or ""), payload.get("targets"))
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
 
     @router.post("/pool/intake/confirm")
     def confirm_work(payload: IntakeConfirmation, response: Response,

@@ -7,8 +7,8 @@ ordinary search path.
 from __future__ import annotations
 
 import json
-import os
 import re
+import threading
 from collections import defaultdict
 
 from server.ai import still_index
@@ -231,20 +231,28 @@ class Retrieval:
         self._index = TTLCache(300, 3)
         self._hits = TTLCache(120, 36)
         self._evidence = TTLCache(300, 2)
+        self._evidence_revision_ready = False
+        self._evidence_revision_lock = threading.Lock()
 
     def _cached_blobs(self, allowed, visual, user_id=1, probes=(), groups=(), ordered=False, anti=()):
         table = "still_attrs" if visual else "media_chapters"
-        # DatabaseManager tracks writes in this process. File stamps also pick
-        # up changes made by another process, including uncheckpointed WALs.
-        path = os.fspath(self.db.user_path)
-        stamps = []
-        for name in (path, path + "-wal"):
-            try:
-                stat = os.stat(name)
-                stamps.append((stat.st_mtime_ns, stat.st_size))
-            except FileNotFoundError:
-                stamps.append(None)
-        version = (path, self.db.version(table), tuple(stamps))
+        if not self._evidence_revision_ready:
+            with self._evidence_revision_lock:
+                if not self._evidence_revision_ready:
+                    with self.db.user_db() as conn:
+                        conn.execute("CREATE TABLE IF NOT EXISTS _evidence_revisions "
+                                     "(table_name TEXT PRIMARY KEY, rev INTEGER NOT NULL DEFAULT 0)")
+                        for name in ("still_attrs", "media_chapters"):
+                            conn.execute("INSERT OR IGNORE INTO _evidence_revisions(table_name) VALUES (?)", (name,))
+                            for operation in ("INSERT", "UPDATE", "DELETE"):
+                                conn.execute(
+                                    f"CREATE TRIGGER IF NOT EXISTS _evidence_rev_{name}_{operation.lower()} "
+                                    f"AFTER {operation} ON {name} BEGIN "
+                                    f"UPDATE _evidence_revisions SET rev=rev+1 WHERE table_name='{name}'; END"
+                                )
+                    self._evidence_revision_ready = True
+        with self.db.user_db() as conn:
+            version = conn.execute("SELECT rev FROM _evidence_revisions WHERE table_name = ?", (table,)).fetchone()[0]
 
         def load():
             with self.db.user_db() as conn:

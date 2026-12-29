@@ -18,6 +18,56 @@ from test_source_clues import viewer
 ROOT = "/api/v1/gallery"
 
 
+def test_current_memoizes_folder_and_rechecks_changed_picture_next_request(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from pathlib import Path
+    from fastapi import HTTPException
+    from server.ai.gallery.explorer import Gallery
+    paths = [tmp_path / 'one.jpg', tmp_path / 'two.jpg']
+    for path in paths:
+        path.write_bytes(b'original')
+    photos = {str(i): SimpleNamespace(path=path, stamp=library._stamp(path.lstat())) for i, path in enumerate(paths)}
+    gallery = Gallery.__new__(Gallery)
+    gallery.ctx = SimpleNamespace(vision=SimpleNamespace(_picture_observations='cached'))
+    gallery.photos, gallery._ok_dirs, gallery._ok_current = photos, {}, {}
+    resolves = []
+    original = Path.resolve
+    def resolve(path, *args, **kwargs):
+        resolves.append(path)
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'resolve', resolve)
+    for key in photos:
+        gallery._current(SimpleNamespace(id=key))
+        gallery._current(SimpleNamespace(id=key))
+    assert resolves.count(tmp_path) == 1
+    paths[0].write_bytes(b'changed content')
+    gallery._ok_dirs, gallery._ok_current = {}, {}
+    with pytest.raises(HTTPException) as error:
+        gallery._current(SimpleNamespace(id='0'))
+    assert error.value.status_code == 409
+
+
+def test_unchanged_photo_is_reused_after_catalog_version_bump(api, monkeypatch):
+    from server.ai.gallery.explorer import Gallery
+    from server.auth import AuthPrincipal
+    _, ctx = api
+    iid, _ = sample(ctx, 'REUSE-1', ['hotel'], [['cosplay']])
+    user = AuthPrincipal(user_id=1, username='admin', role='admin', auth_mode='cookie')
+    first = Gallery(ctx, user, incognito=False)
+    assert first.photos
+    with ctx.db.catalog_db() as db:
+        db.execute("UPDATE catalog_items SET updated_at='new-version' WHERE id=?", (iid,))
+    calls = []
+    original = library._evidence
+    def evidence(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(library, '_evidence', evidence)
+    second = Gallery(ctx, user, incognito=False)
+    assert next(iter(first.photos.values())) is next(iter(second.photos.values()))
+    assert not calls
+
+
 def sample(ctx, name, labels=(), people=(), *, i=0, model=None, vector=(), indexed=True,
            ext="webp", key=None, verified=True, group="studio", tall=False, bad=False,
            checksum=True, observed=0):

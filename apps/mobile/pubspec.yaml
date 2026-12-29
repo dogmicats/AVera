@@ -1,7 +1,7 @@
 name: avera
 description: "AVera cross-platform private media library client (Android & iOS)."
 publish_to: 'none'
-version: 1.0.0+5
+version: 1.0.2+7
 
 environment:
   sdk: ^3.7.0

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import hashlib
 import logging
 import os
@@ -117,7 +118,33 @@ def _prewarm_gallery(ctx: AppContext) -> None:
     owner = ctx.auth.principal_for_user(1, auth_mode="cookie")
     if owner is not None:
         from server.ai.gallery import library
-        library.visible(ctx, owner)
+        with ctx.db.user_db() as db:
+            enough = db.execute("SELECT count(*) FROM (SELECT 1 FROM still_attrs LIMIT 101)").fetchone()[0] > 100
+        if enough:
+            from server.ai.gallery.explorer import Gallery
+            Gallery(ctx, owner, incognito=False)
+        else:
+            library.visible(ctx, owner)
+
+
+def _desktop_radar_catchup(ctx, state: dict, now: float) -> None:
+    """Dispatch at most one previously due account per minute after startup."""
+    window = state["window"]
+    if window is None or now < state["next"] or ctx.ingest_pipeline.playback_active():
+        return
+    if state["users"] is None:
+        state["users"] = ctx.search_curate.due_radar_users(window, existing_before=window)
+    if not state["users"]:
+        state["window"] = None
+        return
+    uid = state["users"].pop(0)
+    state["next"] = now + 60
+    try:
+        ctx.search_curate.start_radar_sync_bg(user_id=uid, pool_service=ctx.pool,
+                                              due_at=window, existing_before=window)
+    except Exception:
+        # A dispatch is tried once here; normal night scheduling owns retries.
+        logging.getLogger("avera.watchdog").exception("Missed radar dispatch failed")
 
 
 def create_app(settings: AveraSettings | None = None) -> FastAPI:
@@ -147,6 +174,12 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
         async def _watchdog_loop() -> None:
             nonlocal idle_task
             tick = 0
+            desktop_boot = os.getenv("AVERA_DEPLOYMENT") == "windows"
+            started_at = asyncio.get_running_loop().time()
+            desktop_maintenance_attempted = False
+            boot_local = dt.datetime.now().astimezone()
+            missed_window = boot_local.replace(hour=7, minute=0, second=0, microsecond=0) if desktop_boot and boot_local.hour >= 7 else None
+            catchup = {"window": missed_window, "users": None, "next": started_at + 60}
             while not stop_evt.is_set():
                 try:
                     await asyncio.to_thread(ctx.caretaker.evaluate_sla_watchdog)
@@ -158,8 +191,18 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                             await asyncio.to_thread(ctx.ingest_pipeline.run_incremental_local_scans, stop_event=finish_jobs)
                         if stop_evt.is_set():
                             break
-                        await asyncio.to_thread(ctx.caretaker.run_due_scheduled_jobs, stop_event=finish_jobs)
-                        if tick % 10 == 0 and not stop_evt.is_set():
+                        elapsed = asyncio.get_running_loop().time() - started_at
+                        await asyncio.to_thread(ctx.caretaker.run_due_scheduled_jobs, stop_event=finish_jobs,
+                                                skip_radar=desktop_boot and elapsed < 60)
+                        if not stop_evt.is_set():
+                            await asyncio.to_thread(_desktop_radar_catchup, ctx, catchup, asyncio.get_running_loop().time())
+                        desktop_ready = (desktop_boot and not desktop_maintenance_attempted
+                                         and asyncio.get_running_loop().time() - started_at >= 60
+                                         and not ctx.ingest_pipeline.playback_active())
+                        regular_due = tick % 10 == 0 and (not desktop_boot or desktop_maintenance_attempted)
+                        if (desktop_ready or regular_due) and not stop_evt.is_set():
+                            if desktop_boot:
+                                desktop_maintenance_attempted = True
                             await asyncio.to_thread(ctx.run_periodic_maintenance)
                 except Exception:
                     logging.getLogger("avera.watchdog").exception("Watchdog/scheduler tick failed")
@@ -185,6 +228,8 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                 except Exception:
                     logging.getLogger("avera.startup").exception("Offline source healing failed")
                 try:
+                    if finish_jobs.wait(2):
+                        return
                     _prewarm_gallery(ctx)
                 except Exception:
                     logging.getLogger("avera.startup").exception("Gallery prewarm failed")

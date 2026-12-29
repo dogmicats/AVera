@@ -1401,7 +1401,22 @@ export const LibraryPage: React.FC = () => {
     const next = !item.favorite;
     await toggleFavorite(item.id, next);
     pushToast(`${item.number} ${next ? '已加入收藏 ♥' : '已取消收藏'}`, 'accent');
-    void qc.invalidateQueries({ queryKey: ['browse'] });
+    qc.setQueriesData<{ pages?: Array<{ items?: MediaItem[] }>; pageParams?: unknown[] }>(
+      { queryKey: ['browse'] },
+      (old) => {
+        if (!old?.pages) return old;
+        return {
+          ...old,
+          pages: old.pages.map((p) => ({
+            ...p,
+            items: p.items?.map((it) => (it.id === item.id ? { ...it, favorite: next } : it)),
+          })),
+        };
+      },
+    );
+    if (watchState === 'fav' || activeGroupKey) {
+      void qc.invalidateQueries({ queryKey: ['browse'] });
+    }
   };
 
   const resetAll = () => {

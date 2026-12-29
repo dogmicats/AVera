@@ -290,3 +290,69 @@ export const submitBatchLocalCopies = (items: BatchCopySubmitItem[]) =>
     method: 'POST',
     body: JSON.stringify({ items }),
   });
+
+export interface ClearFailedLocalCopiesResult {
+  ok: boolean;
+  cleared: number;
+}
+
+export async function fetchFailedLocalCopyCount(signal?: AbortSignal): Promise<number> {
+  try {
+    const res = await transport.request<{
+      items?: Array<{ state?: string }>;
+      failed_local_copy_count?: number;
+      queue?: { failed?: number };
+    }>('/api/v1/local-copy/jobs', signal ? { signal } : undefined);
+    if (typeof res?.failed_local_copy_count === 'number') {
+      return Math.max(0, res.failed_local_copy_count);
+    }
+    if (typeof res?.queue?.failed === 'number') {
+      return Math.max(0, res.queue.failed);
+    }
+    if (Array.isArray(res?.items)) {
+      return res.items.filter((it) => it?.state === 'failed').length;
+    }
+  } catch {
+    // Fallback to existing /api/v1/local-copies endpoint
+  }
+  try {
+    const res = await fetchLocalCopyList({ bucket: 'attention' }, signal);
+    if (typeof res?.queue?.failed === 'number') {
+      return Math.max(0, res.queue.failed);
+    }
+    return (res?.jobs ?? []).filter((j) => j.state === 'failed').length;
+  } catch {
+    return 0;
+  }
+}
+
+export async function clearFailedLocalCopies(): Promise<ClearFailedLocalCopiesResult> {
+  for (const path of ['/api/v1/local-copy/jobs/clear-failed', '/api/v1/local-copies/clear-failed']) {
+    try {
+      const res = await transport.request<ClearFailedLocalCopiesResult>(path, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      return { ok: Boolean(res?.ok ?? true), cleared: Number(res?.cleared ?? 0) };
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status !== 404 && status !== 405) {
+        throw err;
+      }
+    }
+  }
+  const list = await fetchLocalCopyList({ bucket: 'attention' });
+  const targets = (list?.jobs ?? []).filter(
+    (j) => (j.state === 'failed' || j.state === 'cancelled') && j.can_discard,
+  );
+  let cleared = 0;
+  for (const job of targets) {
+    try {
+      await discardLocalCopy(job.job_id);
+      cleared += 1;
+    } catch {
+      // continue clearing remaining failed records
+    }
+  }
+  return { ok: true, cleared };
+}

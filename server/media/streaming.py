@@ -158,19 +158,6 @@ class CloudBlockCache:
         end_excl = min(file_size, start + length)
         pos = start
         last_blk = max(0, (file_size - 1) // self.block_size)
-        if end_excl - start <= 2 * self.block_size or start // self.block_size >= max(0, last_blk - 2):
-            while pos < end_excl:
-                blk_idx = pos // self.block_size
-                data = self.read_block(file_path, file_size, mtime_ns, blk_idx)
-                offset = pos % self.block_size
-                take = min(len(data) - offset, end_excl - pos)
-                if take <= 0:
-                    break
-                for sub in range(offset, offset + take, CHUNK_SIZE):
-                    yield data[sub:min(offset + take, sub + CHUNK_SIZE)]
-                pos += take
-            return
-
         # Fast path: serve any already-cached leading blocks from local SSD
         while pos < end_excl:
             blk_idx = pos // self.block_size
@@ -180,12 +167,12 @@ class CloudBlockCache:
             try:
                 blk_data = bp.read_bytes()
                 os.utime(bp, None)
-                self.cache_hits += 1
             except OSError:
                 break
             blk_offset = pos % self.block_size
-            if blk_offset >= len(blk_data):
+            if len(blk_data) != min(self.block_size, file_size - blk_idx * self.block_size):
                 break
+            self.cache_hits += 1
             take = min(len(blk_data) - blk_offset, end_excl - pos)
             view = memoryview(blk_data)[blk_offset : blk_offset + take]
             sub = 0
@@ -208,7 +195,24 @@ class CloudBlockCache:
             fh.seek(pos)
             self.upstream_reads += 1
             while pos < end_excl:
-                want = min(65536 if first_chunk else CHUNK_SIZE, end_excl - pos)
+                blk_idx = pos // self.block_size
+                if pos % self.block_size == 0:
+                    bp = self._block_path(fkey, blk_idx)
+                    try:
+                        cached = bp.read_bytes() if bp.is_file() else b""
+                        if len(cached) == min(self.block_size, file_size - pos):
+                            os.utime(bp, None)
+                            self.cache_hits += 1
+                            take = min(len(cached), end_excl - pos)
+                            for sub in range(0, take, CHUNK_SIZE):
+                                yield cached[sub:min(take, sub + CHUNK_SIZE)]
+                            pos += take
+                            fh.seek(pos)
+                            continue
+                    except OSError:
+                        pass
+                want = min(65536 if first_chunk else CHUNK_SIZE, end_excl - pos,
+                           self.block_size - pos % self.block_size)
                 first_chunk = False
                 chunk = fh.read(want)
                 if not chunk:
@@ -220,7 +224,7 @@ class CloudBlockCache:
                         self._persist_block(self._block_path(fkey, 0), bytes(tee_head))
                         tee_head = None
                 chunk_end = pos + len(chunk)
-                for b in range(max(1, last_blk - 2), last_blk + 1):
+                for b in ([last_blk] if last_blk else []):
                     begin = b * self.block_size
                     finish = min(file_size, begin + self.block_size)
                     if pos <= begin < chunk_end:

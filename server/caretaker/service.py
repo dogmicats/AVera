@@ -1796,7 +1796,7 @@ class CaretakerService:
         return escalated
 
     def run_due_scheduled_jobs(
-        self, *, now: dt.datetime | None = None, stop_event: threading.Event | None = None,
+        self, *, now: dt.datetime | None = None, stop_event: threading.Event | None = None, skip_radar: bool = False,
     ) -> list[dict[str, Any]]:
         """Auto-dispatch enabled built-in Caretaker jobs respecting schedule_mode (immediate / night_only) & SLA cadence."""
         ref_utc = now or dt.datetime.now(dt.timezone.utc)
@@ -1837,7 +1837,7 @@ class CaretakerService:
         # Scheduled Actor Radar polling during night window (M3.5c #4)
         if stop_event is not None and stop_event.is_set():
             return executed
-        if in_night_window and self.search_curate is not None:
+        if in_night_window and not skip_radar and self.search_curate is not None:
             try:
                 # The watchdog ticks frequently. Schedule each active account once
                 # per window; never hold the discovery loop during external requests.

@@ -25,6 +25,7 @@ from server.domains.source_parts import order_parts, part_fields
 from server.ai.search_and_curate import era_and_prefix, watch_weight
 from server.api.v1.router import assert_memory_item, get_ctx, require_user
 from server.auth import AuthPrincipal
+from server.cache import TTLCache
 from server.compat.m35_compat import mount_m35_compat_routes, resolve_ck_by_id
 from server.config import FINISH_RATIO, VERSION
 from server.context import AppContext
@@ -223,6 +224,7 @@ def _home_posters(
 
 def build_compat_router() -> APIRouter:
     router = APIRouter(prefix="/api/user", tags=["compat-legacy"])
+    config_cache = TTLCache(45, 64)
 
     def _list_libraries_with_counts(cconn, allowed_libs: set[str] | None = None) -> list[dict[str, Any]]:
         ct_map: dict[str, Counter[str]] = {}
@@ -277,42 +279,49 @@ def build_compat_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
-        with ctx.db.catalog_db() as cconn:
-            libs = _list_libraries_with_counts(cconn, allowed_libs)
-            hidden = ctx.smart_groups.get_hidden_item_ids(scope="catalog")
-            hidden_records = ctx.smart_groups.hidden_metadata_ids(principal.user_id) - hidden
-            hidden.update(hidden_records)
-            from server.ingest.inventory import source_condition
-            visibility, args = source_condition(allowed_libs)
-            ids = {r[0] for r in cconn.execute(
-                "SELECT DISTINCT ci.canonical_key FROM catalog_sources cs JOIN catalog_items ci ON ci.id=cs.item_id "
-                f"WHERE {visibility}", args,
-            )}
-            counts, owned_counts = Counter(), Counter()
-            for ck, category in visible_categories(cconn, allowed_libs, hidden):
-                counts[category] += 1
-                if ck in ids:
-                    owned_counts[category] += 1
-        labels = {
-            "jav": "JAV", "cn_selfie": "国产自拍/网黄", "western": "欧美", "anime": "里番",
-            "comic_3d": "3D/AI漫剧", "cn_studio": "国产厂牌", "cn": "国产", "fc2": "FC2", "clip": "小视频",
-        }
-        meta = get_all_content_type_meta()
-        for key in sorted(counts.keys() - labels.keys()):
-            labels[key] = meta.get(key, {}).get("label") or key
-        if counts["cn"]:
-            counts["cn"] += counts["cn_studio"]  # Legacy cn filter includes studio titles.
-            owned_counts["cn"] += owned_counts["cn_studio"]
-        return {
-            "hidden_metadata_count": len(hidden_records) if allowed_libs is None and principal.auth_mode in ("bearer", "cookie") else 0,
-            "owned_counts": dict(owned_counts),
-            "content_types": [{"key": k, "label": label, "count": counts[k]} for k, label in labels.items() if counts[k]],
-            "version": VERSION,
-            "playback_source": "avera.local",
-            "image_token": "",
-            "libraries": libs,
-            "generated_at": utc_now_iso(),
-        }
+        scope = None if allowed_libs is None else tuple(sorted(allowed_libs))
+        key = (ctx.db, principal.user_id, principal.auth_mode in ("bearer", "cookie"), scope)
+        version = ctx.db.version("catalog_items", "catalog_sources", "libraries", "smart_groups",
+                                 "group_members", "personal_hidden_metadata", "personal_works")
+        def load():
+            with ctx.db.catalog_db() as cconn:
+                libs = _list_libraries_with_counts(cconn, allowed_libs)
+                hidden = ctx.smart_groups.get_hidden_item_ids(scope="catalog")
+                hidden_records = ctx.smart_groups.hidden_metadata_ids(principal.user_id) - hidden
+                hidden.update(hidden_records)
+                from server.ingest.inventory import source_condition
+                visibility, args = source_condition(allowed_libs)
+                ids = {r[0] for r in cconn.execute(
+                    "SELECT DISTINCT ci.canonical_key FROM catalog_sources cs JOIN catalog_items ci ON ci.id=cs.item_id "
+                    f"WHERE {visibility}", args,
+                )}
+                counts, owned_counts = Counter(), Counter()
+                for ck, category in visible_categories(cconn, allowed_libs, hidden):
+                    counts[category] += 1
+                    if ck in ids:
+                        owned_counts[category] += 1
+            labels = {
+                "jav": "JAV", "cn_selfie": "国产自拍/网黄", "western": "欧美", "anime": "里番",
+                "comic_3d": "3D/AI漫剧", "cn_studio": "国产厂牌", "cn": "国产", "fc2": "FC2", "clip": "小视频",
+            }
+            meta = get_all_content_type_meta()
+            for key in sorted(counts.keys() - labels.keys()):
+                labels[key] = meta.get(key, {}).get("label") or key
+            if counts["cn"]:
+                counts["cn"] += counts["cn_studio"]  # Legacy cn filter includes studio titles.
+                owned_counts["cn"] += owned_counts["cn_studio"]
+            return {
+                "hidden_metadata_count": len(hidden_records) if allowed_libs is None and principal.auth_mode in ("bearer", "cookie") else 0,
+                "owned_counts": dict(owned_counts),
+                "content_types": [{"key": k, "label": label, "count": counts[k]} for k, label in labels.items() if counts[k]],
+                "version": VERSION,
+                "playback_source": "avera.local",
+                "image_token": "",
+                "libraries": libs,
+                "generated_at": utc_now_iso(),
+            }
+
+        return config_cache.get_or_create(key, load, version=version)
 
     @router.get("/libraries")
     def compat_libraries(
@@ -334,8 +343,9 @@ def build_compat_router() -> APIRouter:
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
         cache_key = (principal.user_id, None if allowed_libs is None else tuple(sorted(allowed_libs)))
         refresh = any(v.strip().lower() in {"1", "true", "yes"} for v in (qp.pop("fresh", ""), qp.pop("refresh", "")))
-        # Keep a single snapshot per permission scope. Hero filters must also match.
+        # Keep separate snapshots for each set of hero filters.
         cache = ctx._home_snapshot_cache
+        snapshot_key = (cache_key, tuple(sorted(qp.items())))
         version = ctx.db.version(
             "personal_hidden_metadata", "catalog_items", "catalog_sources", "libraries", "actors", "item_actors",
             "source_observations", "local_copy_proofs",
@@ -345,9 +355,10 @@ def build_compat_router() -> APIRouter:
         )
         flight_key = (cache_key, tuple(sorted(qp.items())), version, refresh, dt.date.today().isoformat())
         with ctx._home_snapshot_lock:
-            entry = cache.get(cache_key)
+            entry = cache.get(snapshot_key)
             if (not refresh and entry and entry[0] > time.monotonic() and entry[1] == qp
                     and entry[3] == version and entry[2]["home_date"] == dt.date.today().isoformat()):
+                cache[snapshot_key] = cache.pop(snapshot_key)
                 return entry[2]
             flights = getattr(ctx, "_home_snapshot_flights", None)
             if flights is None:
@@ -363,7 +374,7 @@ def build_compat_router() -> APIRouter:
             return flight["result"]
 
         try:
-            result = _build_compat_home(principal, ctx, qp, allowed_libs, cache_key, refresh, cache, version)
+            result = _build_compat_home(principal, ctx, qp, allowed_libs, snapshot_key, refresh, cache, version)
             flight["result"] = result
             return result
         except BaseException as exc:
@@ -769,7 +780,8 @@ def build_compat_router() -> APIRouter:
             "generated_at": utc_now_iso(),
         }
         with ctx._home_snapshot_lock:
-            if len(cache) >= 128 and cache_key not in cache:
+            cache.pop(cache_key, None)
+            if len(cache) >= 32:
                 cache.pop(next(iter(cache), None), None)
             cache[cache_key] = (time.monotonic() + 60, qp, snapshot, version)
         return snapshot

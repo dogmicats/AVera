@@ -7,6 +7,7 @@ from datetime import datetime
 import hashlib
 import json
 import random
+import stat
 import threading
 from itertools import islice
 import time
@@ -91,6 +92,8 @@ class Gallery:
         self.ctx = ctx
         self.user = user
         self.incognito = incognito
+        self._ok_dirs = {}
+        self._ok_current = {}
         self.membership = library._scope(ctx, user), ctx.db.version(*library._MEMBERSHIP)
         self.photos = library.visible(ctx, user, membership=self.membership)
         self.state, self.likes = _profile(ctx, user)
@@ -141,9 +144,25 @@ class Gallery:
 
     def _current(self, hit):
         p = self.photos[hit.id]
-        if not p.current():
+        if self._ok_current.get(hit.id):
+            return p
+        try:
+            parent = p.path.parent
+            if parent not in self._ok_dirs:
+                self._ok_dirs[parent] = (not parent.is_symlink() and
+                                         not getattr(parent, "is_junction", lambda: False)() and
+                                         parent.resolve(strict=True) == parent)
+            if self._ok_dirs[parent]:
+                st = p.path.lstat()
+                ok = not stat.S_ISLNK(st.st_mode) and library._stamp(st) == p.stamp
+            else:
+                ok = p.current()
+        except (ValueError, RuntimeError, OSError):
+            ok = False
+        if not ok:
             self.ctx.vision._picture_observations = None
             raise HTTPException(409, "画面已变化，请刷新再看。")
+        self._ok_current[hit.id] = True
         return p
 
     def _displayable(self, hit, *, focused=False):

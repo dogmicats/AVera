@@ -14,7 +14,7 @@ import re
 import sqlite3
 from typing import Any, Callable
 
-from server.db.canonical import normalize_number
+from server.db.canonical import normalize_number, codes_equivalent
 from server.db.number_alias import catalog_pairs, sibling, expand
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.ingest import pool_sources, work_cards, work_index, work_records as works
@@ -207,7 +207,7 @@ _MULTI_NUM_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"(?<![A-Za-z0-9])FC2[-_\s]*(?:PPV[-_\s]*)?\d{5,8}(?!\d)", re.I),
     re.compile(r"(?<![A-Za-z0-9])HEYZO[-_\s]*\d{3,5}(?!\d)", re.I),
     re.compile(r"(?<![A-Za-z0-9])\d{6}[-_]\d{2,3}(?!\d)"),
-    re.compile(r"(?<![A-Za-z0-9])(?:\d{3}[A-Za-z]{3,5}|[A-Za-z]{2,6})[-_]\d{2,5}(?!\d)", re.I),
+    re.compile(r"(?<![A-Za-z0-9])(?:\d{1,3}[A-Za-z]{2,7}|[A-Za-z]{2,6})[-_]\d{2,5}(?!\d)", re.I),
 ]
 
 POOL_CHANNELS = ("actor_radar", "userscript_import", "rss_forum", "quality_upgrade", "manual_mcp")
@@ -310,9 +310,25 @@ def extract_all_numbers(text: str) -> list[str]:
                 hits.append((m.start(), ck))
     hits.sort(key=lambda pair: pair[0])
     found: list[str] = []
+
+    def equivalent(a, b):
+        if codes_equivalent(a, b):
+            return True
+        # Three-digit distributor prefixes are only aliases when the
+        # unprefixed spelling is also present in this very title.
+        return (bool(re.match(r"^\d{3}[A-Z]", a)) and codes_equivalent(a[3:], b) or
+                bool(re.match(r"^\d{3}[A-Z]", b)) and codes_equivalent(a, b[3:]))
+
+    def preference(value):
+        prefix, _, digits = value.partition("-")
+        return (prefix.isalpha(), len(digits) >= 3, len(digits) == 3)
+
     for _, ck in hits:
-        if ck not in found:
+        index = next((i for i, old in enumerate(found) if equivalent(old, ck)), None)
+        if index is None:
             found.append(ck)
+        elif preference(ck) > preference(found[index]):
+            found[index] = ck
     return found
 
 
@@ -673,7 +689,13 @@ class SubscriptionPoolService:
                 "auto_pushed_keys": [],
                 "skipped_owned": 0,
                 "skipped_tombstone": 0,
+                "skipped_tombstoned": 0,
+                "skipped_deferred": 0,
+                "already_wanted": 0,
+                "merged_links": 0,
                 "skipped_filtered": 0,
+                "marked_wanted": 0,
+                "filtered_items": 0,
                 "results": [],
             }
 
@@ -746,6 +768,7 @@ class SubscriptionPoolService:
                 # Title + body joint keyword blocklist (channel + call-level)
                 if any(b in combined_low for b in blocks):
                     skipped_filtered += 1
+                    results.extend({"canonical_key": ck, "status": "filtered", "outcome": "skipped_filtered"} for ck in numbers)
                     continue
 
                 if mixed or (subscribed and not all(works.valid_key(k) for k in numbers)):
@@ -819,7 +842,7 @@ class SubscriptionPoolService:
                     inv_state, cmp_info = self._classify_vs_inventory(ck, inc_tags, inc_size, inv, tombstones)
                     if inv_state == "tombstoned":
                         skipped_tombstone += 1
-                        results.append({"canonical_key": ck, "status": "tombstoned"})
+                        results.append({"canonical_key": ck, "status": "tombstoned", "outcome": "skipped_tombstoned"})
                         continue
                     # Store only links with a single verified identity, under the same transaction.
                     # A rejected page must leave neither orphans nor a detached, dispatchable resource.
@@ -831,16 +854,22 @@ class SubscriptionPoolService:
                                        can_add=entry.get("state") == "wanted" and inv_state != "owned_sufficient")
                     if receipt and inv_state != "owned_sufficient":
                         skipped_filtered += 1
+                        state = receipt["status"]
+                        receipt["outcome"] = ("skipped_tombstoned" if state == "tombstoned" else
+                                              "skipped_deferred" if state == "deferred" else
+                                              "marked_wanted" if receipt.get("marked_wanted") else
+                                              "merged_links" if state == "wanted" and receipt.get("links_added") else
+                                              "already_wanted" if state == "wanted" else "skipped_filtered")
                         results.append(receipt)
                         continue
                     if inv_state == "owned_sufficient":
                         skipped_owned += 1
-                        results.append({"canonical_key": ck, "status": "owned_sufficient"})
+                        results.append({"canonical_key": ck, "status": "owned_sufficient", "outcome": "skipped_owned"})
                         continue
 
                     if ck in paused:
                         skipped_filtered += 1
-                        results.append({"canonical_key": ck, "status": "deferred"})
+                        results.append({"canonical_key": ck, "status": "deferred", "outcome": "skipped_deferred"})
                         continue
                     # A poll after upgrading AVera must not re-import or re-dispatch
                     # a known feed record as a new request under a second item id.
@@ -871,7 +900,9 @@ class SubscriptionPoolService:
                                     (now, user_id, ck, storage),
                                 )
                         skipped_filtered += 1
-                        results.append({"canonical_key": ck, "status": previous["decision"]})
+                        outcome = {"wanted": "already_wanted", "deferred": "skipped_deferred",
+                                   "tombstoned": "skipped_tombstoned"}.get(previous["decision"], "skipped_filtered")
+                        results.append({"canonical_key": ck, "status": previous["decision"], "outcome": outcome})
                         continue
                     if previous and previous["decision"] == "fulfilled":
                         old = json.loads(previous["meta_json"] or "{}")
@@ -941,7 +972,8 @@ class SubscriptionPoolService:
                         if previous["decision"] == pool_state and old == payload and (
                             not note_txt or note_txt == previous["ingest_note"]
                         ):
-                            results.append({"canonical_key": ck, "status": pool_state})
+                            results.append({"canonical_key": ck, "status": pool_state,
+                                            "outcome": "already_wanted" if pool_state == "wanted" else "unchanged"})
                             continue
                     uconn.execute(
                         "INSERT INTO subscription_pool_items("
@@ -962,7 +994,9 @@ class SubscriptionPoolService:
                             now,
                         ),
                     )
-                    item_res: dict[str, Any] = {"canonical_key": ck, "status": pool_state, "compare": cmp_info}
+                    item_res: dict[str, Any] = {"canonical_key": ck, "status": pool_state, "compare": cmp_info,
+                                                "outcome": "upgrade_available" if pool_state == "upgrade_available" else
+                                                "inserted_new" if previous is None else "marked_wanted" if pool_state == "wanted" else "skipped_filtered"}
                     if promoted_auto:
                         item_res["auto_pushed"] = True
                     elif auto_push_reason:
@@ -977,6 +1011,16 @@ class SubscriptionPoolService:
                 except Exception:
                     pass
 
+        messages = {"inserted_new": "已入池", "already_wanted": "已在想看中", "marked_wanted": "已设为想看",
+                    "merged_links": "已合并线索", "upgrade_available": "可洗版", "skipped_owned": "库内已有片源",
+                    "skipped_tombstoned": "已忽略", "skipped_deferred": "已暂缓", "skipped_filtered": "已过滤",
+                    "unchanged": "已有记录，未更改", "needs_review": "需要核对"}
+        for result in results:
+            result.setdefault("outcome", "needs_review" if result.get("status") == "needs_review" else "skipped_filtered")
+            result.setdefault("number", result.get("canonical_key", ""))
+            result.setdefault("message", messages[result["outcome"]])
+            if result["outcome"] == "inserted_new" and result.get("status") == "wanted":
+                result["message"] = "已加入想看"
         return {
             "ok": True,
             "source_channel": channel,
@@ -989,6 +1033,12 @@ class SubscriptionPoolService:
             "auto_pushed_keys": [e["canonical_key"] for e in auto_pushed_events],
             "skipped_owned": skipped_owned,
             "skipped_tombstone": skipped_tombstone,
+            "skipped_tombstoned": sum(r["outcome"] == "skipped_tombstoned" for r in results),
+            "skipped_deferred": sum(r["outcome"] == "skipped_deferred" for r in results),
+            "already_wanted": sum(r["outcome"] == "already_wanted" for r in results),
+            "merged_links": sum(r["outcome"] == "merged_links" for r in results),
+            "marked_wanted": sum(r["outcome"] == "marked_wanted" for r in results),
+            "filtered_items": sum(r["outcome"] == "skipped_filtered" for r in results),
             "skipped_filtered": skipped_filtered,
             "results": results,
         }

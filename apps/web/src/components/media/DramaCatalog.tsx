@@ -1382,7 +1382,7 @@ export function DramaCatalog({ scope, admin, browse, own, children }: CatalogPro
                           resource={{
                             selected_uri: res.uri,
                             title: res.title || sniffModal.title,
-                            origin: 'discovery',
+                            origin: 'drama',
                           }}
                         />
                       </div>

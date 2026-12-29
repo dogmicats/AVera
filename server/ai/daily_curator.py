@@ -101,6 +101,31 @@ def _load_visual_signals(db, user_id: int, candidate_cks) -> dict:
 def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, batch, limit_decks=4) -> list[dict[str, Any]]:
     """Build small, explainable decks from already permission-filtered rows."""
     from server.ai.gallery.terms import TERMS
+    from server.db.actor_identity import spelling, words
+
+    with db.catalog_db() as conn:
+        profiles = list(conn.execute("SELECT id, canonical_name, gender, aliases_json FROM actors"))
+    male_names = {str(name).strip() for _, name, gender, _ in profiles
+                  if str(gender or "").strip().lower() in ("male", "m", "男")}
+    actress_names = {str(name).strip() for _, name, gender, _ in profiles
+                     if str(gender or "").strip().lower() not in ("male", "m", "男")}
+    names_to_ids = defaultdict(set)
+    verified_females = {}
+    for actor_id, name, gender, aliases in profiles:
+        if str(gender or "").strip().lower() in ("female", "f", "女"):
+            verified_females[actor_id] = str(name).strip()
+        for credit in [name, *words(aliases)]:
+            if isinstance(credit, str) and credit.strip():
+                names_to_ids[spelling(credit)].add(actor_id)
+    def female_id(name):
+        ids = names_to_ids.get(spelling(name), set()) if isinstance(name, str) else set()
+        if len(ids) == 1:
+            actor_id = next(iter(ids))
+            if actor_id in verified_females:
+                return actor_id
+        return None
+    def non_male(name):
+        return bool(name and name.strip() not in male_names)
 
     with db.user_db() as conn:
         excluded = set(daily_dismissals(conn, user_id))
@@ -129,7 +154,7 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
     directors = [d for d, w in sorted((user_ctx.get("director_w") or {}).items(), key=lambda x: -x[1]) if w > 0][:20]
     studios = [s for s, w in sorted((user_ctx.get("studio_w") or {}).items(), key=lambda x: -x[1]) if w > 0][:20]
     director_set, studio_set = set(directors), set(studios)
-    birthdays = set(user_ctx.get("birthday_actors") or ())
+    birthdays = {a for a in user_ctx.get("birthday_actors") or () if non_male(a)}
     by_term, by_plot, by_director, by_studio_year = (defaultdict(set) for _ in range(4))
     by_actor_all = defaultdict(list)
     # Integer positions preserve input order even when set intersections are used.
@@ -154,27 +179,28 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
     family = {"visual_combo": "visual", "visual_twin": "visual", "visual_plot": "plot", "plot_night": "plot", "story_cinema": "plot", "birthday": "people", "people_universe": "people", "actor_spotlight": "people", "style_showcase": "showcase", "explore_gem": "explore", "cloud_gems": "explore"}
     family["recent_echo"] = "echo"
     descriptions = {
-        "visual_combo": ("审美同频", "从实际剧照中挑选符合你偏好的未看作品。"),
-        "visual_twin": ("私密画风", "从你收藏剧照与高分作品里提炼视觉交集。"),
-        "visual_plot": ("沉浸剧情", "兼顾你偏好的画面元素与故事情境。"),
-        "plot_night": ("慢热好戏", "作品均有剧情章节，可沉浸慢看或跳看。"),
-        "story_cinema": ("伴读小说", "这些作品已生成伴读视觉小说。"),
-        "birthday": ("今日寿星", "重温与补齐她的代表作。"),
-        "people_universe": ("梦幻同框", "汇聚两位以上你关注或常看的女优共演。"),
-        "style_showcase": ("一人一作", "每位女优只选口碑最高的一部未看代表作。"),
-        "explore_gem": ("高分遗珠", "从尚未熟悉的演员作品中寻找新发现。"),
-        "cloud_gems": ("破圈盲盒", "从云端作品中挑选高分未看佳作。"),
-        "watch_later_ready": ("心愿就位", "你标记稍后再看，现已配齐字幕或高画质片源。"),
-        "high_spec": ("顶配待拆", "挑选带中文字幕及破解或无码版本的未看作品。"),
-        "rewatch": ("久别重温", "重温曾经喜欢、许久未看或未看完的作品。"),
-        "director_gems": ("名导手笔", "从你偏爱的导演作品中寻找未看佳作。"),
-        "era_capsule": ("黄金年代", "从偏爱厂牌的同一时期作品中挑选。"),
-        "recent_echo": ("顺着刚看继续", "顺着最近看进去了的作品，寻找同频的未看佳作。"),
-        "actor_spotlight": ("熟人私藏", "你常看她的作品，这几部还没点开过。"),
+        "visual_combo": ("画面组合", "按剧照画面特征筛选未看作品。"),
+        "visual_twin": ("收藏偏好", "根据你收藏的剧照与高分作品筛出的未看片单。"),
+        "visual_plot": ("剧情与画面", "按题材与画面特征筛选未看作品。"),
+        "plot_night": ("剧情章节", "已生成剧情章节时间轴，可按段落跳看。"),
+        "story_cinema": ("伴读小说", "已生成图文视觉小说，可边读边看。"),
+        "birthday": ("今日生日", "按评分排列的代表作与未看作品。"),
+        "people_universe": ("多人共演", "两位及以上你关注或常看的女优同台出演。"),
+        "style_showcase": ("一人一作", "同一画面特征下，每位女优仅选评分最高的一部未看作品。"),
+        "explore_gem": ("高分新面孔", "评分较高、且不在你常看名单中的女优作品。"),
+        "cloud_gems": ("云端高分", "云盘挂载库中评分较高的未看作品。"),
+        "watch_later_ready": ("稍后再看", "你标记稍后再看的作品中，已配齐中文字幕或高清版本。"),
+        "high_spec": ("中字高清", "同时带有中文字幕与破解或无码版本的未看作品。"),
+        "rewatch": ("旧片重温", "曾标记喜欢或高分、距今较久的作品。"),
+        "director_gems": ("导演作品", "这位导演执导、你尚未看过的作品。"),
+        "era_capsule": ("厂牌年代", "该厂牌这一时期的未看作品。"),
+        "recent_echo": ("相似延伸", "根据最近看过的作品，匹配相近剧情与画面特征。"),
+        "actor_spotlight": ("常看演员", "按评分与字幕完整度排列的未看作品。"),
     }
     def explain(row):
         key = ck(row)
-        reasons = list(row.get("actors") or [])[:1]
+        reasons = [next((a for a in row.get("actors") or [] if non_male(a)), "")]
+        reasons = [a for a in reasons if a]
         rating = float(row.get("rating_val") or 0)
         if rating:
             reasons.append(f"{rating:g} 分")
@@ -191,17 +217,26 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
         unique = {ck(r): r for r in rows}
         if len(unique) < 4:
             return False
-        rows = sorted(unique.values(), key=lambda r: (-taste_score(r), ck(r)))[:14]
+        if kind in ("actor_spotlight", "birthday"):
+            rows = sorted(unique.values(), key=lambda r: (-float(r.get("rating_val") or 0),
+                                                           -(ck(r) in subs), ck(r)))[:14]
+        else:
+            rows = sorted(unique.values(), key=lambda r: (-taste_score(r), ck(r)))[:14]
+        if kind == "people_universe":
+            counts = Counter(verified_females[a] for row in rows for a in
+                             {female_id(n) for n in row.get("actors") or ()} & people)
+            leaders = sorted(counts, key=lambda a: (-counts[a], a))[:2]
+            title = f"{leaders[0]}、{leaders[1]}等多人共演" if len(leaders) == 2 else "常看女优的多人共演"
         badge, subtitle = descriptions.get(kind, ("每日灵感", "根据你的片库与偏好挑选。"))
         results.append({"id": kind, "kind": kind, "badge": badge, "title": title,
                         "subtitle": subtitle, "formula_tags": tags or [], "_archetype": family.get(kind, "spec_or_classic"),
                         "save_mode": save_mode, "save_rules": rules or {}, "count": len(rows),
                         "items": [{"canonical_key": ck(r), "id": int(r["id"]), "deck_reason": explain(r)} for r in rows]})
         return True
-    actor_w = user_ctx.get("actor_w") or {}
+    actor_w = {a: w for a, w in (user_ctx.get("actor_w") or {}).items() if non_male(a)}
     director_w = user_ctx.get("director_w") or {}
     studio_w = user_ctx.get("studio_w") or {}
-    followed = set(user_ctx.get("followed_actors") or ())
+    followed = {a for a in user_ctx.get("followed_actors") or () if non_male(a)}
     def taste_score(row):
         key = ck(row)
         return (sum(weights.get(t, 0) for t in ck_terms.get(key, ()) if t not in reduced and t not in _BLAND_ANCHORS)
@@ -212,7 +247,7 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
                 + len(ready.intersection(versions.get(key, ()))) + bool(chapter_counts.get(key)) + bool(key in stories))
     for actor in sorted(set(actor_w) | followed, key=lambda a: (-actor_w.get(a, 0), a))[:3]:
         rows = sorted((r for r in candidates if actor in r.get("actors", ())), key=lambda r: (-taste_score(r), ck(r)))
-        add("actor_spotlight", f"{actor}还没拆封的高分代表作", rows, "dynamic", {"actor": actor, "unwatched": True}, [actor])
+        add("actor_spotlight", f"{actor} · 未看作品", rows, "dynamic", {"actor": actor, "unwatched": True}, [actor])
     engaged = set(user_ctx.get("favs") or ()) | {key for key, rating in ratings.items() if rating >= 4}
     history = user_ctx.get("hist_rows") or []
     for h in history:
@@ -232,12 +267,8 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
             return len(visual) + len(plot) + len(actors) + bool(anchor.get("director") and anchor.get("director") == row.get("director")) + bool(anchor.get("studio") and anchor.get("studio") == row.get("studio"))
         matches = sorted((r for r in candidates if ck(r) != ck(anchor) and shared(r) >= 2), key=lambda r: (-shared(r), -taste_score(r), ck(r)))
         label = anchor.get("number") or anchor.get("title") or ck(anchor)
-        add("recent_echo", f"看完《{label}》后的同频延伸", matches, tags=[str(label)])
+        add("recent_echo", f"与《{label}》题材相近", matches, tags=[str(label)])
     # Attribute a showcase only when the catalog identifies a single actress.
-    with db.catalog_db() as conn:
-        actress_names = {str(name) for name, gender in conn.execute(
-            "SELECT canonical_name, gender FROM actors")
-            if str(gender or "").strip().lower() not in ("male", "m", "\u7537")}
     showcases = []
     for term in terms:
         info = TERMS[term]
@@ -245,14 +276,13 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
             continue
         by_actor = {}
         for row in sorted(indexed(by_term[term]), key=lambda r: (-float(r.get("rating_val") or 0), ck(r))):
-            names = list(dict.fromkeys(a for a in row.get("actors", []) if a))
+            names = list(dict.fromkeys(a for a in row.get("actors", []) if non_male(a)))
             if len(names) == 1 and names[0] in actress_names and has_term(row, term):
                 by_actor.setdefault(names[0], row)
         if len(by_actor) >= 4:
             showcases.append((min(len(by_actor), 12), weights[term], term, list(by_actor.values())[:12]))
     for _, weight, term, rows in sorted(showcases, key=lambda x: (-x[0], -x[1], x[2]))[:4]:
-        verb = "穿出灵魂" if TERMS[term].group == "outfit" else "演绎到极致"
-        title = f"把「{TERMS[term].name}」{verb}的 {len(rows)} 位代表女优"
+        title = f"{TERMS[term].name} · {len(rows)} 位女优各选一部"
         if add("style_showcase", title, rows, "dynamic", {"visual_terms": [term], "unwatched": True},
                [TERMS[term].name, "\u7fa4\u50cf", "\u672a\u770b"]):
             results[-1]["badge"] = "一人一作"
@@ -267,9 +297,9 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
                     triads.append((weights[a] + weights[b] + weights[c], a, b, c, tri_idx))
     for _, a, b, c, tri_idx in sorted(triads, key=lambda x: (-x[0], x[1], x[2], x[3]))[:2]:
         count = len(tri_idx)
-        title = f"{TERMS[a].name}里的{TERMS[b].name}与{TERMS[c].name}"
+        title = f"{TERMS[a].name} · {TERMS[b].name} · {TERMS[c].name}"
         if add("visual_combo", title, indexed(tri_idx), "dynamic", {"visual_terms": [a, b, c], "unwatched": True}, [TERMS[a].name, TERMS[b].name, TERMS[c].name]):
-            results[-1]["subtitle"] = f"剧照同时命中「{TERMS[a].name} · {TERMS[b].name} · {TERMS[c].name}」三重偏好，筛出 {count} 部高契合未看作。"
+            results[-1]["subtitle"] = f"剧照同时包含这三项画面特征，共 {count} 部未看作品。"
     combos = []
     for i, t in enumerate(terms):
         for u in terms[i+1:]:
@@ -278,44 +308,37 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
                 if len(indices) >= 4:
                     combos.append((weights[t] + weights[u], len(indices), t, u, indices))
     for _, count, t, u, indices in sorted(combos, key=lambda x: (-x[0], -x[1], x[2], x[3]))[:5]:
-        groups = (TERMS[t].group, TERMS[u].group)
-        if "scene" in groups:
-            sc, ot = (t, u) if groups[0] == "scene" else (u, t)
-            title = f"{TERMS[sc].name}里的{TERMS[ot].name}私密时刻"
-        elif "angle" in groups:
-            ag, ot = (t, u) if groups[0] == "angle" else (u, t)
-            title = f"{TERMS[ag].name}镜头下的{TERMS[ot].name}临场感"
-        elif any(group in ("outfit", "look") for group in groups):
-            of, ot = (t, u) if groups[0] in ("outfit", "look") else (u, t)
-            title = f"当{TERMS[of].name}遇上{TERMS[ot].name}：高契合精选"
-        else:
-            title = f"偏爱{TERMS[t].name}：{TERMS[u].name}氛围精选"
+        title = f"{TERMS[t].name} × {TERMS[u].name}"
         if add("visual_combo", title, indexed(indices), "dynamic", {"visual_terms": [t, u], "unwatched": True}, [TERMS[t].name, TERMS[u].name]):
-            results[-1]["subtitle"] = f"剧照实测命中「{TERMS[t].name} + {TERMS[u].name}」，筛出 {count} 部未看作品。"
+            results[-1]["subtitle"] = f"剧照同时包含「{TERMS[t].name}」与「{TERMS[u].name}」，共 {count} 部未看作品。"
     for t in terms[:max(0, 6 - min(6, len(combos)))]:
-        add("visual_combo", f"「{TERMS[t].name}」未拆封精选", indexed(by_term[t]), "dynamic", {"visual_terms": [t], "unwatched": True}, [TERMS[t].name])
+        if add("visual_combo", f"{TERMS[t].name} · 未看作品", indexed(by_term[t]), "dynamic", {"visual_terms": [t], "unwatched": True}, [TERMS[t].name]):
+            results[-1]["badge"] = "画面特征"
+            results[-1]["subtitle"] = f"剧照包含「{TERMS[t].name}」特征的未看作品。"
     liked = set(vis.get("liked_cks") or ()) | {k for k, v in ratings.items() if v == 5}
     reference = set().union(*(ck_terms.get(k, set()) for k in liked)) - reduced - _BLAND_ANCHORS if liked else set()
     if reference:
         twin = [r for r in candidates if len((ck_terms.get(ck(r), set()) - reduced) & reference) >= 2]
         twin.sort(key=lambda r: (-len((ck_terms.get(ck(r), set()) - reduced) & reference) / len((ck_terms.get(ck(r), set()) - reduced) | reference), ck(r)))
-        add("visual_twin", "你收藏过的那类私密画面", twin)
+        add("visual_twin", "与收藏剧照画风相近", twin)
     intersections = [(weights[t] + plot_w[p], t, p, by_term[t] & by_plot[p]) for t in terms for p in plots if len(by_term[t] & by_plot[p]) >= 4]
     for _, t, p, indices in sorted(intersections, key=lambda x: (-x[0], x[1], x[2]))[:5]:
-        add("visual_plot", f"当「{p}」撞上{TERMS[t].name}：氛围剧情好片", indexed(indices), "dynamic", {"visual_terms": [t], "plot_tags": [p], "unwatched": True}, [TERMS[t].name, p])
+        if add("visual_plot", f"{p} × {TERMS[t].name}", indexed(indices), "dynamic", {"visual_terms": [t], "plot_tags": [p], "unwatched": True}, [TERMS[t].name, p]):
+            results[-1]["subtitle"] = f"同时包含「{p}」题材与「{TERMS[t].name}」画面的未看作品。"
     for p in plots[:4]:
-        add("plot_night", f"可跳看剧情段落的「{p}」带章节好片", [r for r in indexed(by_plot[p]) if chapter_counts.get(ck(r), 0)], "dynamic", {"plot_tags": [p], "has_chapters": True, "unwatched": True}, [p])
-    add("story_cinema", "适合深夜静下心读的视觉小说佳作", [r for r in all_rows if ck(r) in stories], "dynamic", {"has_story": True})
-    for actor in user_ctx.get("birthday_actors") or []:
-        if add("birthday", f"{actor} · 今日生日特辑", by_actor_all[actor], "dynamic", {"actor": actor}): break
-    people = set(user_ctx.get("followed_actors") or ()) | set((user_ctx.get("actor_w") or {}).keys())
-    add("people_universe", "你常看的几位熟面孔，居然在这几部同框了", [r for r in candidates if len(set(r.get("actors", [])) & people) >= 2])
+        add("plot_night", f"{p} · 已切分章节", [r for r in indexed(by_plot[p]) if chapter_counts.get(ck(r), 0)], "dynamic", {"plot_tags": [p], "has_chapters": True, "unwatched": True}, [p])
+    add("story_cinema", "配有伴读小说的作品", [r for r in all_rows if ck(r) in stories], "dynamic", {"has_story": True})
+    for actor in (a for a in user_ctx.get("birthday_actors") or [] if non_male(a)):
+        if add("birthday", f"{actor} · 作品集", by_actor_all[actor], "dynamic", {"actor": actor}): break
+    people = {female_id(a) for a in followed | set(actor_w)} - {None}
+    people_rows = [r for r in candidates if len({female_id(a) for a in r.get("actors", [])} & people) >= 2]
+    add("people_universe", "常看女优的多人共演", people_rows)
     for director in directors:
-        add("director_gems", f"{director}执导 · 未看代表作", indexed(by_director[director]), "dynamic", {"director": director, "unwatched": True}, [director])
+        add("director_gems", f"{director}执导 · 未看作品", indexed(by_director[director]), "dynamic", {"director": director, "unwatched": True}, [director])
     later = user_ctx.get("watch_later_dates") or {}
-    add("watch_later_ready", "收进稍后再看的片，这几部片源已就位", [r for r in candidates if ck(r) in later and (ck(r) in subs or ready.intersection(versions.get(ck(r), ())))])
+    add("watch_later_ready", "稍后再看 · 已有字幕或高清源", [r for r in candidates if ck(r) in later and (ck(r) in subs or ready.intersection(versions.get(ck(r), ())))])
     high = {"破解", "无码", "LTX"}
-    add("high_spec", "中字与破解都已配齐的顶配未看档", [r for r in candidates if ck(r) in subs and high.intersection(versions.get(ck(r), ()))], "dynamic", {"has_sub": True, "version_tags": list(sorted(high)), "unwatched": True})
+    add("high_spec", "中文字幕 · 破解与无码未看", [r for r in candidates if ck(r) in subs and high.intersection(versions.get(ck(r), ()))], "dynamic", {"has_sub": True, "version_tags": list(sorted(high)), "unwatched": True})
     as_of = dt.date.fromisoformat(str(day))
     hist = {r["canonical_key"]: r for r in user_ctx.get("hist_rows", [])}
     def rewatch(r):
@@ -328,15 +351,15 @@ def build_daily_decks(db, candidates, all_rows, user_ctx, mode, day, user_id, ba
             old = (as_of - dt.date.fromisoformat(str(h["played_at"])[:10])).days >= 45
             return old or (not h["finished"] and .15 <= progress <= .60)
         except (ValueError, TypeError, KeyError): return False
-    add("rewatch", "曾让你喜欢、值得二刷的旧爱私藏", [r for r in all_rows if rewatch(r)])
+    add("rewatch", "高分已看 · 值得重看", [r for r in all_rows if rewatch(r)])
     for studio in studios:
         years = sorted((y for s, y in by_studio_year if s == studio), reverse=True)
         for y in years:
             indices = set().union(*(by_studio_year.get((studio, year), set()) for year in range(y - 3, y + 1)))
-            add("era_capsule", f"{studio} {y-3}–{y}", indexed(indices), "dynamic", {"studio": studio, "year_from": y-3, "year_to": y, "unwatched": True}, [studio])
-    known = set(user_ctx.get("watched_actors") or ())
-    add("explore_gem", "评分过硬、却一直没点开过的宝藏生面孔", [r for r in candidates if float(r.get("rating_val") or 0) >= 7.5 and r.get("actors") and not set(r["actors"]) & known])
-    add("cloud_gems", "云端高分未看", [r for r in candidates if r.get("no_local") and float(r.get("rating_val") or 0) >= 7])
+            add("era_capsule", f"{studio} · {y-3}–{y}", indexed(indices), "dynamic", {"studio": studio, "year_from": y-3, "year_to": y, "unwatched": True}, [studio])
+    known = {a for a in user_ctx.get("watched_actors") or () if non_male(a)}
+    add("explore_gem", "7.5 分以上 · 未看过的演员", [r for r in candidates if float(r.get("rating_val") or 0) >= 7.5 and any(non_male(a) for a in r.get("actors", [])) and not set(r["actors"]) & known])
+    add("cloud_gems", "云端片库 · 高分未看", [r for r in candidates if r.get("no_local") and float(r.get("rating_val") or 0) >= 7])
     priority = {"visual": {"style_showcase", "visual_combo", "visual_twin", "visual_plot"}, "plot": {"plot_night", "visual_plot", "story_cinema"}, "explore": {"style_showcase", "explore_gem", "birthday", "era_capsule"}}.get(mode, set())
     # The previous batch is computed from the same immutable candidate pool. A
     # scarce pool may return fewer decks rather than silently repeat a theme.

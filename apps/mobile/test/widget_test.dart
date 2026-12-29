@@ -102,6 +102,7 @@ void main() {
       expect(state.playerPipAuto, isFalse);
       expect(state.playerBgPlay, isFalse);
 
+      state.pipSupported = true;
       await state.setPlayerPipAuto(true);
       expect(state.playerPipAuto, isTrue);
       expect(state.playerBgPlay, isFalse);
@@ -109,6 +110,17 @@ void main() {
       await state.setPlayerBgPlay(true);
       expect(state.playerBgPlay, isTrue);
       expect(state.playerPipAuto, isFalse);
+    });
+
+    test('unsupported PiP cannot turn off background audio', () async {
+      SharedPreferences.setMockInitialValues({});
+      final storage = AveraStorage();
+      await storage.init();
+      final state = AveraAppState(storage: storage, api: AveraApiClient(), theme: AveraThemeController());
+      await state.setPlayerBgPlay(true);
+      await state.setPlayerPipAuto(true);
+      expect(state.playerPipAuto, isFalse);
+      expect(state.playerBgPlay, isTrue);
     });
   });
 

@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../core/app_state.dart';
 import '../core/lan_discovery.dart';
 import '../core/models.dart';
+import 'tools_settings_pages.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/ambient_backdrop.dart';
@@ -404,6 +405,12 @@ class _ConnectionPageState extends State<ConnectionPage> {
               ),
             const SizedBox(height: 16),
 
+            if (widget.embedded && app.api.hasAuth && app.localScope.isNotEmpty && app.offlineTasks.isNotEmpty)
+              TextButton.icon(
+                onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const OfflinePage())),
+                icon: const Icon(Icons.download_for_offline_outlined),
+                label: const Text('查看本账号的离线缓存'),
+              ),
             // 1. Emby-Grade Zero-Config LAN Auto-Discovery Card (UDP 8781 + HTTP /api/v1/discover)
             _card(
               pal,

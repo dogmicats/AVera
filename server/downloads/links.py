@@ -76,7 +76,7 @@ def _source(row, meta):
     if meta.get("picked_by_plugin"):
         return "插件清单"
     if row["channel"] in ("manual_mcp", "userscript_import"):
-        return "发现选片" if meta.get("creator_clue") else "手动选片"
+        return "短剧" if meta.get("drama_clue") else "国产/网黄" if meta.get("creator_clue") else "手动选片"
     return "订阅池"
 
 
@@ -143,7 +143,7 @@ class Shelf:
         with self._offers_lock:
             owner, uri, expiry, title = self._offers.get(ticket, (None, "", 0, ""))
         if (owner != uid or uri != resource.uri or expiry <= time.monotonic() or
-                resource.source != "发现选片" or resource.conflict or resource.catalog_id or resource.item_id):
+                resource.source not in ("发现选片", "国产/网黄", "短剧") or resource.conflict or resource.catalog_id or resource.item_id):
             raise ValueError("结果已变化或已过期，请重新搜索并核对资源。")
         # This namespace is internal to the receiver. Never identify a work by creator or title.
         if title:
@@ -200,12 +200,13 @@ class Shelf:
             return pool_resource(c, uid, item_id, selected_uri)
         if catalog_id is not None:
             with self.db.catalog_db() as cat:
-                record = cat.execute("SELECT canonical_key,title FROM catalog_items WHERE id=?",
+                record = cat.execute("SELECT canonical_key,title,content_type FROM catalog_items WHERE id=?",
                                      (catalog_id,)).fetchone()
             if not record or canonical_key and canonical_key != record["canonical_key"]:
                 raise PermissionError
             canonical_key = record["canonical_key"]
             title = record["title"]
+            content_type = str(record["content_type"] or "").lower()
         if origin == "candidate":
             # Only the native list handler supplies this value, after matching
             # the exact resource from the active, owner-scoped plugin snapshot.
@@ -213,8 +214,12 @@ class Shelf:
         elif canonical_key:
             chosen_resource(c, uid, canonical_key, {}, uri=selected_uri)
             label = "影片详情" if catalog_id else "资源嗅探"
+            if catalog_id and content_type in ("cn", "cn_selfie", "cn_studio", "onlyfans", "twitter_creator"):
+                label = "国产/网黄"
+            elif catalog_id and content_type in ("drama", "comic_3d", "short_drama"):
+                label = "短剧"
         else:
-            label = {"discovery": "发现选片", "sniff": "资源嗅探"}.get(origin, "手动保存")
+            label = {"discovery": "发现选片", "creator": "国产/网黄", "drama": "短剧", "sniff": "资源嗅探"}.get(origin, "手动保存")
         return resolve(c, uid, selected_uri, canonical_key, label, title, catalog_id=catalog_id)
 
     def save(self, uid, *, download_ticket="", **data):
@@ -233,11 +238,13 @@ class Shelf:
                     raise PermissionError
                 if download_ticket:
                     if (old["uri"] != res.uri or old["catalog_id"] or old["pool_item_id"]
-                            or old["canonical_key"] not in ("", res.key) or old["source"] != res.source):
+                            or old["canonical_key"] not in ("", res.key) or old["source"] not in ("发现选片", "国产/网黄", "短剧") or res.source not in ("发现选片", "国产/网黄", "短剧")):
                         raise ValueError("已保存同一资源，请到下载中心核对原链接。")
                     if not old["canonical_key"]:
                         c.execute("UPDATE download_saved_links SET canonical_key=? WHERE id=? AND user_id=?",
                                   (res.key, old["id"], uid))
+                    if old["source"] == "发现选片" and res.source in ("国产/网黄", "短剧"):
+                        c.execute("UPDATE download_saved_links SET source=? WHERE id=? AND user_id=?", (res.source, old["id"], uid))
                 return dict(created=False, id=old["id"])
             lid = secrets.token_hex(16)
             c.execute("INSERT INTO download_saved_links(id,user_id,resource_id,uri,protocol,canonical_key,title,"

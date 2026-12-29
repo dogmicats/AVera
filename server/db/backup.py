@@ -9,6 +9,7 @@ from collections import Counter
 import json
 import os
 import secrets
+import shutil
 import sqlite3
 import threading
 import zipfile
@@ -22,6 +23,10 @@ from server.db.connection import DatabaseManager, sqlite_hot_copy, utc_now_iso
 
 PORTABLE_BACKUP_FORMAT = "avera.portable.v1"
 _HOT_BACKUP_LOCK = threading.Lock()
+
+
+class BackupSpaceError(OSError):
+    """There is not enough free space for both backup stages."""
 
 _PORTABLE_SCOPE = {
     "kind": "portable_user_json",
@@ -129,6 +134,14 @@ class BackupManager:
             return self._create_hot_backup(kind, note)
 
     def _create_hot_backup(self, kind: str, note: str) -> dict[str, Any]:
+        # A hot snapshot and its zip coexist until the zip has been checked.
+        # Estimate from SQLite's current pages, including pages still in WAL.
+        with self.db.user_db() as conn:
+            pages = conn.execute("PRAGMA page_count").fetchone()[0]
+            page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        required = 2 * pages * page_size + 64 * 1024 * 1024
+        if shutil.disk_usage(self.backups_dir).free < required:
+            raise BackupSpaceError("备份位置可用空间不足，请清理空间后重试。")
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "_" + secrets.token_hex(4)
         tmp_user = self.backups_dir / f".tmp_user_{stamp}.db"
         try:

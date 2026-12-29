@@ -6,6 +6,7 @@ Shared across M2 metadata translation and M3 plot splitting / story novelization
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import math
@@ -694,6 +695,27 @@ class LLMCore:
                         self._no_thinking_endpoints.add(signature)
             return resp
 
+    def _post_chat_bounded(self, profile: dict[str, Any], body: dict[str, Any], timeout: float) -> httpx.Response:
+        """A cancellable wall-clock deadline for short interactive drafts; no retry."""
+        url = profile["base_url"].rstrip("/") + "/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        if profile["api_key"].strip():
+            headers["Authorization"] = "Bearer " + profile["api_key"].strip()
+        _, proxy = self.proxy_router.resolve(url, channel="ai_proxy")
+        kwargs: dict[str, Any] = {"timeout": timeout, "trust_env": False}
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        elif proxy:
+            kwargs["proxy"] = proxy
+
+        async def send():
+            async with httpx.AsyncClient(**kwargs) as client:
+                return await asyncio.wait_for(client.post(url, headers=headers, json=body), timeout=timeout)
+        try:
+            return asyncio.run(send())
+        except TimeoutError as exc:
+            raise httpx.TimeoutException("模型请求超时") from exc
+
     @staticmethod
     def _extract_error_detail(resp: httpx.Response, secret: str) -> str:
         msg = ""
@@ -842,6 +864,7 @@ class LLMCore:
         ignore_window: bool = False,
         item_key: str = "",
         user_id: int = 1,
+        deadline_sec: float | None = None,
     ) -> dict[str, Any]:
         if pool not in ("backfill", "light"):
             raise ValueError("无效的模型额度池。")
@@ -882,7 +905,7 @@ class LLMCore:
         }
         # Fuse #6: strict serial concurrency = 1
         search = task_type == "smart_search"
-        with self._chat_slot(interactive_search=search):
+        with self._chat_slot(interactive_search=search or deadline_sec is not None):
             if self.cfg.paused:
                 raise LLMFuseTrippedError("LLM 调度已处于紧急暂停状态，请在设置中恢复后再运行。")
             if self._circuit_tripped:
@@ -905,7 +928,10 @@ class LLMCore:
                     )
 
             try:
-                resp = self._post_chat(profile, body, min(9.5, self.cfg.timeout_sec) if search else self.cfg.timeout_sec)
+                if deadline_sec is not None:
+                    resp = self._post_chat_bounded(profile, body, max(.1, min(float(deadline_sec), 6.0, self.cfg.timeout_sec)))
+                else:
+                    resp = self._post_chat(profile, body, min(9.5, self.cfg.timeout_sec) if search else self.cfg.timeout_sec)
             except httpx.HTTPError as exc:
                 self._handle_transient_error(task_type, est_in, "network error", user_id=user_id, profile=profile, pool=pool)
                 raise LLMFuseTrippedError("模型请求未能完成，请检查服务连接或代理后重试。") from exc

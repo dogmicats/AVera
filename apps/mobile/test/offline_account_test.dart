@@ -8,6 +8,7 @@ import 'package:avera/core/storage.dart';
 import 'package:avera/theme/avera_theme.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 // ignore: depend_on_referenced_packages
@@ -262,6 +263,77 @@ Future<void> _verifyLateStaleResponse({required int lateStatus}) async {
 }
 
 void main() {
+  test('many small chunks do not each invoke the Wi-Fi platform check', () async {
+    final harness = await _createOfflineHarness();
+    final app = harness.app..offlineWifiOnly = true;
+    const channel = MethodChannel('io.github.dogmicats.avera/playback');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var checks = 0;
+    messenger.setMockMethodCallHandler(channel, (_) async { checks++; return true; });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final bytes = _mp4Bytes(7, 50 * 1024);
+    final chunks = <List<int>>[];
+    for (var i = 0; i < bytes.length; i += 512) {
+      chunks.add(bytes.sublist(i, (i + 512).clamp(0, bytes.length)));
+    }
+    await http.runWithClient(() => app.enqueueOfflineDownload(
+      canonicalKey: 'wifi-fast', fileKey: 'v1', number: 'wifi', title: 'wifi', streamUrl: '${harness.base}/video',
+    ), () => _StubHttpClient((_) async => http.StreamedResponse(Stream.fromIterable(chunks), 200,
+        contentLength: bytes.length, headers: {'content-type': 'video/mp4'})));
+    final done = await _waitForTask(app, 'wifi-fast', 'v1', (t) => t.status == 'done');
+    expect(await File(done.localPath).readAsBytes(), bytes);
+    expect(checks, lessThan(10));
+  });
+
+  test('Wi-Fi loss pauses an active download and resumes retained bytes', () async {
+    final harness = await _createOfflineHarness();
+    final app = harness.app..offlineWifiOnly = true;
+    const channel = MethodChannel('io.github.dogmicats.avera/playback');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var wifi = true;
+    messenger.setMockMethodCallHandler(channel, (_) async => wifi);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final body = StreamController<List<int>>();
+    final bytes = _mp4Bytes(7, 64);
+    await http.runWithClient(() => app.enqueueOfflineDownload(
+      canonicalKey: 'wifi', fileKey: 'v1', number: 'wifi', title: 'wifi', streamUrl: '${harness.base}/video',
+    ), () => _StubHttpClient((_) async => http.StreamedResponse(body.stream, 200, contentLength: 64, headers: {'content-type': 'video/mp4'})));
+    body.add(bytes.sublist(0, 32));
+    await _waitForTask(app, 'wifi', 'v1', (t) => t.doneBytes == 32);
+    wifi = false;
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
+    body.add(bytes.sublist(32));
+    final paused = await _waitForTask(app, 'wifi', 'v1', (t) => t.status == 'pause');
+    expect(paused.doneBytes, 32);
+    expect(await File(paused.localPath).readAsBytes(), bytes.sublist(0, 32));
+    expect(app.offlineTaskError(paused), contains('Wi-Fi'));
+    await body.close();
+    wifi = true;
+    String? range;
+    await http.runWithClient(() => app.enqueueOfflineDownload(
+      canonicalKey: 'wifi', fileKey: 'v1', number: 'wifi', title: 'wifi', streamUrl: '${harness.base}/video',
+    ), () => _StubHttpClient((req) async {
+      range = req.headers['Range'];
+      return http.StreamedResponse(Stream.value(bytes.sublist(32)), 206, contentLength: 32,
+          headers: {'content-type': 'video/mp4', 'content-range': 'bytes 32-63/64'});
+    }));
+    final done = await _waitForTask(app, 'wifi', 'v1', (t) => t.status == 'done');
+    expect(range, 'bytes=32-');
+    expect(await File(done.localPath).readAsBytes(), bytes);
+  });
+
+  test('Wi-Fi only blocks unknown network without creating a download', () async {
+    final harness = await _createOfflineHarness();
+    final app = harness.app..offlineWifiOnly = true;
+    const channel = MethodChannel('io.github.dogmicats.avera/playback');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final result = await app.enqueueOfflineDownload(canonicalKey: 'A', fileKey: 'v1', number: 'A', title: 'A', streamUrl: '/video');
+    expect(result, contains('Wi-Fi'));
+    expect(app.offlineTasks, isEmpty);
+  });
+
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('offline tasks, shorts likes and prefetch stay isolated across accounts', () async {

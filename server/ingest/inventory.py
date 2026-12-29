@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 
 from server.auth import parse_allowed_library_ids
@@ -205,7 +208,38 @@ def _library_root_actively_mounted(ctx, library_key: str, cache: dict[str, bool]
     return cache[library_key]
 
 
-def heal_item_offline_sources(ctx, item_id: int) -> int:
+_heal_locks = [threading.Lock() for _ in range(128)]
+_heal_cache_lock = threading.Lock()
+_heal_recent = OrderedDict()
+
+
+def invalidate_item_heal_cache(ctx, item_id: int) -> None:
+    with _heal_cache_lock:
+        _heal_recent.pop((ctx.db, int(item_id)), None)
+
+
+def heal_item_offline_sources(ctx, item_id: int, *, force: bool = False) -> int:
+    # Lightweight test or embedding adapters without version tracking must not
+    # cache results, since source changes cannot be observed reliably.
+    if not callable(getattr(ctx.db, "version", None)):
+        return _heal_item_offline_sources(ctx, item_id)
+    key = (ctx.db, int(item_id))
+    with _heal_locks[hash(key) % len(_heal_locks)]:
+        version = ctx.db.version("catalog_sources")
+        with _heal_cache_lock:
+            cached = _heal_recent.get(key)
+            if not force and cached and cached[1] == version and time.monotonic() - cached[0] < 30:
+                return 0
+        changed = _heal_item_offline_sources(ctx, item_id)
+        with _heal_cache_lock:
+            _heal_recent[key] = (time.monotonic(), ctx.db.version("catalog_sources"))
+            _heal_recent.move_to_end(key)
+            while len(_heal_recent) > 4096:
+                _heal_recent.popitem(last=False)
+        return changed
+
+
+def _heal_item_offline_sources(ctx, item_id: int) -> int:
     from server.providers.fs_probe import PathState, probe_path
     with ctx.db.catalog_db() as conn:
         rows = conn.execute("SELECT id,library_key,file_path,is_online FROM catalog_sources WHERE item_id=? AND is_strm=0 AND provider IN ('local','legacy_amane') AND file_path!=''", (item_id,)).fetchall()
@@ -218,13 +252,22 @@ def heal_item_offline_sources(ctx, item_id: int) -> int:
         elif row["is_online"] and result.state == PathState.MISSING and _library_root_actively_mounted(ctx, row["library_key"], cache):
             missing.append((row["id"], row["file_path"]))
     changed = 0
+    previous_version = (ctx.query_builder._snapshot_ver_token()
+                        if callable(getattr(ctx.query_builder, "_snapshot_ver_token", None)) else None)
     with ctx.db.catalog_db() as conn:
         for size, source_id, path in found:
             changed += conn.execute("UPDATE catalog_sources SET is_online=1, file_size=CASE WHEN file_size>0 THEN file_size ELSE ? END, updated_at=CURRENT_TIMESTAMP WHERE id=? AND file_path=? AND is_online=0 AND is_strm=0 AND provider IN ('local','legacy_amane')", (size, source_id, path)).rowcount
         for source_id, path in missing:
             changed += conn.execute("UPDATE catalog_sources SET is_online=0, updated_at=CURRENT_TIMESTAMP WHERE id=? AND file_path=? AND is_online!=0 AND is_strm=0 AND provider IN ('local','legacy_amane')", (source_id, path)).rowcount
     if changed:
-        ctx.query_builder.invalidate_catalog()
+        patch = getattr(ctx.query_builder, "patch_item_online", None)
+        if callable(patch) and previous_version is not None:
+            with ctx.db.catalog_db() as conn:
+                online_ids = {int(r[0]) for r in conn.execute(
+                    "SELECT id FROM catalog_sources WHERE item_id=? AND is_online!=0", (item_id,))}
+            patch(item_id, online_ids, previous_version=previous_version)
+        else:
+            ctx.query_builder.invalidate_catalog()
     return changed
 
 

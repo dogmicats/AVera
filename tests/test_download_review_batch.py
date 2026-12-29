@@ -36,6 +36,55 @@ def test_ad_video_and_ad_domain_version():
     assert '4K' not in file_marks('4k688.com@DVMM-469-LTX.mp4')
 
 
+def test_reconcile_owned_requires_visible_online_target_and_terminal_state(api, monkeypatch):
+    from server.downloads import queue as q
+    client, ctx = api
+    _, task, iid = received(client, ctx)
+    pair_library(client, ctx)
+    sid = indexed_file(ctx, iid, 'plain')
+    with txn(ctx) as c:
+        q.update(c, q.get_task(c, 1, task['task_id']), 'test', state='failed', issue='remote_deleted')
+    card = client.get(BASE, params={'tab': 'review'}).json()
+    assert card['items'][0]['library_owned'] is True
+    assert card['already_in_library_review_count'] == 1
+    with txn(ctx) as c:
+        c.execute("UPDATE download_tasks SET target_mark='LTX' WHERE task_id=?", (task['task_id'],))
+    card = client.get(BASE, params={'tab': 'review'}).json()
+    assert card['items'][0]['library_any_online'] is True
+    assert card['items'][0]['library_owned'] is False
+    assert card['already_in_library_review_count'] == 0
+    with ctx.db.catalog_db() as c:
+        c.execute("UPDATE catalog_sources SET version_tags_json='[\"LTX\"]' WHERE id=?", (sid,))
+    assert client.get(BASE, params={'tab': 'review'}).json()['items'][0]['library_target_met'] is True
+    monkeypatch.setattr(ctx.downloads.smart_groups, 'get_hidden_item_ids', lambda **kwargs: {iid})
+    assert client.get(BASE).json()['already_in_library_review_count'] == 0
+    assert client.post(BASE + '/review-batch', json={'action': 'reconcile_owned'}).json()['reconciled'] == 0
+    monkeypatch.setattr(ctx.downloads.smart_groups, 'get_hidden_item_ids', lambda **kwargs: set())
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: client.post(BASE + '/review-batch', json={'action': 'reconcile_owned'}).json(), range(2)))
+    assert sum(result['reconciled'] for result in results) == 1
+    assert all(result['reconciled'] == result['dismissed'] for result in results)
+    assert client.post(BASE + '/review-batch', json={'action': 'reconcile_owned'}).json()['reconciled'] == 0
+
+
+def test_clear_failed_local_copy_hides_only_owner_terminal_records(api):
+    client, ctx = api
+    with txn(ctx) as c:
+        for job, state, owner in [('bad', 'failed', 1), ('cancelled', 'cancelled', 1), ('waiting', 'queued', 1), ('other', 'failed', 2)]:
+            c.execute("INSERT INTO local_copy_jobs(job_id,identity,user_id,item_id,source_id,target_key,choice,label,title,target_name,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (job, job, owner, 1, 1, 'test', 'test', '', '', '', state, 'now', 'now'))
+    assert client.get('/api/v1/local-copy/jobs').json()['failed_local_copy_count'] == 1
+    response = client.post('/api/v1/local-copy/jobs/clear-failed')
+    assert response.status_code == 200 and response.json() == {'ok': True, 'cleared': 1}
+    assert client.get('/api/v1/local-copy/jobs').json()['failed_local_copy_count'] == 0
+    assert client.post('/api/v1/local-copy/jobs/clear-failed').json()['cleared'] == 0
+    with txn(ctx) as c:
+        assert c.execute("SELECT state FROM local_copy_jobs WHERE job_id='waiting'").fetchone()[0] == 'queued'
+        assert c.execute("SELECT json_extract(manifest_json,'$.attention_hidden') FROM local_copy_jobs WHERE job_id='cancelled'").fetchone()[0] is None
+        assert c.execute("SELECT json_extract(manifest_json,'$.attention_hidden') FROM local_copy_jobs WHERE job_id='other'").fetchone()[0] is None
+
+
 def test_unique_candidate_confirmation_and_batch_permissions(api):
     client, ctx = api
     _, task, iid = received(client, ctx)

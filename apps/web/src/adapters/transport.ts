@@ -1,4 +1,5 @@
 import type { AuthUser, ClientConfig, ServerCapabilities } from '@/types/amane';
+import { recordApiDiagnostic } from '@/state/diagnosticsBuffer';
 import { desktopBridge, KEYRING_ACCOUNT_TOKEN, KEYRING_SERVICE, type DiscoveredServer } from './desktop';
 
 export type ConnectionMode = 'proxy' | 'direct' | 'demo';
@@ -448,6 +449,8 @@ class TransportAdapterImpl {
     const { timeoutMs = 25000, headers: extraHeaders, skipCsrf, skipAuth, ...rest } = options;
     const url = this.buildApiUrl(path);
     const method = (rest.method || 'GET').toUpperCase();
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const elapsedMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
     const headers = new Headers(extraHeaders);
     const isFormData = typeof FormData !== 'undefined' && rest.body instanceof FormData;
     if (!isFormData && !headers.has('Content-Type') && rest.body && typeof rest.body === 'string') {
@@ -475,8 +478,11 @@ class TransportAdapterImpl {
         timeout_ms: timeoutMs,
       });
       if (nativeRes) {
+        const dur = elapsedMs();
         if (nativeRes.error || nativeRes.status === 0) {
-          throw new TransportError(0, nativeRes.error || '无法连接到 AVera 服务器');
+          const msg = nativeRes.error || '无法连接到 AVera 服务器';
+          recordApiDiagnostic({ method, path, status: 0, durationMs: dur, summary: msg });
+          throw new TransportError(0, msg);
         }
         if (!nativeRes.ok) {
           let msg = `HTTP ${nativeRes.status}`;
@@ -490,7 +496,11 @@ class TransportAdapterImpl {
               msg = nativeRes.body.slice(0, 240);
             }
           }
+          recordApiDiagnostic({ method, path, status: nativeRes.status, durationMs: dur, summary: msg });
           throw new TransportError(nativeRes.status, msg, retryAfter);
+        }
+        if (dur > 4500) {
+          recordApiDiagnostic({ method, path, status: nativeRes.status, durationMs: dur, summary: `慢响应 (${Math.round(dur)}ms)` });
         }
         const txt = nativeRes.body || '';
         if (!txt) return {} as T;
@@ -532,7 +542,12 @@ class TransportAdapterImpl {
         } catch {
           // ignore
         }
+        recordApiDiagnostic({ method, path, status: resp.status, durationMs: elapsedMs(), summary: msg });
         throw new TransportError(resp.status, msg, retryAfter);
+      }
+      const okDur = elapsedMs();
+      if (okDur > 4500) {
+        recordApiDiagnostic({ method, path, status: resp.status, durationMs: okDur, summary: `慢响应 (${Math.round(okDur)}ms)` });
       }
       const ct = resp.headers.get('content-type') || '';
       if (ct.includes('application/json')) {
@@ -551,9 +566,12 @@ class TransportAdapterImpl {
         if (rest.signal?.aborted) {
           throw err;
         }
+        recordApiDiagnostic({ method, path, status: 408, durationMs: elapsedMs(), summary: '请求超时' });
         throw new TransportError(408, '请求超时，请检查 AVera 服务连接');
       }
-      throw new TransportError(0, err instanceof Error ? err.message : '无法连接到 AVera 服务');
+      const msg = err instanceof Error ? err.message : '无法连接到 AVera 服务';
+      recordApiDiagnostic({ method, path, status: 0, durationMs: elapsedMs(), summary: msg });
+      throw new TransportError(0, msg);
     } finally {
       rest.signal?.removeEventListener('abort', abort);
       window.clearTimeout(timer);
@@ -661,7 +679,7 @@ class TransportAdapterImpl {
   async fetchCapabilities(): Promise<ServerCapabilities> {
     if (this.isDemoMode()) {
       return {
-        version: '1.0.0-preview',
+        version: '1.0.1-preview',
         setup_required: false,
         extensions: [
           'actors', 'collections', 'facets', 'highlights', 'plot_chapters',
@@ -693,7 +711,7 @@ class TransportAdapterImpl {
     }>('/api/v1/capabilities', { timeoutMs: 6000 });
 
     return {
-      version: raw.version || '1.0.0',
+      version: raw.version || '1.0.1',
       setup_required: Boolean(raw.setup_required),
       extensions: [
         'actors', 'collections', 'facets', 'highlights', 'plot_chapters',

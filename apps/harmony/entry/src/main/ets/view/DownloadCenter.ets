@@ -5,12 +5,12 @@ import { GlassCapsule } from './GlassKit';
 
 const PAGE_SIZE: number = 24;
 class TabDef { id: string; label: string; constructor(id: string, label: string) { this.id = id; this.label = label; } }
-const TABS: TabDef[] = [new TabDef('active', '进行中'), new TabDef('review', '待核实'), new TabDef('completed', '已入库'), new TabDef('all', '全部')];
-const ACTIONS: Record<string, string> = { 'prioritize': '优先', 'pause': '暂停', 'resume': '继续', 'check': '核对原单', 'normalize': '恢复顺序', 'cancel': '取消' };
+const TABS: TabDef[] = [new TabDef('active', '进行中'), new TabDef('review', '失败/待核'), new TabDef('completed', '已入库'), new TabDef('all', '全部')];
+const ACTIONS: Record<string, string> = { 'prioritize': '优先', 'pause': '暂停', 'resume': '继续', 'check': '核对原单', 'normalize': '恢复顺序', 'cancel': '取消', 'dismiss': '移除', 'move_to_backup': '转备用排队' };
 const STATES: Record<string, string> = {
-  'queued': '排队中', 'waiting_login': '等待服务端登录', 'waiting_destination': '等待保存配置', 'waiting_quota': '等待额度',
+  'queued': '排队中', 'waiting_login': '等待服务端登录', 'waiting_destination': '等待保存配置', 'waiting_quota': '排队等额度',
   'waiting_space': '等待空间', 'waiting_resource': '等待资源', 'sending': '正在提交', 'submitted': '已提交', 'running': '云端下载中',
-  'downloaded': '云端完成待入库', 'needs_review': '待核实', 'failed': '未完成', 'completed': '已入库', 'cancelled': '已取消',
+  'downloaded': '云端完成待入库', 'needs_review': '待核实', 'failed': '失败', 'completed': '已入库', 'cancelled': '已取消',
 };
 const EMPTY_TITLE: Record<string, string> = { 'active': '暂无进行中任务', 'review': '暂无待核实任务', 'completed': '暂无已入库记录', 'all': '服务器下载队列为空' };
 const ERR_TITLE: Record<string, string> = { 'unauth': '尚未登录服务器', 'forbidden': '暂无查看权限', 'unsupported': '当前服务端暂不支持', 'offline': '暂未连接到服务器', 'failed': '暂时无法获取队列' };

@@ -3,6 +3,7 @@ from collections import defaultdict
 from functools import lru_cache
 import time
 import json
+import stat
 from pathlib import Path
 
 from server.domains.library_art import reader_art
@@ -49,7 +50,14 @@ def creator_art(db, conn, user_id, libraries, page):
 
 
 def usable(ref, roots):
-    return _usable(ref, tuple(map(str, roots)), int(time.monotonic() // 30))
+    if not _usable(ref, tuple(map(str, roots)), int(time.monotonic() // 30)):
+        return False
+    # The cached path classification cannot establish that a file still exists.
+    try:
+        info = Path(ref).stat()
+        return stat.S_ISREG(info.st_mode) and info.st_size > 0
+    except OSError:
+        return False
 
 
 @lru_cache(maxsize=16384)

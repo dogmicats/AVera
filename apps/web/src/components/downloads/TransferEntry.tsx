@@ -23,7 +23,7 @@ export function TransferEntry({ onShow }: { onShow: () => void }) {
   const open = route === location.key;
   const [visible, setVisible] = useState(!document.hidden);
   const [data, setData] = useState<TransferSnapshot | null>(null);
-  const [badge, setBadge] = useState({ active: 0, attention: 0 });
+  const [badge, setBadge] = useState({ active: 0, failed: 0 });
   const [refresh, setRefresh] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -47,7 +47,7 @@ export function TransferEntry({ onShow }: { onShow: () => void }) {
     const onVisibility = () => {
       if (document.hidden) {
         close();
-        setBadge({ active: 0, attention: 0 });
+        setBadge({ active: 0, failed: 0 });
       }
       setVisible(!document.hidden);
     };
@@ -87,12 +87,13 @@ export function TransferEntry({ onShow }: { onShow: () => void }) {
         const next = await transferActivity(open);
         if (!valid()) return;
         if (next.user_id !== uid || !Array.isArray(next.items)) {
-          setBadge({ active: 0, attention: 0 });
+          setBadge({ active: 0, failed: 0 });
           setData(null);
           setError('账号已变化，请重新登录后查看。');
           return;
         }
-        setBadge({ active: next.active, attention: next.requires_action ?? next.attention });
+        const failedCount = typeof next.failed_count === 'number' ? Math.max(0, next.failed_count) : 0;
+        setBadge({ active: next.active, failed: failedCount });
         if (open) {
           setData(next);
           setError('');
@@ -102,7 +103,7 @@ export function TransferEntry({ onShow }: { onShow: () => void }) {
         if (!valid()) return;
         const code = err instanceof TransportError ? err.status : 0;
         if (code === 401 || code === 403 || code === 404) {
-          setBadge({ active: 0, attention: 0 });
+          setBadge({ active: 0, failed: 0 });
           setData(null);
           if (open) setError(code === 404 ? '当前服务不支持快捷查看，请打开完整列表。' : '请重新登录后查看自己的任务。');
           return;
@@ -154,9 +155,9 @@ export function TransferEntry({ onShow }: { onShow: () => void }) {
     else transfersChanged();
   };
 
-  const count = badge.attention;
+  const count = badge.failed;
   return <>
-    <button type="button" ref={anchor} title={count ? count + " 笔需要处理" : "下载中心"} aria-label="下载中心" aria-haspopup="dialog"
+    <button type="button" ref={anchor} title={count > 0 ? `${count} 笔下载失败待处理` : '下载中心'} aria-label="下载中心" aria-haspopup="dialog"
       aria-expanded={open} data-testid="transfers-toggle"
       onClick={() => {
         if (open) { close(); return; }
@@ -166,9 +167,8 @@ export function TransferEntry({ onShow }: { onShow: () => void }) {
       }}
       className="w-9 h-9 shrink-0 relative inline-flex items-center justify-center rounded-full glass-capsule text-[var(--text-primary)] hover:text-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--gold)] cursor-pointer">
       <ArrowDownToLine className="size-[17px]" />
-      {count > 0 && <span className={'absolute -top-1 -right-1 rounded-full min-w-4 px-1 text-[10px] leading-4 tabular-nums ' +
-        (badge.attention ? 'bg-[var(--gold)] text-[var(--bg-root)]' : 'bg-[var(--accent)] text-[var(--on-accent)]')}>
-        {count}
+      {count > 0 && <span className="absolute -top-1 -right-1 rounded-full min-w-4 px-1 text-[10px] leading-4 tabular-nums font-semibold bg-[var(--danger)] text-white">
+        {count > 99 ? '99+' : count}
       </span>}
     </button>
     {open && visible && anchor.current && <TransferPanel anchor={anchor.current} data={data} loading={loading}

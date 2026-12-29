@@ -57,8 +57,10 @@ import {
   formatSelectionParts,
   getSingleActiveTermId,
   hasSelection,
+  isAbortError,
   isGalleryView,
   isPermissionError,
+  isRetryableGalleryError,
   listFeedbackCandidates,
   listPhotoSubjects,
   manageGallery,
@@ -1162,6 +1164,8 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
 
   const headerMenuRef = useRef<HTMLDivElement | null>(null);
   const requestSeqRef = useRef(0);
+  const browseAbortRef = useRef<AbortController | null>(null);
+  const actorsAbortRef = useRef<AbortController | null>(null);
   const revisionRef = useRef<string | null>(null);
   const loadedScopeRef = useRef<string | null>(null);
   const failedBrowseRef = useRef<BrowseRunOpts | null>(null);
@@ -1245,6 +1249,8 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
 
   useEffect(() => {
     return () => {
+      browseAbortRef.current?.abort();
+      actorsAbortRef.current?.abort();
       // The router can already have removed the gallery by cleanup time.
       // Preserve its last measured position, not the shorter detail page's scrollY.
       persistSnapshot({ scrollY: scrollYRef.current });
@@ -1368,6 +1374,9 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
 
   const runBrowse: (opts: BrowseRunOpts) => Promise<void> = useCallback(
     async (opts: BrowseRunOpts): Promise<void> => {
+      browseAbortRef.current?.abort();
+      const controller = new AbortController();
+      browseAbortRef.current = controller;
       const seq = ++requestSeqRef.current;
       const normalized = normalizeSelection(opts.nextQuery);
       const effectiveSeed =
@@ -1394,19 +1403,50 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
       setErrorMessage(null);
 
       try {
-        const res = await browseGallery({
-          view: opts.nextView,
-          query: normalized,
-          focus: opts.nextFocus,
-          offset: opts.offset,
-          limit: opts.limit,
-          incognito,
-          ...(effectiveSeed !== undefined ? { seed: effectiveSeed } : {}),
-        });
+        const retryDelays = [200, 450];
+        let res!: BrowseResponse;
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            res = await browseGallery(
+              {
+                view: opts.nextView,
+                query: normalized,
+                focus: opts.nextFocus,
+                offset: opts.offset,
+                limit: opts.limit,
+                incognito,
+                ...(effectiveSeed !== undefined ? { seed: effectiveSeed } : {}),
+              },
+              controller.signal,
+            );
+            break;
+          } catch (attemptErr) {
+            if (
+              controller.signal.aborted ||
+              seq !== requestSeqRef.current ||
+              attempt >= retryDelays.length ||
+              !isRetryableGalleryError(attemptErr)
+            ) {
+              throw attemptErr;
+            }
+            await new Promise<void>((resolve) => {
+              const onAbort = () => {
+                window.clearTimeout(timer);
+                resolve();
+              };
+              const timer = window.setTimeout(() => {
+                controller.signal.removeEventListener('abort', onAbort);
+                resolve();
+              }, retryDelays[attempt]);
+              controller.signal.addEventListener('abort', onAbort, { once: true });
+            });
+            if (controller.signal.aborted || seq !== requestSeqRef.current) return;
+          }
+        }
         if (seq === requestSeqRef.current) {
           loadedScopeRef.current = scopeKey;
         }
-        if (seq !== requestSeqRef.current) return;
+        if (seq !== requestSeqRef.current || controller.signal.aborted) return;
 
         if (opts.append) {
           const revisionChanged =
@@ -1490,7 +1530,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
         }
 
       } catch (err) {
-        if (seq !== requestSeqRef.current) return;
+        if (seq !== requestSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
         if (isPermissionError(err)) {
           clearStaleResults();
           if (opts.append && opts.allowRevisionReset !== false) {
@@ -2068,19 +2108,53 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
 
   const loadActorWall = useCallback(
     async (offset: number, append: boolean) => {
+      actorsAbortRef.current?.abort();
+      const controller = new AbortController();
+      actorsAbortRef.current = controller;
       const seq = ++actorsReqSeqRef.current;
       if (append) setActorsLoadingMore(true);
       else setActorsLoading(true);
       setActorsError(null);
       try {
-        const res = await fetchGalleryActors({
-          query: normalizeSelection(query),
-          sort: actorSort,
-          offset,
-          limit: 24,
-          incognito,
-        });
-        if (seq !== actorsReqSeqRef.current) return;
+        const retryDelays = [200, 450];
+        let res!: GalleryActorsResponse;
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            res = await fetchGalleryActors(
+              {
+                query: normalizeSelection(query),
+                sort: actorSort,
+                offset,
+                limit: 24,
+                incognito,
+              },
+              controller.signal,
+            );
+            break;
+          } catch (attemptErr) {
+            if (
+              controller.signal.aborted ||
+              seq !== actorsReqSeqRef.current ||
+              attempt >= retryDelays.length ||
+              !isRetryableGalleryError(attemptErr)
+            ) {
+              throw attemptErr;
+            }
+            await new Promise<void>((resolve) => {
+              const onAbort = () => {
+                window.clearTimeout(timer);
+                resolve();
+              };
+              const timer = window.setTimeout(() => {
+                controller.signal.removeEventListener('abort', onAbort);
+                resolve();
+              }, retryDelays[attempt]);
+              controller.signal.addEventListener('abort', onAbort, { once: true });
+            });
+            if (controller.signal.aborted || seq !== actorsReqSeqRef.current) return;
+          }
+        }
+        if (seq !== actorsReqSeqRef.current || controller.signal.aborted) return;
         setActorsResp(res);
         setActorCards((prev) => {
           if (!append) return res.items;
@@ -2095,8 +2169,8 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
           }
           return merged;
         });
-      } catch {
-        if (seq !== actorsReqSeqRef.current) return;
+      } catch (err) {
+        if (seq !== actorsReqSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
         setActorsError('演员造型墙暂时无法加载，请重试或切换「全部剧照」。');
       } finally {
         if (seq === actorsReqSeqRef.current) {

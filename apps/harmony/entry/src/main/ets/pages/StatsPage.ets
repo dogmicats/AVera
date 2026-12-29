@@ -157,22 +157,39 @@ struct StatsPage {
     this.reload();
   }
 
+  private reloadTimer: number = -1;
+
+  aboutToDisappear(): void {
+    if (this.reloadTimer >= 0) {
+      clearTimeout(this.reloadTimer);
+      this.reloadTimer = -1;
+    }
+  }
+
   private reload(): void {
+    if (this.reloadTimer >= 0) {
+      clearTimeout(this.reloadTimer);
+      this.reloadTimer = -1;
+    }
+    // 首屏优先加载概览与核心趋势，次要报表错峰 80ms 触发，复用服务端单飞统计缓存避免冷态 12 路风暴
     this.loadOverview();
     this.loadCalendar();
     this.loadTrend();
-    this.loadWhen();
-    this.loadHeat(this.heatMid);
-    this.loadTop(this.topKind);
-    this.loadTier();
-    this.loadDropoff(this.dropKind);
-    this.loadDropCurve();
-    this.loadIdle(this.idleDays);
-    this.loadFunnel(this.funDays);
-    this.loadConflict();
-    if (this.picks.length === 0) {
-      this.loadPicks();
-    }
+    this.reloadTimer = setTimeout(() => {
+      this.reloadTimer = -1;
+      this.loadWhen();
+      this.loadHeat(this.heatMid);
+      this.loadTop(this.topKind);
+      this.loadTier();
+      this.loadDropoff(this.dropKind);
+      this.loadDropCurve();
+      this.loadIdle(this.idleDays);
+      this.loadFunnel(this.funDays);
+      this.loadConflict();
+      if (this.picks.length === 0) {
+        this.loadPicks();
+      }
+    }, 80);
   }
 
   // ---------------------------------------------------------------- 取数

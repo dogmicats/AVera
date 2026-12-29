@@ -21,6 +21,7 @@ import {
   createV1Library,
   deleteV1Library,
   fetchContentTypesV1,
+  fetchV1Libraries,
   previewEmbyViewsV1,
   scanV1Library,
   updateV1Library,
@@ -172,6 +173,9 @@ export const CategorySourceConfigPanel: React.FC<{
   const [editPathError, setEditPathError] = useState('');
   const [savingKey, setSavingKey] = useState('');
   const [scanningKey, setScanningKey] = useState('');
+  const [backgroundKeys, setBackgroundKeys] = useState<string[]>([]);
+  const refetchLibsRef = useRef(refetchLibs);
+  refetchLibsRef.current = refetchLibs;
 
   // Lightweight Emby / Jellyfin modal state
   const [embyOpen, setEmbyOpen] = useState(false);
@@ -243,6 +247,7 @@ export const CategorySourceConfigPanel: React.FC<{
     prevAccountKeyRef.current = accountKey;
     setPickerCatId(null);
     setCloudGuide(null);
+    setBackgroundKeys([]);
     closeEmbyPanel();
     resetPickerAddState();
   }, [accountKey]);
@@ -254,6 +259,38 @@ export const CategorySourceConfigPanel: React.FC<{
   useEffect(() => {
     if (bossMode) setCloudGuide(null);
   }, [bossMode]);
+
+  useEffect(() => {
+    const active = libs.filter((lib) => lib.monitor_status === 'scanning' || lib.monitor_status === 'queued')
+      .map((lib) => lib.library_key);
+    if (active.length) {
+      setBackgroundKeys((keys) => {
+        const missing = active.filter((key) => !keys.includes(key));
+        return missing.length ? [...keys, ...missing] : keys;
+      });
+    }
+  }, [libs]);
+
+  useEffect(() => {
+    if (!backgroundKeys.length) return;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const latest = await fetchV1Libraries();
+        if (cancelled) return;
+        await refetchLibsRef.current();
+        if (cancelled) return;
+        setBackgroundKeys((keys) => keys.filter((key) => {
+          const status = latest.find((lib) => lib.library_key === key)?.monitor_status;
+          return status === 'scanning' || status === 'queued';
+        }));
+        void queryClient.invalidateQueries({ queryKey: ['browse'] });
+      } catch {
+        // Retry on the next refresh; the scan itself continues on the server.
+      }
+    }, 5000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [backgroundKeys, queryClient]);
 
   const categories = useMemo<CategorySlot[]>(() => {
     const extras: CategorySlot[] = contentTypes
@@ -495,10 +532,7 @@ export const CategorySourceConfigPanel: React.FC<{
       const res = (r || {}) as Record<string, unknown>;
       if (res.async_started) {
         pushToast(`「${lib.name}」已在后台开始扫描，大片库无需等待，新影片会陆续入库`, 'accent');
-        window.setTimeout(() => {
-          void refetchLibs();
-          void queryClient.invalidateQueries({ queryKey: ['browse'] });
-        }, 5000);
+        setBackgroundKeys((keys) => keys.includes(lib.library_key) ? keys : [...keys, lib.library_key]);
         return;
       }
       const scanned = Number(res.scanned ?? 0);
@@ -512,6 +546,8 @@ export const CategorySourceConfigPanel: React.FC<{
           : '';
       if (isOffline || isFailed) {
         pushToast(bridgeErr || pathCopy.offlineScanToast, 'danger');
+      } else if (res.truncated === true) {
+        pushToast(`「${lib.name}」本次扫描达到单批上限（已识别 ${scanned} 个文件，仍有未扫范围，未扫目录已保留未清理），请调整扫描范围或上限后重试`, 'info');
       } else if (isPartial) {
         pushToast('部分文件夹无法读取，已保留可用影片。请检查目录权限后重试。', 'info');
       } else if (isBridge) {
@@ -1270,6 +1306,7 @@ export const CategorySourceConfigPanel: React.FC<{
                   {activeLibInCat.last_error && (
                     <p role="status" className="text-[var(--gold)]">
                       {activeLibInCat.last_error}。{activeLibInCat.fix_hint}。
+                      {activeLibInCat.scan_scanned_count !== undefined ? `本次识别 ${activeLibInCat.scan_scanned_count} 个文件。` : ''}
                     </p>
                   )}
                   {activeLibInCat.mount_read_only ? (

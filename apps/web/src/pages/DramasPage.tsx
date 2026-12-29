@@ -1169,7 +1169,7 @@ const LocalDramaSniffModal: React.FC<{
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-        {isDownloadable(it) && !it.already_in_downloads ? <CreatorDownload item={it} /> : null}
+        {isDownloadable(it) && !it.already_in_downloads ? <CreatorDownload item={it} origin="drama" /> : null}
         {it.uri ? (
           <GlassCapsule size="sm" onClick={() => onCopy(it.uri)}>
             <Copy className="w-3 h-3" /> 复制

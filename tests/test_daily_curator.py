@@ -9,6 +9,45 @@ from server.providers.base import upsert_catalog_item
 from test_m3_audit_18_fixes import _login_headers, _make_app_client
 
 
+def test_people_deck_excludes_male_credits_and_editorial_cliches(tmp_path):
+    _, ctx = _make_app_client(tmp_path)
+    with ctx.db.catalog_db() as conn:
+        conn.executemany("INSERT INTO actors(canonical_name,gender,updated_at) VALUES(?,?,?)",
+                         [("A", "female", "now"), ("B", "female", "now"), ("M", "male", "now")])
+    solos = [{"id": i + 1, "canonical_key": f"S{i}", "actors": ["M", "A"]} for i in range(4)]
+    pairs = [{"id": i + 10, "canonical_key": f"P{i}", "actors": ["M", "A", "B"]} for i in range(4)]
+    context = {"actor_w": {"A": 5, "B": 5, "M": 20}, "followed_actors": {"M", "A", "B"}}
+    draws = [build_daily_decks(ctx.db, solos + pairs, solos + pairs, context, "all", f"2026-12-{day:02}", 1, 0, 20) for day in range(1, 16)]
+    decks = [deck for draw in draws for deck in draw]
+    people = next(d for d in decks if d["kind"] == "people_universe")
+    assert {item["canonical_key"] for item in people["items"]} == {f"P{i}" for i in range(4)}
+    assert all(not item["deck_reason"].startswith("M") for d in decks for item in d["items"])
+    text = json.dumps(decks, ensure_ascii=False)
+    assert all(word not in text for word in ("居然", "梦幻同框", "熟人私藏", "穿出灵魂", "演绎到极致", "还没拆封", "未拆封", "撞上", "遇上", "同频延伸", "审美同频", "私密", "宝藏生面孔", "破圈盲盒", "顶配待拆", "心愿就位", "旧爱私藏", "慢热好戏"))
+    only_solos = build_daily_decks(ctx.db, solos, solos, context, "all", "2026-12-24", 1, 0, 20)
+    assert not any(d["kind"] == "people_universe" for d in only_solos)
+
+
+def test_people_deck_requires_two_distinct_verified_female_profiles(tmp_path):
+    _, ctx = _make_app_client(tmp_path)
+    with ctx.db.catalog_db() as conn:
+        conn.executemany("INSERT INTO actors(canonical_name,gender,aliases_json,updated_at) VALUES(?,?,?,?)", [
+            ("A", "female", '["Alias A"]', "now"),
+            ("B", "female", "[]", "now"),
+            ("U", "unknown", "[]", "now"),
+            ("M", "male", "[]", "now"),
+        ])
+    def draw(names):
+        rows = [{"id": i + 1, "canonical_key": f"P{i}", "actors": names} for i in range(4)]
+        context = {"followed_actors": set(names)}
+        return [d for day in range(1, 16)
+                for d in build_daily_decks(ctx.db, rows, rows, context, "all", f"2026-12-{day:02}", 1, 0, 20)
+                if d["kind"] == "people_universe"]
+    for other in ("U", "unprofiled", "M", "Alias A"):
+        assert not draw(["A", other])
+    assert draw(["Alias A", "B"])
+
+
 def test_dismiss_filters_recommendations_and_home_fallback(tmp_path):
     client, ctx = _make_app_client(tmp_path)
     headers = _login_headers(client)

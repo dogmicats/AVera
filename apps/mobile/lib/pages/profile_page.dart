@@ -491,7 +491,7 @@ class _ProfilePageState extends State<ProfilePage> {
                   '设置',
                   '连接、外观、播放、字幕、片库管理与更新',
                   () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SettingsHubPage())),
-                  badge: '${pal.name} · v${app.capabilities.version.isNotEmpty ? app.capabilities.version : "1.0.0"}',
+                  badge: '${pal.name} · v${app.capabilities.version.isNotEmpty ? app.capabilities.version : "1.0.1"}',
                 ),
               ]),
             ],

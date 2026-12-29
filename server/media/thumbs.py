@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from PIL import Image
+from server.media.disk_headroom import has_headroom
 
 TIER_SPECS: dict[str, tuple[int, int]] = {
     "thumb_sm": (240, 78),
@@ -65,6 +66,9 @@ class ThumbnailPipeline:
         if not out_path.is_file():
             with self._writers[hash(out_path) % len(self._writers)]:
                 if not out_path.is_file():
+                    if not has_headroom(out_path.parent, src.stat().st_size):
+                        ctype = mimetypes.guess_type(str(src))[0] or "application/octet-stream"
+                        return RenderedImage(src, ctype, f'"{sig}-orig-v{THUMB_ASSET_VERSION}"', src.stat().st_size)
                     self._render(src, out_path, max_w, quality)
         else:
             # Touch mtime for LRU tracking

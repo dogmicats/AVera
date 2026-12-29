@@ -44,6 +44,47 @@ class DownloadCenter:
         if hasattr(plugins, "_upgrade_center"):
             plugins._upgrade_center = self.upgrades
 
+    def _owned_online_map(self, c, uid, canonical_keys):
+        from server.auth import parse_allowed_library_ids
+        from server.rbac import library_keys_for_ids
+        from server.ingest.inventory import source_condition
+        from server.downloads.editions import source_marks
+
+        keys = {k for k in canonical_keys if isinstance(k, str) and k and not k.startswith("RESOURCE:")}
+        if not keys:
+            return {}
+        profile = c.execute("SELECT role,allowed_library_ids_json FROM users WHERE id=?", (uid,)).fetchone()
+        if not profile:
+            return {}
+        grants = parse_allowed_library_ids(profile["allowed_library_ids_json"])
+        allowed = None if profile["role"] == "admin" or grants is None else library_keys_for_ids(self.db, grants)
+        condition, args = source_condition(allowed)
+        hidden = set(self.smart_groups.get_hidden_item_ids(user_id=uid))
+        result = {}
+        with self.db.catalog_db() as cat:
+            for key in keys:
+                matches = cat.execute("SELECT id FROM catalog_items WHERE canonical_key=? OR number=? LIMIT 2", (key, key)).fetchall()
+                if len(matches) != 1 or matches[0][0] in hidden:
+                    continue
+                rows = cat.execute("SELECT cs.* FROM catalog_sources cs WHERE cs.item_id=? AND " + condition +
+                                   " AND cs.is_online=1 AND cs.is_strm=0 AND cs.file_size>0 "
+                                   "AND lower(cs.file_path) NOT GLOB '*.part' AND lower(cs.file_path) NOT GLOB '*.tmp' "
+                                   "AND lower(cs.file_path) NOT GLOB '*.downloading'", (matches[0][0], *args)).fetchall()
+                marks = set()
+                for row in rows:
+                    try:
+                        marks.update(source_marks(row))
+                    except (ValueError, TypeError, KeyError):
+                        continue
+                result[key] = (bool(rows), marks)
+        return result
+
+    @staticmethod
+    def _target_owned(owned, row):
+        any_online, marks = owned.get(row["canonical_key"], (False, set()))
+        mark = row["target_mark"] if "target_mark" in row.keys() else ""
+        return any_online, bool(any_online and (not mark or mark in marks))
+
     def set_selection_permission(self, *, user_id, enabled, routes=None):
         """Local operator only. No HTTP, MCP or plugin registration."""
         return self.selections.permission(user_id=user_id, enabled=enabled, routes=routes)
@@ -173,13 +214,30 @@ class DownloadCenter:
             available = {p["id"]: p["state"] for p in providers}
             backup_ids = set()
             clearable = 0
+            already_owned = 0
             if can:
-                for row in _review_rows(c, uid):
+                review_rows = _review_rows(c, uid).fetchall()
+                owned = self._owned_online_map(c, uid, [r["canonical_key"] for r in review_rows] +
+                                               [r["canonical_key"] for r in data["items"]])
+                for row in review_rows:
                     if _dismiss_action(c, row):
                         clearable += 1
+                        already_owned += self._target_owned(owned, row)[1]
                     if self.dispatch.upgrades_only and order_routes.can_move_to_backup(self, c, dict(row)):
                         backup_ids.add(row["task_id"])
+                    elif (self.dispatch.enabled and not self.dispatch.upgrades_only and row["provider"] == "thunder"
+                          and (row["state"] == "failed" or (row["state"] == "needs_review" and row["issue"] == "library_missing"))
+                          and not self._target_owned(owned, row)[1]
+                          and order_routes.can_failover_thunder_to_115(self, c, dict(row), automatic=False)):
+                        backup_ids.add(row["task_id"])
             for item in data["items"]:
+                if can and item["state"] != "completed":
+                    any_online, target_met = self._target_owned(owned, item)
+                    mark = item.get("target_mark", "")
+                    item.update(library_owned=target_met, library_target_met=target_met, library_any_online=any_online,
+                                library_summary=(f"片库已有在线 {mark} 片源" if target_met and mark else
+                                                 "片库已有在线片源" if target_met else
+                                                 "片库已有其他版本在线" if any_online else ""))
                 if not can:
                     item["actions"] = []
                 elif item["state"] in ("failed", "needs_review"):
@@ -216,6 +274,7 @@ class DownloadCenter:
                         queue_alerts=alerts, server_time=int(time.time()),
                         arrival_candidates=arrival_candidates,
                         backup_candidates=len(backup_ids), clearable_review_count=clearable,
+                        already_in_library_review_count=already_owned,
                         retarget=can and (not self.dispatch.upgrades_only or admin),
                         link_shelf=can, intent_preview=can, completed_view=can, installable=installable,
                         saved_count=self.links.count(c, uid) if can else 0,
@@ -243,7 +302,10 @@ class DownloadCenter:
                 display(c, uid, [task])
                 inboxes.explain(self, c, uid, [task])
                 if row["state"] in ("failed", "needs_review"):
-                    task["can_move_to_backup"] = order_routes.can_move_to_backup(self, c, row)
+                    task["can_move_to_backup"] = (order_routes.can_move_to_backup(self, c, row)
+                        if self.dispatch.upgrades_only else bool(self.dispatch.enabled and
+                            (row["state"] == "failed" or row["issue"] == "library_missing") and
+                            order_routes.can_failover_thunder_to_115(self, c, row, automatic=False)))
                 if row["state"] in observation.LIVE:
                     _, roles = observation.queues(c, uid, entries)
                     observation.explain(task, observation.describe(c, row, entries.get(row["provider"]), roles),
@@ -260,7 +322,11 @@ class DownloadCenter:
         with self.db.user_db() as c:
             q.check_user(c, uid)
             task = q.get_task(c, uid, tid)
-            if task["revision"] != revision or not order_routes.can_move_to_backup(self, c, task):
+            allowed = (order_routes.can_move_to_backup(self, c, task) if self.dispatch.upgrades_only else
+                       self.dispatch.enabled and (task["state"] == "failed" or
+                           (task["state"] == "needs_review" and task["issue"] == "library_missing")) and
+                       order_routes.can_failover_thunder_to_115(self, c, task, automatic=False))
+            if task["revision"] != revision or not allowed:
                 raise ValueError("任务或原授权已变化，请刷新后核对。")
         if task["issue"] == "library_missing":
             entry = self.plugins.download_providers().get(task["provider"])
@@ -277,23 +343,29 @@ class DownloadCenter:
                     return updated
                 if issue != "library_missing":
                     raise ValueError("无法确认文件仍然缺失，请先核对挂载目录。")
-            moved = order_routes.handle_remote_failure(self, c, current, current["issue"])
+            moved = (order_routes.handle_remote_failure(self, c, current, current["issue"])
+                     if self.dispatch.upgrades_only else
+                     order_routes.failover_thunder_to_115(self, c, current, current["issue"] or "manual_backup", automatic=False))
             if not moved:
                 raise ValueError("无法确认原授权和备用目录，请刷新后核对。")
             return moved
 
     def review_batch(self, uid, action):
-        if action not in ("recheck_all", "confirm_arrivals", "dismiss_failed", "move_to_backup"):
+        if action not in ("recheck_all", "confirm_arrivals", "dismiss_failed", "move_to_backup", "reconcile_owned"):
             raise ValueError("操作无效。")
         if action == "move_to_backup":
             with self.db.user_db() as c:
                 q.check_user(c, uid)
-                candidates = c.execute(
+                sql = (
                     "SELECT t.task_id,t.revision FROM download_tasks t JOIN download_order_routes r "
                     "ON r.task_id=t.task_id AND r.user_id=t.user_id WHERE t.user_id=? AND r.rejected_digest='' "
                     "AND r.backup_json!='{}' AND (t.state='failed' OR "
-                    "(t.state='needs_review' AND t.issue='library_missing')) ORDER BY t.id LIMIT 200", (uid,)
-                ).fetchall()
+                    "(t.state='needs_review' AND t.issue='library_missing')) ORDER BY t.id LIMIT 200")
+                if self.dispatch.enabled and not self.dispatch.upgrades_only:
+                    sql = ("SELECT task_id,revision FROM download_tasks WHERE user_id=? AND provider='thunder' "
+                           "AND migration_hold=0 AND legacy_order IS NULL AND (state='failed' OR "
+                           "(state='needs_review' AND issue='library_missing')) ORDER BY id LIMIT 200")
+                candidates = c.execute(sql, (uid,)).fetchall()
             moved = skipped = 0
             for tid, revision in candidates:
                 try:
@@ -305,13 +377,14 @@ class DownloadCenter:
             return dict(action=action, moved=moved, skipped=skipped)
         with self.db.user_db() as c:
             q.check_user(c, uid)
-            if action == "dismiss_failed":
+            if action in ("dismiss_failed", "reconcile_owned"):
                 c.execute("BEGIN IMMEDIATE")
                 rows = _review_rows(c, uid, dismiss=True).fetchall()
+                owned = self._owned_online_map(c, uid, [r["canonical_key"] for r in rows]) if action == "reconcile_owned" else {}
                 dismissed = skipped = 0
                 for row in rows:
                     op = _dismiss_action(c, row)
-                    if not op:
+                    if not op or (action == "reconcile_owned" and not self._target_owned(owned, row)[1]):
                         skipped += 1
                         continue
                     try:
@@ -320,6 +393,8 @@ class DownloadCenter:
                         dismissed += 1
                     except (ValueError, PermissionError):
                         skipped += 1
+                if action == "reconcile_owned":
+                    return dict(action=action, reconciled=dismissed, dismissed=dismissed, skipped=skipped)
                 return dict(action=action, dismissed=dismissed, skipped=skipped)
             limit = " LIMIT 100" if action == "confirm_arrivals" else ""
             downloaded = c.execute("SELECT task_id,revision FROM download_tasks WHERE user_id=? AND state='downloaded' "

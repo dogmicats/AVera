@@ -246,7 +246,15 @@ class Planning:
         if seen.item_id:
             upgrades = {r["target_mark"] for r in self.center.upgrades._for_user(c, uid)}
         purpose = "first" if not seen.item_id else "upgrade" if upgrades.intersection(res.marks) else "edition"
-        facts = dict(source=source_code(res.source), purpose=purpose, decision="selected", marks=res.marks)
+        source = source_code(res.source)
+        content_type = ""
+        if seen.item_id:
+            with self.db.catalog_db() as cat:
+                item = cat.execute("SELECT content_type FROM catalog_items WHERE id=?", (seen.item_id,)).fetchone()
+                content_type = str(item["content_type"] or "").lower() if item else ""
+        category = ("drama" if source == "drama" or content_type in ("drama", "comic_3d", "short_drama") else
+                    "creator" if source == "creator" or res.key.startswith("CR-") or content_type in ("cn", "cn_selfie", "cn_studio", "onlyfans", "twitter_creator") else "")
+        facts = dict(source=source, purpose=purpose, decision="selected", marks=res.marks, category=category)
         route = self.center.directories.choose(c, uid, provider, entry, facts, slot, override=folder_key)
         state = account(c, uid, provider).get("state", "waiting_login")
         if once_folder_id:
@@ -254,7 +262,7 @@ class Planning:
                 raise ValueError("本次文件夹不能与预设位置同时选择。")
             token, label = self.center.access.one_folder(c, uid, provider, session, entry, once_folder_id)
             route.update(folder_key="", folder=label, destination_label="本次文件夹", rule="仅本次指定",
-                         revision=digest(route["revision"], token), needs_review=False)
+                         revision=digest(route["revision"], token), needs_review=False, category_mismatch=False)
         rk = q.resource_key(res.uri)
         pool_order = bool(res.item_id and not res.fulfilled)
         ref = f"pool:{res.item_id}" if pool_order else "saved:" + link_id
@@ -427,7 +435,7 @@ class Planning:
                 raise ValueError("请核对所选文件夹。")
             if plan_revision and pick.get("folder_key"):
                 normal = self.plan(c, uid, entries, prior=prior, **{**pick, "folder_key": ""})
-                if (normal.result["folder_key"] == pick["folder_key"]
+                if (not normal.result["needs_review"] and normal.result["folder_key"] == pick["folder_key"]
                         and normal.result["revision"] == plan_revision):
                     pick["folder_key"] = ""
             choice = self.plan(c, uid, entries, prior=prior, **pick)

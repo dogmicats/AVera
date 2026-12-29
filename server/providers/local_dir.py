@@ -597,6 +597,26 @@ class LocalDirProvider:
         # FUSE / SMB mount-safe probe (DESIGN_ENGINEERING_GOVERNANCE.md §5.1):
         # Transient ENOTCONN/EIO MUST abort safely without altering existing online state!
         root_probe = probe_path(root)
+        # A drive letter can be reused by another disk. Never scan that disk as
+        # the old library; preserve catalog and online state for later review.
+        if root_probe.state == PathState.PRESENT_DIR:
+            from server.providers.volume_identity import CONFIG_KEY, identify
+            with self.db.catalog_db() as conn:
+                saved = conn.execute("SELECT root_path,config_json FROM libraries WHERE library_key=?", (library_key,)).fetchone()
+            if saved:
+                config = json.loads(saved["config_json"] or "{}")
+                expected = config.get(CONFIG_KEY)
+                if expected:
+                    try:
+                        matches = canonical_source_path(root) == canonical_source_path(saved["root_path"]) and identify(root) == expected
+                    except OSError:
+                        matches = False
+                    if not matches:
+                        return {"ok": False, "library_key": library_key, "root_online": False,
+                                "mount_status": "identity_mismatch", "scanned": 0,
+                                "items_upserted": 0, "marked_offline": 0, "dir_mtimes": {},
+                                "new_entries": [], "new_canonical_keys": [],
+                                "note": "磁盘身份与原片库不一致，已停止扫描并保留原记录。"}
         if root_probe.state == PathState.MOUNT_UNAVAILABLE or (is_cloud_mount and root_probe.state != PathState.PRESENT_DIR) or (
             watch_files is not None and root_probe.state != PathState.PRESENT_DIR
         ):

@@ -39,7 +39,6 @@ _LIVE_QUERIES: tuple[tuple[str, str, str], ...] = (
     ("JVID", "cn_selfie", "JVID"),
     ("SWAG", "cn_selfie", "SWAG"),
     ("Fansone", "onlyfans", "FansOne"),
-    ("Fantia", "cn_selfie", "Fantia"),
     ("ManyVids", "onlyfans", "ManyVids"),
     ("CandFans", "onlyfans", "CandFans"),
     ("ED Mosaic", "cn_selfie", "ED Mosaic"),
@@ -111,6 +110,10 @@ _IGNORED_IMG_DOMAINS = (
 def _clean_candidate_name(raw: str) -> str:
     s = strip_ad_domains(to_simplified_zh(raw or ""))
     s = re.sub(r"\s+", " ", s).strip(" -_·•|｜:：()（）[]【】『』「」")
+    if (re.match(r"^(?:fantia|onlyfans|fansly|fansone|candfans|patreon|fanbox|pixiv|gumroad|booth|dlsite|twitter|x|weibo|tg|telegram|fc2|ppv|user|uid|id|creator|club|room|post|clip|video|member|account)[-_.\s#]*\d+$", s, re.I)
+            or re.search(r"(?:同人|出版|倶楽部|俱乐部|部屋|住処|制作|編集部|スタジオ|アニメ|漫画|イラスト|CG集|音声|\banime\b|\bdoujin\b|\bhentai\b|\bmanga\b|\b3dcg\b|\billust\b|syndrome|\breducing\s*mosaic\b|\buncensored\b|\bcosplaytales\b|\bblue\s*moon\b)", s, re.I)
+            or re.search(r"[\u3040-\u309f\u30a0-\u30ff]{9,}|(?:ばーじょん|バージョン|限定|特典|総集編)$", s)):
+        return ""
     s = re.sub(
         r"\s*(?:20\d{2}(?:[-./]\d{1,2})?|合集|全集|全套|打包|新作|最新|精选|流出|泄密|无水印|高清|原画|"
         r"collection|pack|bundle|onlyfans|fansly)+$",
@@ -246,7 +249,7 @@ def parse_sukebei_rss_items(xml_text: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for item in root.findall(".//item"):
         title = (item.findtext("title") or "").strip()
-        if not title:
+        if not title or re.search(r"(?:同人|3DCG|アニメ|漫画|イラスト|CG集|Reducing\s*Mosaic|\bhentai\b|\banime\b)", title, re.I):
             continue
         guid = (item.findtext("guid") or "").strip()
         link = (item.findtext("link") or "").strip()
@@ -501,6 +504,17 @@ def purge_invalid_live_trends(db: Any) -> int:
         ]
         if bad_keys:
             conn.execute("BEGIN IMMEDIATE")
+            # Recheck pins under the same write lock as deletion; a concurrent
+            # user pin must not be erased after the first read.
+            pins = set()
+            for (raw,) in conn.execute("SELECT value_json FROM app_settings WHERE key LIKE 'cn_discovery_pins_v1_%'"):
+                try:
+                    data = json.loads(raw)
+                    if isinstance(data, dict):
+                        pins.update(data)
+                except (ValueError, TypeError):
+                    return 0
+            bad_keys = [row for row in bad_keys if uid("person", row[0]) not in pins]
             removed = conn.executemany(
                 "DELETE FROM creator_discover_entries WHERE source_kind='live_trend' AND dismissed=0 "
                 "AND canonical_key=? AND avatar_url=? AND updated_at=?", bad_keys,

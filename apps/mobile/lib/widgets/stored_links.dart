@@ -1279,6 +1279,9 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
 
     var loading = true;
     var confirming = false;
+    var historyAcknowledged = false;
+    var guardChecked = !single;
+    var uncertain = false;
     String? previewErr;
     SelectionPreviewResponse? response;
     String activeFolderKey = '';
@@ -1301,6 +1304,7 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
       bool clearOverrides = false,
     }) async {
       final seq = ++previewSeq;
+      historyAcknowledged = false;
       var fk = activeFolderKey;
       var onceId = activeOnceFolderId;
       var onceLabel = activeOnceFolderLabel;
@@ -1365,6 +1369,14 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
       }
     }
 
+    if (single) {
+      final api = AveraAppScope.of(context).api;
+      unawaited(() async {
+        final locked = await api.isUncertainDownloadLink(targets.first.id);
+        if (!mounted || closed || !_sameSession(captured)) return;
+        setSheet(() { uncertain = locked; guardChecked = true; });
+      }());
+    }
     unawaited(runPreview());
 
     await showModalBottomSheet<void>(
@@ -1385,16 +1397,25 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
                 ? response!.items.first
                 : null;
             final canConfirmSingle = single &&
+                guardChecked && !uncertain &&
                 !loading &&
                 !confirming &&
                 previewErr == null &&
                 singleItem != null &&
                 singleItem.canConfirm &&
                 singleItem.revision.isNotEmpty;
+            final canConfirmHistory = single && !loading && !confirming &&
+                guardChecked && !uncertain &&
+                previewErr == null && singleItem != null &&
+                singleItem.historyObservedAt != null && !singleItem.canConfirm &&
+                !singleItem.existing && !targets.first.submitted &&
+                singleItem.provider.isNotEmpty && singleItem.intent.service.isNotEmpty &&
+                singleItem.intent.folder.isNotEmpty && singleItem.revision.isNotEmpty &&
+                historyAcknowledged;
 
             Future<void> submitSingle() async {
               final targetItem = singleItem;
-              if (!canConfirmSingle || targetItem == null) return;
+              if ((!canConfirmSingle && !canConfirmHistory) || targetItem == null || confirming) return;
               final drafts = buildDrafts(
                 folderKey: activeOnceFolderId.isEmpty ? activeFolderKey : null,
                 onceFolderId: activeOnceFolderId.isNotEmpty ? activeOnceFolderId : null,
@@ -1406,7 +1427,9 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
               setSheet(() => confirming = true);
               try {
                 final app = AveraAppScope.of(context);
-                final res = await app.api.confirmDownloadSelection(draft, planRev);
+                final res = await app.api.confirmDownloadSelection(
+                  draft, planRev, confirmHistory: canConfirmHistory,
+                );
                 if (!mounted || closed || op != _opSeq || !_sameSession(captured)) return;
                 if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
                 if (!res.created) {
@@ -1420,14 +1443,18 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
                 unawaited(_load(silent: true));
               } catch (e) {
                 if (!mounted || closed || op != _opSeq || !_sameSession(captured)) return;
-                setSheet(() => confirming = false);
-                if (e is ApiException &&
-                    (e.statusCode == 400 || e.statusCode == 403 || e.statusCode == 409 || e.statusCode == 422)) {
-                  _toast('规则或目录已变化，正在重新预览');
-                  unawaited(runPreview());
-                } else {
-                  _toast('未确认提交结果，请先在下载中心核对，避免重复提交');
+                final api = AveraAppScope.of(context).api;
+                final locked = await api.isUncertainDownloadLink(draft.linkId ?? '');
+                if (!mounted || closed || op != _opSeq || !_sameSession(captured)) return;
+                if (locked) {
+                  setSheet(() { confirming = false; uncertain = true; guardChecked = true; });
+                  return;
                 }
+                if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
+                _toast(e is ApiException && (e.statusCode == 400 || e.statusCode == 403 || e.statusCode == 409 || e.statusCode == 422)
+                    ? '规则或目录已变化，请重新核对后预览'
+                    : '未确认提交结果，请先在下载中心核对，避免重复提交');
+                unawaited(_load(silent: true));
               }
             }
 
@@ -1463,6 +1490,27 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
                           ),
                         ],
                       ),
+                      if (single && uncertain) ...[
+                        const Text('上次提交结果未明，请先在下载中心和原接收服务核对，避免重复提交。', style: TextStyle(color: AveraTokens.textDim, fontSize: 12)),
+                        TextButton(
+                          onPressed: confirming ? null : () async {
+                            final confirmed = await showDialog<bool>(context: sheetCtx, builder: (dialogCtx) => AlertDialog(
+                              title: const Text('解除本条核对限制？'),
+                              content: const Text('请确认已核对下载中心和原接收服务。解除限制不会自动发送；之后仍需重新确认提交。'),
+                              actions: [
+                                TextButton(onPressed: () => Navigator.pop(dialogCtx, false), child: const Text('取消')),
+                                TextButton(onPressed: () => Navigator.pop(dialogCtx, true), child: const Text('已核对，解除限制')),
+                              ],
+                            ));
+                            if (confirmed != true || !mounted || closed || !_sameSession(captured)) return;
+                            try {
+                              await AveraAppScope.of(context).api.clearUncertainDownloadLink(targets.first.id);
+                              if (mounted && !closed && _sameSession(captured)) setSheet(() => uncertain = false);
+                            } catch (_) { if (mounted && !closed) _toast('解除失败，请稍后重新核对'); }
+                          },
+                          child: const Text('我已核对，解除限制'),
+                        ),
+                      ],
                       if (!isRestricted && (choices.routes.isNotEmpty || choices.services.isNotEmpty)) ...[
                         const SizedBox(height: 6),
                         Wrap(
@@ -1584,6 +1632,19 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
                                     _intentFactsView(pal, response!.items[i]),
                                   ],
                                 ] else if (singleItem != null) ...[
+                                  if (singleItem.historyObservedAt != null) ...[
+                                    Text('旧记录观察时间：${_fmtSavedTime(singleItem.historyObservedAt!).isEmpty ? '未知' : _fmtSavedTime(singleItem.historyObservedAt!)}\n旧记录服务及目录：未知；请先向原接收服务核对。下方为本次预览去向。',
+                                        style: const TextStyle(fontSize: 12, color: AveraTokens.textDim)),
+                                    Material(
+                                      type: MaterialType.transparency,
+                                      child: CheckboxListTile(
+                                        contentPadding: EdgeInsets.zero,
+                                        value: historyAcknowledged,
+                                        onChanged: confirming ? null : (v) => setSheet(() => historyAcknowledged = v == true),
+                                        title: const Text('我已核对旧记录，需要重新发送这一条'),
+                                      ),
+                                    ),
+                                  ],
                                   _intentFactsView(pal, singleItem),
                                   if (singleItem.canChooseFolder && singleItem.provider.isNotEmpty) ...[
                                     const SizedBox(height: 10),
@@ -1731,8 +1792,8 @@ class _StoredLinksPageState extends State<StoredLinksPage> with WidgetsBindingOb
                                 disabledBackgroundColor: pal.cardHi,
                                 disabledForegroundColor: AveraTokens.textFaint,
                               ),
-                              onPressed: canConfirmSingle ? submitSingle : null,
-                              child: Text(confirming ? '提交中…' : '确认加入下载中心'),
+                              onPressed: (canConfirmSingle || canConfirmHistory) ? submitSingle : null,
+                              child: Text(confirming ? '提交中…' : (singleItem?.historyObservedAt != null ? '确认重新加入这一条' : '确认加入下载中心')),
                             ),
                         ],
                       ),

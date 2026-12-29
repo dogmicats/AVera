@@ -483,6 +483,7 @@ class LocalCopyService:
         """The same ownership and on-disk proof for the manager and the small activity view."""
         scope = "user_id=?" + (" AND item_id=?" if item_id else "")
         scope += " AND NOT (state='ready' AND COALESCE(json_extract(manifest_json,'$.history_hidden'),0)=1)"
+        scope += " AND NOT (state IN ('failed','cancelled') AND json_valid(manifest_json) AND COALESCE(json_extract(manifest_json,'$.attention_hidden'),0)=1)"
         scope_args = [user_id, item_id] if item_id else [user_id]
         if job_ids is not None:
             scope += " AND local_copy_jobs.job_id IN (SELECT value FROM json_each(?))"
@@ -614,7 +615,11 @@ class LocalCopyService:
                     for j in shown:
                         j["canonical_key"] = (keys.get((j["item_id"], j["source_id"])) or
                                               keys.get((j["item_id"], j["local_source_id"])) or "")
+        with self.db.user_db() as conn:
+            failed_count = conn.execute("SELECT count(*) FROM local_copy_jobs WHERE user_id=? AND state='failed' "
+                                        "AND (NOT json_valid(manifest_json) OR COALESCE(json_extract(manifest_json,'$.attention_hidden'),0)=0)", (user_id,)).fetchone()[0] if admin else 0
         return {"item_id": item_id, "sources": list(entries.values()), "can_manage": admin,
+                "failed_local_copy_count": failed_count,
                 **({"queue": queue, "batch_history_supported": True} if queue is not None else {}),
                 "counts": counts, "has_more": more,
                 "targets": [{"library_key": k, "name": _display(v["name"])} for k, v in targets.items()], "jobs": jobs}
@@ -753,6 +758,16 @@ class LocalCopyService:
             if not conn.execute("SELECT 1 FROM users WHERE id=? AND role='admin' AND is_disabled=0",
                                 (owner,)).fetchone():
                 raise CopyIssue("permission")
+
+    def clear_failed(self, owner: int) -> dict:
+        with self._lock, self.db.user_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT 1 FROM users WHERE id=? AND role='admin' AND is_disabled=0", (owner,)).fetchone():
+                raise CopyIssue("permission")
+            cur = conn.execute("UPDATE local_copy_jobs SET manifest_json=json_set(CASE WHEN json_valid(manifest_json) THEN manifest_json ELSE json_object('original_invalid_manifest',manifest_json) END,'$.attention_hidden',1), "
+                               "generation=generation+1 WHERE user_id=? AND state='failed' "
+                               "AND (NOT json_valid(manifest_json) OR COALESCE(json_extract(manifest_json,'$.attention_hidden'),0)=0)", (owner,))
+        return {"ok": True, "cleared": cur.rowcount}
 
     def _resolve(self, job: dict, *, local_only: bool = False):
         self._authorise(job["user_id"])

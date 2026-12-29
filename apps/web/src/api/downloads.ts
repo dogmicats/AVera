@@ -82,9 +82,12 @@ export interface DownloadTask {
   observation?: TaskObservation;
   remote_cancel?: RemoteCancelCapability;
   cancel_status?: RemoteCancelStatus;
+  library_owned?: boolean;
+  library_any_online?: boolean;
+  library_summary?: string;
 }
 export type DownloadAction = 'pause' | 'resume' | 'cancel' | 'dismiss' | 'prioritize' | 'normalize' | 'check' | 'confirm_arrival' | 'mark_arrived' | 'move_to_backup';
-export type ReviewBatchAction = 'recheck_all' | 'confirm_arrivals' | 'dismiss_failed' | 'move_to_backup';
+export type ReviewBatchAction = 'recheck_all' | 'confirm_arrivals' | 'dismiss_failed' | 'move_to_backup' | 'reconcile_owned';
 export interface ReviewBatchResult {
   action: ReviewBatchAction;
   checked?: number;
@@ -93,6 +96,7 @@ export interface ReviewBatchResult {
   still_review?: number;
   confirmed?: number;
   dismissed?: number;
+  reconciled?: number;
   moved?: number;
   skipped?: number;
   arrival_candidates?: number;
@@ -212,6 +216,7 @@ export interface DownloadList {
   arrival_candidates?: number;
   backup_candidates?: number;
   clearable_review_count?: number;
+  already_in_library_review_count?: number;
   can_download: boolean;
 }
 const base = '/api/v1/downloads';
@@ -405,6 +410,7 @@ export interface TransferRow {
 }
 export interface TransferSnapshot {
   requires_action?: number;
+  failed_count?: number;
   user_id: number;
   active: number;
   attention: number;
@@ -465,7 +471,7 @@ export interface StoredLink {
 export interface SaveLink {
   download_ticket?: string;
   selected_uri: string; item_id?: number; catalog_id?: number; canonical_key?: string;
-  title?: string; origin?: 'manual' | 'discovery' | 'sniff';
+  title?: string; origin?: 'manual' | 'discovery' | 'sniff' | 'creator' | 'drama';
 }
 export interface SelectionDraft {
   item_id?: number; selected_uri?: string; link_id?: string;
@@ -473,6 +479,7 @@ export interface SelectionDraft {
 }
 export interface SelectionPreview extends DownloadIntent {
   resource_only?: boolean;
+  category_mismatch?: boolean;
   revision: string; can_confirm: boolean; note: string; title: string; number: string;
   provider: string; folder_key: string; existing: boolean;
   can_choose_folder?: boolean; service_state?: string; auto_submit?: boolean;

@@ -174,7 +174,7 @@ def event(c, task: dict, label: str):
 def update(c, task, label, **changes):
     require_write(c)
     allowed = {"state", "progress", "priority", "paused", "not_before", "checked_at", "request_id", "provider",
-               "remote_id", "account_ref", "folder_id", "resource_id", "uri", "sources_json", "item_id", "issue", "provider_plugin"}
+               "remote_id", "account_ref", "folder_id", "resource_id", "uri", "sources_json", "item_id", "issue", "provider_plugin", "destination_key"}
     if not changes or not set(changes) <= allowed:
         raise ValueError("任务更新不合法。")
     delta = {**changes, "revision": task["revision"] + 1, "updated_at": utc_now_iso()}

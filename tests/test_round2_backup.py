@@ -3,6 +3,23 @@ from test_subscription_inventory import _catalog, _source, api
 BASE = "/api/v1/backup"
 
 
+def test_low_space_rejects_backup_without_creating_or_pruning(api, monkeypatch):
+    from collections import namedtuple
+    from server.db import backup
+
+    client, ctx = api
+    first = ctx.backup.create_hot_backup()
+    before = {p.name for p in ctx.backup.backups_dir.iterdir()}
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(backup.shutil, "disk_usage", lambda path: usage(100, 99, 1))
+    response = client.post(BASE + "/hot")
+    assert response.status_code == 507
+    assert "空间不足" in response.json()["detail"]
+    assert {p.name for p in ctx.backup.backups_dir.iterdir()} == before
+    with ctx.db.user_db() as conn:
+        assert conn.execute("SELECT count(*) FROM backup_history WHERE filename=?", (first["filename"],)).fetchone()[0] == 1
+
+
 def test_backup_api_merge_replace_and_undo(api):
     client, ctx = api
     ck = "DEMO-101"

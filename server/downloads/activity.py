@@ -24,8 +24,9 @@ _CLOUD = f"""WITH jobs AS (
         WHEN state='completed' THEN 4
         WHEN paused OR migration_hold THEN 3
         WHEN ({q.REVIEW_KIND})='waiting' THEN 2
+        WHEN state='waiting_quota' AND issue NOT IN ('waiting_login','unavailable','folder_changed','receiver_changed','access') THEN 2
         WHEN state IN ('waiting_login','waiting_destination','waiting_resource',
-                       'waiting_space','waiting_quota','needs_review','failed')
+                       'waiting_space','needs_review','failed')
              OR issue IN ('waiting_login','unavailable','folder_changed','selection_wait','upgrade_wait','upgrade_recheck') THEN 1
         WHEN state IN ('sending','submitted','running') THEN 0
         ELSE 2 END AS rank
@@ -165,6 +166,8 @@ def snapshot(ctx, uid, *, details):
         rows = _candidates(c, _CLOUD, [uid], False, totals, details)
         required = c.execute("SELECT count(*) FROM download_tasks WHERE user_id=? AND ("+GROUP+")='action'",
                              (uid,)).fetchone()[0] if can else 0
+        failed_total = c.execute("SELECT count(*) FROM download_tasks WHERE user_id=? AND state='failed' AND migration_hold=0",
+                                 (uid,)).fetchone()[0] if can else 0
         if details and can:
             archived = {t["task_id"]: t for _, _, _, t in rows if t["issue"] == "owned_unconfirmed"}
             if archived:
@@ -181,7 +184,9 @@ def snapshot(ctx, uid, *, details):
         if admin:
             sql, args, _ = local.visible_jobs(c, uid)
             local_jobs = sql + ")" + _LOCAL
-            required += c.execute(local_jobs+"SELECT count(*) FROM jobs WHERE rank=1",args).fetchone()[0]
+            failed_local = c.execute(local_jobs+"SELECT count(*) FROM jobs WHERE rank=1",args).fetchone()[0]
+            required += failed_local
+            failed_total += failed_local
             rows += _candidates(c, local_jobs, args, True, totals, details)
     if details:
         providers = {}
@@ -198,4 +203,5 @@ def snapshot(ctx, uid, *, details):
             items.append(_local(row, local, targets) if on_disk else _cloud(row, can, providers))
     return dict(user_id=uid, active=totals["active"], attention=totals["attention"],
                 can_local=admin, setup=setup, items=items,
-                **({"requires_action": required} if required!=totals["attention"] else {}))
+                **({"requires_action": required} if required!=totals["attention"] else {}),
+                **({"failed_count": failed_total} if failed_total else {}))

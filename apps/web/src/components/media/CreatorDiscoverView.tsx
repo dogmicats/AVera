@@ -30,6 +30,7 @@ import {
   fetchCreatorDiscoverSourcesV1,
   fetchCreatorDiscoverV1,
   refreshCreatorDiscoverV1,
+  setCreatorDiscoverDirectorySourceV1,
   subscribeDiscoveredCreatorV1,
   keepCreatorClue,
   sniffDiscoveredCreatorV1,
@@ -299,6 +300,7 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
   const [adminToolsOpen, setAdminToolsOpen] = useState<boolean>(false);
   const [bioExpanded, setBioExpanded] = useState<boolean>(false);
   const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [directoryBusy, setDirectoryBusy] = useState<boolean>(false);
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [activeProfile, setActiveProfile] = useState<DiscoverProfileCompat | null>(null);
   const [failedUrls, setFailedUrls] = useState<ReadonlySet<string>>(() => new Set());
@@ -589,6 +591,10 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
 
   const sourceOpts = data?.sources ?? [];
   const pluginCount = sourcesInfo?.registered_plugins?.length ?? 0;
+  const directorySources = data?.directory_sources ?? sourcesInfo?.directory_sources;
+  const publicVisualsEnabled = Boolean(directorySources?.portraits && directorySources?.identity);
+  const showDirectoryEnablePrompt =
+    isAdmin && Boolean(directorySources) && (!directorySources?.portraits || !directorySources?.identity);
 
   const hasActiveFilters = scope !== 'all' || category !== 'all' || Boolean(style) || source !== 'all';
 
@@ -768,6 +774,31 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
       pushToast(friendlyActionError(e, '更新热榜未能完成，请稍后重试'), 'danger');
     } finally {
       if (actionGenRef.current === gen) setRefreshing(false);
+    }
+  };
+
+  const handleTogglePublicVisuals = async (enable: boolean) => {
+    if (!isAdmin || directoryBusy) return;
+    const gen = actionGenRef.current;
+    setDirectoryBusy(true);
+    try {
+      await setCreatorDiscoverDirectorySourceV1('portraits', enable);
+      await setCreatorDiscoverDirectorySourceV1('identity', enable);
+      if (actionGenRef.current !== gen) return;
+      if (enable) {
+        setFailedUrls(new Set());
+        await refreshCreatorDiscoverV1({ warm_visuals: true, visual_limit: 36 });
+        if (actionGenRef.current !== gen) return;
+        pushToast('已开启公开封面与头像补图，正在抓取创作者预览图', 'accent');
+      } else {
+        pushToast('已关闭公开封面与头像自动补图', 'info');
+      }
+      await Promise.all([refetch(), refetchSources()]);
+    } catch (e) {
+      if (actionGenRef.current !== gen) return;
+      pushToast(friendlyActionError(e, enable ? '开启公开补图失败，请稍后重试' : '关闭公开补图失败，请稍后重试'), 'danger');
+    } finally {
+      if (actionGenRef.current === gen) setDirectoryBusy(false);
     }
   };
 
@@ -1040,10 +1071,48 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
           </div>
         ) : null}
 
+        {/* 管理员公开补图引导条 */}
+        {showDirectoryEnablePrompt ? (
+          <div className="rounded-2xl border border-[rgba(var(--ink-rgb),0.28)] bg-[var(--soft)]/55 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <span className="text-white/85 leading-relaxed">
+              公开头像与作品预览自动补图尚未开启，开启后将自动抓取创作者封面与头像
+            </span>
+            <PrimaryCta
+              size="sm"
+              disabled={directoryBusy || refreshing}
+              onClick={() => void handleTogglePublicVisuals(true)}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${directoryBusy ? 'animate-spin' : ''}`} />
+              {directoryBusy ? '开启并补图中…' : '一键开启并补图'}
+            </PrimaryCta>
+          </div>
+        ) : null}
+
         {/* 管理员收纳工具面板（平时默认收起） */}
         {isAdmin && adminToolsOpen ? (
           <div className="rounded-2xl border border-white/[0.09] bg-white/[0.03] p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
             <div className="flex flex-wrap items-center gap-3">
+              {directorySources ? (
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={publicVisualsEnabled}
+                  disabled={directoryBusy || refreshing}
+                  onClick={() => void handleTogglePublicVisuals(!publicVisualsEnabled)}
+                  className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs transition-colors cursor-pointer disabled:opacity-50 ${
+                    publicVisualsEnabled
+                      ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
+                      : 'bg-white/[0.04] border-white/15 text-white/75 hover:text-white'
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      publicVisualsEnabled ? 'bg-emerald-400' : 'bg-white/35'
+                    }`}
+                  />
+                  <span>公开封面与头像补图：{publicVisualsEnabled ? '已开启' : '已关闭'}</span>
+                </button>
+              ) : null}
               <CoverReview key={authKey} missing={items.filter((it) => {
                 const ava = resolveAvatarUrl(it);
                 return !resolveWorkPreviews(it, ava).length && !ava;
@@ -1149,7 +1218,21 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
                 (c.match_reason && !c.match_reason.startsWith('风格参考') ? c.match_reason : '') ||
                 cleanReleaseSnippet(c.display_bio || c.bio || '');
               const highlightLine = trend.metricLine || rawBioOrReason;
-              const monogram = displayName.replace(/^[@#\s]+/, '').slice(0, 2);
+              const fallbackWorkExcerpts = (() => {
+                const rawPool = [...(c.recent_highlights || []), ...(c.signature_works || [])];
+                const seen = new Set<string>();
+                const out: string[] = [];
+                for (const raw of rawPool) {
+                  const cleaned = cleanReleaseSnippet(raw);
+                  if (!cleaned || cleaned.length < 3) continue;
+                  const norm = normalizeCompare(cleaned);
+                  if (!norm || norm === normalizeCompare(displayName) || seen.has(norm)) continue;
+                  seen.add(norm);
+                  out.push(cleaned);
+                  if (out.length >= 2) break;
+                }
+                return out;
+              })();
 
               return (
                 <article
@@ -1234,22 +1317,43 @@ const CreatorBoard: React.FC<CreatorDiscoverViewProps & {group?:string;initial?:
                         </div>
                       </div>
                     ) : (
-                      /* 无图时的典雅杂志排印卡面（绝不倾倒原始磁力/种子标题垃圾） */
+                      /* 无图时的紧凑信息卡头（展示平台徽章 + 创作者名 + 代表作/近期动态摘录） */
                       <div
-                        className={`w-full h-full bg-gradient-to-br ${pickGradient(cardKey)} p-4 flex flex-col items-center justify-center text-center gap-2.5`}
+                        className={`w-full h-full bg-gradient-to-br ${pickGradient(cardKey)} px-4 pt-10 pb-8 flex flex-col justify-between text-left border-b border-white/[0.06]`}
                       >
-                        <span className="w-12 h-12 rounded-2xl bg-white/[0.09] border border-white/[0.14] flex items-center justify-center text-base font-bold text-white/90 tracking-tight shadow-lg">
-                          {monogram}
-                        </span>
-                        <div className="space-y-1 max-w-[90%]">
+                        <div className="flex items-center justify-between gap-2 min-w-0">
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[15px] font-bold text-white/95 truncate leading-snug">
+                              {displayName}
+                            </div>
+                            {primaryHandle ? (
+                              <div className="text-[11px] font-mono text-white/55 truncate mt-0.5">
+                                {primaryHandle}
+                              </div>
+                            ) : null}
+                          </div>
                           {platformText ? (
-                            <span className="inline-block px-2.5 py-0.5 rounded-full text-[10px] font-medium bg-black/35 text-white/80 border border-white/10">
+                            <span className="shrink-0 px-2 py-0.5 rounded-full text-[10px] font-medium bg-black/40 text-white/85 border border-white/15">
                               {platformText}
                             </span>
                           ) : null}
-                          <p className="text-[11px] text-white/60">
-                            {isLive ? '近期热推 · 点击查看可用片源' : '点击查看档案与可用片源'}
-                          </p>
+                        </div>
+                        <div className="space-y-1 min-w-0">
+                          {fallbackWorkExcerpts.length > 0 ? (
+                            fallbackWorkExcerpts.map((excerpt, i) => (
+                              <p
+                                key={i}
+                                className="text-[11px] text-white/75 line-clamp-1 leading-relaxed flex items-center gap-1.5"
+                              >
+                                <span className="w-1 h-1 rounded-full bg-[var(--ink)]/80 shrink-0" />
+                                <span className="truncate">{excerpt}</span>
+                              </p>
+                            ))
+                          ) : (
+                            <p className="text-[11px] text-white/60 line-clamp-2 leading-relaxed">
+                              {highlightLine || (isLive ? '近期活跃 · 点击查看档案与可用片源' : '点击查看档案与可用片源')}
+                            </p>
+                          )}
                         </div>
                       </div>
                     )}

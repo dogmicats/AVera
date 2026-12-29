@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -968,13 +968,47 @@ def poster_revision(path: Path) -> str:
     return f"{version}-{path.stat().st_mtime_ns}"
 
 
+_live_cover_index_lock = threading.Lock()
+_live_cover_indexes = OrderedDict()
+
+
+def invalidate_live_cover_cache(assets_dir: Path) -> None:
+    with _live_cover_index_lock:
+        _live_cover_indexes.pop(str(Path(assets_dir).absolute()), None)
+
+
 def get_live_cover_path(assets_dir: Path, item_id: int, *, wide: bool = False) -> Path | None:
-    for path in _cover_paths(assets_dir, item_id, wide):
-        try:
-            if path.is_file() and path.stat().st_size > 4096:
+    root = live_cover_dir(Path(assets_dir))
+    key = str(Path(assets_dir).absolute())
+    try:
+        stamp = root.stat().st_mtime_ns
+    except OSError:
+        stamp = None
+    now = time.monotonic()
+    with _live_cover_index_lock:
+        entry = _live_cover_indexes.get(key)
+        if entry is None or entry[0] != stamp or now - entry[1] >= 5:
+            files = set()
+            try:
+                with os.scandir(root) as scan:
+                    for item in scan:
+                        try:
+                            if item.is_file() and item.stat().st_size > 4096:
+                                files.add(item.name)
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+            entry = (stamp, now, files)
+            _live_cover_indexes[key] = entry
+            _live_cover_indexes.move_to_end(key)
+            while len(_live_cover_indexes) > 16:
+                _live_cover_indexes.popitem(last=False)
+        else:
+            _live_cover_indexes.move_to_end(key)
+        for path in _cover_paths(Path(assets_dir), item_id, wide):
+            if path.name in entry[2]:
                 return path
-        except OSError:
-            pass
     return None
 
 
@@ -997,6 +1031,8 @@ def delete_item_live_cover(assets_dir: Path, item_id: int) -> bool:
                     removed = True
                 except FileNotFoundError:
                     pass
+    if removed:
+        invalidate_live_cover_cache(assets_dir)
     return removed
 
 
@@ -1487,6 +1523,7 @@ def generate_item_live_cover(
                 if err == "busy":
                     return {"ok": False, "busy": True, "reason": "encoding_busy"}
                 return {"ok": False, "error": err}
+            invalidate_live_cover_cache(assets_dir)
             if is_w:
                 results["wide_path"] = str(dest)
                 results["wide_size_bytes"] = size

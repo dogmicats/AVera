@@ -221,7 +221,7 @@ export interface BrowseQueryParams {
 }
 
 /** 严格对齐 amane-user/core/filters.py 与各扩展 browse_where 钩子的真实参数名 */
-export async function fetchBrowse(params: BrowseQueryParams): Promise<BrowseResult> {
+export async function fetchBrowse(params: BrowseQueryParams, options?: { signal?: AbortSignal }): Promise<BrowseResult> {
   if (demo()) {
     let list = [...DEMO_ITEMS];
     if (params.q?.trim()) {
@@ -262,7 +262,7 @@ export async function fetchBrowse(params: BrowseQueryParams): Promise<BrowseResu
     return { items: list, total: list.length, offset: params.offset || 0, limit: params.limit || 48 };
   }
 
-  return transport.request<BrowseResult>(`/api/user/browse?${browseParams(params)}`);
+  return transport.request<BrowseResult>(`/api/user/browse?${browseParams(params)}`, { signal: options?.signal });
 }
 
 export function browseParams(params: BrowseQueryParams): URLSearchParams {
@@ -1839,12 +1839,18 @@ export interface SearchExpandNearRow {
   near?: string;
 }
 
-export async function runSmartSearch(q: string, dropChips: string[] = [], interpret = false): Promise<SmartSearchResponse> {
+export async function runSmartSearch(
+  q: string,
+  dropChips: string[] = [],
+  interpret = false,
+  options?: { signal?: AbortSignal },
+): Promise<SmartSearchResponse> {
   if (demo()) return getDemoSmartSearch(q);
   const raw = await transport.request<Record<string, unknown>>('/api/v1/search/smart', {
     method: 'POST',
     body: JSON.stringify({ q, limit: 36, drop_chips: dropChips, interpret }),
     timeoutMs: 35000,
+    signal: options?.signal,
   });
   const rawMovies = (raw.movies ?? raw.films ?? []) as Array<Record<string, unknown>>;
   const ckToId = new Map<string, number>();
@@ -1944,6 +1950,7 @@ export async function fetchSearchSuggest(
   q: string,
   types: string[] = ['film', 'actor', 'director', 'tag', 'series', 'studio'],
   per = 4,
+  options?: { signal?: AbortSignal },
 ): Promise<SearchSuggestResult> {
   const trimmed = q.trim();
   if (!trimmed || demo()) {
@@ -1951,7 +1958,10 @@ export async function fetchSearchSuggest(
   }
   const runOnce = async (t: string[]) => {
     const sp = new URLSearchParams({ q: trimmed, types: t.join(','), per: String(per) });
-    const raw = await transport.request<Record<string, unknown>>(`/api/v1/suggest?${sp.toString()}`, { timeoutMs: 8000 });
+    const raw = await transport.request<Record<string, unknown>>(`/api/v1/suggest?${sp.toString()}`, {
+      timeoutMs: 8000,
+      signal: options?.signal,
+    });
     const rawItems = Array.isArray(raw.items) ? (raw.items as Array<Record<string, unknown>>) : [];
     const items: SearchSuggestItem[] = rawItems.map((it) => {
       const kind = String(it.kind || it.type || 'film') as SearchSuggestItem['kind'];
@@ -1989,7 +1999,10 @@ export async function fetchSearchSuggest(
   };
   try {
     return await runOnce(types);
-  } catch {
+  } catch (err) {
+    if (options?.signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      throw err;
+    }
     if (types.length > 1 && types.includes('film')) {
       return await runOnce(['film']);
     }
@@ -2040,12 +2053,13 @@ export async function deleteSearchHistory(q = ''): Promise<void> {
   await transport.request(`/api/v1/search/history${suffix}`, { method: 'DELETE' });
 }
 
-export async function fetchSearchExpand(q: string): Promise<SearchExpandNearRow[]> {
+export async function fetchSearchExpand(q: string, options?: { signal?: AbortSignal }): Promise<SearchExpandNearRow[]> {
   const trimmed = q.trim();
   if (!trimmed || demo()) return [];
   try {
     const res = await transport.request<{ missing?: Array<Record<string, unknown>> }>(
       `/api/v1/search/expand?q=${encodeURIComponent(trimmed)}`,
+      { signal: options?.signal },
     );
     return (Array.isArray(res.missing) ? res.missing : [])
       .map((it) => ({
@@ -2572,15 +2586,15 @@ export async function fetchUpgradeStatus(): Promise<{
   state?: string;
   note?: string;
 }> {
-  if (demo()) return { version: '1.0.0', latest: '1.0.0', state: 'idle', note: '已是最新版本' };
+  if (demo()) return { version: '1.0.1', latest: '1.0.1', state: 'idle', note: '已是最新版本' };
   const res = await transport.request<{
     server?: { version?: string; latest?: string };
     client?: { latest?: string };
     checked_at?: string;
   }>('/api/v1/update/manifest');
   return {
-    version: res.server?.version || '1.0.0',
-    latest: res.server?.latest || res.client?.latest || res.server?.version || '1.0.0',
+    version: res.server?.version || '1.0.1',
+    latest: res.server?.latest || res.client?.latest || res.server?.version || '1.0.1',
     state: 'ok',
     note: res.checked_at ? `最近检查：${res.checked_at}` : '已对接统一版本清单',
   };

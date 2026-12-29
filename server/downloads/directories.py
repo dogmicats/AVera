@@ -12,7 +12,7 @@ from server.downloads.upgrades import _operator
 from server.providers.base import MARK_ORDER
 
 SOURCES = {"manual": "手动选片", "pool": "订阅池", "plugin": "插件清单",
-           "discovery": "发现选片", "sniff": "资源嗅探", "detail": "影片详情"}
+           "discovery": "发现选片", "creator": "国产/网黄", "drama": "短剧", "sniff": "资源嗅探", "detail": "影片详情"}
 DECISIONS = {"selected": "本人确认", "authorized": "已授权自动接收"}
 PURPOSES = {"first": "首次入库", "edition": "补版本", "upgrade": "洗版"}
 MARKS = (*MARK_ORDER, "1080P", "720P", "HDR", "60FPS")
@@ -138,12 +138,14 @@ class Directories:
     def choose(self, c, uid, pid, entry, facts, key, *, override="", allow_missing=False):
         if not entry and allow_missing:
             return dict(service=pid, destinations=[], folder_key=key, folder="", destination_label=key,
-                        rule="原服务暂未连接", revision="", needs_review=False)
+                        rule="原服务暂未连接", revision="", needs_review=False, category_mismatch=False)
         snapshot = self.snapshot(c, uid, pid, entry)
         places = {d["key"]: d for d in snapshot["destinations"]}
         name = q.safe_text(entry["name"], 48) or pid
         reason = "对应的默认目录"
         conflict = snapshot["needs_review"]
+        category_mismatch = False
+        matched = False
         if override:
             if not places.get(override, {}).get("name"):
                 raise ValueError("请选择该账号已经绑定的目录。")
@@ -153,7 +155,52 @@ class Directories:
                 if matches(rule, facts):
                     key = rule["key"]
                     reason = f"目录规则 {n}"
+                    matched = True
                     break
+        if not override and not conflict and not matched and key in ("", "default"):
+            valid = sorted((d for d in snapshot["destinations"] if d.get("name")),
+                           key=lambda d: not (d.get("custom") or d.get("key") != "default"))
+            def pick(words, exclude=()):
+                return next((d for d in valid if any(w in (str(d.get("label") or "") + " " + str(d.get("name") or "")).casefold() for w in words)
+                             and not any(w in (str(d.get("label") or "") + " " + str(d.get("name") or "")).casefold() for w in exclude)), None)
+            src, cat = facts.get("source", ""), facts.get("category", "")
+            drama = src == "drama" or cat == "drama"
+            creator = not drama and (src == "creator" or cat == "creator")
+            hit, reason_template = None, ""
+            if creator:
+                hit = pick(("国产", "网黄", "网红", "自拍", "福利", "博主", "推特", "onlyfans", "fansly", "creator"))
+                reason_template = "按网黄/国产自动归入「{}」"
+            elif drama:
+                hit = pick(("短剧", "剧集", "漫剧", "动漫", "drama"))
+                reason_template = "按短剧类型自动归入「{}」"
+            elif set(facts.get("marks") or ()) & {"破解", "LTX", "流出"}:
+                hit = pick(("破解", "ltx", "流出", "无码"), ("国产", "网黄", "短剧"))
+                reason_template = "按版本特征自动归入「{}」"
+            else:
+                current = places.get(key, {})
+                if current.get("name") and any(w in (str(current.get("label") or "") + " " + str(current["name"])).casefold() for w in ("破解", "ltx", "流出", "国产", "网黄", "短剧", "里番")):
+                    hit = pick(("jav", "日韩", "日本", "有码", "常规", "番号"), ("破解", "ltx", "流出", "国产", "网黄", "短剧"))
+                    reason_template = "普通番号自动归入「{}」"
+            if hit:
+                key, reason = hit["key"], reason_template.format(hit["name"])
+            else:
+                current = places.get(key, {})
+                label = (str(current.get("label") or "") + " " + str(current.get("name") or "")).casefold()
+                if creator:
+                    category_name = "国产/网黄"
+                    incompatible = ("破解", "ltx", "无码", "jav", "日韩", "短剧")
+                elif drama:
+                    category_name = "短剧"
+                    incompatible = ("破解", "ltx", "无码", "jav", "日韩", "国产", "网黄")
+                elif set(facts.get("marks") or ()) & {"破解", "LTX", "流出"}:
+                    category_name = "该版本"
+                    incompatible = ("国产", "网黄", "短剧")
+                else:
+                    category_name = "普通番号"
+                    incompatible = ("破解", "ltx", "流出", "国产", "网黄", "短剧", "里番")
+                if current.get("name") and any(word in label for word in incompatible):
+                    category_mismatch = True
+                    reason = f"没有匹配的{category_name}目录或规则，暂用默认目录「{current['name']}」，请核对或为本次切换目录。"
         # A default can be awaiting its first connection. A missing rule
         # target, however, must never be silently replaced with a default.
         place = places.get(key, {})
@@ -162,4 +209,4 @@ class Directories:
         return dict(service=name, destinations=[{k: d[k] for k in ("key", "label", "name")}
                                                 for d in places.values() if d["name"]],
                     folder_key=key, folder=place.get("name", ""), destination_label=place.get("label", key),
-                    rule=reason, revision=snapshot["revision"], needs_review=conflict)
+                    rule=reason, revision=snapshot["revision"], needs_review=conflict or category_mismatch, category_mismatch=category_mismatch)

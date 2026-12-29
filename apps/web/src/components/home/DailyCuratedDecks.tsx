@@ -5,7 +5,6 @@ import {
   Check,
   Layers,
   Shuffle,
-  Sparkles,
   X,
 } from 'lucide-react';
 import { saveDailyDeckV1 } from '@/api/averaV1';
@@ -132,10 +131,10 @@ export const DailyCuratedDecks: React.FC<DailyCuratedDecksProps> = ({ decks, onS
   return (
     <>
       <div className="mb-5">
-        <div className="flex items-center justify-between gap-2 mb-2.5">
-          <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-dim)]">
-            <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />
-            <span>今日片单</span>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+          <div className="inline-flex items-center gap-2 text-xs">
+            <span className="font-semibold text-white/85">今日片单</span>
+            <span className="text-[11px] text-[var(--text-dim)]">按观看记录与剧照特征整理</span>
           </div>
         </div>
 
@@ -197,7 +196,7 @@ export const DailyCuratedDecks: React.FC<DailyCuratedDecksProps> = ({ decks, onS
 
                   <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2">
                     <span className={`px-2 py-0.5 rounded-full text-[10px] font-medium border backdrop-blur-md ${tone}`}>
-                      {deck.badge || '今日策划'}
+                      {deck.badge || '精选片单'}
                     </span>
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-black/55 border border-white/15 text-white/90 backdrop-blur-md tabular-nums">
                       {deck.count} 部
@@ -257,7 +256,7 @@ export const DailyCuratedDecks: React.FC<DailyCuratedDecksProps> = ({ decks, onS
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${BADGE_TONE[activeDeck.kind] || 'bg-white/10 border-white/20 text-white'}`}>
-                    {activeDeck.badge || '今日片单'}
+                    {activeDeck.badge || '精选片单'}
                   </span>
                   <span className="text-xs text-[var(--text-dim)] tabular-nums">
                     共 {activeDeck.count} 部

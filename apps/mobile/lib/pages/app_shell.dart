@@ -48,6 +48,7 @@ class AveraAppShell extends StatefulWidget {
 
 class _AveraAppShellState extends State<AveraAppShell> {
   int _tab = 0;
+  final Set<int> _mountedTabs = {0};
   String? _selectedLibKey;
   bool _navHidden = false;
   bool _minusOpen = false;
@@ -115,6 +116,7 @@ class _AveraAppShellState extends State<AveraAppShell> {
 
   void _selectTab(int i) {
     setState(() {
+      _mountedTabs.add(i);
       _tab = i;
       _navHidden = false;
       _minusOpen = false;
@@ -201,6 +203,7 @@ class _AveraAppShellState extends State<AveraAppShell> {
                 child: HomePage(
                   onOpenLibrary: (libKey) {
                     setState(() {
+                      _mountedTabs.add(1);
                       _selectedLibKey = libKey;
                       _tab = 1;
                       _navHidden = false;
@@ -217,32 +220,36 @@ class _AveraAppShellState extends State<AveraAppShell> {
               ),
               ExperienceFocusBoundary(
                 occluded: _minusOpen || _tab != 1,
-                child: LibraryPage(
-                  initialLibraryKey: _selectedLibKey,
-                  onOpenAdvancedFilter: () => Navigator.of(context).push(
-                    MaterialPageRoute(builder: (_) => const AdvancedFilterPage()),
-                  ),
-                  onOpenPlaylists: () => Navigator.of(context).push(
-                    MaterialPageRoute(builder: (_) => const PlaylistsPage()),
-                  ),
-                  onScrollDelta: _onScrollDelta,
-                ),
+                child: _mountedTabs.contains(1)
+                    ? LibraryPage(
+                        initialLibraryKey: _selectedLibKey,
+                        onOpenAdvancedFilter: () => Navigator.of(context).push(
+                          MaterialPageRoute(builder: (_) => const AdvancedFilterPage()),
+                        ),
+                        onOpenPlaylists: () => Navigator.of(context).push(
+                          MaterialPageRoute(builder: (_) => const PlaylistsPage()),
+                        ),
+                        onScrollDelta: _onScrollDelta,
+                      )
+                    : const SizedBox.shrink(),
               ),
               ExperienceFocusBoundary(
                 occluded: _minusOpen || _tab != 2,
-                child: const ActorsPage(),
+                child: _mountedTabs.contains(2) ? const ActorsPage() : const SizedBox.shrink(),
               ),
               ExperienceFocusBoundary(
                 occluded: _minusOpen || _tab != 3,
-                child: const DiscoverPage(),
+                child: _mountedTabs.contains(3) ? const DiscoverPage() : const SizedBox.shrink(),
               ),
               ExperienceFocusBoundary(
                 occluded: true,
-                child: ShortsPage(active: _tab == 4 && !_minusOpen),
+                child: _mountedTabs.contains(4)
+                    ? ShortsPage(active: _tab == 4 && !_minusOpen)
+                    : const SizedBox.shrink(),
               ),
               ExperienceFocusBoundary(
                 occluded: _minusOpen || _tab != 5,
-                child: const ProfilePage(),
+                child: _mountedTabs.contains(5) ? const ProfilePage() : const SizedBox.shrink(),
               ),
             ],
           ),
