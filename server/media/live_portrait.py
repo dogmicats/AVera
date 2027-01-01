@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import threading
@@ -977,28 +978,32 @@ def invalidate_live_cover_cache(assets_dir: Path) -> None:
         _live_cover_indexes.pop(str(Path(assets_dir).absolute()), None)
 
 
-def get_live_cover_path(assets_dir: Path, item_id: int, *, wide: bool = False) -> Path | None:
+def live_cover_names(assets_dir: Path) -> dict[str, bool]:
+    """Read-only name index shared with actor stills. The flag excludes links from promotion."""
     root = live_cover_dir(Path(assets_dir))
     key = str(Path(assets_dir).absolute())
     try:
-        stamp = root.stat().st_mtime_ns
+        info = root.stat()
+        stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
     except OSError:
-        stamp = None
+        return {}
     now = time.monotonic()
     with _live_cover_index_lock:
         entry = _live_cover_indexes.get(key)
         if entry is None or entry[0] != stamp or now - entry[1] >= 5:
-            files = set()
+            files, partial = {}, False
             try:
                 with os.scandir(root) as scan:
                     for item in scan:
-                        try:
-                            if item.is_file() and item.stat().st_size > 4096:
-                                files.add(item.name)
-                        except OSError:
-                            continue
+                        if item.name.startswith("item_") and item.name.endswith(".webp"):
+                            try:
+                                files[item.name] = item.is_file(follow_symlinks=False)
+                            except OSError:
+                                partial = True
             except OSError:
-                pass
+                partial = True
+            if partial:
+                return files  # A partial read cannot certify a subsequent miss.
             entry = (stamp, now, files)
             _live_cover_indexes[key] = entry
             _live_cover_indexes.move_to_end(key)
@@ -1006,9 +1011,20 @@ def get_live_cover_path(assets_dir: Path, item_id: int, *, wide: bool = False) -
                 _live_cover_indexes.popitem(last=False)
         else:
             _live_cover_indexes.move_to_end(key)
-        for path in _cover_paths(Path(assets_dir), item_id, wide):
-            if path.name in entry[2]:
-                return path
+    return entry[2]
+
+
+def get_live_cover_path(assets_dir: Path, item_id: int, *, wide: bool = False) -> Path | None:
+    names = live_cover_names(assets_dir)
+    for path in _cover_paths(Path(assets_dir), item_id, wide):
+        if path.name in names:
+            # An in-place rewrite need not change the parent directory.
+            try:
+                info = path.stat()
+                if stat.S_ISREG(info.st_mode) and info.st_size > 4096:
+                    return path
+            except OSError:
+                continue
     return None
 
 

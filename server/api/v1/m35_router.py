@@ -1349,7 +1349,13 @@ def build_m35_router() -> APIRouter:
     # --- Storage, Cast Tokens, Crash, Update Manifest, Radar Poll ---
 
     @router.get("/storage")
-    def v1_storage(refresh: bool = False, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def v1_storage(refresh: bool = False, background: bool = False, _user: AuthPrincipal = Depends(require_user),
+                   ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        if background:
+            try:
+                return ctx.search_stats_tier.storage_preview(force_refresh=refresh)
+            except RuntimeError as exc:
+                raise HTTPException(status_code=503, detail="空间统计暂时不可用，请稍后重新统计") from exc
         return ctx.search_stats_tier.storage_report(force_refresh=refresh)
 
     @router.put("/storage")
@@ -1419,8 +1425,18 @@ def build_m35_router() -> APIRouter:
         return ctx.search_stats_tier.record_crash_report(str(body.get("text") or ""))
 
     @router.get("/update/manifest")
-    def v1_update_manifest(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.search_stats_tier.get_update_manifest()
+    def v1_update_manifest(
+        request: Request,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip()
+        origin = ctx.search_stats_tier.safe_request_origin(
+            xf_proto or request.url.scheme,
+            request.headers.get("host", ""),
+            str(request.base_url),
+        )
+        return ctx.search_stats_tier.get_update_manifest(origin=origin, signer=ctx.signer)
 
     @router.post("/radar/poll")
     def v1_radar_poll(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 from collections import Counter
+from copy import deepcopy
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -150,11 +151,14 @@ def hydrate_daily(ctx, decks, recommendations):
 
 
 def _visible_personal_page(conn, user_id, allowed, *, history=False, unfinished=False,
-                           order="recent", keyword="", limit, offset):
+                           order="recent", keyword="", limit, offset, count=True):
     """Count and slice the same visible set, before materializing cards or playback details."""
     table = "history" if history else "favorites"
-    where = ["u.user_id = ?"]
-    args = [user_id]
+    # The owner overlay is a UNION ALL. A join alone builds a temporary index
+    # over the entire catalog. Push the exact owner keys into both branches
+    # before computing visibility, keyword matches, counts and pagination.
+    where = ["u.user_id = ?", f"i.canonical_key IN (SELECT canonical_key FROM personal.{table} WHERE user_id=?)"]
+    args = [user_id, user_id]
     if allowed is not None:
         where.append("EXISTS (SELECT 1 FROM catalog_sources src WHERE src.item_id = i.id "
                      "AND src.library_key IN (SELECT value FROM json_each(?)))")
@@ -171,7 +175,7 @@ def _visible_personal_page(conn, user_id, allowed, *, history=False, unfinished=
     sorting = "u.created_at DESC"
     if history:
         sorting = ("u.plays DESC, " if order == "plays" else "") + "u.played_at DESC"
-    total = conn.execute("SELECT count(*) " + source, args).fetchone()[0]
+    total = conn.execute("SELECT count(*) " + source, args).fetchone()[0] if count else None
     rows = conn.execute(f"SELECT u.* {source} ORDER BY {sorting}, u.canonical_key LIMIT ? OFFSET ?",
                         (*args, limit, offset)).fetchall()
     return total, rows
@@ -225,6 +229,7 @@ def _home_posters(
 def build_compat_router() -> APIRouter:
     router = APIRouter(prefix="/api/user", tags=["compat-legacy"])
     config_cache = TTLCache(45, 64)
+    shelf_cache = TTLCache(240, 8)
 
     def _list_libraries_with_counts(cconn, allowed_libs: set[str] | None = None) -> list[dict[str, Any]]:
         ct_map: dict[str, Counter[str]] = {}
@@ -343,23 +348,38 @@ def build_compat_router() -> APIRouter:
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
         cache_key = (principal.user_id, None if allowed_libs is None else tuple(sorted(allowed_libs)))
         refresh = any(v.strip().lower() in {"1", "true", "yes"} for v in (qp.pop("fresh", ""), qp.pop("refresh", "")))
-        # Keep separate snapshots for each set of hero filters.
+        # Opt in only. Old clients and explicit refreshes always get the full payload.
+        first = qp.pop("stage", "") == "first" and not refresh
+        if qp.get("daily_mode", "all") not in {"all", "plot", "visual", "explore"}:
+            raise HTTPException(status_code=422, detail="无效的每日推荐模式")
         cache = ctx._home_snapshot_cache
         snapshot_key = (cache_key, tuple(sorted(qp.items())))
-        version = ctx.db.version(
-            "personal_hidden_metadata", "catalog_items", "catalog_sources", "libraries", "actors", "item_actors",
-            "source_observations", "local_copy_proofs",
-            "favorites", "history", "user_ratings", "watch_later", "cover_override",
-            "smart_groups", "group_members", "app_settings", "story_scripts",
-            "media_plot_tags", "tombstone_ledger", "meta_override", "collection_items", "temp_cover", "still_likes", "collections",
-        )
-        flight_key = (cache_key, tuple(sorted(qp.items())), version, refresh, dt.date.today().isoformat())
+        first_key = (*snapshot_key, "first")
+        from server.ai.daily_curator import daily_evidence_scope, home_inputs
+        inputs = home_inputs(ctx.db, principal.user_id)
+        shelf_version = (inputs.libraries, ctx.db.version(
+            "personal_hidden_metadata", "catalog_items", "catalog_sources", "actors", "item_actors",
+            "source_observations", "local_copy_proofs", "removed_review_sources", "personal_works",
+            "smart_groups", "group_members", "cover_override", "meta_override", "temp_cover",
+        ))
+        version = (shelf_version, inputs, ctx.db.version(
+            "favorites", "history", "user_ratings", "watch_later", "story_scripts",
+            "media_plot_tags", "tombstone_ledger", "collection_items", "still_likes", "collections",
+            "still_attrs", "media_chapters", "user_satisfactions", "radar_follows", "personal_cast", "users",
+        ))
+        day = dt.date.today().isoformat()
+        flight_key = (snapshot_key, first, version, refresh, day)
+        preview = None
         with ctx._home_snapshot_lock:
-            entry = cache.get(snapshot_key)
-            if (not refresh and entry and entry[0] > time.monotonic() and entry[1] == qp
-                    and entry[3] == version and entry[2]["home_date"] == dt.date.today().isoformat()):
-                cache[snapshot_key] = cache.pop(snapshot_key)
-                return entry[2]
+            if not refresh:
+                for lookup in (snapshot_key, first_key):
+                    entry = cache.get(lookup)
+                    if (entry and entry[0] > time.monotonic() and entry[1] == qp
+                            and entry[3] == version and entry[2]["home_date"] == day):
+                        cache[lookup] = cache.pop(lookup)
+                        if lookup == snapshot_key or first:
+                            return entry[2]
+                        preview = entry[2]
             flights = getattr(ctx, "_home_snapshot_flights", None)
             if flights is None:
                 flights = ctx._home_snapshot_flights = {}
@@ -374,7 +394,18 @@ def build_compat_router() -> APIRouter:
             return flight["result"]
 
         try:
-            result = _build_compat_home(principal, ctx, qp, allowed_libs, snapshot_key, refresh, cache, version)
+            with daily_evidence_scope(ctx.db, principal.user_id, allowed_library_keys=allowed_libs,
+                                      refresh=refresh, stamp=inputs):
+                result = _build_compat_home(principal, ctx, qp, allowed_libs, cache_key, refresh, shelf_version,
+                                             first, preview)
+            with ctx._home_snapshot_lock:
+                key = first_key if first else snapshot_key
+                if not first:
+                    cache.pop(first_key, None)
+                cache.pop(key, None)
+                if len(cache) >= 32:
+                    cache.pop(next(iter(cache)), None)
+                cache[key] = (time.monotonic() + 60, qp, result, version)
             flight["result"] = result
             return result
         except BaseException as exc:
@@ -385,9 +416,8 @@ def build_compat_router() -> APIRouter:
                 flights.pop(flight_key, None)
                 flight["event"].set()
 
-    def _build_compat_home(principal, ctx, qp, allowed_libs, cache_key, refresh, cache, version):
-        if refresh:
-            ctx.search_curate.invalidate_daily_recommendations_cache(principal.user_id)
+    def _catalog_shelves(principal, ctx, allowed_libs):
+        # No history, daily recommendations or user ranking in this snapshot.
         with ctx.db.user_db() as uconn:
             overrides = dict(uconn.execute(
                 "SELECT key, url FROM cover_override WHERE user_id = ? AND kind = 'library' AND url != ''",
@@ -413,8 +443,9 @@ def build_compat_router() -> APIRouter:
                 total_items = cconn.execute(
                     f"SELECT COUNT(DISTINCT item_id) FROM catalog_sources WHERE library_key IN ({ph})", tuple(lkeys),
                 ).fetchone()[0]
-            # Walk the recent index and probe (library_key, item_id). Multiple sources
-            # for the same title must not consume more than one shelf slot.
+            # Start from each library's indexed membership. Repeatedly probing
+            # every recent item for a sparse library scales with library count.
+            # IN also prevents multiple editions consuming multiple slots.
             shelves: dict[str, list] = {}
             extras: dict[str, list] = {}
             for lib in libs:
@@ -422,9 +453,10 @@ def build_compat_router() -> APIRouter:
                 if not lib["count"]:
                     continue
                 recent = cconn.execute(
-                    f"SELECT {_SHELF_COLUMNS} FROM catalog_items ci WHERE EXISTS ("
-                    "SELECT 1 FROM catalog_sources cs WHERE cs.library_key=? AND cs.item_id=ci.id) "
-                    "ORDER BY ci.updated_at DESC, ci.id DESC LIMIT 12", (key,),
+                    f"SELECT {_SHELF_COLUMNS} FROM catalog_items WHERE id IN ("
+                    "SELECT ci.id FROM catalog_items ci WHERE ci.id IN "
+                    "(SELECT cs.item_id FROM catalog_sources cs WHERE cs.library_key=?) "
+                    "ORDER BY ci.updated_at DESC,ci.id DESC LIMIT 12) ORDER BY updated_at DESC,id DESC", (key,),
                 ).fetchall()
                 shelves[key] = recent
                 if lib["count"] > len(recent) and sum(bool(r["poster_path"]) for r in recent) < 3:
@@ -432,8 +464,8 @@ def build_compat_router() -> APIRouter:
                     for condition in ("ci.poster_path!=''", "ci.poster_path='' AND ci.fanart_path!=''"):
                         extra = cconn.execute(
                             "SELECT ci.id, ci.poster_path, ci.fanart_path, ci.updated_at, ci.actors_json, ci.scores_json "
-                            f"FROM catalog_items ci WHERE {condition} AND EXISTS ("
-                            "SELECT 1 FROM catalog_sources cs WHERE cs.library_key=? AND cs.item_id=ci.id) "
+                            f"FROM catalog_items ci WHERE {condition} AND ci.id IN ("
+                            "SELECT cs.item_id FROM catalog_sources cs WHERE cs.library_key=?) "
                             "ORDER BY ci.updated_at DESC, ci.id DESC LIMIT 12", (key,),
                         ).fetchall()
                         extras.setdefault(key, []).extend(extra)
@@ -557,10 +589,17 @@ def build_compat_router() -> APIRouter:
                         "items": [_item_card(r, ctx, marks=latest_marks.get(int(r["id"]), [])) for r in shelf_items],
                     })
 
+        cards = [_item_card(r, ctx, marks=latest_marks.get(int(r["id"]), [])) for r in latest]
+
+        return libs, total_items, cards, lib_rows, content_categories, category_rows, collections
+
+    def _append_pinned(principal, ctx, allowed_libs, category_rows):
         # Append pinned non-private smart-group shelves to modern category_rows (cap at 6)
         try:
             pinned_groups = [
-                g for g in ctx.smart_groups.list_groups(user_id=principal.user_id, allowed_library_keys=allowed_libs)
+                g for g in ctx.smart_groups.list_groups(
+                    user_id=principal.user_id, allowed_library_keys=allowed_libs, include_previews=False,
+                )
                 if g.get("pinned", True) is not False and g.get("visibility_mode") != "private"
             ][:6]
             for grp in pinned_groups:
@@ -587,10 +626,31 @@ def build_compat_router() -> APIRouter:
                     })
         except Exception:
             pass
+
+    def _build_compat_home(principal, ctx, qp, allowed_libs, cache_key, refresh, shelf_version, first, preview):
+        from server.domains import collection_cards
+
+        if first:
+            # Avoid the catalog aggregation, global tag/visual work and per-group
+            # queries here. Only the complete response is a source of shelf rows.
+            libs, cards, lib_rows, content_categories, category_rows, collections = [], [], [], [], [], {}
+            total_items = None
+        else:
+            if refresh:
+                ctx.search_curate.invalidate_daily_recommendations_cache(principal.user_id)
+                shelf_cache.clear(lambda k: k == (ctx.db, cache_key))
+            base = shelf_cache.get_or_create(
+                (ctx.db, cache_key), lambda: _catalog_shelves(principal, ctx, allowed_libs),
+                version=shelf_version, shared=True,
+            )
+            # The large collection lookup is read-only. Card decoration is request-local.
+            libs, total_items, cards, lib_rows, content_categories, category_rows = deepcopy(base[:-1])
+            collections = base[-1]
+            _append_pinned(principal, ctx, allowed_libs, category_rows)
         with ctx.db.catalog_for_user(principal.user_id) as cconn:
             _, cw_rows = _visible_personal_page(
                 cconn, principal.user_id, allowed_libs, history=True, unfinished=True,
-                limit=12, offset=0,
+                limit=12, offset=0, count=False,
             )
             by_ck = _fetch_cards_by_cks(cconn, [r["canonical_key"] for r in cw_rows], ctx)
         cw_items: list[dict[str, Any]] = []
@@ -608,28 +668,34 @@ def build_compat_router() -> APIRouter:
                         "client_ts": int(hr["client_ts"] or 0),
                     })
 
-        cards = [_item_card(r, ctx, marks=latest_marks.get(int(r["id"]), [])) for r in latest]
-
-        # Verified daily banners + real daily recommendations (respecting saved preset & explore_ratio)
-        dcfg = ctx.discovery.get_daily_config(user_id=principal.user_id)
-        banners_res = ctx.discovery.build_banners(
-            limit=12,
-            user_id=principal.user_id,
-            sign_fn=lambda iid: ctx.sign_media_urls(iid),
-            allowed_library_keys=allowed_libs,
-        )
+        if first:
+            banners_res = {"items": [], "day": dt.date.today().isoformat()}
+        else:
+            # Verified daily banners + real daily recommendations (respecting saved preset & explore_ratio)
+            dcfg = ctx.discovery.get_daily_config(user_id=principal.user_id)
+            banners_res = ctx.discovery.build_banners(
+                limit=12,
+                user_id=principal.user_id,
+                sign_fn=lambda iid: ctx.sign_media_urls(iid),
+                allowed_library_keys=allowed_libs,
+            )
         banners = banners_res["items"]
         hidden_home = ctx.smart_groups.get_hidden_canonical_keys(scope="home", user_id=principal.user_id)
         banner_cks = {str(b["canonical_key"]) for b in banners} | hidden_home
 
-        hero_pool = ctx.discovery.build_hero_free_pool(
-            qp,
-            exclude_cks=banner_cks,
-            limit=6,
-            user_id=principal.user_id,
-            sign_fn=lambda iid: ctx.sign_media_urls(iid),
-            allowed_library_keys=allowed_libs,
-        )
+        # Keep the first image stable across the two replies when it is also
+        # eligible for the full view. Banners still take precedence on overlap.
+        if preview and preview["hero"] and all(h["canonical_key"] not in banner_cks for h in preview["hero"]):
+            hero_pool = deepcopy(preview["hero"])
+        else:
+            hero_pool = ctx.discovery.build_hero_free_pool(
+                qp,
+                exclude_cks=banner_cks,
+                limit=6,
+                user_id=principal.user_id,
+                sign_fn=lambda iid: ctx.sign_media_urls(iid),
+                allowed_library_keys=allowed_libs,
+            )
 
         hero_filter_active = any(
             str(qp.get(k) or "").strip() for k in ("pstate", "pyear_from", "ptag", "pmin_score")
@@ -662,50 +728,51 @@ def build_compat_router() -> APIRouter:
         except (TypeError, ValueError):
             daily_batch = 0
         daily_mode = qp.get("daily_mode", "all")
-        if daily_mode not in {"all", "plot", "visual", "explore"}:
-            raise HTTPException(status_code=422, detail="无效的每日推荐模式")
-        daily_recs = ctx.search_curate.build_daily_recommendations(
-            user_id=principal.user_id,
-            limit=12,
-            preset=dcfg["preset"],
-            explore_ratio=dcfg["explore_ratio"],
-            allowed_library_keys=allowed_libs,
-            batch=daily_batch,
-            mode=daily_mode,
-        )
-        decks = ctx.search_curate.build_daily_decks(user_id=principal.user_id, mode=daily_mode, batch=daily_batch, allowed_library_keys=allowed_libs)
-        daily_decks, _ = hydrate_daily(ctx, decks, [])
-        daily_cards: list[dict[str, Any]] = []
-        if daily_recs:
-            rec_cks = [str(x["canonical_key"]) for x in daily_recs]
-            with ctx.db.catalog_db() as cconn:
-                rec_by_ck = _fetch_cards_by_cks(cconn, rec_cks, ctx)
-            for rec in daily_recs:
-                base = rec_by_ck.get(str(rec["canonical_key"]))
-                if base:
-                    rk = str(rec.get("reason") or "")
-                    daily_cards.append({
-                        **base,
-                        "reason": rk,
-                        "reason_kind": rk,
-                        "reason_text": rec.get("reason_text", ""),
-                        "banner_ok": bool(rec.get("banner_ok", False)),
-                    })
+        if first:
+            daily_recs, daily_decks, daily_cards = [], [], []
+        else:
+            daily_recs = ctx.search_curate.build_daily_recommendations(
+                user_id=principal.user_id,
+                limit=12,
+                preset=dcfg["preset"],
+                explore_ratio=dcfg["explore_ratio"],
+                allowed_library_keys=allowed_libs,
+                batch=daily_batch,
+                mode=daily_mode,
+            )
+            decks = ctx.search_curate.build_daily_decks(user_id=principal.user_id, mode=daily_mode, batch=daily_batch, allowed_library_keys=allowed_libs)
+            daily_decks, _ = hydrate_daily(ctx, decks, [])
+            daily_cards: list[dict[str, Any]] = []
+            if daily_recs:
+                rec_cks = [str(x["canonical_key"]) for x in daily_recs]
+                with ctx.db.catalog_db() as cconn:
+                    rec_by_ck = _fetch_cards_by_cks(cconn, rec_cks, ctx)
+                for rec in daily_recs:
+                    base = rec_by_ck.get(str(rec["canonical_key"]))
+                    if base:
+                        rk = str(rec.get("reason") or "")
+                        daily_cards.append({
+                            **base,
+                            "reason": rk,
+                            "reason_kind": rk,
+                            "reason_text": rec.get("reason_text", ""),
+                            "banner_ok": bool(rec.get("banner_ok", False)),
+                        })
 
-        # The legacy fallback must not reintroduce items explicitly rejected
-        # by the daily recommender when the remaining candidate pool is empty.
-        from server.ai.daily_curator import daily_dismissals
-        with ctx.db.user_db() as conn:
-            rejected = set(daily_dismissals(conn, principal.user_id))
-            rejected.update(r[0] for r in conn.execute(
-                "SELECT canonical_key FROM tombstone_ledger WHERE user_id=? UNION "
-                "SELECT canonical_key FROM user_ratings WHERE user_id=? AND score<=2",
-                (principal.user_id, principal.user_id),
-            ))
-        recommendations = daily_cards or [c for c in cards if c["canonical_key"] not in rejected and c["canonical_key"] not in hidden_home]
-        daily_cards = [dict(card, **collections.get(card["canonical_key"], {}))
-                       for card in collection_cards.shelf(recommendations, collections,
-                                                          limit=len(recommendations), diverse=True)]
+            # The legacy fallback must not reintroduce items explicitly rejected
+            # by the daily recommender when the remaining candidate pool is empty.
+            from server.ai.daily_curator import daily_dismissals
+            with ctx.db.user_db() as conn:
+                rejected = set(daily_dismissals(conn, principal.user_id))
+                rejected.update(r[0] for r in conn.execute(
+                    "SELECT canonical_key FROM tombstone_ledger WHERE user_id=? UNION "
+                    "SELECT canonical_key FROM user_ratings WHERE user_id=? AND score<=2",
+                    (principal.user_id, principal.user_id),
+                ))
+            recommendations = daily_cards or [c for c in cards if c["canonical_key"] not in rejected and c["canonical_key"] not in hidden_home]
+            daily_cards = [dict(card, **collections.get(card["canonical_key"], {}))
+                           for card in collection_cards.shelf(recommendations, collections,
+                                                              limit=len(recommendations), diverse=True)]
         for row in [*category_rows, *lib_rows]:
             row["items"] = collection_cards.shelf(row.get("items", []), collections)
             for item in row["items"]:
@@ -779,11 +846,11 @@ def build_compat_router() -> APIRouter:
             "home_date": banners_res["day"],
             "generated_at": utc_now_iso(),
         }
-        with ctx._home_snapshot_lock:
-            cache.pop(cache_key, None)
-            if len(cache) >= 32:
-                cache.pop(next(iter(cache), None), None)
-            cache[cache_key] = (time.monotonic() + 60, qp, snapshot, version)
+        if first:
+            snapshot["partial"] = True
+            # No count query on the first stage. Only the full reply can tell
+            # an empty catalog from an empty set of filtered hero candidates.
+            snapshot.pop("total_items")
         return snapshot
 
     @router.get("/browse")
@@ -862,18 +929,25 @@ def build_compat_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        with ctx.db.catalog_for_user(principal.user_id) as cconn:
-            from server.db.personal_catalog import resolve_id
-            row = _resolve_item_row(cconn, resolve_id(cconn, principal.user_id, item_id))
-            if not row:
-                raise HTTPException(status_code=404, detail="条目不存在")
+        from server.db.personal_catalog import resolve_id
+        with ctx.db.catalog_for_user(principal.user_id, item_ids=(item_id,)) as cconn:
+            resolved = resolve_id(cconn, principal.user_id, item_id)
+            row = cconn.execute("SELECT * FROM catalog_items WHERE id=?", (resolved,)).fetchone()
+        if not row:
+            # Legacy metadata IDs can refer to a different row. Keep the full
+            # exact-ID-first lookup, retired-ID guard and old bookmark mapping.
+            with ctx.db.catalog_for_user(principal.user_id) as cconn:
+                row = _resolve_item_row(cconn, resolve_id(cconn, principal.user_id, item_id))
+                if not row:
+                    raise HTTPException(status_code=404, detail="条目不存在")
+        detail_ids = (int(row["id"]),)
         assert_item_allowed(ctx, principal, item_id=int(row["id"]))
         from server.ingest.inventory import heal_item_offline_sources
         heal_item_offline_sources(ctx, int(row["id"]))
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
         from server.ingest.inventory import source_condition
         owned, _ = source_condition(None)
-        with ctx.db.catalog_for_user(principal.user_id) as cconn:
+        with ctx.db.catalog_for_user(principal.user_id, item_ids=detail_ids) as cconn:
             srcs = [
                 s
                 for s in cconn.execute(
@@ -918,7 +992,7 @@ def build_compat_router() -> APIRouter:
                 suggested_number = ident.number
         data["source_count"] = sum(bool(s["owned"]) for s in srcs)
         if not data["source_count"]:
-            with ctx.db.catalog_for_user(principal.user_id) as cconn:
+            with ctx.db.catalog_for_user(principal.user_id, item_ids=detail_ids) as cconn:
                 attach_origins(cconn, [data])
             from server.db.personal_catalog import FIRST_PERSONAL_ID
             if not srcs and int(row["id"]) < FIRST_PERSONAL_ID and principal.is_admin and principal.auth_mode in ("bearer", "cookie"):
@@ -977,7 +1051,9 @@ def build_compat_router() -> APIRouter:
         data["collection_ids"] = ctx.discovery.get_item_collections(ck, user_id=principal.user_id)["ids"]
         ov = ctx.query_builder.load_overrides_map([ck], user_id=principal.user_id).get(ck)
         ctx.query_builder.apply_overrides_to_card(data, ov)
-        cast_rows = ctx.discovery.get_item_cast(ck, user_id=principal.user_id).get("items") or []
+        cast_rows = ctx.discovery.get_item_cast(
+            ck, user_id=principal.user_id, item_id=int(row["id"]),
+        ).get("items") or []
         cast_by_name = {str(c.get("name") or ""): c for c in cast_rows if c.get("name")}
         ordered_cast: list[dict[str, Any]] = []
         seen_cast_names: set[str] = set()

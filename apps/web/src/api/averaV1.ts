@@ -2419,9 +2419,12 @@ export interface SniffLinkItem {
   size_text?: string;
   file_size?: number;
   badges?: string[];
+  marks?: string[];
+  version_key?: string;
+  version_label?: string;
 }
 
-export type SniffSource = 'javdb' | 'javbus' | 'sukebei';
+export type SniffSource = 'javdb' | 'javbus' | 'sukebei' | 'bt4g';
 
 export interface SniffSourceStatus {
   source?: string;
@@ -2448,6 +2451,26 @@ export async function sniffLinksForItem(canonicalKey: string, active = false, so
     });
   }
   return transport.request(`/api/v1/ingest/sniff/${encodeURIComponent(canonicalKey)}`);
+}
+
+export async function pasteLinksForItem(canonicalKey: string, rawText: string): Promise<{
+  ok: boolean;
+  canonical_key: string;
+  saved: number;
+  top_resources?: SniffLinkItem[];
+  links?: SniffLinkItem[];
+  items?: SniffLinkItem[];
+  all_items?: SniffLinkItem[];
+  conflicting_codes?: string[];
+}> {
+  return transport.request('/api/v1/ingest/sniff', {
+    method: 'POST',
+    body: JSON.stringify({
+      canonical_key: canonicalKey,
+      raw_text: rawText,
+      manual_paste: true,
+    }),
+  });
 }
 
 // --- 9. Plugins Marketplace (Schema-driven Form Rendering) & Native MCP & Sessions ---
@@ -3715,8 +3738,110 @@ export interface FilterFacetsV1 {
   };
 }
 
-export async function fetchFilterFacetsV1(): Promise<FilterFacetsV1> {
-  const res = await transport.request<Partial<FilterFacetsV1>>('/api/v1/filter/facets');
+export type FilterFacetSectionV1 = 'visual' | 'plot' | 'counts';
+
+export interface FilterFacetsVisualV1 {
+  ok: boolean;
+  visual: {
+    outfit: FilterVisualFacetItemV1[];
+    look: FilterVisualFacetItemV1[];
+    state: FilterVisualFacetItemV1[];
+    scene: FilterVisualFacetItemV1[];
+  };
+  counts?: {
+    has_visual?: number;
+  };
+}
+
+export interface FilterFacetsPlotV1 {
+  ok: boolean;
+  plot_tags: FilterPlotTagFacetItemV1[];
+}
+
+export interface FilterFacetsCountsV1 {
+  ok: boolean;
+  counts: {
+    has_story?: number;
+    has_chapters?: number;
+    no_local?: number;
+    local?: number;
+    satisfied?: number;
+    has_picks?: number;
+  };
+}
+
+function optFiniteNumber(val: unknown): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string' && val.trim() !== '') {
+    const parsed = Number(val);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+export async function fetchFilterFacetsV1(): Promise<FilterFacetsV1>;
+export async function fetchFilterFacetsV1(
+  section: 'visual',
+  options?: { signal?: AbortSignal },
+): Promise<FilterFacetsVisualV1>;
+export async function fetchFilterFacetsV1(
+  section: 'plot',
+  options?: { signal?: AbortSignal },
+): Promise<FilterFacetsPlotV1>;
+export async function fetchFilterFacetsV1(
+  section: 'counts',
+  options?: { signal?: AbortSignal },
+): Promise<FilterFacetsCountsV1>;
+export async function fetchFilterFacetsV1(
+  section?: FilterFacetSectionV1,
+  options?: { signal?: AbortSignal },
+): Promise<FilterFacetsV1 | FilterFacetsVisualV1 | FilterFacetsPlotV1 | FilterFacetsCountsV1> {
+  const reqOpts = options?.signal ? { signal: options.signal } : undefined;
+  if (section === 'visual') {
+    const res = await transport.request<Partial<FilterFacetsV1>>('/api/v1/filter/facets?section=visual', reqOpts);
+    const hasVisual = optFiniteNumber(res.counts?.has_visual);
+    return {
+      ok: Boolean(res.ok ?? true),
+      visual: {
+        outfit: Array.isArray(res.visual?.outfit) ? res.visual.outfit : [],
+        look: Array.isArray(res.visual?.look) ? res.visual.look : [],
+        state: Array.isArray(res.visual?.state) ? res.visual.state : [],
+        scene: Array.isArray(res.visual?.scene) ? res.visual.scene : [],
+      },
+      ...(hasVisual !== undefined ? { counts: { has_visual: hasVisual } } : {}),
+    };
+  }
+  if (section === 'plot') {
+    const res = await transport.request<Partial<FilterFacetsV1>>('/api/v1/filter/facets?section=plot', reqOpts);
+    return {
+      ok: Boolean(res.ok ?? true),
+      plot_tags: Array.isArray(res.plot_tags) ? res.plot_tags : [],
+    };
+  }
+  if (section === 'counts') {
+    const res = await transport.request<Partial<FilterFacetsV1>>('/api/v1/filter/facets?section=counts', reqOpts);
+    const rawCounts = res.counts as Record<string, unknown> | undefined;
+    const counts: FilterFacetsCountsV1['counts'] = {};
+    if (rawCounts) {
+      const hasStory = optFiniteNumber(rawCounts.has_story);
+      if (hasStory !== undefined) counts.has_story = hasStory;
+      const hasChapters = optFiniteNumber(rawCounts.has_chapters);
+      if (hasChapters !== undefined) counts.has_chapters = hasChapters;
+      const noLocal = optFiniteNumber(rawCounts.no_local);
+      if (noLocal !== undefined) counts.no_local = noLocal;
+      const local = optFiniteNumber(rawCounts.local);
+      if (local !== undefined) counts.local = local;
+      const satisfied = optFiniteNumber(rawCounts.satisfied);
+      if (satisfied !== undefined) counts.satisfied = satisfied;
+      const hasPicks = optFiniteNumber(rawCounts.has_picks);
+      if (hasPicks !== undefined) counts.has_picks = hasPicks;
+    }
+    return {
+      ok: Boolean(res.ok ?? true),
+      counts,
+    };
+  }
+  const res = await transport.request<Partial<FilterFacetsV1>>('/api/v1/filter/facets', reqOpts);
   return {
     ok: Boolean(res.ok ?? true),
     visual: {

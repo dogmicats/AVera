@@ -1,6 +1,7 @@
 import { http } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { cacheClear, cachePut, cacheRead, cacheReadStale, pageSession } from './PageCache';
+import { cacheClear, cachePut, cacheRead, cacheReadStale, pageSession, onPageSessionChange } from './PageCache';
+import { imgCacheBeginPageRead, imgCacheEndPageRead } from './ImgCache';
 
 /** 一次 HTTP 调用的结果。服务端约定是 JSON，失败时抛 HttpError。 */
 export class HttpError extends Error {
@@ -12,9 +13,71 @@ export class HttpError extends Error {
   }
 }
 
+// Only data requests that populate a visible list. Never gate a foreground
+// call, share credentials, or hold image backfill for long running tasks.
+function isPageRead(url: string, method: http.RequestMethod): boolean {
+  const path: string = url.split('?')[0];
+  if (method === http.RequestMethod.POST) {
+    return /\/api\/v1\/gallery\/(browse|actors)$/.test(path);
+  }
+  return method === http.RequestMethod.GET && (
+    /\/api\/user\/(home|browse|actors|actors\/[0-9]+(\/media)?|cast\/find|suggest|visual-channels|radar)$/.test(path) ||
+    /\/api\/user\/plot-tags(\/[0-9]+\/media)?$/.test(path) ||
+    /\/api\/(user\/(stats|tier\/snapshots)|v1\/ai\/analyzed)$/.test(path) ||
+    /\/api\/v1\/(radar\/(catalogue|shelf)|groups|filter\/facets)$/.test(path));
+}
+
+// Join simultaneous openings only. No settled responses, writes, forced reloads
+// or randomized selections are shared. Keep credentials out of keys and storage.
+interface OpeningRead {
+  session: string;
+  token: string;
+  timeout: number;
+  at: number;
+  result: Promise<string>;
+}
+const openingReads: Map<string, OpeningRead> = new Map();
+onPageSessionChange(() => { openingReads.clear(); });
+
+function openingRead(url: string, token: string, timeout: number, body: string = ''): Promise<string> {
+  const post: boolean = body.length > 0;
+  const method: http.RequestMethod = post ? http.RequestMethod.POST : http.RequestMethod.GET;
+  const path: string = url.split('?')[0];
+  const eligible: boolean = post ? /\/api\/v1\/gallery\/(browse|actors)$/.test(path) :
+    (/\/api\/user\/(actors\/[0-9]+(\/(media|series|sns|wardrobe))?|plot-tags(\/[0-9]+\/media)?|radar\/actor\/[0-9]+)$/.test(path) ||
+      /\/api\/v1\/filter\/facets$/.test(path) ||
+      /\/api\/(user\/(stats|ai\/config|tier\/snapshots)|v1\/ai\/analyzed)$/.test(path) ||
+      (/\/api\/user\/home$/.test(path) && /[?&]stage=first(&|$)/.test(url)));
+  const session: string = pageSession();
+  if (!eligible || !token || !session || url.length + body.length > 4096 ||
+    /[?&](fresh|force|seed|random|token|_)=|[?&]sort=random/i.test(url)) {
+    return call(url, method, token, body, timeout);
+  }
+  const key: string = JSON.stringify([url, body]);
+  const current: OpeningRead | undefined = openingReads.get(key);
+  const now: number = Date.now();
+  if (current && current.session === session && current.token === token && current.timeout === timeout &&
+    now >= current.at && now - current.at < 500) {
+    return current.result;
+  }
+  const result: Promise<string> = call(url, method, token, body, timeout);
+  if (openingReads.size < 32 || current) {
+    const entry: OpeningRead = { session: session, token: token, timeout: timeout, at: now, result: result };
+    openingReads.set(key, entry);
+    const finish = (): void => {
+      if (openingReads.get(key) === entry) { openingReads.delete(key); }
+    };
+    result.then(finish, finish);
+  }
+  return result;
+}
+
 async function call(url: string, method: http.RequestMethod, token: string, body: string,
   timeoutMs: number = 25000, noCache: boolean = false): Promise<string> {
   const request = http.createHttp();
+  const pageEpoch: number = !noCache && isPageRead(url, method) ? imgCacheBeginPageRead() : -1;
+  const mutation: boolean = method !== http.RequestMethod.GET && pageEpoch < 0;
+  if (mutation) { openingReads.clear(); }
   try {
     const header: Record<string, string> = {};
     header['Content-Type'] = 'application/json';
@@ -34,6 +97,7 @@ async function call(url: string, method: http.RequestMethod, token: string, body
       usingCache: false,
       expectDataType: http.HttpDataType.STRING
     };
+    if (pageEpoch >= 0) { options.priority = 2; }
     if (body.length > 0) {
       options.extraData = body;
     }
@@ -50,6 +114,8 @@ async function call(url: string, method: http.RequestMethod, token: string, body
     const err = error as BusinessError;
     throw new HttpError(-1, `${err.code}: ${err.message}`);
   } finally {
+    if (mutation) { openingReads.clear(); }
+    if (pageEpoch >= 0) { imgCacheEndPageRead(pageEpoch); }
     request.destroy();
   }
 }
@@ -58,7 +124,7 @@ export async function httpGet(url: string, token: string, timeoutMs: number = 25
   const started: string = pageSession();
   let value: string;
   try {
-    value = await call(url, http.RequestMethod.GET, token, '', timeoutMs);
+    value = await openingRead(url, token, timeoutMs);
   } catch (e) {
     if (started === pageSession() && e instanceof HttpError) {
       throw e;
@@ -99,7 +165,11 @@ export async function httpGetCached(url: string, token: string,
   if (hit !== undefined) {
     return hit;
   }
+  const started: string = pageSession();
   const text: string = await httpGet(url, token);
+  if (started !== pageSession()) {
+    throw new HttpError(-2, '账号已切换，请重新打开查看');
+  }
   cachePut(url, text, ttlMs);
   return text;
 }
@@ -119,6 +189,7 @@ export function cachedBody(url: string): string | undefined {
  * 播放进度这类高频 POST 不要调它，否则每次上报都会把首页缓存抖掉。
  */
 export function dropPageCache(): void {
+  openingReads.clear();
   try {
     cacheClear();
   } catch (err) {
@@ -157,6 +228,9 @@ export async function httpWarmStream(url: string): Promise<void> {
 
 export async function httpPost(url: string, token: string, body: string,
   timeoutMs: number = 25000): Promise<string> {
+  if (body.length > 0 && isPageRead(url, http.RequestMethod.POST)) {
+    return openingRead(url, token, timeoutMs, body);
+  }
   return call(url, http.RequestMethod.POST, token, body, timeoutMs);
 }
 

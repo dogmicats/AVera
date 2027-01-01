@@ -94,10 +94,13 @@ def _local_data(ctx, uid, keys):
     catalog = {}
     cached = defaultdict(list)
     with ctx.db.catalog_for_user(uid) as c:
-        for r in c.execute("SELECT * FROM catalog_items WHERE canonical_key IN (SELECT value FROM json_each(?))",
-                           (args[1],)):
-            if r["canonical_key"] not in hidden:
-                catalog[r["canonical_key"]] = r
+        key_list = list(keys)
+        for off in range(0, len(key_list), 200):
+            chunk = key_list[off:off + 200]
+            ph = ",".join("?" * len(chunk))
+            for r in c.execute(f"SELECT * FROM catalog_items WHERE canonical_key IN ({ph})", chunk):
+                if r["canonical_key"] not in hidden:
+                    catalog[r["canonical_key"]] = r
         if inventory_scope(ctx.db, uid) is None:
             for key, source, encoded in c.execute(
                 "SELECT canonical_key,source_id,payload_json FROM scrape_raw_cache WHERE "

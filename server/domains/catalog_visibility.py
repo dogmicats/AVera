@@ -40,7 +40,20 @@ def _entries(db, uid, *, details=False):
 
 
 def active_ids(db, uid):
-    return {row[0] for row in _entries(db, uid)}
+    if type(uid) is not int or uid < 1:
+        return set()
+    # Keep the owner and identity check inside one SQLite statement. Explicit
+    # main.* references are essential: personal overlays are NOT shared rows.
+    owned, args = source_condition(None)
+    with db.catalog_for_user(uid) as cat:
+        row = cat.execute(
+            "SELECT json_group_array(ci.id) FROM personal.personal_hidden_metadata h "
+            "JOIN main.catalog_items ci ON ci.id=h.item_id AND ci.canonical_key=h.canonical_key "
+            "WHERE h.user_id=? AND NOT EXISTS (SELECT 1 FROM main.catalog_sources cs "
+            "WHERE cs.item_id=ci.id AND " + owned + ")",
+            (uid, *args),
+        ).fetchone()
+    return set(json.loads(row[0]))
 
 
 def remember(c: sqlite3.Connection, catalog: sqlite3.Connection, uid, pairs):

@@ -1,9 +1,9 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Copy, FileSearch, Magnet } from 'lucide-react';
+import { Copy, FileSearch, Magnet, Plus } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { transport } from '@/adapters/transport';
-import { assignLibraryFile, findLibraryFiles, sniffLinksForItem, type FileCandidate, type SniffSource } from '@/api/averaV1';
+import { assignLibraryFile, findLibraryFiles, pasteLinksForItem, sniffLinksForItem, type FileCandidate, type SniffSource } from '@/api/averaV1';
 import { assignRadarShelfFile, findRadarShelfFiles } from '@/api/radarShelf';
 import { SiteRepairLink } from '@/components/SiteRepairLink';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
@@ -240,6 +240,9 @@ export function LibraryMatch({
 export function LinkFinder({ code, scope, catalogId }: { code: string; scope: string; catalogId?: number }) {
   const { pushToast } = useApp();
   const [failed, setFailed] = useState<SniffSource[]>([]);
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteText, setPasteText] = useState('');
+  const [pasting, setPasting] = useState(false);
   const links = useQuery({
     queryKey: ['resource-links', scope, code], queryFn: () => sniffLinksForItem(code), retry: false,
   });
@@ -258,6 +261,30 @@ export function LinkFinder({ code, scope, catalogId }: { code: string; scope: st
       await showManualCopyDialog(value);
     }
   };
+  const submitPasted = async (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed || pasting) return;
+    setPasting(true);
+    try {
+      const res = await pasteLinksForItem(code, trimmed);
+      if (res.conflicting_codes?.length) {
+        pushToast(`粘贴的链接属于 ${res.conflicting_codes.join('、')}，与当前 ${code} 不一致`, 'danger');
+        return;
+      }
+      if (!res.saved) {
+        pushToast('未识别到有效的磁力或电驴视频链接', 'info');
+        return;
+      }
+      setPasteText('');
+      setPasteOpen(false);
+      pushToast(`已绑定 ${res.saved} 条资源链接，可直接在下方发往下载中心`, 'accent');
+      await links.refetch();
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : '粘贴链接失败，请重试', 'danger');
+    } finally {
+      setPasting(false);
+    }
+  };
   return (
     <div className="space-y-2 min-w-0">
       <div className="flex items-center flex-wrap gap-2">
@@ -265,8 +292,37 @@ export function LinkFinder({ code, scope, catalogId }: { code: string; scope: st
           <Magnet className="size-4" />{sniff.isPending ? '查找中…' : '嗅探资源链接'}
         </GlassCapsule>
         <GlassCapsule size="sm" onClick={() => void copy(code)}>复制番号</GlassCapsule>
+        <GlassCapsule size="sm" active={pasteOpen} onClick={() => setPasteOpen(v => !v)}>
+          <Plus className="size-3.5" />粘贴链接
+        </GlassCapsule>
         {rows.length > 1 && <GlassCapsule size="sm" onClick={() => void copy(rows.map(x => x.uri).join('\n'))}>复制全部</GlassCapsule>}
       </div>
+      {pasteOpen && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submitPasted(pasteText);
+          }}
+          className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--stroke-hi)] bg-[var(--bg-root)]/55 p-2 text-xs"
+        >
+          <input
+            autoFocus
+            type="text"
+            value={pasteText}
+            disabled={pasting}
+            onChange={(e) => setPasteText(e.target.value)}
+            placeholder={`粘贴 ${code} 的 magnet:? 或 ed2k:// 链接…`}
+            aria-label={`粘贴 ${code} 的资源链接`}
+            className="min-w-44 flex-1 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-1.5 font-mono text-xs text-white placeholder:text-[var(--text-faint)] focus:border-[var(--ink)] focus:outline-none"
+          />
+          <PrimaryCta size="sm" type="submit" disabled={pasting || !pasteText.trim()}>
+            {pasting ? '绑定中…' : '绑定链接'}
+          </PrimaryCta>
+          <GlassCapsule size="sm" disabled={pasting} onClick={() => { setPasteOpen(false); setPasteText(''); }}>
+            取消
+          </GlassCapsule>
+        </form>
+      )}
       {failed.length > 0 && <div className="flex flex-wrap items-center gap-2" role="status">
         {failed.map(k => <GlassCapsule key={k} size="sm" disabled={sniff.isPending} onClick={() => sniff.mutate(k)}>补查 {k}</GlassCapsule>)}
         <SiteRepairLink group="资源嗅探" site={failed.length === 1 ? failed[0] : undefined} />

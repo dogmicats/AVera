@@ -9,7 +9,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Iterable, Iterator
 
 from server.config import SQLITE_BUSY_TIMEOUT_MS
 from server.db.ltx import repair_ltx_tags
@@ -27,6 +27,8 @@ from server.db.schema import (
     USER_SCHEMA_V10_COLUMNS,
 )
 from server.db.text_norm import rel_score
+from server.load_metrics import db_start, mark
+from time import perf_counter_ns
 
 
 def utc_now_iso() -> str:
@@ -112,6 +114,7 @@ class DatabaseManager:
             return sqlite3.SQLITE_OK
 
         conn.set_authorizer(observe)
+        entered = db_start()
         try:
             yield conn
             if catalog and conn.total_changes and "actors" in touched:
@@ -130,6 +133,8 @@ class DatabaseManager:
             raise
         finally:
             conn.close()
+            if entered is not None:
+                mark(3, perf_counter_ns() - entered)
 
     @contextmanager
     def catalog_db(self) -> Iterator[sqlite3.Connection]:
@@ -139,14 +144,20 @@ class DatabaseManager:
             yield conn
 
     @contextmanager
-    def catalog_for_user(self, user_id: int) -> Iterator[sqlite3.Connection]:
-        """Opt-in read model. Writers, playback and background scans keep the shared catalog."""
+    def catalog_for_user(
+        self, user_id: int, *, item_ids: Iterable[int] | None = None,
+    ) -> Iterator[sqlite3.Connection]:
+        """Opt-in read model. Writers, playback and scans keep the shared catalog.
+
+        item_ids bounds the optional personal overlay for exact-ID readers only.
+        Callers still filter IDs and enforce library access. Omit for global queries.
+        """
         from server.db.personal_catalog import install
         conn = sqlite3.connect(self.catalog_path.resolve().as_uri() + "?mode=ro",
                                uri=True, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
         _configure_connection(conn)
         with self._track_writes(conn):
-            install(conn, self.user_path, user_id)
+            install(conn, self.user_path, user_id, item_ids=item_ids)
             conn.execute("PRAGMA query_only=ON")
             yield conn
 
@@ -242,6 +253,19 @@ class DatabaseManager:
             with self.user_db() as uconn:
                 self._ensure_table_columns(uconn, USER_SCHEMA_V6_COLUMNS)
                 uconn.execute("CREATE INDEX IF NOT EXISTS idx_media_plot_tags_tag_name ON media_plot_tags(tag_name, canonical_key)")
+                uconn.execute("CREATE INDEX IF NOT EXISTS idx_plot_tag_lookup ON media_plot_tags(lower(tag_name),created_at DESC)")
+                from server.ai.plot_read import ensure_plot_facets
+                ensure_plot_facets(uconn)
+                # Keep untagged stills out of the daily ranking and visual
+                # facet scans. Match both consumers' exact escape-aware predicate.
+                uconn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_still_visual_subset ON still_attrs(1) "
+                    "WHERE instr(attrs_json,'gallery_v1') OR instr(attrs_json,'\\u')"
+                )
+                from server.ai.gallery.observations import ensure_visual_facts
+                ensure_visual_facts(uconn)
+                from server.ai.gallery import generations
+                generations.ensure(uconn)
                 if usr_ver >= 9:
                     ensure_creator_discover_schema(uconn)
                 if usr_ver >= 10:
@@ -252,7 +276,11 @@ class DatabaseManager:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_source_library_item ON catalog_sources(library_key,item_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_item_actor_reverse ON item_actors(actor_id,item_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_item_recent ON catalog_items(updated_at DESC,id DESC)")
+            if cat_ver >= 5:
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_plot_catalog_art ON "
+                             "catalog_items(canonical_key,fanart_path!='',extrafanart_json!='[]')")
             if cat_ver >= 14:
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_plot_actor_lookup ON actor_name_keys(replace(name_key,' ',''),actor_id)")
                 from server.domains.actor_merge import AccountCheck, reconcile
                 with AccountCheck(self.user_path, assets=self.backups_dir.parent) as check:
                     reconcile(conn, check)

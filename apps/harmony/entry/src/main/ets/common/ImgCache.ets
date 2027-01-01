@@ -39,7 +39,9 @@ interface ImgIndex {
 
 const DEFAULT_CAP: number = 500 * 1024 * 1024;
 /** 同时下载几张：太大手机会被自己拖慢，太小首页铺不满。 */
-const MAX_PARALLEL: number = 4;
+const MAX_PARALLEL: number = 2;
+const MAX_QUEUE: number = 96;
+const INDEX_LIST_THRESHOLD: number = 64;
 
 let dir: string = '';
 let indexFile: string = '';
@@ -48,9 +50,14 @@ let total: number = 0;
 const byKey: Map<string, ImgMeta> = new Map();
 const pending: Set<string> = new Set();
 const queue: string[] = [];
+const active: Map<string, http.HttpRequest> = new Map();
+let imageEpoch: number = 0;
+let routeEpoch: number = 0;
+let pageReads: number = 0;
 let running: number = 0;
 let dirty: boolean = false;
 let flushTimer: number = -1;
+let pumpTimer: number = -1;
 let inited: boolean = false;
 /** 本次运行（进程内）的命中 / 下载计数：给「存储与缓存」页显示，也便于真机验证。 */
 let hits: number = 0;
@@ -90,6 +97,16 @@ function loadIndex(): void {
       cap = Number(obj.cap);
     }
     const items: ImgMeta[] = obj.items;
+    // Startup runs before the first frame. The cache uses flat file names,
+    // so a large index needs just one non-recursive directory read.
+    let present: Set<string> | undefined = undefined;
+    if (items.length >= INDEX_LIST_THRESHOLD) {
+      try {
+        present = new Set<string>(fs.listFileSync(dir));
+      } catch (_ignored) {
+        // Keep checking entries individually if enumeration is unavailable.
+      }
+    }
     let broken: number = 0;
     for (let i = 0; i < items.length; i++) {
       const it: ImgMeta = items[i];
@@ -99,7 +116,7 @@ function loadIndex(): void {
       // 索引里有、文件没了：说明被系统清过或写了一半 —— 直接丢掉，别留下死路径
       let exists: boolean = false;
       try {
-        exists = fs.accessSync(`${dir}/${it.f}`);
+        exists = present !== undefined ? present.has(it.f) : fs.accessSync(`${dir}/${it.f}`);
       } catch (err) {
         exists = false;
       }
@@ -200,24 +217,79 @@ export function imgCacheUrl(url: string): string {
   return url;
 }
 
+// ArkUI loads the visible URL independently. Pause only our optional disk
+// copies while the page is waiting for data, including overlapping reads.
+export function imgCacheBeginPageRead(): number {
+  pageReads++;
+  return routeEpoch;
+}
+
+export function imgCacheEndPageRead(epoch: number): void {
+  if (epoch !== routeEpoch || pageReads === 0) { return; }
+  pageReads--;
+  schedulePump();
+}
+
+function discardBackfill(): void {
+  imageEpoch++;
+  if (pumpTimer >= 0) {
+    clearTimeout(pumpTimer);
+    pumpTimer = -1;
+  }
+  queue.length = 0;
+  pending.clear();
+  running = 0;
+  active.forEach((req: http.HttpRequest) => {
+    try { req.destroy(); } catch (_ignored) { /* already released */ }
+  });
+  active.clear();
+}
+
+/** Logout, server or LAN/WAN changes. Never reuse an old network job. */
+export function imgCacheRouteChanged(): void {
+  routeEpoch++;
+  pageReads = 0;
+  discardBackfill();
+}
+
 function prefetch(url: string): void {
-  if (!inited || dir.length === 0 || pending.has(url)) {
+  if (!inited || dir.length === 0 || url.length === 0 || byKey.has(url)) {
     return;
+  }
+  if (pending.has(url)) {
+    const idx: number = queue.indexOf(url);
+    if (idx >= 0) { queue.splice(idx, 1); queue.push(url); }
+    return;
+  }
+  while (queue.length >= MAX_QUEUE) {
+    pending.delete(queue.shift() as string);
   }
   pending.add(url);
   queue.push(url);
-  pump();
+  schedulePump();
+}
+
+function schedulePump(): void {
+  if (pageReads === 0 && queue.length > 0 && pumpTimer < 0 && running < MAX_PARALLEL) {
+    const epoch: number = imageEpoch;
+    pumpTimer = setTimeout(() => {
+      if (epoch !== imageEpoch) { return; }
+      pumpTimer = -1;
+      pump();
+    }, 120);
+  }
 }
 
 function pump(): void {
-  while (running < MAX_PARALLEL && queue.length > 0) {
+  const epoch: number = imageEpoch;
+  while (pageReads === 0 && running < MAX_PARALLEL && queue.length > 0) {
     const url: string = queue.shift() as string;
+    if (byKey.has(url)) { pending.delete(url); continue; }
     running++;
-    download(url).then(() => {
-      running--;
-      pending.delete(url);
-      pump();
-    }).catch(() => {
+    download(url, epoch).catch(() => {
+      // Optional fill. The visible image still has its original URL.
+    }).then(() => {
+      if (epoch !== imageEpoch) { return; }
       running--;
       pending.delete(url);
       pump();
@@ -258,17 +330,18 @@ function isImageMagic(buf: ArrayBuffer): boolean {
   return false;
 }
 
-async function download(url: string): Promise<void> {
+async function download(url: string, epoch: number): Promise<void> {
   const req = http.createHttp();
+  active.set(url, req);
   try {
     const resp: http.HttpResponse = await req.request(url, {
       method: http.RequestMethod.GET,
       connectTimeout: 8000,
       readTimeout: 25000,
-      usingCache: false,
+      usingCache: false,  // Keep private images within our existing capped disk cache.
       expectDataType: http.HttpDataType.ARRAY_BUFFER
     });
-    if (resp.responseCode !== 200 || !(resp.result instanceof ArrayBuffer)) {
+    if (epoch !== imageEpoch || resp.responseCode !== 200 || !(resp.result instanceof ArrayBuffer)) {
       return;
     }
     const buf = resp.result as ArrayBuffer;
@@ -295,9 +368,12 @@ async function download(url: string): Promise<void> {
     evictIfNeeded();
   } catch (err) {
     const e = err as BusinessError;
-    console.info(`[amane] imgcache dl: ${e.code} ${e.message}`);
+    if (epoch === imageEpoch) { console.info(`[amane] imgcache dl: ${e.code}`); }
   } finally {
-    req.destroy();
+    if (active.get(url) === req) {
+      active.delete(url);
+      req.destroy();
+    }
   }
 }
 
@@ -362,6 +438,7 @@ export function imgCacheFetched(): number {
 
 /** 全部清掉（设置页「清图片缓存」）。 */
 export function imgCacheClear(): number {
+  discardBackfill();
   let n: number = 0;
   byKey.forEach((v: ImgMeta) => {
     try {

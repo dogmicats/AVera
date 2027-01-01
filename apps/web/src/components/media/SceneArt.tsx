@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, Clapperboard, Film } from 'lucide-react';
 import { transport } from '@/adapters/transport';
+import { scheduleImage } from '@/adapters/imageQueue';
 
 export interface PlotTagArtLike {
   cover?: string | null;
@@ -83,6 +84,16 @@ export const SceneArt: React.FC<SceneArtProps> = ({
   const activeIdx = attempt.key === sourcesKey ? attempt.idx : 0;
   const currentSrc = activeIdx < candidates.length ? candidates[activeIdx] : '';
   const isReady = Boolean(currentSrc && readySrc === currentSrc);
+  const queueEager = loading === 'eager';
+  React.useLayoutEffect(() => {
+    const img = imgRef.current;
+    if (!img) return;
+    if (!currentSrc) {
+      img.removeAttribute('src');
+      return;
+    }
+    return scheduleImage(img, currentSrc, queueEager);
+  }, [currentSrc, queueEager]);
 
   const advance = (failedIdx: number) => {
     setReadySrc((prev) => (prev === candidates[failedIdx] ? '' : prev));
@@ -202,7 +213,6 @@ export const SceneArt: React.FC<SceneArtProps> = ({
         <img
           ref={imgRef}
           key={currentSrc}
-          src={currentSrc}
           alt={alt}
           loading={loading}
           decoding="async"

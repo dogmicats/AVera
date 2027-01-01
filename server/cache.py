@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
+from server.load_metrics import mark
 from copy import deepcopy
 from typing import Any, Callable
 
@@ -35,6 +36,7 @@ class TTLCache:
             with self._lock:
                 entry = self._entries.get(key)
                 if entry and entry[0] > time.monotonic() and entry[1] == version:
+                    mark(4)
                     self._entries.move_to_end(key)
                     value = entry[2]
                     pending = None
@@ -45,9 +47,12 @@ class TTLCache:
                 if pending is None:
                     pending = self._loading[ticket] = threading.Event()
                     break
+            before = time.perf_counter_ns()
             pending.wait()
+            mark(6, time.perf_counter_ns() - before)
         if pending is not None:
             try:
+                mark(5)
                 value = load()
                 with self._lock:
                     if generation == self._generation:

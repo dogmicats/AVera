@@ -140,36 +140,61 @@ export interface PurgeBatchResult {
 export class IngestTriageApi {
   private static libsLoaded: boolean = false;
   private static triageLibs: number[] = [1];
+  private static loadedSession: string = '';
+  private static inFlight: Promise<number[]> | null = null;
+  private static inFlightSession: string = '';
+  private static inFlightSeq: number = 0;
+  private static sessionKey(): string { return `${Store.I.captureSession().accountEpoch}|${Store.I.user}`; }
+  private static activeLibs(key: string): number[] { return IngestTriageApi.libsLoaded && IngestTriageApi.loadedSession === key ? IngestTriageApi.triageLibs : [1]; }
 
   static async loadTriageLibs(): Promise<number[]> {
     if (!AppConfig.ENABLE_INGEST) {
       return [];
     }
-    if (IngestTriageApi.libsLoaded) {
+    const key: string = IngestTriageApi.sessionKey();
+    if (IngestTriageApi.libsLoaded && IngestTriageApi.loadedSession === key) {
       return IngestTriageApi.triageLibs.slice();
     }
+    if (IngestTriageApi.inFlight !== null && IngestTriageApi.inFlightSession === key) {
+      return (await IngestTriageApi.inFlight).slice();
+    }
+    const seq: number = ++IngestTriageApi.inFlightSeq;
+    IngestTriageApi.inFlightSession = key;
+    const task: Promise<number[]> = IngestTriageApi.fetchTriageLibs(key, seq);
+    if (IngestTriageApi.inFlightSeq === seq && IngestTriageApi.inFlightSession === key) {
+      IngestTriageApi.inFlight = task;
+    }
+    return (await task).slice();
+  }
+  private static async fetchTriageLibs(key: string, seq: number): Promise<number[]> {
     try {
       const text: string = await httpGet(`${Store.I.user}/api/user/ingest/triage/config`, Store.I.token);
       const parsed: TriageConfigResult = JSON.parse(text) as TriageConfigResult;
-      if (parsed.enabled && parsed.triage_libs !== undefined && parsed.triage_libs.length > 0) {
+      if (IngestTriageApi.inFlightSeq === seq && IngestTriageApi.sessionKey() === key && parsed.enabled && parsed.triage_libs !== undefined && parsed.triage_libs.length > 0) {
+        IngestTriageApi.loadedSession = key;
         IngestTriageApi.triageLibs = parsed.triage_libs.slice();
         IngestTriageApi.libsLoaded = true;
       }
     } catch (_err) {
       // 老服务端无配置接口时默认沿用网盘破解库 1
+    } finally {
+      if (IngestTriageApi.inFlightSeq === seq) {
+        IngestTriageApi.inFlight = null;
+        IngestTriageApi.inFlightSession = '';
+      }
     }
-    return IngestTriageApi.triageLibs.slice();
+    return IngestTriageApi.sessionKey() === key ? IngestTriageApi.activeLibs(key).slice() : [];
   }
 
   static isTriageLib(libIds: number[]): boolean {
     if (!AppConfig.ENABLE_INGEST || libIds.length !== 1) {
       return false;
     }
-    return IngestTriageApi.triageLibs.indexOf(libIds[0]) >= 0;
+    return IngestTriageApi.activeLibs(IngestTriageApi.sessionKey()).indexOf(libIds[0]) >= 0;
   }
 
   static primaryTriageLib(): number {
-    return IngestTriageApi.triageLibs.length > 0 ? IngestTriageApi.triageLibs[0] : 1;
+    return IngestTriageApi.activeLibs(IngestTriageApi.sessionKey())[0];
   }
 
   static async triage(metaId: number, action: string): Promise<TriageActionResult> {

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Film, Play } from 'lucide-react';
 import { transport } from '@/adapters/transport';
-import { isReviewArtworkPath, ReviewArtwork, reviewArtworkUrl } from '@/components/MemoryImage';
+import { isReviewArtworkPath, QueuedImage, ReviewArtwork, reviewArtworkUrl } from '@/components/MemoryImage';
 import type { AuthUser } from '@/types/amane';
 
 const EMPTY: string[] = [];
@@ -83,7 +83,7 @@ export const CardArtwork: React.FC<CardArtworkProps> = ({
             className={`w-full h-full object-cover ${imgClassName}`}
           />
         ) : (
-          <img
+          <QueuedImage
             key={`${scopeKey}:${activeSrc}`} src={activeSrc} alt="" loading={loading}
             onError={() => handleStaticFailed(activeSrc)}
             className={`w-full h-full object-cover ${imgClassName}`}

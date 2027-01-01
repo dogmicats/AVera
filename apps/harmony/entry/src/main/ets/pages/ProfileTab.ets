@@ -9,7 +9,7 @@ import { StatsInfo } from '../common/Types';
 import { AppConfig } from '../common/AppConfig';
 import { UpdateWatch } from '../common/UpdateWatch';
 import { NavBarWatch } from '../common/NavBarWatch';
-import { fetchAiConfig } from '../common/ChaptersApi';
+import { refreshAiStatus } from '../common/ChaptersApi';
 import { GlassBox, PageTitle } from '../view/GlassKit';
 import { CaretakerDigestCard } from '../view/CaretakerDigestCard';
 import { SettingsAmbientGlow, SettingsChevron, SettingsIconTile, SettingsRowDivider } from '../view/SettingsKit';
@@ -77,12 +77,18 @@ export struct ProfileTab {
     this.load();
   }
 
+  private statsSeq: number = 0;
+
   private async load(): Promise<void> {
+    const seq: number = ++this.statsSeq;
+    const session = Store.I.captureSession();
     this.serverHost = Store.I.amane.replace('http://', '').replace('https://', '');
-    fetchAiConfig().catch(() => {});
+    if (Store.I.canUseAi()) { refreshAiStatus().catch(() => {}); }
     try {
       const text: string = await httpGet(`${Store.I.user}/api/user/stats`, Store.I.token);
-      this.stats = JSON.parse(text) as StatsInfo;
+      if (seq === this.statsSeq && Store.I.isSessionCurrent(session)) {
+        this.stats = JSON.parse(text) as StatsInfo;
+      }
     } catch (err) {
       const e = err as BusinessError;
       console.error(`[amane] stats: ${e.code} ${e.message}`);

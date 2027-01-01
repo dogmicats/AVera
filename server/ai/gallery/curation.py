@@ -1,6 +1,7 @@
 """Request-local selection for theme cards. Never change query membership."""
 from collections import Counter, defaultdict
 import hashlib
+import heapq
 
 from .terms import GROUPS, TERMS
 
@@ -65,7 +66,8 @@ def ambiguity(words, tags):
 
 
 class Covers:
-    def __init__(self, photos):
+    def __init__(self, photos, labels=None):
+        self.labels = labels
         self.photos = photos
         self.view = ""
         self.seed = 0
@@ -81,26 +83,38 @@ class Covers:
             identity = p.cover_digest or p.path
             # Rotate only among close neighbours. Explicit preferences and
             # reference matches retain their relative priority.
-            tie = b""
             risk = 0
             if rotate:
-                risk = ambiguity(words, frozenset().union(*h.tags.bundles()))
-            if diversify:
-                tie = hashlib.blake2s((self.view + cid + h.id + (str(self.seed) if self.seed else "")).encode(), digest_size=4).digest()
+                risk = ambiguity(words, self.labels[h.id] if self.labels is not None else frozenset().union(*h.tags.bundles()))
             key = (h.id != focus, identity in self.used, risk, self.works[h.iid],
-                   -int(h.quality * 5) if diversify else 0, rank // 8 if diversify else rank, tie, rank)
-            candidates.append((key, h, identity))
+                   -int(h.quality * 5) if diversify else 0, rank // 8 if diversify else rank)
+            candidates.append((key, rank, h, identity))
         chosen, works, images = [], set(), set()
-        for _, h, identity in sorted(candidates):
-            if h.iid in works or identity in images:
-                continue
-            if chosen and identity in self.used:
-                continue
-            chosen.append(h)
-            works.add(h.iid)
-            images.add(identity)
-            if len(chosen) == 3:
-                break
+        # Only three distinct covers are shown. Extract the same ordered
+        # prefix lazily, including as many duplicates as must be skipped.
+        heapq.heapify(candidates)
+        def tie(item):
+            raw = self.view + cid + item[2].id + (str(self.seed) if self.seed else "")
+            return hashlib.blake2s(raw.encode(), digest_size=4).digest(), item[1]
+
+        while candidates and len(chosen) < 3:
+            group = [heapq.heappop(candidates)]
+            # Rank is unique unless diversity groups up to eight adjacent
+            # pictures. Hash only members of a tied group we actually visit.
+            while candidates and candidates[0][0] == group[0][0]:
+                group.append(heapq.heappop(candidates))
+            if len(group) > 1:
+                group.sort(key=tie)
+            for _, _, h, identity in group:
+                if h.iid in works or identity in images:
+                    continue
+                if chosen and identity in self.used:
+                    continue
+                chosen.append(h)
+                works.add(h.iid)
+                images.add(identity)
+                if len(chosen) == 3:
+                    break
         self.used.update(images)
         self.works.update(works)
         return chosen

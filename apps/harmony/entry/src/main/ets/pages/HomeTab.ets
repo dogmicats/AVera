@@ -4,8 +4,8 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
-import { httpDelete, httpGet, httpGetCached, cachedBody, dropPageCache, httpPost, httpWarmStream } from '../common/Http';
-import { cachePut, cacheReadStale } from '../common/PageCache';
+import { httpDelete, httpGet, cachedBody, dropPageCache, httpPost, httpWarmStream } from '../common/Http';
+import { cachePut, cacheReadStale, pageSession } from '../common/PageCache';
 import { HOME_BOOT_CACHE_KEY } from '../common/Motion';
 import { Store } from '../common/Store';
 import { PoolParams } from '../common/PoolParams';
@@ -86,6 +86,10 @@ const DAILY_MODE_PILLS: DailyModePill[] = [
   { id: 'visual', label: '视觉' },
   { id: 'explore', label: '破圈' }
 ];
+
+interface HomeWireData extends HomeData {
+  partial?: boolean;
+}
 
 
 /**
@@ -503,9 +507,18 @@ export struct HomeTab {
    */
   @State heroSkeleton: boolean = false;
   @State heroItems: MediaItem[] = [];
+  @State fullLoading: boolean = false;
+  @State fullLoadError: string = '';
   private lastLoadAt: number = 0;
   private lastSilentAt: number = 0;
   private loadingInFlight: boolean = false;
+  private silentFlight: number = 0;
+  private homePartial: boolean = false;
+  private lastDailyApplied: number = 0;
+  private homeReqSeq: number = 0;
+  private dailyCurateSeq: number = 0;
+  private lastScopeSig: string = '';
+  private bootSession: string = '';
   private heroFocusKey: string = '';
   @State heroInView: boolean = false;
   private heroIndex: number = 0;
@@ -780,6 +793,11 @@ export struct HomeTab {
 
   aboutToDisappear(): void {
     this.alive = false;
+    this.homeReqSeq++;
+    this.dailyCurateSeq++;
+    this.loadingInFlight = false;
+    this.dailyCurateBusy = false;
+    this.pulling = false;
     this.heroInView = false;
     if (this.heroFocusKey.length > 0) {
       ExperienceFocus.removeHomeHero(this.heroFocusKey);
@@ -798,7 +816,7 @@ export struct HomeTab {
 
   /** 同步读取跨内/外网通用的首屏快照，让冷启动首帧零转圈。 */
   private hydrateBootCache(): boolean {
-    if (this.home.rows.length > 0 || this.home.hero.length > 0) {
+    if (this.hasHomeContent(this.home)) {
       return true;
     }
     let stale: string | undefined = cacheReadStale(HOME_BOOT_CACHE_KEY);
@@ -809,7 +827,17 @@ export struct HomeTab {
       return false;
     }
     try {
-      this.home = safeHome(JSON.parse(stale) as HomeData);
+      const wire: HomeWireData = JSON.parse(stale) as HomeWireData;
+      if (wire.partial === true) {
+        return false;
+      }
+      const nextHome: HomeData = safeHome(wire);
+      if (!this.hasHomeContent(nextHome)) {
+        return false;
+      }
+      this.home = nextHome;
+      this.homePartial = false;
+      this.bootSession = this.homeScopeSig();
       this.heroSkeleton = false;
       this.loading = false;
       this.syncHeroItems();
@@ -919,6 +947,90 @@ export struct HomeTab {
     return head + (fresh ? `fresh=1&${q}` : q);
   }
 
+  private homeStageFirstUrl(fullUrl: string): string {
+    if (fullUrl.endsWith('?') || fullUrl.endsWith('&')) {
+      return `${fullUrl}stage=first`;
+    }
+    return fullUrl.indexOf('?') >= 0 ? `${fullUrl}&stage=first` : `${fullUrl}?stage=first`;
+  }
+
+  private homeScopeSig(): string {
+    return `${pageSession()}|${Store.I.captureSession().accountEpoch}|${PoolParams.query()}`;
+  }
+
+  private isCurrentHomeReq(reqId: number, scopeSig: string): boolean {
+    return this.alive && this.homeReqSeq === reqId && this.homeScopeSig() === scopeSig;
+  }
+
+  private hasHomeContent(h: HomeData): boolean {
+    const catCount: number = h.category_rows !== undefined ? h.category_rows.length : 0;
+    const deckCount: number = h.daily_decks !== undefined ? h.daily_decks.length : 0;
+    return h.hero.length > 0 || h.rows.length > 0 || h.continue.length > 0 ||
+      h.banners.length > 0 || h.recommend.length > 0 || h.libraries.length > 0 ||
+      catCount > 0 || deckCount > 0;
+  }
+
+  private resetHomeStateForScopeSwitch(): void {
+    this.home = emptyHome();
+    this.sections = [];
+    this.heroItems = [];
+    this.libCards = [];
+    this.dailyDecks = [];
+    this.reasonPack = emptyReasons();
+    this.homePartial = false;
+    this.fullLoading = false;
+    this.fullLoadError = '';
+    this.error = '';
+    this.heroSkeleton = false;
+    this.dailyCurateMode = 'all';
+    this.dailyCurateBatch = 0;
+    this.dailyCurateBusy = false;
+    this.dailyCurateSeq++;
+    this.loading = true;
+    this.syncHomeHeroFocus();
+  }
+
+  private parseHome(text: string): HomeWireData {
+    const data: HomeWireData = JSON.parse(text) as HomeWireData;
+    if (data === null || (!Array.isArray(data.hero) && !Array.isArray(data.rows) &&
+      !Array.isArray(data.continue) && !Array.isArray(data.recommend) && !Array.isArray(data.libraries))) {
+      throw new Error('首页数据不完整');
+    }
+    return data;
+  }
+
+  private applyFullHome(wire: HomeWireData, rawText: string, cacheUrl: string, dailySeq: number): void {
+    if (wire.partial === true) {
+      throw new Error('首页尚未补齐');
+    }
+    const nextHome: HomeData = safeHome(wire);
+    if (this.lastDailyApplied > dailySeq) {
+      nextHome.daily_decks = this.home.daily_decks;
+      nextHome.daily_mode = this.home.daily_mode;
+      nextHome.recommend = this.home.recommend;
+      nextHome.banners = this.home.banners;
+    }
+    this.home = nextHome;
+    this.homePartial = false;
+    this.fullLoading = false;
+    this.fullLoadError = '';
+    this.error = '';
+    this.heroSkeleton = false;
+    this.loading = false;
+    cachePut(cacheUrl, rawText, 1800000);
+    cachePut(HOME_BOOT_CACHE_KEY, rawText, 86400000);
+    this.syncCard();
+    this.syncHeroItems();
+    this.refreshReasons();
+    this.buildLibCards();
+    this.buildSections();
+  }
+
+  private retryFullLoad(): void {
+    this.fullLoadError = '';
+    this.load(true);
+  }
+
   /** 只补统计字段，不替换整份 home，避免把用户正在看的列表刷掉。 */
   private async fetchStatsAndRebuild(items: MediaItem[]): Promise<void> {
     try {
@@ -953,39 +1065,50 @@ export struct HomeTab {
    * 旧内容先留着，新数据到了直接替换 —— 既不闪，也不会看着像在刷新。
    */
   private async silentRefresh(): Promise<void> {
-    if (!Store.I.ready || this.loadingInFlight) {
+    if (!Store.I.ready) {
+      return;
+    }
+    const scopeSig: string = this.homeScopeSig();
+    if (this.lastScopeSig.length > 0 && this.lastScopeSig !== scopeSig) {
+      this.load(true);
+      return;
+    }
+    if (this.loadingInFlight || this.dailyCurateBusy || this.homePartial ||
+      (this.silentFlight > 0 && this.silentFlight === this.homeReqSeq)) {
       return;
     }
     const now: number = Date.now();
     // 15 秒内频繁切页/返回不再反复重拉首页，防止 Hero 跳片与断图
-    if (now - this.lastSilentAt < 15000 || now - this.lastLoadAt < 6000) {
+    if (!this.homePartial && (now - this.lastSilentAt < 15000 || now - this.lastLoadAt < 6000)) {
       this.heroSkeleton = false;
       return;
     }
     this.lastSilentAt = now;
+    const reqId: number = ++this.homeReqSeq;
+    this.silentFlight = reqId;
+    const dailySeq: number = this.dailyCurateSeq;
+    const url: string = this.homeUrl(false);
     try {
-      const text: string = await httpGet(
-        `${this.homeUrl(false)}`, Store.I.token);
-      this.home = safeHome(JSON.parse(text) as HomeData);
-      this.heroSkeleton = false;
-      cachePut(HOME_BOOT_CACHE_KEY, text, 86400000);
-      this.syncCard();
-      this.error = '';
-      this.loading = false;
-      this.syncHeroItems();
-      this.refreshReasons();
-      this.buildLibCards();
-      this.buildSections();
+      const text: string = await httpGet(url, Store.I.token);
+      if (!this.isCurrentHomeReq(reqId, scopeSig)) {
+        return;
+      }
+      this.applyFullHome(this.parseHome(text), text, url, dailySeq);
       // 离开超过 30 分钟回来才自然轮换一批；短时间点进详情再返回保持原位不跳动
       if (Date.now() - this.deckRotatedAt >= 30 * 60 * 1000) {
         this.deckSeed = ((this.deckSeed * 1664525 + 1013904223) >>> 0) % 999983 + 1;
         this.deckRotatedAt = Date.now();
       }
     } catch (err) {
+      if (!this.isCurrentHomeReq(reqId, scopeSig)) {
+        return;
+      }
       const e = err as BusinessError;
       this.heroSkeleton = false;
       // 静默失败：留着旧内容，别因为换推荐失败就变成错误页
-      console.info(`[amane] home silent: ${e.code} ${e.message}`);
+      console.info(`[amane] home silent: ${e.code}`);
+    } finally {
+      if (this.silentFlight === reqId) { this.silentFlight = 0; }
     }
   }
 
@@ -1005,108 +1128,129 @@ export struct HomeTab {
     }
   }
 
-  /**
-   * 下拉刷新：**必须绕开两层缓存**，否则转了圈还是旧数据。
-   * ① 客户端 httpGetCached（load() 用的）；② 服务端 /home 的 5 分钟聚合缓存 ——
-   *    所以要带 `fresh=1`，服务端才会重算（横幅与推荐都会重新洗一批）。
-   */
+  /** 手动刷新直接请求完整首页，沿用原地址，绕过本机缓存。 */
   private async pullRefresh(): Promise<void> {
-    if (!Store.I.ready) {
+    await this.load(true, true);
+  }
+
+  private async load(force: boolean = false, manual: boolean = false): Promise<void> {
+    const scope: string = this.homeScopeSig();
+    const changed: boolean = (this.lastScopeSig.length > 0 && this.lastScopeSig !== scope) ||
+      (this.bootSession.length > 0 && this.bootSession !== scope);
+    if (changed) {
+      this.homeReqSeq++;
+      this.loadingInFlight = false;
+      this.resetHomeStateForScopeSwitch();
+    }
+    if (!Store.I.ready || !this.alive) {
       this.pulling = false;
       return;
     }
-    this.pulling = true;
-    try {
-      // 冷启首帧走服务端缓存（fresh=0），避免每次启动都击穿服务端首页聚合缓存；仅下拉刷新带 fresh=1
-      const text: string = await httpGet(
-        `${this.homeUrl(false)}`, Store.I.token);
-      this.home = safeHome(JSON.parse(text) as HomeData);
-      this.heroSkeleton = false;
-      this.lastLoadAt = Date.now();
-      cachePut(HOME_BOOT_CACHE_KEY, text, 86400000);
-      this.syncCard();
-      this.error = '';
-      this.loading = false;
-      this.syncHeroItems();
-      this.refreshReasons();
-      this.buildLibCards();
-      this.buildSections();
-      // 用户主动下拉刷新：立即换一组新的画廊与桥段顺序
-      this.deckSeed = ((this.deckSeed * 1664525 + 1013904223) >>> 0) % 999983 + 1;
-      this.deckRotatedAt = Date.now();
-    } catch (err) {
-      const e = err as BusinessError;
-      this.heroSkeleton = false;
-      console.error(`[amane] home pull: ${e.code} ${e.message}`);
-      if (this.home.rows.length === 0) {
-        this.error = '首页加载失败，下拉重试';
-      }
-    }
-    this.pulling = false;
-  }
-
-  private async load(): Promise<void> {
-    if (!Store.I.ready) {
-      // 冷启动时 Index 正在后台建连：若有首屏缓存已铺出则保持显示，
-      // 无缓存时保持 loading=true 展示整屏玻璃骨架，待建连完成后由 refreshKey 触发拉新。
-      if (this.home.rows.length > 0 || this.home.hero.length > 0) {
-        this.loading = false;
-      }
+    const now: number = Date.now();
+    if (!force && !changed && (this.loadingInFlight ||
+      (now - this.lastLoadAt < 2500 && this.hasHomeContent(this.home) && !this.homePartial))) {
       return;
     }
-    const nowLoad: number = Date.now();
-    if (this.loadingInFlight || (nowLoad - this.lastLoadAt < 2500 && this.home.hero.length > 0)) {
-      return;
-    }
+    const reqId: number = ++this.homeReqSeq;
+    const dailySeq: number = this.dailyCurateSeq;
+    this.lastScopeSig = scope;
+    this.bootSession = '';
     this.loadingInFlight = true;
-    this.lastLoadAt = nowLoad;
+    this.lastLoadAt = now;
+    this.pulling = manual;
     this.error = '';
+    this.fullLoadError = '';
     const url: string = this.homeUrl(false);
-    // 先用缓存把首页画出来（哪怕已过期）：来回切 tab 不用每次都看骨架屏
-    if (this.home.rows.length === 0 && this.home.hero.length === 0) {
-      const stale: string | undefined = cachedBody(url) ?? cacheReadStale(HOME_BOOT_CACHE_KEY);
-      if (stale !== undefined) {
-        try {
-          this.home = safeHome(JSON.parse(stale) as HomeData);
-          this.heroSkeleton = false;
-          this.syncCard();
-          this.loading = false;
-          this.syncHeroItems();
-          this.refreshReasons();
-          this.buildLibCards();
-          this.buildSections();
-        } catch (err) {
-          console.info('[amane] home cache parse failed');
+    try {
+      if (!manual && !this.hasHomeContent(this.home)) {
+        const stale: string | undefined = changed ? cachedBody(url) :
+          (cachedBody(url) ?? cacheReadStale(HOME_BOOT_CACHE_KEY));
+        if (stale !== undefined) {
+          try {
+            const wire: HomeWireData = this.parseHome(stale);
+            if (wire.partial !== true) {
+              const cached: HomeData = safeHome(wire);
+              if (this.hasHomeContent(cached)) {
+                this.home = cached;
+                this.homePartial = false;
+                this.heroSkeleton = false;
+                this.loading = false;
+                this.syncCard();
+                this.syncHeroItems();
+                this.refreshReasons();
+                this.buildLibCards();
+                this.buildSections();
+              }
+            }
+          } catch (_err) {
+            console.info('[amane] home cache parse failed');
+          }
         }
       }
-    }
-    try {
-      // 冷启首帧走服务端缓存（fresh=0），避免每次启动都击穿服务端首页聚合缓存；仅下拉刷新带 fresh=1
-      const text: string = await httpGet(
-        `${this.homeUrl(false)}`, Store.I.token);
-      this.home = safeHome(JSON.parse(text) as HomeData);
-      // 留一份给下次冷启动"先画出来"用（含跨内/外网固定键，切网不断档）
-      cachePut(url, text, 1800000);
-      cachePut(HOME_BOOT_CACHE_KEY, text, 86400000);
-      this.heroSkeleton = false;
-      this.syncCard();
-      this.loading = false;
-      this.syncHeroItems();
-    } catch (err) {
-      const e = err as BusinessError;
-      console.error(`[amane] home: ${e.code} ${e.message}`);
-      if (this.home.rows.length === 0) {
-        this.error = '首页加载失败，下拉重试';
+
+      if (!manual && !this.homePartial && !this.hasHomeContent(this.home)) {
+        this.loading = true;
+        let firstText: string = ''; let first: HomeWireData | undefined = undefined;
+        try {
+          firstText = await httpGet(this.homeStageFirstUrl(url), Store.I.token);
+          if (!this.isCurrentHomeReq(reqId, scope)) { return; }
+          first = this.parseHome(firstText);
+        } catch (err) {
+          if (!this.isCurrentHomeReq(reqId, scope)) { return; }
+          const code: number = err ? (err as BusinessError).code : 0;
+          if (code === 401 || code === 403 || code === -2 || code === -1 || code >= 2300000) { throw err as Error; }
+        }
+        if (first && first.partial !== true) {
+          // 旧服务端会直接返回完整数据。
+          this.applyFullHome(first, firstText, url, dailySeq);
+          this.warmHero();
+          return;
+        }
+        if (first) { this.homePartial = true; }
+        const preview: HomeData | undefined = first ? safeHome(first) : undefined;
+        if (preview !== undefined && this.hasHomeContent(preview)) {
+          this.home = preview;
+          this.heroSkeleton = false;
+          this.loading = false;
+          this.syncHeroItems();
+          this.buildLibCards();
+          this.buildSections();
+          this.warmHero();
+        }
       }
+
+      this.fullLoading = this.homePartial;
+      const text: string = await httpGet(url, Store.I.token);
+      if (!this.isCurrentHomeReq(reqId, scope)) {
+        return;
+      }
+      this.applyFullHome(this.parseHome(text), text, url, dailySeq);
+      if (manual) {
+        this.deckSeed = ((this.deckSeed * 1664525 + 1013904223) >>> 0) % 999983 + 1;
+        this.deckRotatedAt = Date.now();
+      } else {
+        this.warmHero();
+      }
+    } catch (err) {
+      if (!this.isCurrentHomeReq(reqId, scope)) {
+        return;
+      }
+      const e = err as BusinessError;
+      console.error(`[amane] home: ${e.code}`);
       this.heroSkeleton = false;
       this.loading = false;
+      if (!this.hasHomeContent(this.home)) {
+        this.error = '首页加载失败，请重试';
+      } else if (this.homePartial || manual) {
+        this.fullLoadError = this.homePartial ? '其余内容加载失败' : '首页刷新失败';
+      }
+    } finally {
+      if (this.alive && this.homeReqSeq === reqId) {
+        this.loadingInFlight = false;
+        this.pulling = false;
+        this.fullLoading = false;
+      }
     }
-    this.loadingInFlight = false;
-    this.refreshReasons();
-    this.buildLibCards();
-    this.buildSections();
-    this.warmHero();
-    // 光晕由 aboutToAppear 的 1 秒硬延时触发，这里不再掺一脚
   }
 
   /**
@@ -1738,6 +1882,9 @@ export struct HomeTab {
     if (this.dailyCurateBusy || Store.I.user.length === 0) {
       return;
     }
+    const curateSeq: number = ++this.dailyCurateSeq;
+    const homeSeqAtStart: number = this.homeReqSeq;
+    const scopeSig: string = this.homeScopeSig();
     this.dailyCurateBusy = true;
     try {
       const parts: string[] = [];
@@ -1749,9 +1896,14 @@ export struct HomeTab {
       }
       const qs: string = parts.length > 0 ? `?${parts.join('&')}` : '';
       const raw: string = await httpGet(`${Store.I.user}/api/v1/daily/decks${qs}`, Store.I.token);
+      if (!this.alive || this.dailyCurateSeq !== curateSeq || this.homeReqSeq !== homeSeqAtStart ||
+        this.homeScopeSig() !== scopeSig) {
+        return;
+      }
       const resp: DailyDecksResp = JSON.parse(raw) as DailyDecksResp;
       const nextDecks: DailyDeck[] = safeDailyDecks(resp.decks);
       const nextRecs: MediaItem[] = resp.recommend !== undefined ? safeItems(resp.recommend) : [];
+      this.lastDailyApplied = curateSeq;
       this.dailyCurateMode = nextMode;
       this.dailyCurateBatch = nextBatch;
       this.home.daily_decks = nextDecks;
@@ -1763,9 +1915,13 @@ export struct HomeTab {
       }
       this.buildSections();
     } catch (_err) {
-      promptAction.showToast({ message: '切换推荐失败，请稍后重试' });
+      if (this.alive && this.dailyCurateSeq === curateSeq && this.homeReqSeq === homeSeqAtStart && this.homeScopeSig() === scopeSig) {
+        promptAction.showToast({ message: '切换推荐失败，请稍后重试' });
+      }
     } finally {
-      this.dailyCurateBusy = false;
+      if (this.alive && this.dailyCurateSeq === curateSeq) {
+        this.dailyCurateBusy = false;
+      }
     }
   }
 
@@ -2034,7 +2190,7 @@ export struct HomeTab {
             .fontSize(13)
             .onClick(() => {
               this.loading = true;
-              this.load();
+              this.load(true);
             })
         }
         .width('100%')
@@ -2270,13 +2426,60 @@ export struct HomeTab {
             }
           }, (s: HomeSection) => s.key)
 
-          ListItem() {
-            Text(`共 ${this.home.libraries.length} 个媒体库 · AVera`)
-              .fontSize(11)
-              .fontColor(Theme.TEXT_FAINT)
+          if (this.fullLoading) {
+            ListItem() {
+              Row({ space: 8 }) {
+                LoadingProgress()
+                  .width(16)
+                  .height(16)
+                  .color(Theme.ACCENT)
+                Text('正在加载更多内容…')
+                  .fontSize(12)
+                  .fontColor(Theme.TEXT_FAINT)
+              }
               .width('100%')
-              .textAlign(TextAlign.Center)
-              .padding({ top: 8, bottom: 96 })
+              .justifyContent(FlexAlign.Center)
+              .padding({ top: 14, bottom: 96 })
+            }
+          } else if (this.fullLoadError.length > 0) {
+            ListItem() {
+              Column() {
+                Row({ space: 10 }) {
+                  Text(this.fullLoadError)
+                    .fontSize(12)
+                    .fontColor(Theme.TEXT_DIM)
+                    .layoutWeight(1)
+                  Text('重试')
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Theme.ACCENT_INK)
+                    .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                    .backgroundColor(Theme.accentAlpha(0.18))
+                    .border({ width: 0.6, color: Theme.inkAlpha(0.38) })
+                    .borderRadius(Theme.R_PILL)
+                    .onClick(() => {
+                      this.retryFullLoad();
+                    })
+                }
+                .width('100%')
+                .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+                .backgroundColor(Theme.CARD)
+                .border({ width: 0.6, color: Theme.STROKE })
+                .borderRadius(Theme.R_CARD)
+                .alignItems(VerticalAlign.Center)
+              }
+              .width('100%')
+              .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, top: 12, bottom: 96 })
+            }
+          } else {
+            ListItem() {
+              Text(`共 ${this.home.libraries.length} 个媒体库 · AVera`)
+                .fontSize(11)
+                .fontColor(Theme.TEXT_FAINT)
+                .width('100%')
+                .textAlign(TextAlign.Center)
+                .padding({ top: 8, bottom: 96 })
+            }
           }
           }
           .width('100%')

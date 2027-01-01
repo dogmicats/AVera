@@ -5,6 +5,8 @@ from __future__ import annotations
 import datetime as dt
 import concurrent.futures
 import hashlib
+from functools import lru_cache
+from heapq import nlargest
 import json
 import math
 import random
@@ -25,7 +27,9 @@ from typing import Any, Callable
 
 from server.ai import radar_coverage as coverage
 from server.db.number_alias import catalog_pairs, expand
-from server.db.canonical import code_equivalence_key
+from server.db.packed_rows import packed_rows
+from server.ai.radar_catalogue import (FEED_TABLES, OWNED_TABLES, RadarCache, catalog_code_key,
+                                       owned_rows, roster_inputs)
 from server.ai.radar_sources import (
     LABELS, anime_releases, catalogue_releases, connection_reason, creator_releases, follow_attribution,
     secondary_actor, response_reason,
@@ -105,8 +109,36 @@ def era_and_prefix(release: str, number: str) -> tuple[str, str]:
     return era, prefix.group() if prefix else ""
 
 
+def _daily_ratings(scores):
+    """Compute both legacy interpretations once per catalog revision.
+
+    The main draw accepts float notation. Themed decks only accept unsigned
+    decimal spelling and skip rows whose score object cannot be read.
+    """
+    if not isinstance(scores, dict):
+        return 0.0, None
+    best, deck = 0.0, 0.0
+    for raw in scores.values():
+        decimal = str(raw).replace(".", "", 1).isdigit()
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            if decimal:
+                deck = None
+            continue
+        best = max(best, value)
+        if decimal and deck is not None:
+            deck = max(deck, value)
+    return best, deck
+
+
 def _norm_number(num: str) -> str:
-    s = re.sub(r"[^A-Za-z0-9\-]", "", str(num or "").upper()).strip("-")
+    return _normalized_code(str(num or ""))
+
+
+@lru_cache(maxsize=65536)
+def _normalized_code(num: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9\-]", "", num.upper()).strip("-")
     m = re.match(r"^([A-Z]{1,8})[-]?(\d{2,5})$", s)
     if m:
         return f"{m.group(1)}-{m.group(2)}"
@@ -118,33 +150,39 @@ _REISSUE_BASE_SERIES = (
     "ABP|ABF|ABW|PRED|SNIS|SNOS|OAE|SRO|SOE|FSDSS|START|DASS|CAWD|MIMK|PPPE|PPPD|DASD|"
     "MEYD|MIAA|MIAB|NIMA|HMN|WAAA|ATID|ADN|SHKD|REBD|RBD|NSFS|ROE|MVSD|ROYD"
 )
+
 _REISSUE_2DIGIT_RE = re.compile(rf"^\d{{2}}({_REISSUE_BASE_SERIES})-?(\d{{3,5}})$")
 _PRESTIGE_BONUS_RE = re.compile(r"^(?:[A-Z]{0,2}TKT|TK|K9|GOOE)([A-Z]{3,5})-?(\d{3,5})$")
+_DISC_EDITION_RE = re.compile(r"^([A-Z]{1,8})-?(\d{2,5})(?:BOD|DOD|EOD|BLU)$")
+_K9_BD_SERIES_RE = re.compile(rf"^(?:K|9|BD)({_REISSUE_BASE_SERIES})-?(\d{{3,5}})$")
+_LEADING_DIGIT_SERIES_RE = re.compile(r"^[1-9]([A-Z]{2,6})-?(\d{3,5})$")
 
 
+@lru_cache(maxsize=65536)
 def base_work_number(num: str) -> str:
     """Map recognizable disc/bonus/reissue editions to their original work number."""
     s = _norm_number(num)
-    m = re.fullmatch(r"([A-Z]{1,8})-?(\d{2,5})(?:BOD|DOD|EOD|BLU)", s)
+    m = _DISC_EDITION_RE.fullmatch(s)
     if m:
         return f"{m[1]}-{m[2]}"
     m = _PRESTIGE_BONUS_RE.fullmatch(s)
     if m:
         return f"{m[1]}-{m[2]}"
-    m = re.fullmatch(rf"(?:K|9|BD)({_REISSUE_BASE_SERIES})-?(\d{{3,5}})", s)
+    m = _K9_BD_SERIES_RE.fullmatch(s)
     if m:
         return f"{m[1]}-{m[2]}"
     m = _REISSUE_2DIGIT_RE.fullmatch(s)
     if m:
         return f"{m[1]}-{m[2]}"
-    m = re.fullmatch(r"[1-9]([A-Z]{2,6})-?(\d{3,5})", s)
+    m = _LEADING_DIGIT_SERIES_RE.fullmatch(s)
     if m and not s.startswith(("1PONDO", "3DSVR")):
         return f"{m[1]}-{m[2]}"
     return s
 
 
+@lru_cache(maxsize=65536)
 def radar_work_key(num: str) -> str:
-    return code_equivalence_key(base_work_number(num))
+    return catalog_code_key(base_work_number(num))
 
 
 def _parse_js_date(raw: str) -> str:
@@ -197,41 +235,64 @@ def _radar_defaults():
     }
 
 
-def detect_noise(number: str, title: str, runtime: int = 0,
-                 tags: list[str] | None = None, cast_count: int = 1) -> str:
-    mf = _radar_defaults()
+_R_SERIES_SHORT_RE = re.compile(r"^R-\d{3,4}$")
+_EVENT_PHOTO_TITLE_RE = re.compile(r"オンラインサイン会|イベント参加権|写真集|デジタル写真集|イメージビデオ")
+_DEFAULT_NOISE_CFG = _radar_defaults()
+_NOISE_PREFIXES_TUPLE: tuple[str, ...] = tuple(str(p).upper() for p in (_DEFAULT_NOISE_CFG.get("noise_prefixes") or []))
+_NOISE_TAGS_TUPLE: tuple[str, ...] = tuple(str(t) for t in (_DEFAULT_NOISE_CFG.get("noise_tags") or []))
+_NOISE_TITLE_RE = re.compile(str(_DEFAULT_NOISE_CFG.get("noise_title_regex") or ""), re.IGNORECASE)
+_SOLO_TAGS = frozenset({"単体作品", "单体作品"})
+
+
+@lru_cache(maxsize=65536)
+def _detect_noise_cached(
+    number: str,
+    title: str,
+    runtime: int,
+    tags_key: tuple[str, ...],
+    cast_count: int,
+) -> str:
     norm = _norm_number(number)
     prefix = norm.split("-")[0] if "-" in norm else norm
-    if base_work_number(norm).split("-")[0] in ("OAE", "MMR"):
+    base_norm = base_work_number(norm)
+    if base_norm.split("-")[0] in ("OAE", "MMR"):
         return "写真/活动周边"
-    if base_work_number(norm) != norm:
+    if base_norm != norm:
         return "重发/蓝光版"
-    if prefix in ("OAE", "MMR") or (prefix == "R" and re.fullmatch(r"R-\d{3,4}", norm)):
+    if prefix in ("OAE", "MMR") or (prefix == "R" and _R_SERIES_SHORT_RE.fullmatch(norm)):
         return f"写真/活动周边({prefix})"
-    if re.search(r"オンラインサイン会|イベント参加権|写真集|デジタル写真集|イメージビデオ", title or ""):
+    if title and _EVENT_PHOTO_TITLE_RE.search(title):
         return "写真/活动周边"
     if _REISSUE_PREFIX_RE.fullmatch(norm):
         return f"特典/重发版前缀({prefix})"
     if _VR_PREFIX_RE.fullmatch(prefix):
         return f"VR厂牌前缀({prefix})"
-    for p in mf.get("noise_prefixes") or []:
-        pu = str(p).upper()
-        if prefix == pu or norm.startswith(pu):
-            return f"合集/VR厂牌前缀({pu})"
-    t_set = {str(x).strip() for x in (tags or []) if x}
-    for nt in mf.get("noise_tags") or []:
-        if nt in t_set:
-            return f"原站标签({nt})"
-    rx = str(mf.get("noise_title_regex") or "")
-    if rx and title:
-        m = re.search(rx, title, re.IGNORECASE)
+    if norm.startswith(_NOISE_PREFIXES_TUPLE):
+        for pu in _NOISE_PREFIXES_TUPLE:
+            if norm.startswith(pu):
+                return f"合集/VR厂牌前缀({pu})"
+    if tags_key:
+        t_set = set(tags_key)
+        for nt in _NOISE_TAGS_TUPLE:
+            if nt in t_set:
+                return f"原站标签({nt})"
+    else:
+        t_set = set()
+    if title:
+        m = _NOISE_TITLE_RE.search(title)
         if m:
             return f"标题合集词({m.group(0)})"
     if runtime and runtime > 240:
         return f"超长片长({runtime}分钟)"
-    if cast_count >= 5 and not t_set.intersection({"単体作品", "单体作品"}):
+    if cast_count >= 5 and not (t_set and _SOLO_TAGS.intersection(t_set)):
         return f"多人拼盘({cast_count}人)"
     return ""
+
+
+def detect_noise(number: str, title: str, runtime: int = 0,
+                 tags: list[str] | None = None, cast_count: int = 1) -> str:
+    tags_key = tuple(str(x).strip() for x in tags if x) if tags else ()
+    return _detect_noise_cached(str(number or ""), str(title or ""), int(runtime or 0), tags_key, int(cast_count or 1))
 
 
 class SearchAndCurateService:
@@ -243,9 +304,20 @@ class SearchAndCurateService:
         rules: RulePackManager,
     ) -> None:
         self.db = db
-        self._daily_cache = TTLCache(60, 64)
-        self._daily_snapshot_cache = TTLCache(60, 16)
-        self._daily_catalog_cache = TTLCache(60, 1)
+        # Keep the short-lived user output separate from the much larger,
+        # versioned rows. A history update must not reparse the whole catalog.
+        # Only unsigned, ranked results. Keyed by day, batch, access scope and
+        # input versions. Do not age these out with the 60s home response:
+        # rebuilding a result rechecks every still proof in its candidate set.
+        self._daily_cache = TTLCache(300, 64)
+        self._daily_snapshot_cache = TTLCache(180, 16)
+        self._daily_catalog_cache = TTLCache(900, 1)
+        self._daily_chapter_cache = TTLCache(900, 1)
+        self._daily_personal_cache = TTLCache(360, 4)
+        self._daily_story_cache = TTLCache(600, 1)
+        self._daily_source_cache = TTLCache(360, 3)
+        self._daily_credit_cache = TTLCache(300, 1)
+        self._daily_mood_cache = TTLCache(300, 1)
         self._retrieval = Retrieval(db)
         self.query_builder = None
         self.palettes = palettes
@@ -254,6 +326,8 @@ class SearchAndCurateService:
         self.image_url_fn: Any = None
         self.creator_enrichment: Any = None
         self.proxy_router = vision.proxy_router
+        self._radar_feed_cache = RadarCache(16, FEED_TABLES)
+        self._radar_owned_cache = RadarCache(8, OWNED_TABLES)
         self._sync_lock = threading.Lock()
         self._sync_queue = []
         self._sync_states: dict[int, dict[str, Any]] = {}
@@ -508,55 +582,141 @@ class SearchAndCurateService:
     def invalidate_daily_recommendations_cache(self, user_id: int | None = None) -> None:
         self._daily_cache.clear(None if user_id is None else lambda key: key[0] == user_id)
 
+    def _daily_source_facts(self, allowed_library_keys):
+        """Versioned, library-scoped facts. Personal catalog views never replace catalog_sources."""
+        from server.ai.daily_curator import daily_libraries
+        from server.domains.library_traits import file_kind
+        from server.ingest.inventory import source_condition
+        from server.media.cloud_guard import get_cloud_mount_scope
+
+        scope = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
+        version = (self.db.version("catalog_sources"), daily_libraries(self.db))
+
+        def load():
+            cloud_keys, cloud_roots = get_cloud_mount_scope(self.db)
+            owned_sql, _ = source_condition(None)
+            sql = ("SELECT item_id,library_key,version_tags_json,has_external_sub,provider,file_path,is_strm, "
+                   + owned_sql + " AS owned FROM catalog_sources cs")
+            args = ()
+            if scope is not None:
+                sql += " WHERE library_key IN (SELECT value FROM json_each(?))"
+                args = (json.dumps(scope),)
+            sources, kinds, ready = {}, {}, set()
+            preferred = {"破解", "无码", "LTX", "4K", "中字"}
+            empty = frozenset()
+            with self.db.catalog_db() as conn:
+                fields = ("item_id", "library_key", "version_tags_json", "has_external_sub",
+                          "provider", "file_path", "is_strm", "owned")
+                for values in packed_rows(conn, sql, args, columns=fields):
+                    row = dict(zip(fields, values))
+                    iid = row["item_id"]
+                    kind = file_kind(row, cloud_keys, cloud_roots)
+                    if kind and kinds.get(iid) != "local":
+                        kinds[iid] = kind
+                    tags, sub = sources.get(iid, (empty, False))
+                    has_sub = bool(row["has_external_sub"])
+                    try:
+                        values = row["version_tags_json"] or "[]"
+                        found = empty if values == "[]" else frozenset(json.loads(values))
+                    except (ValueError, TypeError):
+                        # A malformed edition record cannot prove a ready version.
+                        found = empty
+                    else:
+                        if has_sub or not found.isdisjoint(preferred):
+                            ready.add(iid)
+                    sources[iid] = (tags | found if found else tags, sub or has_sub)
+            return sources, frozenset(iid for iid, kind in kinds.items() if kind != "local"), frozenset(ready)
+
+        return self._daily_source_cache.get_or_create((scope,), load, version=version, shared=True)
+
+    def _daily_story_keys(self):
+        from server.ai.story_shelf import decode
+
+        def load():
+            with self.db.user_db() as conn:
+                return frozenset(ck for ck, raw in conn.execute(
+                    "SELECT canonical_key,pages_json FROM story_scripts") if decode(raw))
+
+        return self._daily_story_cache.get_or_create(
+            (), load, version=self.db.version("story_scripts"), shared=True)
+
     def _daily_snapshot(self, user_id):
-        version = self.db.version("catalog_items", "media_chapters", "personal_works", "favorites", "history", "user_ratings")
+        version = self.db.version("catalog_items", "media_chapters", "personal_works", "favorites", "history", "user_ratings", "users")
         def load():
             columns = ("id,canonical_key,number,title,content_type,actors_json,tags_json,studio,series,director,"
-                       "release_date,scores_json,(fanart_path != '' OR trim(extrafanart_json) NOT IN ('','[]','null')) "
-                       "AS banner_ok,created_at")
-            def parse(row):
+                       "release_date,scores_json,created_at")
+            def parse(row, *, personal=False):
                 item = dict(row)
                 for field, default in (("actors", []), ("tags", []), ("scores", {})):
                     try:
-                        item[field] = json.loads(item.pop(field + "_json") or json.dumps(default))
+                        raw = item.pop(field + "_json")
+                        item[field] = default if not raw or raw == ("{}" if field == "scores" else "[]") else json.loads(raw)
                     except (ValueError, TypeError):
                         item[field] = default
+                item["rating_val"], item["deck_rating"] = _daily_ratings(item.pop("scores"))
+                if not personal:
+                    item["era"], item["prefix"] = era_and_prefix(item["release_date"], item["number"])
                 return item
             def load_catalog():
                 with self.db.catalog_db() as conn:
-                    rows = [parse(row) for row in conn.execute("SELECT " + columns + " FROM catalog_items ORDER BY id DESC")]
+                    names = tuple(columns.split(","))
+                    return [parse(zip(names, row)) for row in packed_rows(
+                        conn, "SELECT " + columns + " FROM catalog_items ORDER BY id DESC", columns=names)]
+
+            def load_chapters():
+                # Only counts affect ranking. Avoid constructing every subtitle's
+                # nested objects, preserving the legacy reader for non-arrays.
                 chapters = {}
                 with self.db.user_db() as conn:
-                    for ck, raw in conn.execute("SELECT canonical_key,chapters_json FROM media_chapters WHERE status='ok'"):
+                    for ck, raw in packed_rows(
+                            conn, "SELECT canonical_key,CASE WHEN json_valid(chapters_json) THEN CASE "
+                            "WHEN json_type(chapters_json)='array' THEN json_array_length(chapters_json) "
+                            "ELSE chapters_json END ELSE chapters_json END AS chapter_count "
+                            "FROM media_chapters WHERE status='ok'", columns=("canonical_key", "chapter_count")):
                         try:
-                            chapters[ck] = max(chapters.get(ck, 0), len(json.loads(raw or '[]')))
+                            count = raw if type(raw) is int else len(json.loads(raw or '[]'))
+                            chapters[ck] = max(chapters.get(ck, 0), count)
                         except (ValueError, TypeError):
                             pass
-                return rows, chapters
-            rows, chapters = self._daily_catalog_cache.get_or_create(
-                (), load_catalog, version=self.db.version("catalog_items", "media_chapters"), shared=True)
+                return chapters
+
+            rows = self._daily_catalog_cache.get_or_create(
+                (), load_catalog, version=self.db.version("catalog_items"), shared=True)
+            chapters = self._daily_chapter_cache.get_or_create(
+                (), load_chapters, version=self.db.version("media_chapters"), shared=True)
             with self.db.user_db() as conn:
-                personal_keys = [r[0] for r in conn.execute("SELECT canonical_key FROM personal_works WHERE user_id=?", (user_id,))]
                 favs = {r[0] for r in conn.execute("SELECT canonical_key FROM favorites WHERE user_id=?", (user_id,))}
                 hist = [dict(r) for r in conn.execute("SELECT canonical_key,position,duration,finished,plays,played_at FROM history WHERE user_id=?", (user_id,))]
                 ratings = dict(conn.execute("SELECT canonical_key,score FROM user_ratings WHERE user_id=?", (user_id,)))
-            personal_rows = []
-            if personal_keys:
+            def personal():
+                if type(user_id) is not int or user_id < 1:
+                    return []
                 with self.db.catalog_for_user(user_id) as conn:
-                    personal_rows = [parse(row) for row in conn.execute(
-                        "SELECT " + columns + " FROM catalog_items WHERE canonical_key IN (SELECT value FROM json_each(?))",
-                        (json.dumps(personal_keys),))]
+                    return [parse(row, personal=True) for row in conn.execute(
+                        "SELECT " + columns + " FROM catalog_items WHERE canonical_key IN "
+                        "(SELECT canonical_key FROM personal.personal_works WHERE user_id=?)", (user_id,))]
+            # Changing playback progress must not re-parse the owner's entire
+            # private catalog. The view still enforces current account grants.
+            personal_rows = self._daily_personal_cache.get_or_create(
+                (user_id,), personal, version=self.db.version("personal_works", "users", "catalog_items"), shared=True)
             return rows, chapters, personal_rows, favs, hist, ratings
         return self._daily_snapshot_cache.get_or_create((user_id,), load, version=version, shared=True)
 
     def build_daily_decks(self, *, user_id=1, mode="all", batch=0, date_iso="", allowed_library_keys=None, limit_decks=4):
-        from server.ai.daily_curator import build_daily_decks, daily_dismissals, load_visual_signals
+        from server.ai.daily_curator import (_deck_credits, build_daily_decks, daily_dismissals, load_visual_signals,
+                                             daily_inputs, checked_ranking, daily_plot_map)
         if allowed_library_keys is not None and not allowed_library_keys:
             return []
         day = date_iso or (dt.datetime.now() - dt.timedelta(hours=6)).date().isoformat()
         libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
         key = (user_id, "decks", day, mode, batch, libs, limit_decks)
-        version = self.db.version("catalog_items", "catalog_sources", "personal_works", "favorites", "history", "user_ratings", "tombstone_ledger", "smart_groups", "group_members", "app_settings", "still_attrs", "still_likes", "watch_later", "media_plot_tags", "media_chapters", "story_scripts", "actors", "radar_follows")
+        version = (daily_inputs(self.db, user_id), self.db.version(
+            "catalog_items", "catalog_sources", "personal_works", "favorites", "history", "user_ratings",
+            "tombstone_ledger", "smart_groups", "group_members", "still_attrs", "still_likes",
+            "watch_later", "media_plot_tags", "media_chapters", "story_scripts", "actors", "radar_follows",
+            "personal_hidden_metadata", "removed_review_sources", "source_observations", "local_copy_proofs",
+            "users", "personal_cast",
+        ))
         def compute():
             snapshot_rows, chapters, personal_rows, favs, hist, ratings = self._daily_snapshot(user_id)
             seen = {r["canonical_key"] for r in hist}
@@ -565,75 +725,70 @@ class SearchAndCurateService:
                 later = dict(conn.execute("SELECT canonical_key,created_at FROM watch_later WHERE user_id=?", (user_id,)))
                 follows = {r[0] for r in conn.execute("SELECT actor_key FROM radar_follows WHERE user_id=?", (user_id,))}
                 excluded = set(daily_dismissals(conn, user_id)) | {r[0] for r in conn.execute("SELECT canonical_key FROM tombstone_ledger WHERE user_id=?", (user_id,))} | {k for k, v in ratings.items() if v <= 2}
-                plot_map = {}
                 top_tags = [r[0] for r in conn.execute(
                     "SELECT tag_name FROM media_plot_tags WHERE canonical_key IN (SELECT value FROM json_each(?)) "
                     "GROUP BY tag_name ORDER BY COUNT(*) DESC, tag_name LIMIT 40", (json.dumps(sorted(positive)),))]
-                for ck, tag in conn.execute("SELECT canonical_key,tag_name FROM media_plot_tags WHERE tag_name IN (SELECT value FROM json_each(?))", (json.dumps(top_tags),)):
-                    plot_map.setdefault(ck, []).append(tag)
-                stories = set()
-                from server.ai.story_shelf import decode
-                for ck, raw in conn.execute("SELECT canonical_key,pages_json FROM story_scripts"):
-                    if decode(raw): stories.add(ck)
+                plot_map = daily_plot_map(self.db, user_id, conn, top_tags)
+            stories = self._daily_story_keys()
             hidden = self.smart_groups.get_hidden_item_ids(scope="home", user_id=user_id) if getattr(self, "smart_groups", None) else set()
-            from server.domains.library_traits import file_kind
-            from server.ingest.inventory import source_condition
-            from server.media.cloud_guard import get_cloud_mount_scope
-            cloud_keys, cloud_roots = get_cloud_mount_scope(self.db)
-            owned_sql, _ = source_condition(None)
+            sources, no_local, _ = self._daily_source_facts(allowed_library_keys)
             with self.db.catalog_for_user(user_id) as conn:
-                sources = {}
-                source_kinds = {}
-                for s in conn.execute("SELECT item_id,library_key,version_tags_json,has_external_sub,provider,file_path,is_strm, " + owned_sql + " AS owned FROM catalog_sources cs"):
-                    if allowed_library_keys is not None and s["library_key"] not in allowed_library_keys: continue
-                    kind = file_kind(s, cloud_keys, cloud_roots)
-                    if kind:
-                        source_kinds.setdefault(s["item_id"], set()).add(kind)
-                    tags, sub = sources.setdefault(s["item_id"], (set(), False))
-                    try: tags.update(json.loads(s["version_tags_json"] or "[]"))
-                    except (ValueError, TypeError): pass
-                    sources[s["item_id"]] = (tags, sub or bool(s["has_external_sub"]))
-                rows = []
-                overlays = {row["canonical_key"]: row for row in personal_rows}
-                source_rows = [overlays.pop(row["canonical_key"], row) for row in snapshot_rows] + list(overlays.values())
-                for row in source_rows:
-                    r = dict(row)
-                    if r["id"] in hidden or r["canonical_key"] in excluded or (allowed_library_keys is not None and r["id"] not in sources) or str(r["content_type"] or "").lower() == "clip": continue
-                    try:
-                        scores = r.pop("scores")
-                        r["rating_val"] = max((float(v) for v in scores.values() if str(v).replace('.', '', 1).isdigit()), default=0)
-                    except (ValueError, TypeError, AttributeError): continue
-                    r["ptags"] = plot_map.get(r["canonical_key"], [])
-                    kinds = source_kinds.get(r["id"], set())
-                    r["no_local"] = bool(kinds) and "local" not in kinds
-                    rows.append(r)
                 today = dt.date.fromisoformat(day)
                 days = {(today + dt.timedelta(days=i)).strftime("%m-%d") for i in range(8)}
-                birthday = [r[0] for r in conn.execute("SELECT canonical_name,birthday FROM actors") if str(r[1] or "")[-5:] in days]
-                male_names = {str(name).strip() for name, gender in conn.execute("SELECT canonical_name,gender FROM actors")
-                              if str(gender or "").strip().lower() in ("male", "m", "男")}
-            seen = {r["canonical_key"] for r in hist}
-            positive = favs | seen | {k for k, v in ratings.items() if v >= 4}
+                birthday, male_names = [], set()
+                for name, born, gender in packed_rows(
+                        conn, "SELECT canonical_name,birthday,gender FROM actors",
+                        columns=("canonical_name", "birthday", "gender")):
+                    if str(born or "")[-5:] in days:
+                        birthday.append(name)
+                    if str(gender or "").strip().lower() in ("male", "m", "男"):
+                        male_names.add(str(name).strip())
+            def merged():
+                overlays = {row["canonical_key"]: row for row in personal_rows}
+                for row in snapshot_rows:
+                    yield overlays.pop(row["canonical_key"], row)
+                yield from overlays.values()
+
             actor_w, studio_w, director_w, plot_w = Counter(), Counter(), Counter(), Counter()
             watched_actors = set()
             versions, subs = {}, set()
-            for r in rows:
-                ck = r["canonical_key"]
-                tags, has_sub = sources.get(r["id"], (set(), False))
+            rows, candidates, keys = [], [], []
+            empty = (frozenset(), False)
+            for row in merged():
+                ck, iid = row["canonical_key"], row["id"]
+                if (iid in hidden or ck in excluded or (allowed_library_keys is not None and iid not in sources)
+                        or str(row["content_type"] or "").lower() == "clip"):
+                    continue
+                rating = row["deck_rating"]
+                if rating is None:
+                    continue
+                # Decks only consume this projection. Leave the shared snapshot untouched.
+                r = {"id": iid, "canonical_key": ck, "number": row["number"], "title": row["title"],
+                     "actors": row["actors"], "studio": row["studio"], "director": row["director"],
+                     "release_date": row["release_date"], "content_type": row["content_type"],
+                     "rating_val": rating, "ptags": plot_map.get(ck, []), "no_local": iid in no_local}
+                rows.append(r)
+                keys.append(ck)
+                if ck not in seen:
+                    candidates.append(r)
+                tags, has_sub = sources.get(iid, empty)
                 versions[ck] = tags
                 if has_sub or "中字" in tags: subs.add(ck)
-                actresses = [a for a in r["actors"] if a and a.strip() not in male_names]
-                if ck in seen: watched_actors.update(actresses)
                 if ck in positive:
+                    actresses = [a for a in r["actors"] if a and a.strip() not in male_names]
+                    if ck in seen: watched_actors.update(actresses)
                     actor_w.update(actresses); studio_w.update([r["studio"]] if r["studio"] else [])
                     director_w.update([r["director"]] if r["director"] else []); plot_w.update(r["ptags"])
             context = {"favs": favs, "seen": seen, "hist_rows": hist, "ratings": ratings, "watch_later_dates": later,
                        "actor_w": actor_w, "studio_w": studio_w, "director_w": director_w, "plot_w": plot_w,
-                       "visual_signals": load_visual_signals(self.db, user_id, [r["canonical_key"] for r in rows]),
+                       "visual_signals": load_visual_signals(self.db, user_id, keys),
+                       "_credits": self._daily_credit_cache.get_or_create(
+                           (), lambda: _deck_credits(self.db), version=self.db.version("actors"), shared=True),
                        "story_cks": stories, "chapter_counts": chapters, "sub_cks": subs, "version_tags_by_ck": versions,
                        "birthday_actors": birthday, "watched_actors": watched_actors, "followed_actors": follows}
-            return build_daily_decks(self.db, [r for r in rows if r["canonical_key"] not in seen], rows, context, mode, day, user_id, batch, limit_decks)
-        return self._daily_cache.get_or_create(key, compute, version=version)
+            return build_daily_decks(self.db, candidates, rows, context, mode, day, user_id, batch, limit_decks)
+        return self._daily_cache.get_or_create(
+            key, lambda: checked_ranking(self.db, user_id, compute, decks=True), version=version)
 
     def build_daily_recommendations(
         self,
@@ -650,18 +805,25 @@ class SearchAndCurateService:
         day = date_iso or dt.date.today().isoformat()
         eff_batch = max(0, int(batch or 0))
         libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
-        key = (user_id, day, preset, round(explore_ratio, 3) if explore_ratio is not None else None, libs, eff_batch, mode)
-        # Limit affects the quota allocation, not just the final slice.
-        version = (limit, self.db.version(
+        from server.ai.daily_curator import daily_inputs, checked_ranking
+        # Different limits produce distinct allocations; a secondary page's
+        # request should not evict the home result for the same date.
+        key = (user_id, day, preset, round(explore_ratio, 3) if explore_ratio is not None else None,
+               libs, eff_batch, mode, limit)
+        version = (daily_inputs(self.db, user_id), self.db.version(
             "favorites", "history", "user_ratings", "tombstone_ledger", "media_plot_tags",
-            "catalog_items", "catalog_sources", "smart_groups", "group_members", "app_settings", "still_attrs", "still_likes", "watch_later", "media_chapters", "story_scripts",
+            "user_satisfactions", "personal_hidden_metadata", "removed_review_sources", "personal_works",
+            "catalog_items", "catalog_sources", "smart_groups", "group_members", "still_attrs", "still_likes", "watch_later", "media_chapters", "story_scripts",
+            "users", "personal_cast", "source_observations", "local_copy_proofs",
+            "media_palettes", "actors", "item_actors",
         ))
-        return self._daily_cache.get_or_create(
-            key, lambda: self._compute_daily_recommendations(
+        def compute():
+            return self._compute_daily_recommendations(
                 limit=limit, preset=preset, explore_ratio=explore_ratio, date_iso=day,
                 user_id=user_id, allowed_library_keys=allowed_library_keys, batch=eff_batch, mode=mode,
-            ), version=version,
-        )
+            )
+        return self._daily_cache.get_or_create(
+            key, lambda: checked_ranking(self.db, user_id, compute), version=version)
 
     def _compute_daily_recommendations(
         self,
@@ -691,7 +853,16 @@ class SearchAndCurateService:
                 ).fetchall()
             }
             tombstones = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM tombstone_ledger WHERE user_id = ?", (user_id,)).fetchall()}
-            pal_map = {r["canonical_key"]: r["dominant"] for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes").fetchall()}
+            def load_moods():
+                palettes = dict(packed_rows(uconn, "SELECT canonical_key,dominant FROM media_palettes",
+                                            columns=("canonical_key", "dominant")))
+
+                # Missing titles never enter the cache. The finite palette
+                # snapshot bounds the keys and equal colors share one conversion.
+                return palettes, lru_cache(maxsize=len(palettes))(classify_palette_mood)
+
+            palettes, mood_for = self._daily_mood_cache.get_or_create(
+                (), load_moods, version=self.db.version("media_palettes"), shared=True)
 
         seen = {r["canonical_key"] for r in hist_rows}
         disliked = {ck for ck, sc in ratings.items() if sc <= 2} | tombstones | dismissed
@@ -713,32 +884,21 @@ class SearchAndCurateService:
             if cnt > 0:
                 ck_weight[ck] += min(4.5, 2.0 + 0.8 * (cnt - 1))
 
-        with self.db.catalog_db() as cconn:
-            allowed_item_ids: set[int] | None = None
-            if allowed_library_keys is not None:
-                lkeys = sorted(allowed_library_keys)
-                ph = ",".join("?" * len(lkeys))
-                allowed_item_ids = {
-                    int(r["item_id"])
-                    for r in cconn.execute(
-                        f"SELECT DISTINCT item_id FROM catalog_sources WHERE library_key IN ({ph})",
-                        tuple(lkeys),
-                    ).fetchall()
-                }
-                if not allowed_item_ids:
-                    return []
-            home_hidden_ids = (
-                self.smart_groups.get_hidden_item_ids(scope="home", user_id=user_id)
-                if getattr(self, "smart_groups", None) is not None
-                else set()
-            )
-            all_rows = [
-                dict(r)
-                for r in snapshot_rows
-                if (allowed_item_ids is None or int(r["id"]) in allowed_item_ids)
-                and int(r["id"]) not in home_hidden_ids
-                and str(r["content_type"] or "").strip().lower() != "clip"
-            ]
+        sources, _, ready_ids = self._daily_source_facts(allowed_library_keys)
+        if allowed_library_keys is not None and not sources:
+            return []
+        home_hidden_ids = (
+            self.smart_groups.get_hidden_item_ids(scope="home", user_id=user_id)
+            if getattr(self, "smart_groups", None) is not None
+            else set()
+        )
+        all_rows = [
+            r
+            for r in snapshot_rows
+            if (allowed_library_keys is None or int(r["id"]) in sources)
+            and int(r["id"]) not in home_hidden_ids
+            and str(r["content_type"] or "").strip().lower() != "clip"
+        ]
 
         # Only tags present in positive evidence can affect a candidate's score.
         plot_map: dict[str, list[str]] = {}
@@ -746,17 +906,18 @@ class SearchAndCurateService:
         if positives:
             with self.db.user_db() as uconn:
                 positive_tags = Counter()
-                for ck, tag in uconn.execute(
-                    "SELECT canonical_key,tag_name FROM media_plot_tags WHERE canonical_key IN (SELECT value FROM json_each(?))",
-                    (json.dumps(positives),),
-                ):
+                tag_sql = ("SELECT canonical_key,tag_name FROM media_plot_tags "
+                           "WHERE canonical_key IN (SELECT value FROM json_each(?))")
+                tag_args = (json.dumps(positives),)
+                # Long histories can span the entire tag index. Stream those
+                # instead of packing hundreds of thousands of rows at once.
+                tags = (packed_rows(uconn, tag_sql, tag_args, columns=("canonical_key", "tag_name"))
+                        if len(positives) <= 256 else uconn.execute(tag_sql, tag_args))
+                for ck, tag in tags:
                     positive_tags[tag] += ck_weight[ck]
                 top_tags = [tag for tag, _ in sorted(positive_tags.items(), key=lambda item: (-item[1], item[0]))[:80]]
-                for ck, tag in uconn.execute(
-                    "SELECT canonical_key,tag_name FROM media_plot_tags WHERE tag_name IN (SELECT value FROM json_each(?))",
-                    (json.dumps(top_tags),
-                )):
-                    plot_map.setdefault(ck, []).append(tag)
+                from server.ai.daily_curator import daily_plot_map
+                plot_map = daily_plot_map(self.db, user_id, uconn, top_tags)
 
         actor_w: Counter[str] = Counter()
         tag_w: Counter[str] = Counter()
@@ -776,11 +937,11 @@ class SearchAndCurateService:
             w = ck_weight.get(ck, 0.0)
             if ck in exclude and w <= 0:
                 continue
-            actors = r.pop("actors")
-            tags = r.pop("tags")
-            mood = classify_palette_mood(pal_map[ck]) if ck in pal_map else ""
+            actors = r["actors"]
+            tags = r["tags"]
+            mood = mood_for(palettes[ck]) if ck in palettes else ""
             ptags = plot_map.get(ck, [])
-            era, prefix = era_and_prefix(r["release_date"], r["number"])
+            era, prefix = r["era"], r["prefix"]
             if ck in seen:
                 actor_views.update(set(actors))
             if ratings.get(ck, 0) >= 4:
@@ -808,24 +969,7 @@ class SearchAndCurateService:
 
             if ck in exclude:
                 continue
-            scores = r.pop("scores")
-            rating_val = 0.0
-            for v in scores.values():
-                try:
-                    rating_val = max(rating_val, float(v))
-                except (TypeError, ValueError):
-                    pass
-            r.update({
-                "actors": actors,
-                "tags": tags,
-                "era": era,
-                "prefix": prefix,
-                "ptags": ptags,
-                "mood": mood,
-                "rating_val": rating_val,
-                "banner_ok": bool(r["banner_ok"]),
-            })
-            candidates.append(r)
+            candidates.append({**r, "ptags": ptags, "mood": mood})
 
         if not candidates:
             return []
@@ -835,20 +979,7 @@ class SearchAndCurateService:
         with self.db.user_db() as conn:
             later = {r[0] for r in conn.execute("SELECT canonical_key FROM watch_later WHERE user_id=?", (user_id,))}
             chapters = {ck for ck, count in snapshot_chapters.items() if count > 0}
-            from server.ai.story_shelf import decode
-            stories = {ck for ck, raw in conn.execute("SELECT canonical_key,pages_json FROM story_scripts") if decode(raw)}
-        ready_ids = set()
-        with self.db.catalog_db() as conn:
-            for item_id, library_key, raw, has_sub in conn.execute("SELECT item_id,library_key,version_tags_json,has_external_sub FROM catalog_sources"):
-                if allowed_library_keys is not None and library_key not in allowed_library_keys:
-                    continue
-                try:
-                    tags = set(json.loads(raw or "[]"))
-                except (ValueError, TypeError):
-                    continue
-                if has_sub or tags & {"破解", "无码", "LTX", "4K", "中字"}:
-                    ready_ids.add(item_id)
-
+        stories = self._daily_story_keys()
         eff_batch = max(0, int(batch or 0))
 
         def _seed_rng(salt: str) -> random.Random:
@@ -896,13 +1027,14 @@ class SearchAndCurateService:
                 s += mood_w.get(item["mood"], 0.0) * 0.8
             s += era_w[item["era"]] * 0.3 + prefix_w[item["prefix"]] * 0.6
             s += item["rating_val"] * 0.5
-            vt = visual["ck_terms"].get(item["canonical_key"], set())
-            visual_score = sum(visual["user_term_weights"].get(t, 0) for t in vt - visual["reduced_terms"])
-            s += visual_score * (2.0 if mode == "visual" else 0.6)
-            s -= 3 * len(vt & visual["reduced_terms"])
+            vt = visual["ck_terms"].get(item["canonical_key"])
+            if vt:
+                visual_score = sum(visual["user_term_weights"].get(t, 0) for t in vt - visual["reduced_terms"])
+                s += visual_score * (2.0 if mode == "visual" else 0.6)
+                s -= 3 * len(vt & visual["reduced_terms"])
             s += (2.0 if mode == "plot" else 0.5) * (item["canonical_key"] in chapters or item["canonical_key"] in stories)
             s += 1.5 * (item["canonical_key"] in later and item["id"] in ready_ids)
-            if mode == "explore" and not set(item["actors"]) & known_actors:
+            if mode == "explore" and known_actors.isdisjoint(item["actors"]):
                 s += 4
             if len(item["actors"]) >= 6:
                 s *= 0.6
@@ -980,16 +1112,16 @@ class SearchAndCurateService:
                     "tags": item["tags"][:5],
                     "release_date": item["release_date"],
                     "mood": item["mood"] or "rose",
-                    "banner_ok": item["banner_ok"],
                     "reason": reason,
                     "reason_text": text_fn(item),
                 })
                 got += 1
             return got
 
-        ranked_taste = sorted(candidates, key=lambda x: (-_taste_score(x), x["canonical_key"]))
-        taste_pool = _det_weighted_order(ranked_taste, "taste")
+        if quotas.get("taste", 0) or quotas.get("similar", 0):
+            ranked_taste = sorted(candidates, key=lambda x: (-_taste_score(x), x["canonical_key"]))
         if quotas.get("taste", 0):
+            taste_pool = _det_weighted_order(ranked_taste, "taste")
             _take(
                 taste_pool,
                 "taste",
@@ -998,7 +1130,7 @@ class SearchAndCurateService:
             )
         if quotas.get("similar", 0):
             top_tags = {t for t, w in tag_w.most_common(6) if w > 0}
-            sim_ranked = [x for x in ranked_taste if set(x["tags"]) & top_tags] or ranked_taste
+            sim_ranked = [x for x in ranked_taste if not top_tags.isdisjoint(x["tags"])] or ranked_taste
             sim_pool = _det_weighted_order(sim_ranked, "similar")
             _take(sim_pool, "similar", taste_reason, quotas["similar"])
         if quotas.get("series", 0):
@@ -1010,13 +1142,14 @@ class SearchAndCurateService:
             st_pool = _det_shuffle([x for x in candidates if x["studio"] in top_st], "studio")
             _take(st_pool, "studio", lambda x: f"同片商 · {x['studio']}", quotas["studio"])
         if quotas.get("fresh", 0):
-            fresh_pool = sorted(candidates, key=lambda x: x["created_at"], reverse=True)[: max(30, limit * 3)]
+            fresh_pool = nlargest(max(30, limit * 3), candidates, key=lambda x: x["created_at"])
             _take(_det_shuffle(fresh_pool, "fresh"), "fresh", fresh_reason, quotas["fresh"])
         if quotas.get("top", 0):
-            top_pool = sorted([x for x in candidates if x["rating_val"] > 0], key=lambda x: -x["rating_val"])
-            _take(_det_shuffle(top_pool[: max(30, limit * 3)], "top"), "top", lambda x: f"库内高分 {x['rating_val']:.1f} · 你还没看", quotas["top"])
+            top_pool = nlargest(max(30, limit * 3), (x for x in candidates if x["rating_val"] > 0),
+                                key=lambda x: x["rating_val"])
+            _take(_det_shuffle(top_pool, "top"), "top", lambda x: f"库内高分 {x['rating_val']:.1f} · 你还没看", quotas["top"])
         if quotas.get("explore", 0):
-            strangers = [x for x in candidates if not (set(x["actors"]) & known_actors)]
+            strangers = [x for x in candidates if known_actors.isdisjoint(x["actors"])]
             exp_pool = _det_shuffle(strangers or candidates, "explore")
             _take(
                 exp_pool,
@@ -1032,6 +1165,16 @@ class SearchAndCurateService:
             if len(picked) < limit:
                 _take(fallback, "explore", fresh_reason, limit - len(picked), diversify=False)
 
+        # Banner readiness is presentation-only. Read the potentially large
+        # still lists for selected IDs, never all shared and private titles.
+        if picked:
+            with self.db.catalog_db() as conn:
+                eligible = dict(conn.execute(
+                    "SELECT id,(fanart_path != '' OR trim(extrafanart_json) NOT IN ('','[]','null')) "
+                    "FROM catalog_items WHERE id IN (SELECT value FROM json_each(?))",
+                    (json.dumps([item["id"] for item in picked]),)))
+            for item in picked:
+                item["banner_ok"] = bool(eligible.get(item["id"]))
         return picked
 
     def build_taste_profile(
@@ -1820,6 +1963,7 @@ class SearchAndCurateService:
                     interrupted = covered < total_reported
                     break
                 from server.domains.radar_shelf import credits
+                from server.ai.radar_catalogue import avbase_thumbnails
 
                 page_new = 0
                 numbers = []
@@ -1863,6 +2007,8 @@ class SearchAndCurateService:
                         "cover": cover, "stills": stills, "runtime": runtime,
                         "tags": tags, "cast_count": cast_cnt, "source": "avbase",
                     })
+                    if thumbs := avbase_thumbnails(num, product if prods else w):
+                        items[-1]["_thumbnails"] = thumbs
                 if not page_new and numbers and not (resume > 2 and page == boundary):
                     # A repeated page does not prove that we reached the catalogue end.
                     changed = interrupted = True
@@ -2188,31 +2334,44 @@ class SearchAndCurateService:
         return list(grouped.values())
 
     def get_radar_feed(self, *, user_id: int = 1, group: bool = True) -> dict[str, Any]:
-        owned_sql, args = owned_condition(inventory_scope(self.db, user_id))
-        owned = {}
-        with self.db.catalog_db() as cconn:
-            for r in cconn.execute(
-                "SELECT id, canonical_key, number, external_ids_json,episode_no,studio,release_date,title,content_type "
-                f"FROM catalog_items ci WHERE {owned_sql}", args,
-            ):
-                item = (int(r["id"]), r["number"])
-                owned[r["canonical_key"]] = item
-                if r["number"] and _norm_number(r["number"]):
-                    owned.setdefault(_norm_number(r["number"]), item)
-                for alias in library_aliases(r):
+        started = self.db.version(*FEED_TABLES)
+        scope = inventory_scope(self.db, user_id)
+        scope_key = None if scope is None else tuple(sorted(scope))
+        cat_ver = self.db.version(*OWNED_TABLES)
+        follows_at, tombstones = roster_inputs(self.db, user_id)
+        feed_version = (cat_ver, self.db.version("radar_items"), follows_at, tombstones)
+        feed_key = (user_id, bool(group), scope_key)
+        hit = self._radar_feed_cache.get(feed_key, feed_version)
+        if hit is not None:
+            return {
+                "ok": True,
+                "follows": list(hit["follows"]),
+                "regular_items": [dict(it) for it in hit["regular_items"]],
+                "folded_compilations": [dict(it) for it in hit["folded_compilations"]],
+                "folded_count": hit["folded_count"],
+            }
+
+        snapshot = self._radar_owned_cache.get(scope_key, cat_ver)
+        if snapshot is not None:
+            owned, owned_keys = snapshot
+        else:
+            owned = {}
+            for iid, number, canonical, aliases, _ in owned_rows(self.db, scope):
+                item = (iid, number)
+                owned[canonical] = item
+                if number and (normalized := _norm_number(number)):
+                    owned.setdefault(normalized, item)
+                for alias in aliases:
                     owned.setdefault(alias, item)
-            for alternate, stored in catalog_pairs(cconn, expand(owned) - owned.keys()).items():
-                if stored in owned:
-                    owned[alternate] = owned[stored]
+            with self.db.catalog_db() as cconn:
+                for alternate, stored in catalog_pairs(cconn, expand(owned) - owned.keys()).items():
+                    if stored in owned:
+                        owned[alternate] = owned[stored]
+            owned_keys = {key: v for k, v in owned.items() if (key := radar_work_key(k))}
+            self._radar_owned_cache.publish(self.db, scope_key, cat_ver, (owned, owned_keys), started=cat_ver)
+
+        follows = [name for name, _ in follows_at]
         with self.db.user_db() as uconn:
-            follows = [
-                r["actor_key"]
-                for r in uconn.execute("SELECT actor_key FROM radar_follows WHERE user_id = ? ORDER BY created_at DESC", (user_id,)).fetchall()
-            ]
-            tombstones = {r["canonical_key"] for r in uconn.execute(
-                "SELECT canonical_key FROM tombstone_ledger WHERE user_id = ?", (user_id,)
-            )}
-            tombstones.update(radar_paused(uconn, user_id))
             raw_items = [
                 dict(r)
                 for r in uconn.execute(
@@ -2220,7 +2379,6 @@ class SearchAndCurateService:
                 ).fetchall()
             ]
 
-        owned_keys = {radar_work_key(k): v for k, v in owned.items() if radar_work_key(k)}
         tombstone_keys = {radar_work_key(k) for k in tombstones}
         tombstone_keys.update(radar_work_key(it["canonical_key"]) for it in raw_items if it["state"] == "ignored")
         regular: list[dict[str, Any]] = []
@@ -2260,13 +2418,20 @@ class SearchAndCurateService:
         if group:
             regular = self.merge_matches(regular)
             folded_compilations = self.merge_matches(folded_compilations)
-        return {
+        out = {
             "ok": True,
             "follows": follows,
             "regular_items": regular,
             "folded_compilations": folded_compilations,
             "folded_count": len(folded_compilations),
         }
+        self._radar_feed_cache.publish(self.db, feed_key, feed_version, {
+            "follows": list(follows),
+            "regular_items": [dict(it) for it in regular],
+            "folded_compilations": [dict(it) for it in folded_compilations],
+            "folded_count": len(folded_compilations),
+        }, started=started)
+        return out
 
     def cleanup_radar_noise(self, *, user_id: int = 1) -> dict:
         """Consolidate orphan actor aliases, merge hyphen/equivalent duplicates, and fold noise transactionally."""
@@ -2588,10 +2753,11 @@ class SearchAndCurateService:
                 sample["statuses"][site] = "checked"
 
 
+        provider_batches = list(batches)
         if first:
             batches.extend(self._fetch_plugin_radar_actor(ak, candidate_names))
         # Preserve each site's actual dates before an enrichment or another site fills gaps.
-        from server.ai.radar_catalogue import capture
+        from server.ai.radar_catalogue import capture, card_variants
         # Additional local catalogue evidence is visible to the user only. Never
         # feed imports into the release notification / automatic selection path.
         from server.ai.fanza_catalogue import from_snapshot
@@ -2608,6 +2774,7 @@ class SearchAndCurateService:
         secondary = read_directory(self, ak, anchors, cursor, first, sample, continuations, candidate_names=candidate_names)
         sample["_card_only"] = {row["number"]: row for row in secondary if row.get("cover")}
         sample["_rows"] = capture([*batches, extra, secondary], getattr(getattr(self, "scraper", None), "r18", None), conflicts)
+        sample["_card_variants"] = card_variants([*provider_batches, secondary], sample["_rows"])
         items = [item for item in self._merge_actor_release_sources(*batches)
                  if item["number"] not in conflicts]
         if continuations:
@@ -3180,7 +3347,8 @@ class SearchAndCurateService:
                     if site in ("fanza", "javdatabase"):
                         scan.counts.setdefault(site, set()).add(code)
                 from server.ai.radar_catalogue import card_media
-                sub_rule["_card_media"] = card_media(found, sub_rule["_catalogue"])
+                variants = scope.get("_sample", {}).pop("_card_variants", {})
+                sub_rule["_card_media"] = card_media(found, sub_rule["_catalogue"], variants)
                 secondary = scope.get("_sample", {}).pop("_card_only", {})
                 supplemental = card_media(secondary, sub_rule["_catalogue"])
                 for key, media in supplemental.items():
@@ -3828,17 +3996,19 @@ def compute_actor_radar_progress(
     aid = int(actor_id or 0)
     owned_by_key: dict[str, int] = {}
     owned_ids: set[int] = set()
-    owned_sql, args = owned_condition(inventory_scope(db, user_id))
+    scope = inventory_scope(db, user_id)
+    owned_sql, args = owned_condition(scope)
+    # The actor page and radar use identical inventory predicates. Reuse
+    # scoped rows, but preserve the actor page's last-wins key semantics.
+    for item_id, number, canonical, _, _ in owned_rows(db, scope):
+        iid = int(item_id)
+        ck, num = str(canonical or ""), str(number or "")
+        if ck:
+            owned_by_key[ck] = iid
+            owned_by_key[_norm_number(ck)] = iid
+        if num:
+            owned_by_key[_norm_number(num)] = iid
     with db.catalog_db() as cconn:
-        for r in cconn.execute(f"SELECT id, canonical_key, number FROM catalog_items ci WHERE {owned_sql}", args):
-            iid = int(r["id"])
-            ck = str(r["canonical_key"] or "")
-            num = str(r["number"] or "")
-            if ck:
-                owned_by_key[ck] = iid
-                owned_by_key[_norm_number(ck)] = iid
-            if num:
-                owned_by_key[_norm_number(num)] = iid
         if aid <= 0 and nm:
             ar = cconn.execute(
                 "SELECT id FROM actors WHERE lower(canonical_name) = lower(?) LIMIT 1",

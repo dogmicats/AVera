@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AVera Browser Companion (浏览器伴侣)
 // @namespace    https://github.com/dogmicats/AVera
-// @version      1.0.2
+// @version      1.0.3
 // @description  在 JavDB / JavBus / AVBase / JavLibrary / DMM / MissAV 实时叠加 AVera 库内状态与统一画质徽章（已在库 / 可洗版 / 订阅池 / 已忽略），支持动态懒加载补徽章、隐藏已有、可视化连接配置、单片一键建档刮削入库、直达 AVera 详情与多页温和导入。
 // @author       AVera Contributors
 // @license      PolyForm-Noncommercial-1.0.0

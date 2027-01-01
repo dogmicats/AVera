@@ -1,7 +1,7 @@
 {
   "name": "avera-web",
   "private": true,
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "AVera Web & Tauri 2 Desktop Media Library Client (React 19 + Vite 7 + Tailwind v4)",
   "type": "module",
   "scripts": {

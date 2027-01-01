@@ -944,15 +944,14 @@ export function isRetryableGalleryError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const rec = err as { status?: unknown; code?: unknown; message?: unknown };
   const status = typeof rec.status === 'number' ? rec.status : typeof rec.code === 'number' ? rec.code : 0;
-  if (status === 409 || status === 408 || status === 503 || status === 504) {
+  if (status === 408 || status === 504) return false;
+  if (status === 409 || status === 503) {
     return true;
   }
   const msg = typeof rec.message === 'string' ? rec.message.toLowerCase() : '';
   return (
     msg.includes('409') ||
     msg.includes('conflict') ||
-    msg.includes('timeout') ||
-    msg.includes('timed out') ||
     msg.includes('network') ||
     msg.includes('failed to fetch')
   );

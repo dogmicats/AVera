@@ -17,6 +17,8 @@ import threading
 from functools import lru_cache
 from typing import Any
 
+from server.media import isolated_run
+
 # Hard global process concurrency caps (overrideable via env, bounded safely)
 _MAX_HEAVY = max(1, min(2, int(os.environ.get("AVERA_FFMPEG_MAX_HEAVY", "1") or 1)))
 _MAX_SNAP = max(1, min(4, int(os.environ.get("AVERA_FFMPEG_MAX_SNAP", "2") or 2)))
@@ -76,24 +78,11 @@ def inject_ffmpeg_threads(cmd: list[str], *, threads: int) -> list[str]:
     return [cmd[0], "-threads", str(max(1, int(threads))), *cmd[1:]]
 
 
-def _low_prio_preexec():
-    if os.name != "posix":
-        return None
-
-    def _nice() -> None:
-        try:
-            os.nice(10)
-        except OSError:
-            pass
-
-    return _nice
-
-
 @lru_cache(maxsize=8)
 def _supports_seekable_fd(executable: str, modified_ns: int) -> bool:
     """Probe once per FFmpeg build. A pipe cannot seek to an MP4's trailing index."""
     try:
-        result = subprocess.run(
+        result = isolated_run.run(
             [executable, "-v", "quiet", "-protocols"], stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, timeout=3, check=False,
         )
@@ -165,9 +154,6 @@ def run_ffmpeg_guarded(
                     or safe_cmd[-1] != "pipe:1"):
                 raise ValueError("预览只能解码限量片段。")
             kw["input"] = preview_fragment
-        preexec = _low_prio_preexec() if nice else None
-        if preexec is not None:
-            kw["preexec_fn"] = preexec
         if os.name == "nt" and movable_input is not None:
             pos = safe_cmd.index("-i") + 1
             if safe_cmd[pos] != movable_input or safe_cmd.count("-i") != 1:
@@ -178,7 +164,7 @@ def run_ffmpeg_guarded(
                 with open(movable_input, "rb", buffering=0, opener=_windows_frame_fd) as stream:
                     safe_cmd[pos] = "fd:"
                     return subprocess.run(safe_cmd, stdin=stream, **kw)
-        return subprocess.run(safe_cmd, **kw)
+        return isolated_run.run(safe_cmd, nice=nice, **kw)
     finally:
         with _state_lock:
             if is_heavy:

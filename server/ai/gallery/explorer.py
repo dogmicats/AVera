@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections import defaultdict, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import replace
 from datetime import datetime
 import hashlib
@@ -23,6 +25,7 @@ _LAYOUT = curation.LAYOUT
 _MIN_WORKS = 2
 _INDEX_LOCK = threading.RLock()
 _INDEX_CACHE = OrderedDict()
+_DIGEST_READERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix='gallery-digest')
 
 
 def _epoch(value):
@@ -83,8 +86,108 @@ def _allowed_query(q, photos):
         pid in photos and photos[pid].current() for pid in q.refs)
 
 
+def _work_index(vision, owner, photos, state):
+    """Reuse only verified, unchanged work inputs. Never restore album membership here."""
+    marks, corrections = state["marks"], state["corrections"]
+    previous = getattr(vision, "_gallery_work_index", None)
+    old, changed = {}, set()
+    if previous and previous[0] == owner:
+        _, old, old_marks, old_corrections = previous
+        changed.update(pid for pid in old_marks.keys() | marks.keys()
+                       if old_marks.get(pid) != marks.get(pid))
+        for term in corrections.keys() | old_corrections.keys():
+            before = dict(old_corrections.get(term, ()))
+            after = dict(corrections.get(term, ()))
+            changed.update(pid for pid in before.keys() | after.keys() if before.get(pid) != after.get(pid))
+
+    # Build from this request's authorized album, including any removal or new work.
+    works = defaultdict(list)
+    for photo in photos.values():
+        works[photo.iid].append(photo)
+    parts, dirty = {}, {}
+    for iid, group in works.items():
+        part = old.get(iid)
+        if (part and len(group) == len(part[0])
+                and all(a is b and a.id not in changed for a, b in zip(group, part[0]))):
+            parts[iid] = part
+        else:
+            dirty.update((photo.id, photo) for photo in group)
+    if dirty:
+        fresh = defaultdict(list)
+        for hit in library.hits(dirty, marks, corrections):
+            fresh[hit.iid].append(hit)
+        del dirty
+        empty = Query()
+        for iid, hits in library._paced(vision, fresh.items()):
+            singles, pairs = aggregate(hits, empty)
+            # This union is for postings only. The aggregate and subsequent
+            # witnesses still require matching terms on the same subject.
+            labels = [(h, h.tags.common.union(*h.tags.subjects) if h.tags.subjects else h.tags.common)
+                      for h in hits]
+            parts[iid] = (works[iid], labels, tuple(singles), tuple(pairs))
+        del fresh
+
+    # Rebuild only the lightweight union, preserving original display order.
+    by_id, labels_by_id, unthemed = {}, {}, set()
+    singles, pairs, postings = defaultdict(set), defaultdict(set), defaultdict(list)
+    retained = {}
+    themed_works = 0
+    remaining_photos, remaining_pairs = 131_072, 524_288
+    for iid in library._paced(vision, works):
+        part = parts[iid]
+        _, labels, words, combinations = part
+        themed = False
+        for hit, terms in labels:
+            by_id[hit.id] = hit
+            labels_by_id[hit.id] = terms
+            if not terms - ACTIVE_ONLY - _LAYOUT:
+                unthemed.add(hit.id)
+            else:
+                themed = True
+        themed_works += themed
+        for word in words:
+            singles[word].add(iid)
+        for pair in combinations:
+            pairs[pair].add(iid)
+        if len(retained) < 16_384 and len(labels) <= remaining_photos and len(combinations) <= remaining_pairs:
+            retained[iid] = part
+            remaining_photos -= len(labels)
+            remaining_pairs -= len(combinations)
+    vision._gallery_work_index = (owner, retained, marks, corrections)
+    hits = [by_id[pid] for pid in photos]
+    for hit in hits:
+        for word in labels_by_id[hit.id]:
+            postings[word].append(hit)
+    coverage = dict(works=len(works), themed=themed_works, unthemed=len(unthemed))
+    return hits, by_id, unthemed, dict(singles), dict(pairs), postings, labels_by_id, coverage
+
+
+def _pair_hits(pool, labels, key, other):
+    """The posting already proves key. Require both terms on a single subject."""
+    return [h for h in pool if other in labels[h.id] and (
+        len(h.tags.subjects) <= 1 or key in h.tags.common or other in h.tags.common
+        or any(key in s and other in s for s in h.tags.subjects)
+    )]
+
+
+def _redundant(content, shown):
+    for old in shown:
+        # An intersection cannot exceed the smaller set or a union be
+        # smaller than the larger. Most cards need no allocated intersection.
+        if min(len(content), len(old)) <= .72 * max(len(content), len(old)):
+            continue
+        common = len(content & old)
+        if common > .72 * (len(content) + len(old) - common):
+            return True
+    return False
+
+
 class _ChangedProof(HTTPException):
     """The current file no longer confirms a previously indexed observation."""
+
+
+class _YieldToViewer(Exception):
+    """Stop a speculative section plan without caching a partial result."""
 
 
 class Gallery:
@@ -99,39 +202,39 @@ class Gallery:
         self.state, self.likes = _profile(ctx, user)
         personal_sig = json.dumps([self.state["marks"], self.state["corrections"]], sort_keys=True, ensure_ascii=False)
         versions = (self.membership[1], ctx.db.version("still_attrs", "still_embeddings"))
-        cache_key = (id(self.photos), user.user_id, personal_sig, str(versions))
+        cache_key = (id(self.photos), user.user_id, personal_sig)
         with _INDEX_LOCK:
             index = _INDEX_CACHE.get(cache_key)
             if index is None or index[0] is not self.photos:
-                hits = library.hits(self.photos, self.state["marks"], self.state["corrections"])
-                unthemed = {h.id for h in hits if not any(
-                    bundle - ACTIVE_ONLY - _LAYOUT for bundle in h.tags.bundles())}
-                by_id = {h.id: h for h in hits}
-                singles, pairs = aggregate(hits, Query())
-                postings = defaultdict(list)
-                for hit in hits:
-                    for t in frozenset().union(*hit.tags.bundles()):
-                        postings[t].append(hit)
+                hits, by_id, unthemed, singles, pairs, postings, labels, coverage = _work_index(
+                    ctx.vision, user.user_id, self.photos, self.state)
                 stamp = hashlib.sha256()
                 for pid in sorted(self.photos):
                     stamp.update(pid.encode("ascii"))
-                stamp.update(str(versions[0]).encode("ascii"))
-                stamp.update(str(versions[1]).encode("ascii"))
-                for key in ("marks", "corrections"):
-                    stamp.update(str(self.state[key]).encode())
-                index = (self.photos, hits, by_id, unthemed, singles, pairs, postings,
-                         curation.initial_batch(self.photos), stamp.hexdigest()[:24])
+                index = (self.photos, hits, by_id, unthemed, singles, pairs, postings, labels,
+                         curation.initial_batch(self.photos), stamp, OrderedDict(), coverage, _tab_names(singles))
                 _INDEX_CACHE[cache_key] = index
-                if len(_INDEX_CACHE) > 8:
+                while len(_INDEX_CACHE) > 1 and (len(_INDEX_CACHE) > 8 or
+                        sum(len(v[0]) for v in _INDEX_CACHE.values()) > 131_072):
                     _INDEX_CACHE.popitem(last=False)
             _INDEX_CACHE.move_to_end(cache_key)
         (_, self.hits, self.by_id, self.unthemed, self.singles, self.pairs,
-         self.postings, self.initial_batch, self._revision) = index
-        self.covers = curation.Covers(self.photos)
+         self.postings, self.labels, self.initial_batch, base_stamp, self._plans,
+         self._coverage, self._tabs) = index
+        # Even when a metadata-only update preserves the picture index, cursors
+        # must still see the new catalogue / embedding revision.
+        stamp = base_stamp.copy()
+        stamp.update(str(versions[0]).encode("ascii"))
+        stamp.update(str(versions[1]).encode("ascii"))
+        for key in ("marks", "corrections"):
+            stamp.update(str(self.state[key]).encode())
+        self._revision = stamp.hexdigest()[:24]
+        self.covers = curation.Covers(self.photos, self.labels)
         self.neighbours = Neighbours(ctx, self.photos, self.hits)
         self.personalized = self.state["prefs"]["personalized"] and not incognito
         self.reduced = frozenset(self.state["reduced"]) if self.personalized else frozenset()
-        self._affinity = None
+        self._affinity = {}
+        self._liked = None
         self._affinity_positive = None
         self.exposed = set()
         self.declared = {}
@@ -160,33 +263,126 @@ class Gallery:
         except (ValueError, RuntimeError, OSError):
             ok = False
         if not ok:
-            self.ctx.vision._picture_observations = None
-            raise HTTPException(409, "画面已变化，请刷新再看。")
+            if hasattr(self.ctx, "db"):
+                library.manifest.discard(self.ctx.db, p.original)
+            raise _ChangedProof(409, "画面已变化，请刷新再看。")
         self._ok_current[hit.id] = True
         return p
 
-    def _displayable(self, hit, *, focused=False):
-        p = self._current(hit)
+    def _needs_header(self, p, focused):
         # A cold catalogue without an index can be listed without opening it.
         # Personal favourites may be present even without any current geometry.
-        if not (focused or p.indexed or (p.key, p.original) in self.likes):
+        return focused or p.indexed or (p.key, p.original) in self.likes
+
+    def _displayable(self, hit, *, focused=False):
+        p = self._current(hit)
+        if not self._needs_header(p, focused):
             return True
         if library._dimensions(p.path, p.stamp):
             return True
         self._unavailable.add(hit.id)
         return False
 
-    def photo(self, hit, q):
+    def _photos(self, selected, q):
+        """Overlap only selected reads. Confirm and correct in the original order."""
+        rows = []
+        for start in range(0, len(selected), 4):
+            group = selected[start:start + 4]
+            checks = {}
+            try:
+                if len(group) > 1:
+                    for hit in group:
+                        p = self._current(hit)
+                        key = p.path, p.stamp
+                        if p.pending_digest and key not in checks:
+                            checks[key] = _DIGEST_READERS.submit(copy_context().run, library._sha, *key)
+                for hit in group:
+                    p = self.photos[hit.id]
+                    rows.append(self.photo(hit, q, pending=checks.get((p.path, p.stamp))))
+            finally:
+                for work in checks.values():
+                    work.cancel()
+        return rows
+
+    def photo(self, hit, q, *, pending=None):
         p = self._current(hit)
         try:
-            if not library.confirm(self.ctx, self.photos, p):
+            if not library.confirm(self.ctx, self.photos, p, pending=pending):
                 raise _ChangedProof(409, "已排除不再匹配的画面标签，请刷新再看。")
         except OSError as exc:
-            self.ctx.vision._picture_observations = None
-            raise HTTPException(409, "画面已变化，请刷新再看。") from exc
+            if hasattr(self.ctx, "db"):
+                library.manifest.discard(self.ctx.db, p.original)
+            raise _ChangedProof(409, "画面已变化，请刷新再看。") from exc
         return _photo_row(p, hit, q, self.state["marks"], self.likes)
 
+    def _finish_cover(self):
+        row, hit, query, check = self._cover_checks.pop(0)
+        row.update(self.photo(hit, query, pending=check))
+
+    def warm_featured(self, interrupted):
+        """Finish only the default tab; foreground reads always revalidate it."""
+        pipeline = getattr(self.ctx, "ingest_pipeline", None)
+        def busy():
+            return interrupted.is_set() or bool(pipeline and pipeline.playback_active())
+        if busy() or not self.photos:
+            return False
+        self._warm_busy = busy
+        self._warm_budget = 72
+        try:
+            self.sections("featured")
+            return True
+        except _YieldToViewer:
+            return False
+        finally:
+            self._warm_busy = None
+
+    def _cover_rows(self, selected, query, *, focused=False):
+        if busy := getattr(self, "_warm_busy", None):
+            self._warm_budget -= len(selected)
+            if self._warm_budget < 0 or busy():
+                raise _YieldToViewer
+        # Only the selected covers or current page group can open a header.
+        # Use the existing two readers and hand each descriptor to its digest
+        # only after the header succeeds. Preserve the order of both checks.
+        headers = {}
+        rows = []
+        try:
+            for hit in selected:
+                p = self._current(hit)
+                if p.pending_digest and self._needs_header(p, focused):
+                    read = library.CoverRead(p.path, p.stamp)
+                    headers[hit.id] = read, _DIGEST_READERS.submit(copy_context().run, read.run, library._dimensions)
+            for hit in selected:
+                p = self.photos[hit.id]
+                if hit.id in headers:
+                    read, header = headers[hit.id]
+                    if not header.result():
+                        self._unavailable.add(hit.id)
+                        continue
+                elif not self._displayable(hit, focused=focused):
+                    continue
+                if not p.pending_digest:
+                    rows.append(self.photo(hit, query))
+                    continue
+                if len(self._cover_checks) == 4:
+                    self._finish_cover()
+                if hit.id in headers:
+                    check = _DIGEST_READERS.submit(copy_context().run, read.run, library._sha)
+                    check.add_done_callback(read.close)
+                    del headers[hit.id]
+                else:
+                    check = _DIGEST_READERS.submit(copy_context().run, library._sha, p.path, p.stamp)
+                row = {}
+                self._cover_checks.append((row, hit, query, check))
+                rows.append(row)
+            return rows
+        finally:
+            for read, header in headers.values():
+                header.add_done_callback(read.close)
+
     def matches(self, q):
+        if q.refs or q.text or q.actor or q.exclude_actor:
+            self._reusable = False
         if q in self._matches:
             return self._matches[q]
         if q.actor and q.exclude_actor and q.actor == q.exclude_actor:
@@ -214,7 +410,17 @@ class Gallery:
         if rest:
             pool = [h for h in pool if h.id in text_scores]
             explanation = " ".join(p for p in (explanation, text_msg) if p)
-        found = select(pool, query) if query.words else pool
+        # Postings already witness one positive term. Virtual collections,
+        # exclusions and more complex groups still use the general predicate.
+        simple = key and not query.exclude and UNTHEMED not in query.words
+        if not query.words or (simple and len(query.groups) == 1):
+            found = pool
+        elif simple and len(query.groups) == 2 and all(len(g) == 1 for g in query.groups):
+            first, second = query.groups
+            other = next(iter(second if key in first else first))
+            found = _pair_hits(pool, self.labels, key, other)
+        else:
+            found = select(pool, query)
         if query.actor:
             found = [h for h in found if self.photos[h.id].solo_actor == query.actor]
         if query.exclude_actor:
@@ -301,13 +507,24 @@ class Gallery:
                         picked.append(hit)
                         if len(picked) == 3:
                             break
-            photos = [self.photo(h, q) for h in picked]
+            photos = self._photos(picked, q)
             page.append(dict(actor_id=int(actor_id), name=name,
                              avatar=self.ctx.vision._pub_url(str(avatar or "")), **item,
                              covers=[p["url"] for p in photos], photos=photos))
         return dict(ok=True, sort=options.sort, total_actors=total,
                     unattributed_photos=unattributed, items=page,
                     has_more=options.offset + len(page) < total)
+
+    def _liked_hits(self):
+        if self._liked is None:
+            self._liked = []
+            if self.likes:
+                since = self.state.get("cleared_at", "")
+                for hit in self.hits:
+                    p = self.photos[hit.id]
+                    if self.likes.get((p.key, p.original), "") > since:
+                        self._liked.append(hit)
+        return self._liked
 
     def _affinity_positive_weights(self):
         if self._affinity_positive is not None:
@@ -319,12 +536,9 @@ class Gallery:
         ignored = ACTIVE_ONLY | FIXED | _LAYOUT
         since = self.state.get("cleared_at", "")
         liked = defaultdict(float)
-        for hit in self.hits:
-            p = self.photos[hit.id]
-            if self.likes.get((p.key, p.original), "") > since:
-                tags = frozenset().union(*hit.tags.bundles()) - ignored
-                for tag in tags:
-                    liked[tag] = min(.36, liked[tag] + .12)
+        for hit in self._liked_hits():
+            for tag in self.labels[hit.id] - ignored:
+                liked[tag] = min(.36, liked[tag] + .12)
         visited = defaultdict(float)
         cleared = _epoch(since)
         for row in self.state["visits"].values():
@@ -343,18 +557,10 @@ class Gallery:
 
     def _affinity_for(self, hit, explicit=frozenset()):
         positive = self._affinity_positive_weights()
-        tags = frozenset().union(*hit.tags.bundles())
+        tags = self.labels[hit.id]
         score = sum(positive.get(tag, 0.0) for tag in tags)
         score -= .20 * len(tags & (self.reduced - explicit))
         return max(-.35, min(.45, score))
-
-    def _personal_affinity(self):
-        if not self.personalized:
-            return {}
-        if self._affinity is not None:
-            return self._affinity
-        self._affinity = {hit.id: self._affinity_for(hit) for hit in self.hits}
-        return self._affinity
 
     def ranking(self, q, hits, focus=""):
         effective, rest = q.expand()
@@ -372,10 +578,13 @@ class Gallery:
             if explicit & self.reduced:
                 for hit in hits:
                     preferences[hit.id] += self._affinity_for(hit, explicit)
-            else:
-                affinity = self._personal_affinity()
+            elif self.reduced or self._affinity_positive_weights():
+                # A narrow scene query need not score every picture in the
+                # library. Reuse overlapping candidates across shelf cards.
                 for hit in hits:
-                    preferences[hit.id] += affinity.get(hit.id, 0.0)
+                    if hit.id not in self._affinity:
+                        self._affinity[hit.id] = self._affinity_for(hit)
+                    preferences[hit.id] += self._affinity[hit.id]
         return order(hits, focus=focus, affinity=preferences)
 
     def card(self, query, *, cid=None, name="", keep=False, hidden=False):
@@ -399,15 +608,19 @@ class Gallery:
         rotate = not (focus or q.text or q.words & self.state["corrections"].keys()
                       or self.reduced or self._affinity_positive_weights())
         best = self.covers.select(ranked, cid, q.included, focus, rotate=rotate)
-        covers = [self.photo(p, q) for p in best if self._displayable(p, focused=bool(focus))]
+        covers = self._cover_rows(best, q, focused=bool(focus))
         if best and not covers and not keep:
             return
         self.exposed.add(cid)
         self._selected.add(q)
-        return dict(id=cid, name=title, works=len({p.iid for p in matches}), photos=covers,
-                    query=(query if allowed else Query()).data(), pinned=cid in self.state["pins"],
-                    personal=bool(saved), hidden=cid in self.state["hidden"],
-                    fresh=self._is_new(matches, cid), message=msg if not matches else "")
+        return self._card_result(cid, title, len({p.iid for p in matches}), covers,
+                                 query if allowed else Query(), self._is_new(matches, cid),
+                                 msg if not matches else "")
+
+    def _card_result(self, cid, title, works, covers, query, fresh, message):
+        return dict(id=cid, name=title, works=works, photos=covers, query=query.data(),
+                    pinned=cid in self.state["pins"], personal=bool(self.state["saved"].get(cid)),
+                    hidden=cid in self.state["hidden"], fresh=fresh, message=message)
 
     def _is_new(self, hits, cid):
         if cid in self.state["visits"] or len(hits) < _MIN_WORKS:
@@ -417,11 +630,15 @@ class Gallery:
         for hit in hits:
             observed = self.photos[hit.id].observed
             dates[hit.iid] = min(dates.get(hit.iid, observed), observed)
-        now = int(time.time())
         if len(dates) < _MIN_WORKS:
             return False
         opened = sorted(dates.values())[_MIN_WORKS - 1]
-        return now - 7*86400 <= opened <= now and opened // 86400 != self.initial_batch
+        self._opened[cid] = opened
+        return self._recent(opened)
+
+    def _recent(self, opened):
+        now = int(time.time())
+        return opened is not None and now - 7*86400 <= opened <= now and opened // 86400 != self.initial_batch
 
     def _records(self, category, *, keep=False, include_hidden=False):
         records = self.state[category]
@@ -469,6 +686,7 @@ class Gallery:
         candidates += combos[len(single):] + single[len(combos):]
         candidates = list(curation.spread(candidates))
         if len(candidates) < 4:
+            self._reusable = False
             candidates.extend(Query(refs=(pid,)) for pid in self.neighbours.starters())
         if not candidates:
             candidates += [Query.all_of(t) for t in sorted(_LAYOUT & self.singles.keys())]
@@ -483,8 +701,7 @@ class Gallery:
             if not hits or (len(q.groups) > 1 and len({p.iid for p in hits}) < _MIN_WORKS):
                 continue
             content = {p.id for p in hits}
-            if q.included != {ALL_PICTURES} and any(
-                    len(content & old) > .72 * len(content | old) for old in shown):
+            if q.included != {ALL_PICTURES} and _redundant(content, shown):
                 continue
             title = "相似画面 · " + self.photos[q.refs[0]].number if q.refs else ""
             card = self.card(q, name=title)
@@ -500,12 +717,7 @@ class Gallery:
                 yield fallback
 
     def _common(self):
-        liked = []
-        since = self.state.get("cleared_at", "")
-        for hit in self.hits:
-            p = self.photos[hit.id]
-            if self.likes.get((p.key, p.original), "") > since:
-                liked.append(hit)
+        liked = self._liked_hits()
         if len(liked) < 2:
             return
         counts, _ = aggregate(liked, Query())
@@ -546,7 +758,52 @@ class Gallery:
                             yield card
                             break
 
+    def _restore_sections(self, plan):
+        # Only IDs and matching decisions survive. Rebuild each card from
+        # the live profile and repeat header and byte checks on every cover.
+        rows = []
+        for section, title, selections in plan:
+            cards = []
+            for cid, q, works, ids, opened in selections:
+                best = [self.by_id[pid] for pid in ids]
+                covers = self._cover_rows(best, q)
+                name = (self.state["saved"].get(cid) or {}).get("name") or _channel_name(q)
+                cards.append(self._card_result(cid, name, works, covers, q, self._recent(opened), ""))
+            rows.append(dict(id=section, title=title, cards=cards))
+        return rows
+
     def sections(self, view, *, seed=0):
+        # The plan belongs to this exact owner's immutable photo and marking
+        # index. Pin the rest of the ranking inputs, including ordered visits.
+        self._reusable = not self.incognito and view != "mine" and not self.state["corrections"]
+        self._opened = {}
+        plan = None
+        if self._reusable:
+            personal_key = hashlib.sha256(repr((self.state, self.likes)).encode()).digest()
+            key = self.membership, self.revision(), personal_key, view, seed
+            with _INDEX_LOCK:
+                plan = self._plans.get(key)
+        self._cover_checks = []
+        try:
+            rows = self._restore_sections(plan) if plan is not None else self._sections(view, seed=seed)
+            while self._cover_checks:
+                self._finish_cover()
+            if plan is None and self._reusable and rows and not self._unavailable:
+                plan = tuple((row["id"], row["title"], tuple(
+                    (c["id"], Query.read(c["query"]), c["works"], tuple(p["id"] for p in c["photos"]),
+                     self._opened.get(c["id"])) for c in row["cards"]
+                )) for row in rows)
+                with _INDEX_LOCK:
+                    self._plans[key] = plan
+                    while len(self._plans) > 8:
+                        self._plans.popitem(last=False)
+            return rows
+        finally:
+            for _, _, _, check in self._cover_checks:
+                check.cancel()
+            self._cover_checks.clear()
+
+    def _sections(self, view, *, seed=0):
         self.covers.view = view
         self.covers.seed = seed
         rows = []
@@ -605,6 +862,22 @@ class Gallery:
         library.check_access(self.ctx, self.user, self.membership)
         return result
 
+    def _page_photos(self, hits, query, focused):
+        # Reuse each selected header's open file for the digest, just as in
+        # section covers. No extension beyond the requested page, even on error.
+        rows = []
+        self._cover_checks = []
+        try:
+            for start in range(0, len(hits), 4):
+                rows.extend(self._cover_rows(hits[start:start + 4], query, focused=focused))
+            while self._cover_checks:
+                self._finish_cover()
+            return rows
+        finally:
+            for _, _, _, check in self._cover_checks:
+                check.cancel()
+            self._cover_checks.clear()
+
     def _page(self, options):
         q = Query.read(options.query.model_dump())
         effective, rest = q.expand()
@@ -635,19 +908,16 @@ class Gallery:
             message = "原图已变化或不再符合这些条件。"
         ranked = self.ranking(q, results, options.focus) if results else []
         limit = options.offset + options.limit
-        selected = [p for p in ranked[options.offset:limit] if self._displayable(p, focused=bool(options.focus))]
+        selected = self._page_photos(ranked[options.offset:limit], effective, bool(options.focus))
         if self._unavailable:
             ranked = [p for p in ranked if p.id not in self._unavailable]
-        terms = [_term(k, self.singles) for k in TERMS if k not in ACTIVE_ONLY - effective.words]
+        omitted = ACTIVE_ONLY - effective.words
+        terms = [_term(k, self.singles) for k in TERMS if k not in omitted]
         return dict(
-            coverage=None if exploring else {
-                "works": len({h.iid for h in self.hits}),
-                "themed": len({h.iid for h in self.hits if h.id not in self.unthemed}),
-                "unthemed": len(self.unthemed),
-            },
-            revision=self.revision(), preferences=self.state["prefs"], tabs=_tab_names(self.singles),
+            coverage=None if exploring else self._coverage.copy(),
+            revision=self.revision(), preferences=self.state["prefs"], tabs=[tab.copy() for tab in self._tabs],
             terms=terms, sections=[] if exploring else self.sections(options.view, seed=options.seed),
-            photos=[self.photo(p, effective) for p in selected],
+            photos=selected,
             total=len(ranked), works=len({p.iid for p in ranked}), more=limit < len(ranked),
             suggestions=refine(ranked, effective) if ranked else [],
             message=message, suggested_name=q.name if q.text else effective.name,

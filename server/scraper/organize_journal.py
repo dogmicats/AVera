@@ -12,6 +12,7 @@ from server.db.connection import utc_now_iso
 from server.providers.base import canonical_source_path
 from .organize_guard import Scope, require, safe, stamp
 from .organize_export import file_data
+from .cloud_move import move_new
 
 MOVE = {"move", "rename"}
 MAX_HISTORY = 256 * 1024 * 1024
@@ -20,6 +21,10 @@ MAX_HISTORY = 256 * 1024 * 1024
 def _guard(scope, record):
     live = Scope(scope.service, scope.key)
     live.assert_write()
+    require(live.cloud == bool(record.get("cloud_revision")), "存储类型已变化，请重新预览。")
+    if live.cloud:
+        require(live.revision == record["cloud_revision"], "网盘权限已变更，请重新核对批次。")
+        live.validate_cloud(record["files"])
     require(live.identity == record["root"], "片库路径或挂载身份变化，请核对。")
     live.idle(record)
     return live
@@ -40,15 +45,29 @@ def _sync(scope, record, restore=False):
     key = record["canonical_key"]
     with scope.service.db.catalog_db() as db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT file_path FROM catalog_sources WHERE id=? AND library_key=? AND item_id=?",
+        row = db.execute("SELECT * FROM catalog_sources WHERE id=? AND library_key=? AND item_id=?",
                          (record["source_id"], scope.key, record["item_id"])).fetchone()
-        require(row and Path(row[0]) in (Path(old), Path(new)), "数据库片源已变化，请检查整理记录。")
-        if Path(row[0]) != Path(new):
+        require(row and Path(row["file_path"]) in (Path(old), Path(new)), "数据库片源已变化，请检查整理记录。")
+        if Path(row["file_path"]) != Path(new):
             db.execute("UPDATE catalog_sources SET file_path=?,external_id=?,updated_at=? WHERE id=?",
                        (record["old_path"] if restore else canonical_source_path(new),
                         record["external_id"] if restore else canonical_source_path(new),
                         utc_now_iso(), record["source_id"]))
+        if scope.cloud:
+            updated = db.execute("SELECT * FROM catalog_sources WHERE id=?", (record["source_id"],)).fetchone()
+            library = db.execute("SELECT * FROM libraries WHERE library_key=?", (scope.key,)).fetchone()
     with scope.service.db.user_db() as db:
+        if scope.cloud:
+            # Only a receipt that matched before this exact move can follow the file.
+            from server.downloads import inboxes, reconcile
+            root = dict(digest=inboxes.digest(library["id"], scope.key, library["root_path"], library["provider"]))
+            for task in db.execute("""SELECT t.*,r.evidence FROM download_tasks t
+                JOIN download_inventory_reviews r ON r.task_id=t.task_id AND r.user_id=t.user_id
+                WHERE r.status='archived' AND r.source_id=? AND r.item_id=? AND t.issue='owned_unconfirmed'
+                AND t.state='completed'""", (record["source_id"],record["item_id"])).fetchall():
+                if task["evidence"] == reconcile._fingerprint(task, row, root):
+                    db.execute("UPDATE download_inventory_reviews SET evidence=? WHERE task_id=? AND evidence=?",
+                               (reconcile._fingerprint(task, updated, root), task["task_id"], task["evidence"]))
         for op in record["files"]:
             if op["kind"] == "subtitle" and op["mode"] in MOVE:
                 before, after = op["src"], op["dst"]
@@ -192,6 +211,9 @@ def _write(scope, record, op, item):
             require(op.get("backup") and op["kind"] in {"nfo", "image"}, "缺少可用的旧资料备份。")
             require(stamp(live.path(dst), content=True) == op["before"], "原资料已变化。")
             dst.unlink()
+        if live.cloud:
+            move_new(temp or src, dst, op["after"], content=op["kind"] != "video")
+            return
         if mode == "symlink":
             os.symlink(src, dst)
         else:
@@ -260,6 +282,9 @@ def _restore(scope, record, pending):
             if op.get("mode") in MOVE:
                 old = live.path(op["src"])
                 old.parent.mkdir(parents=True, exist_ok=True)
+                if live.cloud:
+                    move_new(dst, old, op["after"], content=op["kind"] != "video")
+                    continue
                 if not os.path.lexists(old):
                     os.link(dst, old, follow_symlinks=False)
                 require(os.path.samefile(old, dst), "原位置出现新文件。")
@@ -295,12 +320,15 @@ def _begin(scope, batch, entry, policy):
     row = entry["_row"]
     src, dst = scope.path(entry["src_path"]), scope.path(entry["dst_path"])
     require(stamp(src) == entry["_source"], "原片已变化。")
-    record = dict(version=1, root=scope.identity, src=str(src), dst=str(dst), mode=policy["mode"],
+    record = dict(version=1, cloud_revision=scope.revision, root=scope.identity, src=str(src), dst=str(dst), mode=policy["mode"],
                   old_path=row["file_path"], external_id=row["external_id"], source=entry["_source"],
                   item_id=row["item_id"], source_id=entry["source_id"], canonical_key=entry["canonical_key"],
                   files=entry["_ops"], created_dirs=[])
     live = _guard(scope, record)
     with live.service.db.catalog_db() as db:
+        if live.cloud:
+            from server.media.cloud_permissions import visible
+            require(visible(db, record["item_id"]), "作品可见范围已变化，请重新预览。")
         current = db.execute("SELECT file_path,is_online,is_strm,provider FROM catalog_sources "
                              "WHERE id=? AND library_key=? AND item_id=?",
                              (record["source_id"], scope.key, record["item_id"])).fetchone()
@@ -348,7 +376,10 @@ def run(scope, entries, policy):
             results.append(dict(source_id=entry["source_id"], status="applied"))
         except Exception as err:
             reason = str(err) if isinstance(err, (ValueError, PermissionError)) else "写入或校验失败，请检查存储。"
-            if rec:
+            if rec and scope.cloud and isinstance(err, OSError) and not isinstance(err, PermissionError):
+                reason = "挂载未返回可靠结果，已停止，请核对批次后再恢复。"
+                _save(scope, rec, "pending", reason)
+            elif rec:
                 try:
                     _restore(scope, rec, True)
                     _save(scope, rec, "failed", reason)
@@ -356,7 +387,7 @@ def run(scope, entries, policy):
                     reason += " 未自动还原，请检查此批次并恢复。"
             results.append(dict(source_id=entry["source_id"], status="failed", reason=reason))
             break
-        if policy["cleanup_empty_dirs"] and rec["mode"] in MOVE and rec["src"] != rec["dst"]:
+        if not scope.cloud and policy["cleanup_empty_dirs"] and rec["mode"] in MOVE and rec["src"] != rec["dst"]:
             parent = Path(rec["src"]).parent
             if parent != scope.root:
                 try:
@@ -384,6 +415,12 @@ def rollback(service, batch):
                 "旧版批次缺少原件指纹，不能自动撤销，请人工核对。")
         record["id"] = rid
         scope = Scope(service, key)
+        if scope.cloud and record.get("cloud_revision"):
+            # Only a new explicit undo can rebind. _guard still checks every operation,
+            # the original root inode and the fresh revision before each write.
+            scope.assert_write()
+            scope.validate_cloud(record["files"])
+            record["cloud_revision"] = scope.revision
         pending = status != "applied"
         _can_restore(scope, record, pending)
         prepared.append((scope, record, pending))

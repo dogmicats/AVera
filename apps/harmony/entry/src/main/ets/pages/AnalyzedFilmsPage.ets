@@ -98,6 +98,7 @@ struct AnalyzedFilmsPage {
     if (nextScope !== this.boundScope) {
       this.boundScope = nextScope;
       this.items = [];
+      this.tropeList = [];
       this.total = 0;
       this.storyTotal = 0;
       this.unwrittenTotal = 0;
@@ -210,6 +211,16 @@ struct AnalyzedFilmsPage {
   }
 
   private async reload(): Promise<void> {
+    // A sort/filter/tab action already includes the pending search value.
+    if (this.searchTimer >= 0) {
+      clearTimeout(this.searchTimer);
+      this.searchTimer = -1;
+    }
+    // The new first page owns its own append slot. Stale finally blocks
+    // must not release it once this page starts a second request.
+    this.loadingMore = false;
+    this.tropeLoading = false;
+    this.hasMore = false;
     const seq: number = ++this.reqSeq;
     const scope: string = this.currentScopePrefix();
     const reqTab: string = this.tab;
@@ -219,17 +230,17 @@ struct AnalyzedFilmsPage {
       this.loadError = '';
       try {
         const list: PlotTagItem[] = await fetchPlotTags(true, 120, this.query.trim());
-        if (seq !== this.reqSeq) {
+        if (seq !== this.reqSeq || scope !== this.currentScopePrefix()) {
           return;
         }
         this.tropeList = list;
       } catch (_e) {
-        if (seq !== this.reqSeq) {
+        if (seq !== this.reqSeq || scope !== this.currentScopePrefix()) {
           return;
         }
         this.loadError = '加载剧情桥段失败，请检查网络连接后重试';
       }
-      if (seq === this.reqSeq) {
+      if (seq === this.reqSeq && scope === this.currentScopePrefix()) {
         this.tropeLoading = false;
         this.loading = false;
       }
@@ -280,13 +291,13 @@ struct AnalyzedFilmsPage {
       this.loadError = '加载书架失败，请检查网络连接后重试';
       this.hasMore = false;
     }
-    if (seq === this.reqSeq) {
+    if (seq === this.reqSeq && scope === this.currentScopePrefix()) {
       this.loading = false;
     }
   }
 
   private async loadMore(): Promise<void> {
-    if (this.loading || this.loadingMore || !this.hasMore) {
+    if (this.tab === 'tropes' || this.searchTimer >= 0 || this.loading || this.loadingMore || !this.hasMore) {
       return;
     }
     const seq: number = this.reqSeq;
@@ -310,21 +321,29 @@ struct AnalyzedFilmsPage {
       this.total = res.total;
       this.hasMore = this.items.length < res.total && res.items.length > 0;
     } catch (_e) {
-      if (seq === this.reqSeq) {
+      if (seq === this.reqSeq && scope === this.currentScopePrefix()) {
         this.showToast('加载更多失败，请稍后重试');
       }
     }
-    if (seq === this.reqSeq) {
+    if (seq === this.reqSeq && scope === this.currentScopePrefix()) {
       this.loadingMore = false;
     }
   }
 
   private scheduleSearch(v: string): void {
+    if (this.query === v) {
+      return;
+    }
     this.query = v;
+    const seq: number = ++this.reqSeq;
+    this.loadingMore = false;
     if (this.searchTimer >= 0) {
       clearTimeout(this.searchTimer);
     }
     this.searchTimer = setTimeout(() => {
+      if (seq !== this.reqSeq) {
+        return;
+      }
       this.searchTimer = -1;
       this.reload();
     }, 320);

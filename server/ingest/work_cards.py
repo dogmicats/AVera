@@ -3,8 +3,12 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 from collections import defaultdict
+from contextlib import ExitStack, contextmanager
 
+from server.load_metrics import mark
 from server.db.personal_catalog import account, can_archive
 from server.downloads import queue
 from server.ingest.inventory import inventory_scope, owned_condition
@@ -83,10 +87,100 @@ def _actor_scope(pool, uid: int, actor_id: int) -> tuple[set[str], set[str]]:
     return keys, names
 
 
+_WI_VERSION_TABLES = (
+    "subscription_pool_items", "work_decisions", "personal_works", "work_sync_entries",
+    "work_sync_sources", "tombstone_ledger", "radar_items", "work_review_cache",
+    "work_prior_choices", "radar_catalogue", "radar_subscriptions", "work_unresolved",
+    "work_issue_details", "sniff_scoped", "plugin_registry", "users",
+)
+
+
+_index_lock = threading.Lock()
+_INDEX_TTL = 15.0
+
+
+def _stamp(pool, plugin):
+    modules = tuple(sorted(getattr(plugin, "_loaded_modules", {}).copy())) if plugin else ()
+    # Only a registered history provider may consume application settings.
+    # A scan heartbeat must not evict an unrelated work list.
+    extra = ("app_settings",) if modules or getattr(plugin, "_review_history", None) else ()
+    return pool.db.version(*_WI_VERSION_TABLES, *extra), modules
+
+
+def _fresh(hit, stamp, now):
+    return hit is not None and hit[0] == stamp and now - hit[1] < _INDEX_TTL
+
+
+@contextmanager
+def indexed_read(pool, uid):
+    """Join only cold, unfiltered reads, before opening a SQLite snapshot.
+
+    Recheck the version after every wakeup. The first reader publishes only
+    the index, never a caller's transaction, channel selection or page.
+    """
+    owner = threading.get_ident()
+    plugin = pool.reviews.ctx.plugins if pool.reviews else None
+    leader = None
+    deadline = time.monotonic() + 3.0
+    with ExitStack() as scope:
+        while True:
+            key = (uid, _stamp(pool, plugin))
+            with _index_lock:
+                if _fresh(getattr(pool, "_work_index_cache", {}).get(uid), key[1], time.monotonic()):
+                    break
+                flights = getattr(pool, "_work_index_flights", None)
+                if flights is None:
+                    flights = pool._work_index_flights = {}
+                current = flights.get(key)
+                if current is None:
+                    leader = threading.Event()
+                    flights[key] = (owner, leader)
+                    break
+                if current[0] == owner:
+                    break  # A local review adapter cannot wait for its own caller.
+            started = time.perf_counter_ns()
+            ready = current[1].wait(max(0.0, deadline - time.monotonic()))
+            mark(6, time.perf_counter_ns() - started)
+            if not ready:
+                # A stalled external adapter must not pin all readers behind it.
+                break
+        try:
+            conn = scope.enter_context(pool.db.user_db())
+            conn.execute("BEGIN")
+            view = index(pool, conn, uid)
+        finally:
+            if leader is not None:
+                with _index_lock:
+                    del flights[key]
+                    leader.set()
+        yield conn, view
+
+
 def index(pool, conn, uid, search="", *, only="", actor_keys=None, actor_names=None):
     # A privately received recommendation may be viewed even if an unrelated shared source is denied.
+    plugin = pool.reviews.ctx.plugins if pool.reviews else None
+    if not search and not only and actor_keys is None and actor_names is None and conn.total_changes == 0:
+        stamp = _stamp(pool, plugin)
+        started = time.monotonic()
+        with _index_lock:
+            cache = getattr(pool, "_work_index_cache", None)
+            if cache is None:
+                cache = pool._work_index_cache = {}
+            hit = cache.get(uid)
+        if _fresh(hit, stamp, started):
+            mark(4)
+            return hit[2].clone()
+        mark(5)
+        built = WorkIndex(conn, uid, plugin=plugin)
+        with _index_lock:
+            current = cache.get(uid)
+            if (current is None or current[1] <= started) and stamp == _stamp(pool, plugin):
+                if len(cache) >= 8 and uid not in cache:
+                    del cache[next(iter(cache))]
+                cache[uid] = (stamp, started, built)
+        return built.clone()
     return WorkIndex(
-        conn, uid, plugin=pool.reviews.ctx.plugins if pool.reviews else None,
+        conn, uid, plugin=plugin,
         search=search, only=only, actor_keys=actor_keys, actor_names=actor_names,
     )
 
@@ -311,15 +405,34 @@ def card(group, rows, older, deliveries, current, pool, origins, sniffed, jobs, 
     return entry, metas, values
 
 
+@contextmanager
+def _listing_read(pool, uid, search, only, actor_keys, actor_names, window):
+    actor = actor_keys is not None or actor_names is not None
+    if not search and not only and not (actor and window):
+        with indexed_read(pool, uid) as (conn, view):
+            if actor:
+                if view.actor_compatible:
+                    from server.ingest.work_index import actor_matches
+                    view.matches = actor_matches(conn, uid, actor_keys, actor_names)
+                else:
+                    view = index(pool, conn, uid, actor_keys=actor_keys, actor_names=actor_names)
+            yield conn, view
+        return
+    # Searches, release-window actor rows and explicit single-work requests
+    # keep the full metadata path. Never share their filtered results.
+    with pool.db.user_db() as conn:
+        conn.execute("BEGIN")
+        yield conn, index(pool, conn, uid, search, only=only,
+                          actor_keys=actor_keys, actor_names=actor_names)
+
+
 def listing(pool, uid, channel, state, limit, offset, search, *, reveal=None, only="", actor_id=0,
             gap=None, discovered_after="", release_window=""):
     actor_keys, actor_names = (None, None)
     if actor_id > 0:
         actor_keys, actor_names = _actor_scope(pool, uid, actor_id)
-    with pool.db.user_db() as c:
-        c.execute("BEGIN")
+    with _listing_read(pool, uid, search, only, actor_keys, actor_names, release_window) as (c, idx):
         from server.ingest.work_intake import filter_feed, filtered_counts
-        idx = index(pool, c, uid, search, only=only, actor_keys=actor_keys, actor_names=actor_names)
         from server.ingest.pick_scope import narrow, facets
         scope = narrow(idx, gap, discovered_after, release_window)
         badges = facets(c, uid, idx, state) if reveal is None and not only else {}

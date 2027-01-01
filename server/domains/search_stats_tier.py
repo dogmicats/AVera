@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import os
 import re
 import secrets
 import shutil
 import time
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -140,6 +142,12 @@ class SearchStatsTierService:
         self.backups_dir = Path(backups_dir)
         self.play_cache = play_cache
         self._storage_lock = threading.RLock()
+        # Readers of the last completed report must never wait for directory walks.
+        self._storage_state = threading.Lock()
+        self._storage_refreshing = False
+        self._storage_failed_until = 0.0
+        self._storage_cache_at = float("-inf")
+        self._storage_cache_val = storage.load_report(self.db.db_dir)
         self._stats_rebuild_lock = threading.Lock()
         self._pinyin_map: dict[str, tuple[str, str]] = {}
         self._builtin_aliases: list[tuple[str, str, str]] = []
@@ -2320,9 +2328,10 @@ class SearchStatsTierService:
     # ==================================================================
 
     def invalidate_storage_cache(self) -> None:
-        with self._storage_lock:
-            self._storage_cache_at = 0.0
+        with self._storage_lock, self._storage_state:
+            self._storage_cache_at = float("-inf")
             self._storage_cache_val = None
+            self._storage_failed_until = 0.0
 
     @staticmethod
     def _dir_stats(path: Path) -> tuple[int, int]:
@@ -2355,7 +2364,7 @@ class SearchStatsTierService:
                 continue
         return total, cnt
 
-    def _referenced_resource_keys(self) -> tuple[set[str], set[str]]:
+    def _referenced_resource_keys(self, *, summary_only: bool = False) -> tuple[set[str], set[str]]:
         """Collect EVERY active resource relative path & stem referenced by posters, fanart, stills, actor avatars, or overrides."""
         res_dir = self.assets_dir / "resources"
         prefixes = {
@@ -2370,6 +2379,9 @@ class SearchStatsTierService:
 
         ref_rels: set[str] = set()
         ref_stems: set[str] = set()
+        prefix_rules = [(prefix.lower(), len(prefix)) for prefix in prefixes]
+        # Keep the deletion path on its original pathlib semantics.
+        stem_of = storage.report_stem if summary_only else lambda value: Path(value).stem
 
         def _register(raw: Any) -> None:
             s = str(raw or "").strip().replace("\\", "/")
@@ -2378,21 +2390,21 @@ class SearchStatsTierService:
             if "/api/resources/" in s:
                 stem = s.split("/api/resources/")[-1].strip("/").split("?")[0]
                 if stem:
-                    ref_stems.add(Path(stem).stem.lower())
+                    ref_stems.add(stem_of(stem).lower())
                 return
             low = s.lower()
-            for pref in prefixes:
-                if low.startswith(pref.lower()):
-                    rel = s[len(pref):].lstrip("/")
+            for prefix, size in prefix_rules:
+                if low.startswith(prefix):
+                    rel = s[size:].lstrip("/")
                     if rel:
                         ref_rels.add(rel.lower())
-                        ref_stems.add(Path(rel).stem.lower())
+                        ref_stems.add(stem_of(rel).lower())
                     return
             if "/resources/" in low:
                 rel = low.split("/resources/", 1)[1].lstrip("/")
                 if rel:
                     ref_rels.add(rel)
-                    ref_stems.add(Path(rel).stem)
+                    ref_stems.add(stem_of(rel))
 
         with self.db.catalog_db() as cconn:
             for row in cconn.execute("SELECT poster_path, fanart_path, extrafanart_json FROM catalog_items"):
@@ -2421,41 +2433,9 @@ class SearchStatsTierService:
     def _scan_legacy_resources_split(self) -> dict[str, int]:
         """Split assets/resources into (protected referenced posters) vs (cleanable unreferenced still/orphan cache)."""
         res_dir = self.assets_dir / "resources"
-        if not res_dir.is_dir():
+        if storage.linked(res_dir) or not res_dir.is_dir():
             return {"ref_bytes": 0, "ref_files": 0, "cache_bytes": 0, "cache_files": 0}
-        ref_rels, ref_stems = self._referenced_resource_keys()
-        ref_b = 0
-        ref_n = 0
-        cache_b = 0
-        cache_n = 0
-        base_str = str(res_dir).replace("\\", "/").rstrip("/") + "/"
-        stack = [res_dir]
-        while stack:
-            cur = stack.pop()
-            try:
-                with os.scandir(cur) as it:
-                    for entry in it:
-                        try:
-                            if entry.is_dir(follow_symlinks=False):
-                                stack.append(Path(entry.path))
-                                continue
-                            if not entry.is_file(follow_symlinks=False):
-                                continue
-                            sz = entry.stat(follow_symlinks=False).st_size
-                            ep = entry.path.replace("\\", "/")
-                            rel = ep[len(base_str):].lower() if ep.startswith(base_str) else entry.name.lower()
-                            stem = Path(entry.name).stem.lower()
-                            if rel in ref_rels or stem in ref_stems:
-                                ref_b += sz
-                                ref_n += 1
-                            else:
-                                cache_b += sz
-                                cache_n += 1
-                        except OSError:
-                            continue
-            except OSError:
-                continue
-        return {"ref_bytes": ref_b, "ref_files": ref_n, "cache_bytes": cache_b, "cache_files": cache_n}
+        return storage.resource_totals(res_dir, *self._referenced_resource_keys(summary_only=True))
 
     def _storage_budgets(self) -> dict[str, int]:
         defaults = {
@@ -2483,6 +2463,54 @@ class SearchStatsTierService:
                 pass
         return defaults
 
+    def storage_preview(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        requested = time.monotonic()
+        with self._storage_state:
+            snapshot = self._storage_cache_val
+            expired = snapshot is None or requested - self._storage_cache_at >= 45.0 or self._storage_failed_until > 0
+            if not self._storage_refreshing and (force_refresh or expired):
+                if not force_refresh and requested < self._storage_failed_until:
+                    raise RuntimeError("空间统计暂时不可用，请稍后重新统计")
+                self._storage_refreshing = True
+                try:
+                    threading.Thread(target=self._refresh_storage, args=(requested,),
+                                     daemon=True, name="storage-report").start()
+                except RuntimeError:
+                    self._storage_refreshing = False
+                    raise
+            busy = self._storage_refreshing
+        result = dict(snapshot) if snapshot else {
+            "ok": True, "measured_at": None, "total_mb": None, "blocks": [], "kinds": [], "groups": [],
+        }
+        if snapshot and (expired or busy):
+            # Preserve the last totals, but never offer actions based on stale estimates.
+            result["blocks"] = result["kinds"] = [
+                {**block, "cleanable": False} for block in snapshot["blocks"]
+            ]
+            result["groups"] = [{**group, "action": "none",
+                                 "sub_items": [{**b, "cleanable": False} for b in group.get("sub_items", [])]}
+                                for group in snapshot["groups"]]
+        try:
+            disk = shutil.disk_usage(self.assets_dir)
+            result.update(free_mb=round(disk.free / storage.MIB, 1), disk_total_mb=round(disk.total / storage.MIB, 1))
+        except OSError:
+            result.pop("free_mb", None)
+        return {**result, "refreshing": busy, "stale": expired or busy}
+
+    def _refresh_storage(self, requested: float) -> None:
+        try:
+            with self._storage_lock:
+                # A synchronous legacy caller or cleanup may just have refreshed it.
+                if self._storage_cache_at < requested:
+                    self._storage_report(force_refresh=True)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Storage refresh failed (%s)", type(exc).__name__)
+            with self._storage_state:
+                self._storage_failed_until = time.monotonic() + 10.0
+        finally:
+            with self._storage_state:
+                self._storage_refreshing = False
+
     def storage_report(self, *, force_refresh: bool = False) -> dict[str, Any]:
         with self._storage_lock:
             return self._storage_report(force_refresh=force_refresh)
@@ -2494,33 +2522,40 @@ class SearchStatsTierService:
             return cached_val
 
         budgets = self._storage_budgets()
-        res_split = self._scan_legacy_resources_split()
-
-        # Combine both play-cache (real Settings.play_cache_dir) and legacy play_cache dir
-        play_b1, play_n1 = self._dir_stats(self.assets_dir / "play-cache")
-        play_b2, play_n2 = self._dir_stats(self.assets_dir / "play_cache")
-        photos_b1, photos_n1 = self._dir_stats(self.assets_dir / "photos")
-        photos_b2, photos_n2 = self._dir_stats(self.assets_dir / "actors")
-        stills_b, stills_n = self._dir_stats(self.assets_dir / "stills")
-        posters_b, posters_n = self._dir_stats(self.assets_dir / "posters")
-        img_proxy_b, img_proxy_n = self._dir_stats(self.assets_dir / "img_proxy_cache")
-        thumbs_b, thumbs_n = self._dir_stats(self.assets_dir / "thumbs")
-        frames_b, frames_n = self._dir_stats(self.assets_dir / "frames")
-        backup_b, backup_n = self._dir_stats(self.backups_dir)
-        sub_b, sub_n = self._dir_stats(self.assets_dir / "subtitles")
-        with self.db.catalog_db() as conn:
-            catalog, raw_b, raw_rows = storage.breakdown(conn)
-        with self.db.user_db() as conn:
-            user, _, _ = storage.breakdown(conn)
 
         def measure(paths):
             sizes = [self._dir_stats(path) for path in paths]
             return sum(b for b, _ in sizes), sum(n for _, n in sizes)
 
+        # Overlap the large artwork tree with one bounded lane for the other directories
+        # and database pages. The existing lock still serializes scans and maintenance.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="storage-resources") as worker:
+            resources = worker.submit(self._scan_legacy_resources_split)
+            # Combine both play-cache (real Settings.play_cache_dir) and legacy play_cache dir
+            play_b1, play_n1 = self._dir_stats(self.assets_dir / "play-cache")
+            play_b2, play_n2 = self._dir_stats(self.assets_dir / "play_cache")
+            photos_b1, photos_n1 = self._dir_stats(self.assets_dir / "photos")
+            photos_b2, photos_n2 = self._dir_stats(self.assets_dir / "actors")
+            stills_b, stills_n = self._dir_stats(self.assets_dir / "stills")
+            posters_b, posters_n = self._dir_stats(self.assets_dir / "posters")
+            img_proxy_b, img_proxy_n = self._dir_stats(self.assets_dir / "img_proxy_cache")
+            thumbs_b, thumbs_n = self._dir_stats(self.assets_dir / "thumbs")
+            frames_b, frames_n = self._dir_stats(self.assets_dir / "frames")
+            backup_b, backup_n = self._dir_stats(self.backups_dir)
+            sub_b, sub_n = self._dir_stats(self.assets_dir / "subtitles")
+            with self.db.catalog_db() as conn:
+                catalog, raw_b, raw_rows = storage.breakdown(conn)
+            with self.db.user_db() as conn:
+                user, _, _ = storage.breakdown(conn)
+
+            stale_b, stale_n = measure(storage.stale_backups(self.db.db_dir))
+            derived_b, derived_n = measure(self.assets_dir / name for name in storage.DERIVED)
+            models_b, models_n = measure([self.assets_dir / "models", self.db.db_dir / "r18dev"])
+            res_split = resources.result()
+
+        # The artwork reader can create temporary SQLite WAL/SHM files. Count
+        # after both report readers close, including any sidecars still in use.
         db_b, db_n = measure(storage.active_files(self.db))
-        stale_b, stale_n = measure(storage.stale_backups(self.db.db_dir))
-        derived_b, derived_n = measure(self.assets_dir / name for name in storage.DERIVED)
-        models_b, models_n = measure([self.assets_dir / "models", self.db.db_dir / "r18dev"])
 
         specs: list[dict[str, Any]] = [
             {
@@ -2808,8 +2843,12 @@ class SearchStatsTierService:
             "stale_play_dirs": [],
             "free_mb": free_mb,
         }
-        self._storage_cache_at = time.monotonic()
-        self._storage_cache_val = report
+        report["measured_at"] = utc_now_iso()
+        with self._storage_state:
+            self._storage_cache_at = time.monotonic()
+            self._storage_cache_val = report
+            self._storage_failed_until = 0.0
+        storage.save_report(self.db.db_dir, report)
         return report
 
     def update_storage_budget(self, key: str, mb: int) -> dict[str, Any]:
@@ -3006,13 +3045,133 @@ class SearchStatsTierService:
             fh.write(f"\n===== {utc_now_iso()} =====\n{payload}\n")
         return {"ok": True, "bytes": len(payload)}
 
-    def get_update_manifest(self) -> dict[str, Any]:
+    def harmony_release_dir(self) -> Path:
+        override = os.environ.get("AVERA_HARMONY_RELEASE_DIR", "").strip()
+        if override:
+            return Path(override)
+        in_assets = self.assets_dir / "releases" / "harmony"
+        if (in_assets / "harmony.json").exists():
+            return in_assets
+        in_parent = self.db.db_dir.parent / "releases" / "harmony"
+        if (in_parent / "harmony.json").exists():
+            return in_parent
+        return in_assets
+
+    def resolve_harmony_release(self) -> dict[str, Any] | None:
+        """Locate and validate a locally staged HarmonyOS (.hap) client package if present."""
+        import hashlib
+        import stat
+
+        rdir = self.harmony_release_dir()
+        meta_path = rdir / "harmony.json"
+        if not meta_path.exists():
+            return None
+        try:
+            rdir_real = rdir.resolve(strict=True)
+            st_meta = meta_path.lstat()
+            if not stat.S_ISREG(st_meta.st_mode) or not (0 < st_meta.st_size <= 32768):
+                return None
+            if meta_path.resolve(strict=True) != rdir_real / "harmony.json":
+                return None
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict):
+                return None
+            digest = str(meta.get("sha256") or "").strip().lower()
+            version = str(meta.get("version") or "").strip()
+            size = int(meta.get("size") or 0)
+            code = max(0, int(meta.get("code") or 0))
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                return None
+            if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?", version) or version == "0.0.0":
+                return None
+            if not (1 <= size <= 512 * 1024 * 1024):
+                return None
+            hap_path = rdir / f"{digest}.hap"
+            st_hap = hap_path.lstat()
+            if not stat.S_ISREG(st_hap.st_mode) or st_hap.st_size != size:
+                return None
+            if hap_path.resolve(strict=True) != rdir_real / f"{digest}.hap":
+                return None
+            with hap_path.open("rb") as fh:
+                if fh.read(4) != b"PK\x03\x04":
+                    return None
+            return {
+                "version": version,
+                "code": code,
+                "size": size,
+                "sha256": digest,
+                "published_at": str(meta.get("published_at") or "").strip()[:40],
+                "notes": str(meta.get("notes") or "").strip()[:1600],
+                "min_server": str(meta.get("min_server") or "0.3.5").strip()[:40],
+                "path": hap_path,
+                "mtime_ns": st_hap.st_mtime_ns,
+            }
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def verify_harmony_package(self, digest: str) -> dict[str, Any] | None:
+        import hashlib
+
+        if not re.fullmatch(r"[0-9a-f]{64}", (digest or "").strip().lower()):
+            return None
+        rel = self.resolve_harmony_release()
+        if not rel or rel["sha256"] != digest.lower():
+            return None
+        cache = getattr(self, "_verified_hap_stamp", None)
+        stamp = (str(rel["path"]), rel["size"], rel["mtime_ns"], rel["sha256"])
+        if cache != stamp:
+            with rel["path"].open("rb") as fh:
+                actual = hashlib.file_digest(fh, "sha256").hexdigest().lower()
+            if actual != rel["sha256"]:
+                return None
+            self._verified_hap_stamp = stamp
+        return rel
+
+    @staticmethod
+    def safe_request_origin(scheme: str, host_header: str, fallback_base: str = "") -> str:
+        clean_scheme = "https" if (scheme or "").strip().lower() == "https" else "http"
+        host = (host_header or "").strip()
+        if host and re.fullmatch(r"[A-Za-z0-9._-]+(?::\d{1,5})?|\[[0-9A-Fa-f:]+\](?::\d{1,5})?", host):
+            return f"{clean_scheme}://{host}"
+        return (fallback_base or "").rstrip("/")
+
+    def get_update_manifest(self, *, origin: str = "", signer: Any = None) -> dict[str, Any]:
         """Read-only version check manifest (NEVER runs host self-upgrade scripts or touches docker.sock)."""
         custom = os.environ.get("AVERA_UPDATE_MANIFEST", "").strip()
         if custom and Path(custom).is_file():
             return json.loads(Path(custom).read_text(encoding="utf-8"))
+        rel = self.resolve_harmony_release()
+        if rel is not None:
+            dl_path = f"/api/user/update/harmony/{rel['sha256']}"
+            signed_path = signer.signed_stream_url(dl_path, ttl_sec=7200) if signer is not None else dl_path
+            full_url = f"{origin.rstrip('/')}{signed_path}" if origin else signed_path
+            out: dict[str, Any] = {
+                "server": {"version": VERSION, "channel": "private-milestone"},
+                "client": {
+                    "available": True,
+                    "version": rel["version"],
+                    "code": rel["code"],
+                    "min_server": rel["min_server"],
+                    "url": full_url,
+                    "size": rel["size"],
+                    "sha256": rel["sha256"],
+                    "notes": rel["notes"] or f"鸿蒙客户端 {rel['version']} 安装包已就绪，可直接下载并另存到手机安装。",
+                },
+                "checked_at": utc_now_iso(),
+            }
+            if rel["published_at"]:
+                out["published_at"] = rel["published_at"]
+            return out
         return {
             "server": {"version": VERSION, "channel": "private-milestone"},
-            "client": {"version": VERSION, "min_server": "0.3.0-m3", "notes": "请通过 Docker 镜像或 Release 包更新。"},
+            "client": {
+                "available": False,
+                "version": "0.0.0",
+                "min_server": "0.3.5",
+                "url": "",
+                "size": 0,
+                "sha256": "",
+                "notes": "当前服务器暂未放入鸿蒙客户端安装包；如需升级客户端请从发布渠道获取。",
+            },
             "checked_at": utc_now_iso(),
         }

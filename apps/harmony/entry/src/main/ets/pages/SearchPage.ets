@@ -452,9 +452,6 @@ struct SearchPage {
     this.loadCollections();
     // 版本号决定「提示」与「放宽」开不开；一次 ping 就够，别等用到时才问
     this.probeVersion();
-    // 探测可选的二次解读，不改模式，也不重放搜索。
-    this.probeAiConfig();
-    this.probeVisionOnboard();
     // 优先秒读预取缓存，再异步拉取最新个性化推荐词（零白屏闪烁）
     const cachedRec: string | undefined = AppStorage.get<string>('amaneSearchRecJson');
     if (cachedRec !== undefined && cachedRec.length > 2) {
@@ -839,7 +836,7 @@ struct SearchPage {
 
   private async probeVisionOnboard(): Promise<void> {
     try {
-      const raw: string = await httpGet(`${Store.I.user}/api/user/vision/engine`, Store.I.token);
+      const raw: string = await httpGet(`${Store.I.user}/api/user/vision/engine?onboarding_only=1`, Store.I.token);
       const obj = JSON.parse(raw) as Record<string, Object>;
       this.veNeedOnboard = obj.need_onboarding === true;
       const hw = obj.hardware as Record<string, Object> | undefined;

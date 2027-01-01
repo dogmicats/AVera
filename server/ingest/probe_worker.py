@@ -20,7 +20,8 @@ _current = contextvars.ContextVar("local_media_probe", default=None)
 def run(argv, **opts):
     worker = _current.get()
     if worker is None:
-        return subprocess.run(argv, **opts)
+        from server.media import isolated_run
+        return isolated_run.run(argv, **opts)
     return worker.call(argv, opts["timeout"])
 
 

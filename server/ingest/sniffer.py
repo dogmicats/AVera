@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from itertools import islice, zip_longest
 from typing import Any
-from urllib.parse import parse_qs, quote_plus, unquote, urlsplit
+from urllib.parse import parse_qs, parse_qsl, quote_plus, unquote, urlencode, urlsplit
 from xml.sax.saxutils import escape
 
 import httpx
@@ -22,7 +22,7 @@ import httpx
 from server.plugins.site_adapters import sites
 
 from server.config import ProxyRouter
-from server.db.canonical import code_matches_text, code_search_variants, extract_version_tags, normalize_number
+from server.db.canonical import code_matches_text, code_search_variants, codes_equivalent, extract_version_tags, normalize_number
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.scraper.quality import quality_score_of
 
@@ -157,16 +157,57 @@ def parse_javbus_ajax_magnets_html(html: str, target_canonical_key: str) -> list
     return out
 
 
+_JDB_COVER_ID_RE = re.compile(r"jdbstatic\.com/(?:covers|thumbs)/[A-Za-z0-9]+/([A-Za-z0-9]{4,12})(?:_b)?\.", re.I)
+_JDB_DETAIL_ID_RE = re.compile(r"(?:javdb[^/]*/v/|^/v/)([A-Za-z0-9]{4,12})(?:$|[/?#\"'\s])", re.I)
+
+
+def _compact_magnet_trackers(uri: str, max_trackers: int = 16) -> str:
+    """Cap redundant &tr= tracker params while keeping xt/dn/xl verbatim so <=96-field parsers accept every magnet."""
+    raw = (uri or "").strip()
+    if not raw.lower().startswith("magnet:?"):
+        return raw
+    q_part = raw[8:].split("#", 1)[0]
+    try:
+        pairs = parse_qsl(q_part, keep_blank_values=False, max_num_fields=512)
+    except ValueError:
+        return raw
+    if len(pairs) <= 40:
+        return raw
+    kept: list[tuple[str, str]] = []
+    seen_tr: set[str] = set()
+    for k, v in pairs:
+        if k.lower() == "tr":
+            if len(seen_tr) >= max_trackers or v in seen_tr:
+                continue
+            seen_tr.add(v)
+        kept.append((k, v))
+    return "magnet:?" + urlencode(kept, safe=":/[]")
+
+
 def _resource_tags(fname: str) -> list[str]:
     tags = list(extract_version_tags(fname))
     if ("中字" in fname or "字幕" in fname) and "中字" not in tags:
         tags.append("中字")
-    if ("破解" in fname or "无码" in fname) and "破解" not in tags:
+    if ("破解" in fname or "无码" in fname) and "破解" not in tags and "LTX" not in tags:
         tags.append("破解")
     return tags
 
 
-def parse_resource_links(raw_text: str, target_canonical_key: str, *, minimum: int = MIN_VIDEO_BYTES) -> list[dict[str, Any]]:
+def _extract_conflicting_codes(text: str, target_ck: str) -> list[str]:
+    if not text or not target_ck:
+        return []
+    from server.ingest.pool import extract_all_numbers
+    return [c for c in extract_all_numbers(text) if c and not codes_equivalent(c, target_ck)]
+
+
+def parse_resource_links(
+    raw_text: str,
+    target_canonical_key: str,
+    *,
+    minimum: int = MIN_VIDEO_BYTES,
+    allow_unnumbered: bool = False,
+    conflicts_out: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """Extract, validate, denoise, and rank Magnet & ED2K links matching `target_canonical_key`."""
     ck = normalize_number(target_canonical_key)
     compact = ck.replace("-", "").upper()
@@ -183,16 +224,22 @@ def parse_resource_links(raw_text: str, target_canonical_key: str, *, minimum: i
         fsize = int(m.group(2))
         if fsize < minimum or fname.lower().endswith((".exe", ".bat", ".apk", ".scr", ".url")):
             continue
+        fname_title = fname
         if compact and not code_matches_text(ck, fname):
-            continue
+            others = _extract_conflicting_codes(fname, ck)
+            if conflicts_out is not None and others:
+                conflicts_out.extend(others)
+            if not allow_unnumbered or others:
+                continue
+            fname_title = f"{ck} {fname}".strip() if ck else fname
         seen.add(uri)
         position[uri] = m.start()
-        vtags = _resource_tags(fname)
+        vtags = _resource_tags(fname_title)
         sc, lbl = quality_score_of(vtags, fsize)
         badges = sorted(set(vtags + ["ED2K"]))
         out.append(_format_link_entry({
             "protocol": "ed2k",
-            "title": fname,
+            "title": fname_title,
             "uri": uri,
             "file_size": fsize,
             "badges": badges,
@@ -201,7 +248,7 @@ def parse_resource_links(raw_text: str, target_canonical_key: str, *, minimum: i
         }))
 
     for m in _MAGNET_RE.finditer(raw_text or ""):
-        uri = m.group(0).replace("&amp;", "&")
+        uri = _compact_magnet_trackers(m.group(0).replace("&amp;", "&"))
         btih_m = re.search(r"xt=urn:btih:([A-Za-z0-9]{32,40})", uri, re.I)
         btih = btih_m.group(1).lower() if btih_m else uri
         if uri in seen or btih in seen_btih:
@@ -214,17 +261,23 @@ def parse_resource_links(raw_text: str, target_canonical_key: str, *, minimum: i
         fsize = int(xl_m.group(1)) if xl_m else 0
         if fsize and fsize < minimum:
             continue
+        fname_title = fname
         if dn_m and compact and not code_matches_text(ck, fname):
-            continue
+            others = _extract_conflicting_codes(fname, ck)
+            if conflicts_out is not None and others:
+                conflicts_out.extend(others)
+            if not allow_unnumbered or others:
+                continue
+            fname_title = f"{ck} {fname}".strip() if ck else fname
         seen.add(uri)
         seen_btih.add(btih)
         position[uri] = m.start()
-        vtags = _resource_tags(fname)
+        vtags = _resource_tags(fname_title)
         sc, lbl = quality_score_of(vtags, fsize)
         badges = sorted(set(vtags + ["Magnet"]))
         out.append(_format_link_entry({
             "protocol": "magnet",
-            "title": fname,
+            "title": fname_title,
             "uri": uri,
             "file_size": fsize,
             "badges": badges,
@@ -600,27 +653,123 @@ class ResourceSnifferService:
                 kw["proxy"] = px
         return kw
 
-    def _sniff_javdb(self, ck: str, headers: dict[str, str], timeout_sec: float) -> tuple[list[str], dict[str, Any]]:
-        """Query JavDB search → exact detail page `/v/<id>` → `#magnets-content`."""
+    def _resolve_known_javdb_id(self, ck: str, user_id: int = 1) -> str:
+        """Recover known JavDB `/v/<id>` from stored source URLs or jdbstatic cover tokens (bypasses /search login wall)."""
+        def _scan(txt: str) -> str:
+            if not txt:
+                return ""
+            m1 = _JDB_DETAIL_ID_RE.search(txt)
+            if m1:
+                return m1.group(1)
+            m2 = _JDB_COVER_ID_RE.search(txt)
+            if m2:
+                return m2.group(1)
+            return ""
+
+        try:
+            with self.db.user_db() as uconn:
+                for (mj,) in uconn.execute(
+                    "SELECT meta_json FROM subscription_pool_items WHERE user_id=? AND canonical_key=?",
+                    (user_id, ck),
+                ):
+                    if found := _scan(mj or ""):
+                        return found
+                row_pw = uconn.execute(
+                    "SELECT fields_json FROM personal_works WHERE user_id=? AND canonical_key=?",
+                    (user_id, ck),
+                ).fetchone()
+                if row_pw and (found := _scan(row_pw[0] or "")):
+                    return found
+                for (rmj,) in uconn.execute(
+                    "SELECT meta_json FROM radar_items WHERE user_id=? AND canonical_key=?",
+                    (user_id, ck),
+                ):
+                    if found := _scan(rmj or ""):
+                        return found
+        except Exception:
+            pass
+        try:
+            with self.db.catalog_db() as cconn:
+                row_ci = cconn.execute(
+                    "SELECT external_ids_json, poster_path FROM catalog_items WHERE canonical_key=?",
+                    (ck,),
+                ).fetchone()
+                if row_ci:
+                    try:
+                        ext = json.loads(row_ci[0] or "{}")
+                        if isinstance(ext, dict) and isinstance(ext.get("javdb"), str):
+                            jval = ext["javdb"].strip()
+                            if re.fullmatch(r"[A-Za-z0-9]{4,12}", jval):
+                                return jval
+                            if found := _scan(jval):
+                                return found
+                    except (TypeError, ValueError):
+                        pass
+                    if found := _scan(f"{row_ci[0] or ''} {row_ci[1] or ''}"):
+                        return found
+                row_sc = cconn.execute(
+                    "SELECT payload_json FROM scrape_raw_cache WHERE source_id='javdb' AND canonical_key=? LIMIT 1",
+                    (ck,),
+                ).fetchone()
+                if row_sc and (found := _scan(row_sc[0] or "")):
+                    return found
+        except Exception:
+            pass
+        return ""
+
+    def _sniff_javdb(self, ck: str, headers: dict[str, str], timeout_sec: float, *, user_id: int = 1) -> tuple[list[str], dict[str, Any]]:
+        """Query known JavDB `/v/<id>` directly when available, else `/search` (with `/video_codes/<PREFIX>` fallback on login wall)."""
         view = sites(self.db)
         origin = view.origin("javdb")
         search_url = view.url("javdb", f"{origin}/search?q={quote_plus(ck)}&f=all")
         compact = ck.replace("-", "").upper()
         jdb_headers = {**headers, "Cookie": "over18=1; locale=zh", "Referer": origin + "/"}
+        known_id = self._resolve_known_javdb_id(ck, user_id=user_id)
         try:
             opts = view.client_options("javdb", search_url, self._make_client_kw(search_url, timeout_sec))
             with httpx.Client(**opts) as client:
+                if known_id:
+                    direct_url = view.url("javdb", f"{origin}/v/{known_id}")
+                    dr = client.get(direct_url, headers=jdb_headers)
+                    if dr.status_code == 200 and dr.text:
+                        dpage = view.page("javdb", direct_url, dr.text)
+                        if code_matches_text(ck, dpage):
+                            mags = parse_javdb_magnets_html(dpage, ck)
+                            return mags, {"url": direct_url, "source": "javdb", "status": 200, "found": len(mags)}
+
                 r = client.get(search_url, headers=jdb_headers)
-                if r.status_code != 200 or not r.text:
-                    return [], {"url": search_url, "source": "javdb", "status": r.status_code, "empty": not r.text}
+                loc = str(r.headers.get("location") or "")
+                login_walled = (
+                    (r.status_code in (301, 302, 303, 307, 308) and "/login" in loc)
+                    or "/login" in str(r.url)
+                    or (r.status_code == 200 and "<title> 登入" in (r.text or "")[:1200])
+                )
                 detail_href = ""
-                page = view.page("javdb", search_url, r.text)
-                for card_m in re.finditer(r'<a[^>]+href=["\'](/v/[A-Za-z0-9]+)["\'][^>]*>(.*?)</a>', page, re.S | re.I):
-                    href = card_m.group(1)
-                    body_txt = _clean_html_text(card_m.group(2))
-                    if compact and code_matches_text(ck, body_txt):
-                        detail_href = href
-                        break
+                if not login_walled:
+                    if r.status_code != 200 or not r.text:
+                        return [], {"url": search_url, "source": "javdb", "status": r.status_code, "empty": not r.text}
+                    page = view.page("javdb", search_url, r.text)
+                    for card_m in re.finditer(r'<a[^>]+href=["\'](/v/[A-Za-z0-9]+)["\'][^>]*>(.*?)</a>', page, re.S | re.I):
+                        href = card_m.group(1)
+                        body_txt = _clean_html_text(card_m.group(2))
+                        if compact and code_matches_text(ck, body_txt):
+                            detail_href = href
+                            break
+                else:
+                    # Public code-prefix directory `/video_codes/<PREFIX>` stays open without login for recent titles
+                    pfx_m = re.match(r"^([A-Z]{2,8})-\d{2,5}$", ck)
+                    if pfx_m:
+                        pfx_url = view.url("javdb", f"{origin}/video_codes/{pfx_m.group(1)}")
+                        pr = client.get(pfx_url, headers=jdb_headers)
+                        if pr.status_code == 200 and pr.text:
+                            ppage = view.page("javdb", pfx_url, pr.text)
+                            for card_m in re.finditer(r'<a[^>]+href=["\'](/v/[A-Za-z0-9]+)["\'][^>]*>(.*?)</a>', ppage, re.S | re.I):
+                                if compact and code_matches_text(ck, _clean_html_text(card_m.group(2))):
+                                    detail_href = card_m.group(1)
+                                    break
+                    if not detail_href:
+                        return [], {"url": search_url, "source": "javdb", "status": 403, "error": "JavDB 搜索页需要登录。"}
+
                 if not detail_href:
                     return [], {"url": search_url, "source": "javdb", "status": 200, "matched": False}
                 detail_url = view.url("javdb", origin + detail_href)
@@ -685,8 +834,8 @@ class ResourceSnifferService:
         timeout_sec: float = 10.0,
         user_id: int = 1,
     ) -> dict[str, Any]:
-        """Active on-demand Magnet/ED2K sniffer (JavDB + JavBus AJAX + Sukebei RSS) with proxy & unreleased guard."""
-        if source and (extra_urls or (source not in {"javdb", "javbus", "sukebei"} and source not in self._plugin_sniffers)):
+        """Active on-demand Magnet/ED2K sniffer (JavDB + JavBus AJAX + Sukebei RSS + BT4G DHT RSS) with proxy & unreleased guard."""
+        if source and (extra_urls or (source not in {"javdb", "javbus", "sukebei", "bt4g"} and source not in self._plugin_sniffers)):
             raise ValueError("不支持该来源。")
         ck = normalize_number(canonical_key) or canonical_key.strip().upper()
         rel = (release_date or self._lookup_release_date(ck) or "").strip()
@@ -715,26 +864,27 @@ class ResourceSnifferService:
         }
         view = sites(self.db)
 
-        def feed(url):
-            key = "custom" if extra_urls else "sukebei"
+        def feed(url, source_key: str = "sukebei"):
+            key = "custom" if extra_urls else source_key
             parts = []
             try:
                 options = self._make_client_kw(url, timeout_sec)
                 if not extra_urls:
-                    options = view.client_options("sukebei", url, options)
+                    options = view.client_options(source_key, url, options)
                 with httpx.Client(**options) as client:
                     r = client.get(url, headers=headers)
                 if r.status_code == 200 and r.text:
                     if not extra_urls and not re.search(r"<(?:rss|feed|rdf:RDF)\b", r.text, re.I):
                         return [], {"url": url, "source": key, "status": 200, "error": "没有读到索引内容。"}
-                    parts.append(r.text)
-                    # Convert Sukebei RSS <nyaa:infoHash> + <title> + <nyaa:size> into magnet URIs cleanly!
+                    # Enrich RSS <item> nodes: support both Sukebei <nyaa:infoHash> and BT4G <link>magnet:?...</link>
+                    has_enriched = False
                     for item_m in re.finditer(r"<item>(.*?)</item>", r.text, re.S):
                         blk = item_m.group(1)
-                        ih = re.search(r"<nyaa:infoHash>([A-Fa-f0-9]{40})</nyaa:infoHash>", blk)
                         tt = re.search(r"<title>(.*?)</title>", blk, re.S)
-                        if ih and tt:
-                            dn = quote_plus(tt.group(1).strip())
+                        raw_title = html.unescape(re.sub(r"^<!\[CDATA\[|\]\]>$", "", (tt.group(1) if tt else "").strip())).strip()
+                        ih = re.search(r"<nyaa:infoHash>([A-Fa-f0-9]{40})</nyaa:infoHash>", blk)
+                        if ih and raw_title:
+                            dn = quote_plus(raw_title)
                             sz_m = re.search(r"<nyaa:size>([\d.]+)\s*(GiB|MiB|GB|MB)</nyaa:size>", blk, re.I)
                             xl_part = ""
                             if sz_m:
@@ -743,6 +893,20 @@ class ResourceSnifferService:
                                 mult = 1024**3 if unit in ("gib", "gb") else 1024**2
                                 xl_part = f"&xl={int(val * mult)}"
                             parts.append(f"magnet:?xt=urn:btih:{ih.group(1).lower()}&dn={dn}{xl_part}")
+                            has_enriched = True
+                            continue
+                        mag_m = _MAGNET_RE.search(html.unescape(blk))
+                        if mag_m:
+                            m_uri = _compact_magnet_trackers(mag_m.group(0))
+                            if raw_title and "dn=" not in m_uri.lower():
+                                m_uri += f"&dn={quote_plus(raw_title)}"
+                            fsize = _parse_size_to_bytes(_clean_html_text(blk))
+                            if fsize >= MIN_VIDEO_BYTES and "xl=" not in m_uri.lower():
+                                m_uri += f"&xl={fsize}"
+                            parts.append(m_uri)
+                            has_enriched = True
+                    if not has_enriched:
+                        parts.append(r.text)
                 return parts, {"url": url, "source": key, "status": r.status_code, "empty": not r.text}
             except Exception:
                 return [], {"url": url, "source": key, "status": 0, "error": "暂时连不上这个来源。"}
@@ -750,20 +914,32 @@ class ResourceSnifferService:
         def lookup(key):
             try:
                 variants = code_search_variants(ck, max_variants=2) or [ck]
-                if key == "sukebei":
+                if key in ("sukebei", "bt4g"):
                     all_parts: list[str] = []
                     last_check: dict[str, Any] = {"source": key, "status": 0}
+                    origin_u = view.origin(key)
                     for vq in variants:
-                        parts, check = feed(view.url(key, f"https://sukebei.nyaa.si/?page=rss&q={quote_plus(vq)}&c=2_2"))
+                        target_u = (
+                            f"{origin_u}/?page=rss&q={quote_plus(vq)}"
+                            if key == "sukebei"
+                            else f"{origin_u}/search?q={quote_plus(vq)}&page=rss"
+                        )
+                        parts, check = feed(view.url(key, target_u), source_key=key)
                         all_parts.extend(parts)
                         last_check = check
                         if len(variants) > 1 and parts and parse_resource_links("\n".join(parts), ck):
                             break
                     return all_parts, last_check
-                fn = self._sniff_javdb if key == "javdb" else self._sniff_javbus
-                mags, check = fn(variants[0], headers, timeout_sec)
+                if key == "javdb":
+                    mags, check = self._sniff_javdb(variants[0], headers, timeout_sec, user_id=user_id)
+                    if not mags and len(variants) > 1:
+                        alt_mags, alt_check = self._sniff_javdb(variants[1], headers, timeout_sec, user_id=user_id)
+                        if alt_mags:
+                            return alt_mags, alt_check
+                    return mags, check
+                mags, check = self._sniff_javbus(variants[0], headers, timeout_sec)
                 if not mags and len(variants) > 1:
-                    alt_mags, alt_check = fn(variants[1], headers, timeout_sec)
+                    alt_mags, alt_check = self._sniff_javbus(variants[1], headers, timeout_sec)
                     if alt_mags:
                         return alt_mags, alt_check
                 return mags, check
@@ -801,7 +977,7 @@ class ResourceSnifferService:
         elif source:
             responses = [lookup_plugin(source) if source in self._plugin_sniffers else lookup(source)]
         else:
-            all_keys = [("builtin", k) for k in ("javdb", "javbus", "sukebei")] + [("plugin", k) for k in plugin_keys]
+            all_keys = [("builtin", k) for k in ("javdb", "javbus", "sukebei", "bt4g")] + [("plugin", k) for k in plugin_keys]
             with ThreadPoolExecutor(max_workers=min(6, max(3, len(all_keys)))) as pool:
                 responses = list(
                     pool.map(
@@ -878,10 +1054,11 @@ class ResourceSnifferService:
         release_date: str = "",
         user_id: int = 1,
         connection=None,
+        manual_paste: bool = False,
     ) -> dict[str, Any]:
         ck = normalize_number(canonical_key) or canonical_key
-        # Skip unreleased films (anti-empty-request guard)
-        if release_date and len(release_date) >= 10:
+        # Skip unreleased films (anti-empty-request guard), unless the user explicitly pasted a live link
+        if not manual_paste and release_date and len(release_date) >= 10:
             try:
                 if dt.date.fromisoformat(release_date[:10]) > dt.date.today():
                     return {
@@ -896,7 +1073,13 @@ class ResourceSnifferService:
                 pass
 
         blob = "\n".join(raw_text_or_links) if isinstance(raw_text_or_links, list) else str(raw_text_or_links or "")
-        parsed = parse_resource_links(blob, ck)
+        conflicts: list[str] = []
+        parsed = parse_resource_links(
+            blob,
+            ck,
+            allow_unnumbered=bool(manual_paste),
+            conflicts_out=conflicts if manual_paste else None,
+        )
         now = utc_now_iso()
         with (nullcontext(connection) if connection is not None else self.db.user_db()) as uconn:
             for r in parsed:
@@ -913,11 +1096,18 @@ class ResourceSnifferService:
                         r["file_size"],
                         json.dumps(r["badges"], ensure_ascii=False),
                         r["quality_score"],
-                        source_plugin,
+                        "manual_paste" if manual_paste else source_plugin,
                         now,
                         now,
                     ),
                 )
+        extra: dict[str, Any] = {}
+        if manual_paste:
+            extra["conflicting_codes"] = list(dict.fromkeys(conflicts))
+            if parsed and connection is None:
+                all_items = self.list_resources(ck, limit=24, user_id=user_id)
+                self.record_sniff_check(user_id, ck, len(all_items), "found", now)
+                extra["all_items"] = all_items
         return {
             "ok": True,
             "canonical_key": ck,
@@ -925,6 +1115,7 @@ class ResourceSnifferService:
             "top_resources": parsed[:3],
             "links": parsed[:8],
             "items": parsed[:8],
+            **extra,
         }
 
     def list_resources(self, canonical_key: str, *, limit: int = 24, user_id: int = 1) -> list[dict[str, Any]]:

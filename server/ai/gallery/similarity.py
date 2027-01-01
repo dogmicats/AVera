@@ -29,8 +29,9 @@ def _index(ctx, photos):
     # Reuse only the exact object produced by the scoped library cache.
     with _LOCK:
         index = getattr(ctx.vision, "_picture_neighbours", None)
-        if index is not None and index[0] is photos:
-            return index[1:]
+        version = ctx.db.version("still_embeddings")
+        if index is not None and index[0] is photos and index[1] == version:
+            return index[2:]
         rows = defaultdict(dict)
         lookup = {}
         for pid, model, blob in library.vectors(ctx, photos):
@@ -45,7 +46,7 @@ def _index(ctx, photos):
             if still_index.np is not None:
                 matrix = still_index.np.asarray(matrix, dtype="float32")
             grids[space] = (ids, {k: i for i, k in enumerate(ids)}, matrix)
-        ctx.vision._picture_neighbours = (photos, lookup, grids)
+        ctx.vision._picture_neighbours = (photos, version, lookup, grids)
         return lookup, grids
 
 

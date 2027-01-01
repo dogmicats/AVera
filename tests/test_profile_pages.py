@@ -32,3 +32,35 @@ def test_profile_visibility_and_paging(api, monkeypatch):
     assert client.get("/api/user/history?unfinished=1").json()["total"] == 120
     assert client.get("/api/user/history?q=list-000").json()["total"] == 0
     assert client.get("/api/user/history?q=%25").json()["total"] == 0
+
+
+def test_personal_join_scales_with_owned_keys_not_unrelated_works(api):
+    from server.compat.router import _visible_personal_page
+
+    _, ctx = api
+    fill(ctx)
+    with ctx.db.user_db() as u:
+        u.execute("INSERT INTO personal_works(id,user_id,canonical_key,first_origin,created_at,updated_at) "
+                  "VALUES(?,1,'PERSONAL-123','local','today','today')", (1 << 46,))
+        u.executemany("INSERT INTO favorites(user_id,canonical_key,created_at) VALUES(1,?, '2026-01-01')",
+                      [('PERSONAL-123',), ('REMOVED-KEY',)])
+
+    def read():
+        with ctx.db.catalog_for_user(1) as conn:
+            ticks = []
+            conn.set_progress_handler(lambda: ticks.append(1), 100)
+            n, items = _visible_personal_page(conn, 1, None, limit=1, offset=0)
+            assert n == 123 and items[0]["canonical_key"] == "PERSONAL-123"
+            n, recent = _visible_personal_page(conn, 1, {"sample"}, history=True, unfinished=True,
+                                               limit=12, offset=0, count=False)
+            assert n is None and len(recent) == 12 and recent[0]["canonical_key"] == "LIST-001"
+            n, items = _visible_personal_page(conn, 1, set(), limit=1, offset=0)
+            assert (n, items) == (0, [])
+            return len(ticks)
+
+    before = read()
+    with ctx.db.user_db() as u:
+        u.executemany("INSERT INTO personal_works(id,user_id,canonical_key,first_origin,created_at,updated_at) "
+                      "VALUES(?,1,?,'local','today','today')",
+                      [((1 << 46) + i, f"OTHER-{i}") for i in range(1, 3001)])
+    assert read() < 2 * before

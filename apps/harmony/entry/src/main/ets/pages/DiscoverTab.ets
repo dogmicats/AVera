@@ -2,6 +2,8 @@ import { router } from '@kit.ArkUI';
 import { httpPost } from '../common/Http';
 import { Store } from '../common/Store';
 import { Theme } from '../common/Theme';
+import { image } from '@kit.ImageKit';
+import { GalleryPreviewItem as GalleryCardItem, galleryPreview, galleryOutfitCards, isPrivateGallery, GalleryRequest } from '../common/GalleryRequest';
 import { NavBarWatch } from '../common/NavBarWatch';
 import { GlassBox, GlassIcon, PageTitle } from '../view/GlassKit';
 import { TonightLauncher } from '../view/Tonight';
@@ -10,22 +12,51 @@ import {
   fetchAnalyzedFilmsEx, fetchPlotTags
 } from '../common/ChaptersApi';
 
-interface GalleryCardItem {
-  id?: string;
-  term?: string;
-  name?: string;
-  count?: number;
-  cover?: string;
-  covers?: string[];
-  photo?: string;
-  image?: string;
-}
-
-interface GalleryBrowseResp {
-  cards?: GalleryCardItem[];
-  groups?: GalleryCardItem[];
-  items?: GalleryCardItem[];
-  terms?: GalleryCardItem[];
+@Component
+export struct GalleryPhoto {
+  @Prop @Watch('reset') src: string = '';
+  @State picture: image.PixelMap | undefined = undefined;
+  private loader: GalleryRequest = new GalleryRequest();
+  private visible: boolean = false;
+  aboutToDisappear(): void {
+    this.visible = false;
+    this.clear();
+  }
+  private clear(): void {
+    this.picture = undefined;
+    this.loader.cancel();
+  }
+  private load(): void {
+    if (this.visible && isPrivateGallery(this.src)) {
+      this.loader.start(this.src, (map: image.PixelMap | undefined): void => { this.picture = map; });
+    }
+  }
+  reset(): void {
+    this.clear();
+    this.load();
+  }
+  build() {
+    Stack() {
+      if (this.src.length > 0 && !isPrivateGallery(this.src)) {
+        Image(this.src).width('100%').height('100%').objectFit(ImageFit.Cover)
+      } else if (this.picture !== undefined) {
+        Image(this.picture).width('100%').height('100%').objectFit(ImageFit.Cover)
+      }
+    }
+    .width('100%').height('100%').backgroundColor(Theme.CARD_HI)
+    .onVisibleAreaChange([0.0], (_isVisible: boolean, currentRatio: number): void => {
+      const shown: boolean = currentRatio > 0;
+      if (shown === this.visible) {
+        return;
+      }
+      this.visible = shown;
+      if (shown) {
+        this.load();
+      } else {
+        this.clear();
+      }
+    })
+  }
 }
 
 interface DiscoverShortcut {
@@ -99,6 +130,7 @@ export struct DiscoverTab {
   }
 
   private async loadGallery(): Promise<void> {
+    const session = Store.I.captureSession();
     try {
       const raw: string = await httpPost(
         `${Store.I.user}/api/v1/gallery/browse`,
@@ -106,13 +138,9 @@ export struct DiscoverTab {
         JSON.stringify({ view: 'outfit', limit: 12 }),
         15000
       );
-      const res: GalleryBrowseResp = JSON.parse(raw) as GalleryBrowseResp;
-      const list: GalleryCardItem[] = res.terms !== undefined && Array.isArray(res.terms) && res.terms.length > 0
-        ? res.terms
-        : (res.cards !== undefined && Array.isArray(res.cards) && res.cards.length > 0
-          ? res.cards
-          : (res.groups !== undefined && Array.isArray(res.groups) ? res.groups : []));
-      this.galleryCards = list.slice(0, 10);
+      if (Store.I.isSessionCurrent(session)) {
+        this.galleryCards = galleryOutfitCards(raw);
+      }
     } catch (_err) {
       // 忽略网络错误
     }
@@ -157,16 +185,12 @@ export struct DiscoverTab {
   }
 
   private cardCoverOf(card: GalleryCardItem): string {
-    if (card.covers !== undefined && card.covers.length > 0 && card.covers[0].length > 0) {
-      return Store.I.img(card.covers[0]);
-    }
-    if (card.cover !== undefined && card.cover.length > 0) {
-      return Store.I.img(card.cover);
-    }
-    if (card.image !== undefined && card.image.length > 0) {
-      return Store.I.img(card.image);
-    }
-    return '';
+    const raw: string = card.covers !== undefined && card.covers.length > 0 && card.covers[0].length > 0
+      ? card.covers[0]
+      : (card.cover !== undefined && card.cover.length > 0
+        ? card.cover
+        : (card.image !== undefined && card.image.length > 0 ? card.image : ''));
+    return raw.length > 0 ? galleryPreview(raw, 480) : '';
   }
 
   private barH(): number {
@@ -333,10 +357,9 @@ export struct DiscoverTab {
                     ForEach(this.galleryCards, (card: GalleryCardItem, idx: number) => {
                       Stack({ alignContent: Alignment.BottomStart }) {
                         if (this.cardCoverOf(card).length > 0) {
-                          Image(this.cardCoverOf(card))
+                          GalleryPhoto({ src: this.cardCoverOf(card) })
                             .width('100%')
                             .height('100%')
-                            .objectFit(ImageFit.Cover)
                         } else {
                           Column()
                             .width('100%')

@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { QueuedImage } from '@/components/MemoryImage';
 import { useNavigate, useParams, useLocation, useNavigationType, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -240,13 +241,8 @@ function OutfitAlbum({ outfit, actor, dimension, onClose }: {
                   }
                 >
                   {activeSrc ? (
-                    <img
+                    <QueuedImage
                       key={activeSrc}
-                      ref={(img) => {
-                        if (img && img.complete && img.naturalWidth === 0) {
-                          queueMicrotask(() => markStillImgBroken(activeSrc));
-                        }
-                      }}
                       loading="lazy"
                       src={activeSrc}
                       alt={st.title || title}
@@ -339,13 +335,8 @@ function OutfitAlbum({ outfit, actor, dimension, onClose }: {
                       className="group relative w-[112px] sm:w-[122px] aspect-[3/4] rounded-2xl overflow-hidden border border-white/15 hover:border-[rgba(var(--ink-rgb),0.6)] bg-[var(--soft)] shrink-0 text-left cursor-pointer transition-all"
                     >
                       {coverUrl ? (
-                        <img
+                        <QueuedImage
                           key={coverUrl}
-                          ref={(img) => {
-                            if (img && img.complete && img.naturalWidth === 0) {
-                              queueMicrotask(() => markPeerUrlBroken(coverUrl));
-                            }
-                          }}
                           loading="lazy"
                           src={coverUrl}
                           alt={peer.name}
@@ -539,15 +530,7 @@ function ActorGallery({ id, name, avatars, activeLivePortrait }: { id: number; n
                     ].join(' ')}
                     onClick={() => openLightbox(photos.map(({ url }) => ({ url, title: name })), i)}
                   >
-                    <img
-                      ref={(img) => {
-                        if (!img || !img.complete) return;
-                        if (img.naturalWidth === 0) {
-                          queueMicrotask(() => markPhotoBroken(p.url));
-                        } else if (!isLoaded) {
-                          queueMicrotask(() => markPhotoLoaded(p.url));
-                        }
-                      }}
+                    <QueuedImage
                       loading="lazy"
                       src={transport.resolveMediaUrl(p.url)}
                       alt={`${name} 写真 ${i + 1}`}
@@ -648,7 +631,7 @@ const ActorStillTile: React.FC<ActorStillTileProps> = ({
 
   React.useEffect(() => {
     const img = stillImgRef.current;
-    if (img && img.complete && (img.naturalWidth < 32 || img.naturalHeight < 32)) {
+    if (img && img.complete && img.naturalWidth > 0 && (img.naturalWidth < 32 || img.naturalHeight < 32)) {
       onStillBroken(stillUrl);
     }
   }, [stillUrl, onStillBroken]);
@@ -1185,7 +1168,7 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
   } = useInfiniteQuery({
     queryKey: ['actor-media', actorId, authScopeKey, workQ, workSort, workMark, workCoActor?.id],
     initialPageParam: 0,
-    queryFn: ({ pageParam }) =>
+    queryFn: ({ pageParam, signal }) =>
       fetchActorMediaPage(actorId, {
         offset: pageParam,
         limit: 36,
@@ -1194,6 +1177,7 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
         q: workQ || undefined,
         marks: workMark ? [workMark] : undefined,
         coActorId: workCoActor?.id,
+        signal,
       }),
     getNextPageParam: (last, all) => {
       const loaded = all.reduce((s, p) => s + p.items.length, 0);
@@ -1884,13 +1868,8 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
                   className="w-[136px] sm:w-[148px] aspect-[3/4] rounded-2xl overflow-hidden border border-white/15 hover:border-[rgba(var(--ink-rgb),0.55)] relative group cursor-pointer shrink-0 shadow-lg bg-[#16131C] text-left transition-all duration-200"
                 >
                   {activeImgUrl ? (
-                    <img
+                    <QueuedImage
                       key={activeImgUrl}
-                      ref={(img) => {
-                        if (img && img.complete && img.naturalWidth === 0) {
-                          queueMicrotask(() => markWardrobeImgBroken(activeImgUrl));
-                        }
-                      }}
                       loading="lazy"
                       alt=""
                       src={activeImgUrl}
@@ -2088,7 +2067,7 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
                 <div className="aspect-video bg-black/40 overflow-hidden relative">
                   {sr.poster ? (
                     <>
-                      <img
+                      <QueuedImage
                         key={sr.poster}
                         src={transport.resolveMediaUrl(sr.poster)}
                         alt={sr.name}
@@ -2270,13 +2249,8 @@ const ActorDetail: React.FC<{ entry: string }> = ({ entry }) => {
                   <span className="relative w-9 h-9 rounded-full overflow-hidden bg-[var(--soft)] grid place-items-center text-sm shrink-0">
                     {ca.name.slice(0, 1)}
                     {coImgUrl ? (
-                      <img
+                      <QueuedImage
                         key={coImgUrl}
-                        ref={(img) => {
-                          if (img && img.complete && img.naturalWidth === 0) {
-                            queueMicrotask(() => markCoActorUrlBroken(coImgUrl));
-                          }
-                        }}
                         src={coImgUrl}
                         alt=""
                         loading="lazy"

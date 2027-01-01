@@ -1,13 +1,13 @@
 import { preferences } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
-import { bindPageSession } from './PageCache';
+import { bindPageSession, pageSession } from './PageCache';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { httpDelete, httpGet, httpPut, probe } from './Http';
+import { HttpError, httpDelete, httpGet, httpPut, probe } from './Http';
 import { Downloader } from './Downloader';
 import { ClientConfig, ItemDetail, LibraryInfo, StreamItem, StreamList } from './Types';
 import { AppConfig } from './AppConfig';
-import { imgCacheUrl } from './ImgCache';
+import { imgCacheRouteChanged, imgCacheUrl } from './ImgCache';
 import { SecureVault } from './SecureVault';
 import { safeStreams } from './Safe';
 import { DiscoveredServer, healLanUrlByServerId } from './LanDiscovery';
@@ -72,6 +72,11 @@ export interface AccountSession {
   tokenHash: string;
   lanBase: string;
   wanBase: string;
+}
+
+interface StartupFavorites {
+  text: string;
+  failure?: HttpError;
 }
 
 function tokenFingerprint(raw: string): string {
@@ -331,6 +336,7 @@ export class Store {
     this.user = u;
     this.onWan = false;
     if (changed) {
+      imgCacheRouteChanged();
       this.sessionEpoch++;
       this.signedPlayUrls.clear();
       ExperienceFocus.syncSession();
@@ -359,6 +365,7 @@ export class Store {
     this.user = u;
     this.onWan = true;
     if (changed) {
+      imgCacheRouteChanged();
       this.sessionEpoch++;
       this.signedPlayUrls.clear();
       ExperienceFocus.syncSession();
@@ -424,6 +431,7 @@ export class Store {
 
   private rotatePageSession(): void {
     const scope: string = util.generateRandomUUID();
+    imgCacheRouteChanged();
     bindPageSession(scope, true);
     this.prefSetString(KEY_PAGE_SESSION, scope);
     AppStorage.setOrCreate<string>('amaneSearchRecJson', '');
@@ -593,23 +601,38 @@ export class Store {
     return this.user;
   }
 
-  async loadConfig(): Promise<void> {
+  async loadConfig(withFavorites: boolean = false): Promise<void> {
     await this.ensureVaultReady();
-    // 1. 拉取服务端能力清单（预告片开关 / 管家 / 订阅池 / 插件发现）
+    // These two optional reads are independent. Wait for both before
+    // publishing either and preserve the original application order.
+    const epoch: number = this.sessionEpoch;
+    const page: string = pageSession();
+    const account: AccountSession = this.captureSession();
+    const requests: Promise<string>[] = [
+      httpGet(`${this.user}/api/v1/capabilities`, this.token).catch((): string => 'null')
+    ];
+    if (this.token.length > 0) {
+      requests.push(httpGet(`${this.user}/api/v1/auth/me`, this.token).catch((): string => 'null'));
+    }
+    const replies: string[] = await Promise.all(requests);
+    if (epoch !== this.sessionEpoch || page !== pageSession() || account.serverId !== this.serverId ||
+      !this.isSessionCurrent(account)) {
+      throw new HttpError(-2, '账号或服务器已切换，请重新打开查看');
+    }
+    // 1. 应用服务端能力清单（预告片开关 / 管家 / 订阅池 / 插件发现）
     try {
-      const capText: string = await httpGet(`${this.user}/api/v1/capabilities`, this.token);
-      const capObj = JSON.parse(capText) as Record<string, Object>;
+      const capObj = JSON.parse(replies[0]) as Record<string, Object>;
       if (capObj !== undefined && capObj !== null) {
         AppConfig.applyCapabilities(capObj);
       }
     } catch (_ignored) {
       // 兼容旧服务端无 /api/v1/capabilities
     }
-    // 2. 拉取当前登录用户与 RBAC 能力边界（Emby 级多用户）
-    if (this.token.length > 0) {
+    // 2. 应用当前登录用户与 RBAC 能力边界，再读取当前会话的配置。
+    let verified: boolean = false;
+    if (replies.length > 1) {
       try {
-        const meText: string = await httpGet(`${this.user}/api/v1/auth/me`, this.token);
-        const r = JSON.parse(meText) as Record<string, Object>;
+        const r = JSON.parse(replies[1]) as Record<string, Object>;
         if (r !== undefined && r !== null && typeof r['username'] === 'string') {
           const allowedRaw = r['allowed_library_ids'];
           const allowed: string[] | null = Array.isArray(allowedRaw) ? (allowedRaw as string[]) : null;
@@ -631,13 +654,29 @@ export class Store {
             allowed_library_ids: allowed,
             local_scope: typeof r['local_scope'] === 'string' ? (r['local_scope'] as string).trim() : ''
           });
+          verified = this.me !== undefined && this.me.user_id > 0 && this.me.username.length > 0;
         }
       } catch (_ignored) {
         // 兼容旧服务端无 /api/v1/auth/me
       }
     }
     // 3. 拉取兼容配置（playback_source / libraries）
-    const text: string = await httpGet(`${this.user}/api/user/config`, this.token);
+    // Only overlap the authenticated cold reads. Reconnects, legacy and guest
+    // sessions keep their existing sequential path. Publish config first.
+    const bound: AccountSession = this.captureSession();
+    const route: number = this.sessionEpoch;
+    const scope: string = pageSession();
+    const config: Promise<string> = httpGet(`${this.user}/api/user/config`, this.token);
+    let favorites: Promise<StartupFavorites> | undefined = undefined;
+    if (withFavorites && !this.ready && verified && this.token.length > 0) {
+      favorites = httpGet(`${this.user}/api/user/favorites/ids`, this.token)
+        .then((body: string): StartupFavorites => { return { text: body }; })
+        .catch((err: HttpError): StartupFavorites => { return { text: '', failure: err }; });
+    }
+    const text: string = await config;
+    if (route !== this.sessionEpoch || scope !== pageSession() || !this.isSessionCurrent(bound)) {
+      throw new HttpError(-2, '账号或服务器已切换，请重新打开查看');
+    }
     const cfg: ClientConfig = JSON.parse(text) as ClientConfig;
     this.imageToken = cfg.image_token === undefined || cfg.image_token === null ? '' : cfg.image_token;
     this.playbackSource = cfg.playback_source !== undefined && cfg.playback_source.length > 0
@@ -647,10 +686,25 @@ export class Store {
     this.persistOfflineScope(this.offlineScope());
     Downloader.syncScope();
     ExperienceFocus.onSessionReady();
+    if (!withFavorites) { return; }
+    if (favorites === undefined) {
+      await this.loadFavIds();
+      return;
+    }
+    const reply: StartupFavorites = await favorites;
+    if (route !== this.sessionEpoch || scope !== pageSession() || !this.isSessionCurrent(bound)) {
+      throw new HttpError(-2, '账号或服务器已切换，请重新打开查看');
+    }
+    if (reply.failure !== undefined) { throw reply.failure; }
+    this.applyFavIds(reply.text);
   }
 
   async loadFavIds(): Promise<void> {
     const text: string = await httpGet(`${this.user}/api/user/favorites/ids`, this.token);
+    this.applyFavIds(text);
+  }
+
+  private applyFavIds(text: string): void {
     const obj: Record<string, number[]> = JSON.parse(text) as Record<string, number[]>;
     const ids: Set<number> = new Set<number>();
     const list: number[] = obj.ids;

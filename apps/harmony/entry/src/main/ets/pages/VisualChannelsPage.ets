@@ -1,6 +1,8 @@
 import { router } from '@kit.ArkUI';
 import { setPageFullScreen } from '../common/PageFullscreen';
 import { httpDelete, httpGet, httpPost, httpPut } from '../common/Http';
+import { GalleryPhoto } from './DiscoverTab';
+import { pageSession } from '../common/PageCache';
 import { Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 import { Personalize } from '../common/Personalize';
@@ -85,7 +87,18 @@ interface VisualChannelsParams {
   termName?: string;
 }
 
+interface LookbookPhoto {
+  url: string;
+}
+
+interface LookbookSection {
+  cards: LookbookCardItem[];
+}
+
 interface LookbookCardItem {
+  works?: number;
+  photos?: LookbookPhoto[];
+  query?: LookbookActorsQuery;
   term?: string;
   id?: string;
   name?: string;
@@ -96,11 +109,15 @@ interface LookbookCardItem {
 }
 
 interface LookbookBrowseResp {
+  ok?: boolean;
+  sections?: LookbookSection[];
   cards?: LookbookCardItem[];
   groups?: LookbookCardItem[];
 }
 
 interface LookbookActorCard {
+  works?: number;
+  photo_count?: number;
   actor_id?: number;
   id?: number;
   name: string;
@@ -123,6 +140,7 @@ interface LookbookActorsPayload {
 }
 
 interface LookbookActorsResp {
+  ok?: boolean;
   actors?: LookbookActorCard[];
   items?: LookbookActorCard[];
   total?: number;
@@ -132,11 +150,20 @@ function galleryThumb(raw: string, w: number = 480): string {
   if (!raw || raw.length === 0) {
     return '';
   }
-  const resolved: string = Store.I.img(raw);
-  if (resolved.indexOf('/img?') >= 0 && resolved.indexOf('&w=') < 0 && resolved.indexOf('?w=') < 0) {
-    return `${resolved}&w=${w}`;
+  const base: string = Store.I.user.endsWith('/') ? Store.I.user.slice(0, -1) : Store.I.user;
+  const rest: string = base.length > 0 && raw.startsWith(base) ? raw.substring(base.length) : raw;
+  const rel: string = rest.startsWith('/') && !rest.startsWith('//') ? rest : '';
+  const hasW: boolean = rel.indexOf('&w=') >= 0 || rel.indexOf('?w=') >= 0;
+  // Legacy /img accepts a display width alongside the signed source.
+  if (rel.startsWith('/img?')) {
+    return Store.I.img(!hasW && w > 0 ? `${raw}${raw.endsWith('?') ? '' : '&'}w=${w}` : raw);
   }
-  return resolved;
+  // The private gallery uses a 32-digit hexadecimal picture key, not a numeric ID.
+  if (/^\/api\/v1\/gallery\/images\/[1-9][0-9]*\/[0-9a-f]{32}(?:\?|$)/.test(rel)) {
+    const resize: boolean = !hasW && w > 0 && /^[^?#]+\?v=[0-9]+$/.test(rel);
+    return Store.I.imgPlain(resize ? `${raw}&w=${w}` : raw);
+  }
+  return Store.I.img(raw);
 }
 
 /**
@@ -396,24 +423,29 @@ struct GalleryStillTile {
 @Entry
 @Component
 struct VisualChannelsPage {
-  @State loading: boolean = true;
+  @State loading: boolean = false;
   @State manageMode: boolean = false;
   // 新版视觉画廊 · 造型墙模式（穿搭 / 外观 / 状态 / 场景 + 按演员看 3 图拼贴）
   @State galleryMode: string = 'lookbook'; // 'lookbook' | 'classic'
   @State lbView: string = 'outfit'; // 'outfit' | 'look' | 'state' | 'scene'
   @State lbCards: LookbookCardItem[] = [];
   @State lbLoading: boolean = false;
+  @State lbError: string = '';
   @State lbTermId: string = '';
   @State lbTermName: string = '';
   @State lbActors: LookbookActorCard[] = [];
   @State lbActorsLoading: boolean = false;
+  @State lbActorsError: string = '';
   @State lbSort: string = 'works'; // 'works' | 'favorite' | 'fresh'
   @State channels: VisualChannelItem[] = [];
   @State allChannels: VisualChannelItem[] = [];
+  @State channelsError: string = '';
+  private channelsInitialized: boolean = false;
   @State poolStatus: VisionStatusResp | undefined = undefined;
   @State activeChannel: VisualChannelItem | undefined = undefined;
   @State stills: ChannelStillItem[] = [];
   @State stillsLoading: boolean = false;
+  @State stillsError: string = '';
   @State similarMode: boolean = false;
   @State similarTitle: string = '';
 
@@ -426,12 +458,27 @@ struct VisualChannelsPage {
   @State galleryTick: number = 0;
   @StorageProp('amaneTopInset') topInset: number = 30;
   @StorageProp('amaneStillCols') stillCols: number = 2;
+  private alive: boolean = true;
   private initChannelId: number = 0;
   private directSimilarEntry: boolean = false;
   private statusTimer: number = -1;
   private galleryTimer: number = -1;
+  private toastTimer: number = -1;
   private pendingRatios: Record<string, number> = {};
   private ratioFlushTimer: number = -1;
+  private lbCardsReqSeq: number = 0;
+  private lbActorsReqSeq: number = 0;
+  private channelsReqSeq: number = 0;
+  private stillsReqSeq: number = 0;
+  private lastChannelShuffle: boolean = false;
+  private lastSimilarKey: string = '';
+  private lastSimilarUrl: string = '';
+  private lastSimilarMid: number = 0;
+  private lastSimilarLabel: string = '';
+
+  private pageSessionSig(): string {
+    return `${pageSession()}|${Store.I.captureSession().accountEpoch}`;
+  }
 
   private queueRatioUpdate(key: string, nr: number): void {
     const prev: number | undefined = this.measuredRatios[key];
@@ -501,6 +548,7 @@ struct VisualChannelsPage {
   }
 
   aboutToAppear(): void {
+    this.alive = true;
     setPageFullScreen(getContext(this), true);
     const p = router.getParams() as VisualChannelsParams;
     let initSimKey: string = '';
@@ -534,25 +582,33 @@ struct VisualChannelsPage {
         initSimLabel = p.similarLabel;
       }
     }
-    this.loadLookbookCards(this.lbView);
-    if (this.lbTermId.length > 0) {
-      this.loadLookbookActors(this.lbTermId, this.lbSort);
-    }
     if (initSimKey.length > 0 || initSimUrl.length > 0) {
       this.directSimilarEntry = true;
       this.findSimilarByRef(initSimKey, initSimUrl, initSimMid, initSimLabel);
-    } else if (this.initChannelId > 0) {
-      const targetId: number = this.initChannelId;
-      this.initChannelId = 0;
-      // 直接并行拉取目标频道剧照，不再干等全量频道列表返回后再串行请求！
-      const placeholder: VisualChannelItem = {
-        id: targetId, name: '画廊', prompt_text: '', tags: [], color_hint: '',
-        is_builtin: false, cover: '', preview_count: 0
-      };
-      this.openChannel(placeholder, false);
+    } else {
+      const hasInitChannel: boolean = this.initChannelId > 0;
+      if (hasInitChannel) {
+        const targetId: number = this.initChannelId;
+        this.initChannelId = 0;
+        // 直接并行拉取目标频道剧照，不再干等全量频道列表返回后再串行请求！
+        const placeholder: VisualChannelItem = {
+          id: targetId, name: '画廊', prompt_text: '', tags: [], color_hint: '',
+          is_builtin: false, cover: '', preview_count: 0
+        };
+        this.openChannel(placeholder, false);
+      }
+      if (this.galleryMode === 'classic' || this.manageMode || hasInitChannel) {
+        this.channelsInitialized = true;
+        this.loadChannels();
+      }
+      if (this.galleryMode !== 'classic') {
+        if (this.lbTermId.length > 0) {
+          this.loadLookbookActors(this.lbTermId, this.lbSort);
+        } else {
+          this.loadLookbookCards(this.lbView);
+        }
+      }
     }
-    this.loadChannels();
-    this.probeVisionOnboarding();
     if (this.galleryTimer < 0) {
       this.galleryTimer = setInterval(() => {
         if (this.activeChannel === undefined && !this.similarMode && !this.manageMode) {
@@ -568,8 +624,12 @@ struct VisualChannelsPage {
   }
 
   private async probeVisionOnboarding(): Promise<void> {
+    const sess: string = this.pageSessionSig();
     try {
-      const raw: string = await httpGet(`${Store.I.user}/api/user/vision/engine`, Store.I.token);
+      const raw: string = await httpGet(`${Store.I.user}/api/user/vision/engine?onboarding_only=1`, Store.I.token);
+      if (!this.alive || this.pageSessionSig() !== sess) {
+        return;
+      }
       const obj = JSON.parse(raw) as Record<string, Object>;
       this.veNeedOnboard = obj.need_onboarding === true;
       this.veFreeMb = Number(obj.free_mb || 0);
@@ -604,6 +664,15 @@ struct VisualChannelsPage {
   }
 
   aboutToDisappear(): void {
+    this.alive = false;
+    this.lbCardsReqSeq++;
+    this.lbActorsReqSeq++;
+    this.channelsReqSeq++;
+    this.stillsReqSeq++;
+    this.lastSimilarKey = '';
+    this.lastSimilarUrl = '';
+    this.lastSimilarMid = 0;
+    this.lastSimilarLabel = '';
     this.stopStatusPoll();
     if (this.galleryTimer >= 0) {
       clearInterval(this.galleryTimer);
@@ -613,10 +682,23 @@ struct VisualChannelsPage {
       clearTimeout(this.ratioFlushTimer);
       this.ratioFlushTimer = -1;
     }
+    if (this.toastTimer >= 0) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = -1;
+    }
   }
 
+  private ensureLookbookCardsLoaded(): void {
+    if (this.galleryMode !== 'classic' && this.lbTermId.length === 0 && this.lbCards.length === 0 && !this.lbLoading && this.lbError.length === 0) {
+      this.loadLookbookCards(this.lbView);
+    }
+  }
   private async loadLookbookCards(view: string): Promise<void> {
+    const reqSeq: number = ++this.lbCardsReqSeq;
+    const sess: string = this.pageSessionSig();
     this.lbLoading = true;
+    this.lbError = '';
+    this.lbCards = [];
     try {
       const raw: string = await httpPost(
         `${Store.I.user}/api/v1/gallery/browse`,
@@ -624,24 +706,68 @@ struct VisualChannelsPage {
         JSON.stringify({ view: view, limit: 36 }),
         15000
       );
+      if (!this.alive || this.lbCardsReqSeq !== reqSeq || this.pageSessionSig() !== sess || this.lbView !== view) {
+        return;
+      }
       const res: LookbookBrowseResp = JSON.parse(raw) as LookbookBrowseResp;
-      const list: LookbookCardItem[] = res.cards !== undefined && Array.isArray(res.cards)
-        ? res.cards
-        : (res.groups !== undefined && Array.isArray(res.groups) ? res.groups : []);
-      this.lbCards = list;
+      if (res.ok === false) {
+        throw new Error('画廊主题请求失败');
+      }
+      const list: LookbookCardItem[] = [];
+      if (Array.isArray(res.sections)) {
+        // 造型墙的卡片 ID 是收藏句柄。查人物必须取单主题的真实检索词。
+        for (const section of res.sections) {
+          if (!Array.isArray(section.cards)) {
+            throw new Error('画廊分区数据不完整');
+          }
+          for (const card of section.cards) {
+            const query: LookbookActorsQuery | undefined = card.query;
+            if (query === undefined || !Array.isArray(query.groups) || query.groups.length !== 1 ||
+              !Array.isArray(query.groups[0]) || query.groups[0].length !== 1 ||
+              typeof query.groups[0][0] !== 'string' || query.groups[0][0].length === 0) {
+              throw new Error('画廊主题缺少检索词');
+            }
+            card.term = query.groups[0][0];
+            card.count = card.works;
+            if (Array.isArray(card.photos) && card.photos.length > 0) {
+              card.cover = card.photos[0].url;
+            }
+            list.push(card);
+          }
+        }
+        this.lbCards = list;
+      } else if (Array.isArray(res.cards)) {
+        this.lbCards = res.cards;
+      } else if (Array.isArray(res.groups)) {
+        this.lbCards = res.groups;
+      } else {
+        throw new Error('画廊主题数据不完整');
+      }
+      this.lbError = '';
     } catch (_err) {
+      if (!this.alive || this.lbCardsReqSeq !== reqSeq || this.pageSessionSig() !== sess || this.lbView !== view) {
+        return;
+      }
       this.lbCards = [];
+      this.lbError = '加载主题失败，请点击重试';
     } finally {
-      this.lbLoading = false;
+      if (this.alive && this.lbCardsReqSeq === reqSeq) {
+        this.lbLoading = false;
+      }
     }
   }
 
   private async loadLookbookActors(termId: string, sort: string): Promise<void> {
+    const reqSeq: number = ++this.lbActorsReqSeq;
+    const sess: string = this.pageSessionSig();
+    const viewAtStart: string = this.lbView;
     this.lbActorsLoading = true;
+    this.lbActorsError = '';
+    this.lbActors = [];
     try {
       const q: LookbookActorsQuery = { groups: [[termId]] };
       const payload: LookbookActorsPayload = {
-        view: this.lbView,
+        view: viewAtStart,
         sort: sort,
         limit: 36,
         offset: 0,
@@ -653,13 +779,32 @@ struct VisualChannelsPage {
         JSON.stringify(payload),
         18000
       );
+      if (!this.alive || this.lbActorsReqSeq !== reqSeq || this.pageSessionSig() !== sess ||
+        this.lbTermId !== termId || this.lbView !== viewAtStart || this.lbSort !== sort) {
+        return;
+      }
       const res: LookbookActorsResp = JSON.parse(raw) as LookbookActorsResp;
-      this.lbActors = Array.isArray(res.actors) ? res.actors
-        : (Array.isArray(res.items) ? res.items : []);
+      if (res.ok === false || (!Array.isArray(res.actors) && !Array.isArray(res.items))) {
+        throw new Error('画廊人物数据不完整');
+      }
+      const actors: LookbookActorCard[] = Array.isArray(res.actors) ? res.actors : (res.items ?? []);
+      for (const actor of actors) {
+        actor.film_count = actor.film_count ?? actor.works;
+        actor.count = actor.count ?? actor.photo_count;
+      }
+      this.lbActors = actors;
+      this.lbActorsError = '';
     } catch (_err) {
+      if (!this.alive || this.lbActorsReqSeq !== reqSeq || this.pageSessionSig() !== sess ||
+        this.lbTermId !== termId || this.lbView !== viewAtStart || this.lbSort !== sort) {
+        return;
+      }
       this.lbActors = [];
+      this.lbActorsError = '加载人物失败，请点击重试';
     } finally {
-      this.lbActorsLoading = false;
+      if (this.alive && this.lbActorsReqSeq === reqSeq) {
+        this.lbActorsLoading = false;
+      }
     }
   }
 
@@ -678,9 +823,13 @@ struct VisualChannelsPage {
 
   onBackPress(): boolean {
     if (this.lbTermId.length > 0) {
+      this.lbActorsReqSeq++;
+      this.lbActorsLoading = false;
+      this.lbActorsError = '';
       this.lbTermId = '';
       this.lbTermName = '';
       this.lbActors = [];
+      this.ensureLookbookCardsLoaded();
       return true;
     }
     if (this.showEdit) {
@@ -694,12 +843,19 @@ struct VisualChannelsPage {
       if (this.activeChannel !== undefined) {
         this.openChannel(this.activeChannel);
       } else {
+        this.stillsReqSeq++;
+        this.stillsLoading = false;
+        this.stillsError = '';
         this.similarMode = false;
         this.similarTitle = '';
+        this.stills = [];
       }
       return true;
     }
     if (this.activeChannel !== undefined) {
+      this.stillsReqSeq++;
+      this.stillsLoading = false;
+      this.stillsError = '';
       this.activeChannel = undefined;
       this.stills = [];
       return true;
@@ -719,16 +875,36 @@ struct VisualChannelsPage {
   }
 
   private flash(msg: string): void {
+    if (!this.alive) {
+      return;
+    }
     this.toast = msg;
-    setTimeout(() => { this.toast = ''; }, 2200);
+    if (this.toastTimer >= 0) {
+      clearTimeout(this.toastTimer);
+    }
+    this.toastTimer = setTimeout(() => {
+      this.toastTimer = -1;
+      if (this.alive) {
+        this.toast = '';
+      }
+    }, 2200);
   }
 
   private async loadChannels(): Promise<void> {
+    const reqSeq: number = ++this.channelsReqSeq;
+    const sess: string = this.pageSessionSig();
     this.loading = true;
+    this.channelsError = '';
     try {
       const raw: string = await httpGet(`${Store.I.user}/api/user/visual-channels?include_hidden=1`, Store.I.token);
+      if (!this.alive || this.channelsReqSeq !== reqSeq || this.pageSessionSig() !== sess) {
+        return;
+      }
       const data = JSON.parse(raw) as ChannelsResp;
-      const all: VisualChannelItem[] = Array.isArray(data.items) ? data.items : [];
+      if (data.ok === false || !Array.isArray(data.items)) {
+        throw new Error('画廊数据不完整');
+      }
+      const all: VisualChannelItem[] = data.items;
       this.allChannels = all;
       const vis: VisualChannelItem[] = [];
       for (let i = 0; i < all.length; i++) {
@@ -737,6 +913,7 @@ struct VisualChannelsPage {
         }
       }
       this.channels = vis;
+      this.channelsError = '';
       if (this.activeChannel !== undefined) {
         for (let i = 0; i < all.length; i++) {
           if (all[i].id === this.activeChannel.id) {
@@ -746,23 +923,36 @@ struct VisualChannelsPage {
         }
       }
     } catch (e) {
+      if (!this.alive || this.channelsReqSeq !== reqSeq || this.pageSessionSig() !== sess) {
+        return;
+      }
+      this.channelsError = '加载视觉频道失败，请点击重试';
       this.flash('加载视觉频道失败');
+    } finally {
+      if (this.alive && this.channelsReqSeq === reqSeq) {
+        this.loading = false;
+      }
     }
-    this.loading = false;
   }
 
   private async loadPoolStatus(): Promise<void> {
-    if (!Store.I.ready) {
+    if (!Store.I.ready || !this.alive) {
       return;
     }
+    const sess: string = this.pageSessionSig();
     try {
       const raw: string = await httpGet(`${Store.I.user}/api/user/vision/status`, Store.I.token);
+      if (!this.alive || this.pageSessionSig() !== sess) {
+        return;
+      }
       const data = JSON.parse(raw) as VisionStatusResp;
       this.poolStatus = data;
       this.stopStatusPoll();
-      if (data.warming) {
+      if (data.warming && this.alive) {
         this.statusTimer = setTimeout(() => {
-          this.loadPoolStatus();
+          if (this.alive) {
+            this.loadPoolStatus();
+          }
         }, 1800);
       }
     } catch (e) {
@@ -771,20 +961,41 @@ struct VisualChannelsPage {
   }
 
   private async openChannel(ch: VisualChannelItem, shuffle: boolean = false): Promise<void> {
+    const reqSeq: number = ++this.stillsReqSeq;
+    const sess: string = this.pageSessionSig();
+    this.lastChannelShuffle = shuffle;
     this.manageMode = false;
     this.activeChannel = ch;
     this.similarMode = false;
     this.stillsLoading = true;
+    this.stillsError = '';
     this.stills = [];
     try {
       const raw: string = await httpGet(
         `${Store.I.user}/api/user/visual-channels/${ch.id}/stills?limit=60&shuffle=${shuffle ? 1 : 0}`, Store.I.token);
+      if (!this.alive || this.stillsReqSeq !== reqSeq || this.pageSessionSig() !== sess ||
+        this.similarMode || this.activeChannel === undefined || this.activeChannel.id !== ch.id) {
+        return;
+      }
       const data = JSON.parse(raw) as ChannelStillsResp;
-      this.stills = Array.isArray(data.items) ? data.items : [];
+      if (data.ok === false || !Array.isArray(data.items)) {
+        throw new Error('画廊数据不完整');
+      }
+      this.stills = data.items;
+      this.stillsError = '';
     } catch (e) {
+      if (!this.alive || this.stillsReqSeq !== reqSeq || this.pageSessionSig() !== sess ||
+        this.similarMode || this.activeChannel === undefined || this.activeChannel.id !== ch.id) {
+        return;
+      }
+      this.stills = [];
+      this.stillsError = '加载主题剧照失败，请点击重试';
       this.flash('加载主题剧照失败');
+    } finally {
+      if (this.alive && this.stillsReqSeq === reqSeq) {
+        this.stillsLoading = false;
+      }
     }
-    this.stillsLoading = false;
   }
 
   private async findSimilar(st: ChannelStillItem): Promise<void> {
@@ -792,17 +1003,30 @@ struct VisualChannelsPage {
   }
 
   private async findSimilarByRef(key: string, url: string, mid: number, label: string): Promise<void> {
+    const reqSeq: number = ++this.stillsReqSeq;
+    const sess: string = this.pageSessionSig();
+    this.lastSimilarKey = key;
+    this.lastSimilarUrl = url;
+    this.lastSimilarMid = mid;
+    this.lastSimilarLabel = label;
     this.manageMode = false;
     this.similarMode = true;
     this.similarTitle = label.length > 0 ? `类似画面 · ${label}` : '类似画面';
     this.stillsLoading = true;
+    this.stillsError = '';
     this.stills = [];
     try {
       const req: SimilarStillsReq = { still_url: url, metadata_id: mid, limit: 36 };
       const raw: string = await httpPost(
         `${Store.I.user}/api/user/stills/similar`, Store.I.token, JSON.stringify(req));
+      if (!this.alive || this.stillsReqSeq !== reqSeq || this.pageSessionSig() !== sess || !this.similarMode) {
+        return;
+      }
       const data = JSON.parse(raw) as ChannelStillsResp;
-      const items: ChannelStillItem[] = Array.isArray(data.items) ? data.items : [];
+      if (data.ok === false || !Array.isArray(data.items)) {
+        throw new Error('画廊数据不完整');
+      }
+      const items: ChannelStillItem[] = data.items;
       for (let i: number = 0; i < items.length; i++) {
         const it: ChannelStillItem = items[i];
         if (!it.still_key) {
@@ -810,14 +1034,23 @@ struct VisualChannelsPage {
         }
       }
       this.stills = items;
+      this.stillsError = '';
       const hintStr: string = data.hint ? data.hint : (data.message ? data.message : '');
       if (this.stills.length === 0 && hintStr.length > 0) {
         this.flash(hintStr);
       }
     } catch (e) {
+      if (!this.alive || this.stillsReqSeq !== reqSeq || this.pageSessionSig() !== sess || !this.similarMode) {
+        return;
+      }
+      this.stills = [];
+      this.stillsError = '类似画面检索失败，请点击重试';
       this.flash('类似画面检索失败');
+    } finally {
+      if (this.alive && this.stillsReqSeq === reqSeq) {
+        this.stillsLoading = false;
+      }
     }
-    this.stillsLoading = false;
   }
 
   private openStillViewer(startIdx: number): void {
@@ -935,6 +1168,9 @@ struct VisualChannelsPage {
       return;
     }
     if (this.activeChannel !== undefined || this.similarMode) {
+      this.stillsReqSeq++;
+      this.stillsLoading = false;
+      this.stillsError = '';
       this.activeChannel = undefined;
       this.similarMode = false;
       this.stills = [];
@@ -982,6 +1218,35 @@ struct VisualChannelsPage {
               .onClick(() => { this.openCreate(); })
           }
           .width('100%')
+
+          if (this.loading && this.allChannels.length === 0) {
+            Row() {
+              LoadingProgress().width(22).height(22).color(Theme.ACCENT)
+            }
+            .width('100%')
+            .justifyContent(FlexAlign.Center)
+            .padding({ top: 18, bottom: 18 })
+          } else if (this.channelsError.length > 0 && this.allChannels.length === 0) {
+            Column({ space: 8 }) {
+              Text(this.channelsError)
+                .fontSize(12.5)
+                .fontColor(Theme.TEXT_DIM)
+              Text('重试')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Theme.ACCENT_INK)
+                .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+                .backgroundColor(Theme.accentAlpha(0.18))
+                .border({ width: 0.6, color: Theme.inkAlpha(0.38) })
+                .borderRadius(12)
+                .onClick(() => {
+                  this.loadChannels();
+                })
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Center)
+            .padding({ top: 18, bottom: 18 })
+          }
 
           ForEach(this.allChannels, (ch: VisualChannelItem) => {
             Row({ space: 10 }) {
@@ -1107,6 +1372,11 @@ struct VisualChannelsPage {
               .borderRadius(13)
               .onClick(() => {
                 this.manageMode = !this.manageMode;
+                if (this.manageMode && !this.channelsInitialized && !this.loading &&
+                  this.channels.length === 0 && this.allChannels.length === 0 && this.channelsError.length === 0) {
+                  this.channelsInitialized = true;
+                  this.loadChannels();
+                }
               })
             if (!this.manageMode) {
               Text('+ 新建')
@@ -1141,15 +1411,7 @@ struct VisualChannelsPage {
         if (this.manageMode && this.activeChannel === undefined && !this.similarMode) {
           this.ManageView()
         } else if (this.activeChannel === undefined && !this.similarMode) {
-          if (this.loading) {
-            Column() {
-              LoadingProgress().width(28).height(28).color(Theme.ACCENT)
-            }
-            .width('100%')
-            .layoutWeight(1)
-            .justifyContent(FlexAlign.Center)
-          } else {
-            Column({ space: 10 }) {
+          Column({ space: 10 }) {
               if (this.veNeedOnboard) {
                 Column({ space: 8 }) {
                   Row({ space: 10 }) {
@@ -1227,9 +1489,7 @@ struct VisualChannelsPage {
                   .borderRadius(12)
                   .onClick(() => {
                     this.galleryMode = 'lookbook';
-                    if (this.lbCards.length === 0) {
-                      this.loadLookbookCards(this.lbView);
-                    }
+                    this.ensureLookbookCardsLoaded();
                   })
                 Text('经典频道')
                   .fontSize(12)
@@ -1238,16 +1498,27 @@ struct VisualChannelsPage {
                   .padding({ left: 11, right: 11, top: 5, bottom: 5 })
                   .backgroundColor(this.galleryMode === 'classic' ? Theme.ACCENT : Theme.CARD)
                   .borderRadius(12)
-                  .onClick(() => { this.galleryMode = 'classic'; })
+                  .onClick(() => {
+                    this.galleryMode = 'classic';
+                    if (!this.channelsInitialized && !this.loading &&
+                      this.channels.length === 0 && this.allChannels.length === 0 && this.channelsError.length === 0) {
+                      this.channelsInitialized = true;
+                      this.loadChannels();
+                    }
+                  })
                 Blank()
                 if (this.galleryMode === 'lookbook' && this.lbTermId.length > 0) {
                   Text('‹ 全部主题')
                     .fontSize(11.5)
                     .fontColor(Theme.ACCENT_INK)
                     .onClick(() => {
+                      this.lbActorsReqSeq++;
+                      this.lbActorsLoading = false;
+                      this.lbActorsError = '';
                       this.lbTermId = '';
                       this.lbTermName = '';
                       this.lbActors = [];
+                      this.ensureLookbookCardsLoaded();
                     })
                 }
               }
@@ -1282,16 +1553,55 @@ struct VisualChannelsPage {
                   .width('100%')
                   .layoutWeight(1)
                   .justifyContent(FlexAlign.Center)
+                } else if (this.lbError.length > 0) {
+                  Column({ space: 10 }) {
+                    Text(this.lbError)
+                      .fontSize(13)
+                      .fontColor(Theme.TEXT_DIM)
+                    Text('重试')
+                      .fontSize(12.5)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Theme.ACCENT_INK)
+                      .padding({ left: 16, right: 16, top: 7, bottom: 7 })
+                      .backgroundColor(Theme.accentAlpha(0.18))
+                      .border({ width: 0.6, color: Theme.inkAlpha(0.38) })
+                      .borderRadius(14)
+                      .onClick(() => {
+                        this.loadLookbookCards(this.lbView);
+                      })
+                  }
+                  .width('100%')
+                  .layoutWeight(1)
+                  .justifyContent(FlexAlign.Center)
+                } else if (this.lbCards.length === 0) {
+                  Column({ space: 10 }) {
+                    Text('当前分类暂无可用主题')
+                      .fontSize(13)
+                      .fontColor(Theme.TEXT_DIM)
+                    Text('重试')
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Theme.ACCENT_INK)
+                      .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+                      .backgroundColor(Theme.accentAlpha(0.18))
+                      .border({ width: 0.6, color: Theme.inkAlpha(0.38) })
+                      .borderRadius(13)
+                      .onClick(() => {
+                        this.loadLookbookCards(this.lbView);
+                      })
+                  }
+                  .width('100%')
+                  .layoutWeight(1)
+                  .justifyContent(FlexAlign.Center)
                 } else {
                   Grid() {
                     ForEach(this.lbCards, (c: LookbookCardItem, idx: number) => {
                       GridItem() {
                         Stack({ alignContent: Alignment.BottomStart }) {
                           if (this.lbCardCover(c).length > 0) {
-                            Image(this.lbCardCover(c))
+                            GalleryPhoto({ src: this.lbCardCover(c) })
                               .width('100%')
                               .height(118)
-                              .objectFit(ImageFit.Cover)
                           } else {
                             Column().width('100%').height(118).backgroundColor(Theme.CARD_HI)
                           }
@@ -1375,6 +1685,50 @@ struct VisualChannelsPage {
                   .width('100%')
                   .layoutWeight(1)
                   .justifyContent(FlexAlign.Center)
+                } else if (this.lbActorsError.length > 0) {
+                  Column({ space: 10 }) {
+                    Text(this.lbActorsError)
+                      .fontSize(13)
+                      .fontColor(Theme.TEXT_DIM)
+                    Text('重试')
+                      .fontSize(12.5)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Theme.ACCENT_INK)
+                      .padding({ left: 16, right: 16, top: 7, bottom: 7 })
+                      .backgroundColor(Theme.accentAlpha(0.18))
+                      .border({ width: 0.6, color: Theme.inkAlpha(0.38) })
+                      .borderRadius(14)
+                      .onClick(() => {
+                        if (this.lbTermId.length > 0) {
+                          this.loadLookbookActors(this.lbTermId, this.lbSort);
+                        }
+                      })
+                  }
+                  .width('100%')
+                  .layoutWeight(1)
+                  .justifyContent(FlexAlign.Center)
+                } else if (this.lbActors.length === 0) {
+                  Column({ space: 10 }) {
+                    Text('该主题暂未匹配到人物')
+                      .fontSize(13)
+                      .fontColor(Theme.TEXT_DIM)
+                    Text('重试')
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Theme.ACCENT_INK)
+                      .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+                      .backgroundColor(Theme.accentAlpha(0.18))
+                      .border({ width: 0.6, color: Theme.inkAlpha(0.38) })
+                      .borderRadius(13)
+                      .onClick(() => {
+                        if (this.lbTermId.length > 0) {
+                          this.loadLookbookActors(this.lbTermId, this.lbSort);
+                        }
+                      })
+                  }
+                  .width('100%')
+                  .layoutWeight(1)
+                  .justifyContent(FlexAlign.Center)
                 } else {
                   Grid() {
                     ForEach(this.lbActors, (ac: LookbookActorCard, idx: number) => {
@@ -1382,24 +1736,21 @@ struct VisualChannelsPage {
                         Column({ space: 6 }) {
                           Row({ space: 2 }) {
                             if (ac.covers !== undefined && ac.covers.length > 0) {
-                              Image(galleryThumb(ac.covers[0], 360))
+                              GalleryPhoto({ src: galleryThumb(ac.covers[0], 360) })
                                 .layoutWeight(2)
                                 .height(116)
-                                .objectFit(ImageFit.Cover)
                             } else {
                               Column().layoutWeight(2).height(116).backgroundColor(Theme.CARD_HI)
                             }
                             if (ac.covers !== undefined && ac.covers.length > 1) {
                               Column({ space: 2 }) {
-                                Image(galleryThumb(ac.covers[1], 240))
+                                GalleryPhoto({ src: galleryThumb(ac.covers[1], 240) })
                                   .width('100%')
                                   .layoutWeight(1)
-                                  .objectFit(ImageFit.Cover)
                                 if (ac.covers.length > 2) {
-                                  Image(galleryThumb(ac.covers[2], 240))
+                                  GalleryPhoto({ src: galleryThumb(ac.covers[2], 240) })
                                     .width('100%')
                                     .layoutWeight(1)
-                                    .objectFit(ImageFit.Cover)
                                 }
                               }
                               .layoutWeight(1)
@@ -1446,32 +1797,80 @@ struct VisualChannelsPage {
                   .scrollBar(BarState.Off)
                 }
               } else {
-              Grid() {
-                ForEach(this.channels, (ch: VisualChannelItem, idx: number) => {
-                  GridItem() {
-                    GalleryCrossfadeCard({
-                      title: ch.name,
-                      source: ch.source !== undefined ? ch.source : (ch.is_builtin ? 'curated' : 'custom'),
-                      covers: ch.covers !== undefined ? ch.covers : [],
-                      fallbackCover: ch.cover,
-                      tick: this.galleryTick,
-                      stagger: idx,
-                      onTap: () => { this.openChannel(ch); }
-                    })
+                if (this.loading && this.channels.length === 0) {
+                  Column() {
+                    LoadingProgress().width(28).height(28).color(Theme.ACCENT)
                   }
-                }, (ch: VisualChannelItem) => `vc-${ch.id}`)
-              }
-              .columnsTemplate('1fr 1fr')
-              .columnsGap(10)
-              .rowsGap(10)
-              .padding({ left: 14, right: 14, bottom: 36 })
-              .layoutWeight(1)
-              .scrollBar(BarState.Off)
+                  .width('100%')
+                  .layoutWeight(1)
+                  .justifyContent(FlexAlign.Center)
+                } else if (this.channelsError.length > 0 && this.channels.length === 0) {
+                  Column({ space: 10 }) {
+                    Text(this.channelsError)
+                      .fontSize(13)
+                      .fontColor(Theme.TEXT_DIM)
+                    Text('重试')
+                      .fontSize(12.5)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Theme.ACCENT_INK)
+                      .padding({ left: 16, right: 16, top: 7, bottom: 7 })
+                      .backgroundColor(Theme.accentAlpha(0.18))
+                      .border({ width: 0.6, color: Theme.inkAlpha(0.38) })
+                      .borderRadius(14)
+                      .onClick(() => {
+                        this.loadChannels();
+                      })
+                  }
+                  .width('100%')
+                  .layoutWeight(1)
+                  .justifyContent(FlexAlign.Center)
+                } else if (this.channels.length === 0) {
+                  Column({ space: 10 }) {
+                    Text('暂无可用视觉频道')
+                      .fontSize(13)
+                      .fontColor(Theme.TEXT_DIM)
+                    Text('重试')
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Theme.ACCENT_INK)
+                      .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+                      .backgroundColor(Theme.accentAlpha(0.18))
+                      .border({ width: 0.6, color: Theme.inkAlpha(0.38) })
+                      .borderRadius(13)
+                      .onClick(() => {
+                        this.loadChannels();
+                      })
+                  }
+                  .width('100%')
+                  .layoutWeight(1)
+                  .justifyContent(FlexAlign.Center)
+                } else {
+                  Grid() {
+                    ForEach(this.channels, (ch: VisualChannelItem, idx: number) => {
+                      GridItem() {
+                        GalleryCrossfadeCard({
+                          title: ch.name,
+                          source: ch.source !== undefined ? ch.source : (ch.is_builtin ? 'curated' : 'custom'),
+                          covers: ch.covers !== undefined ? ch.covers : [],
+                          fallbackCover: ch.cover,
+                          tick: this.galleryTick,
+                          stagger: idx,
+                          onTap: () => { this.openChannel(ch); }
+                        })
+                      }
+                    }, (ch: VisualChannelItem) => `vc-${ch.id}`)
+                  }
+                  .columnsTemplate('1fr 1fr')
+                  .columnsGap(10)
+                  .rowsGap(10)
+                  .padding({ left: 14, right: 14, bottom: 36 })
+                  .layoutWeight(1)
+                  .scrollBar(BarState.Off)
+                }
               }
             }
             .width('100%')
             .layoutWeight(1)
-          }
         } else {
           if (this.stillsLoading) {
             Column() {
@@ -1480,14 +1879,55 @@ struct VisualChannelsPage {
             .width('100%')
             .layoutWeight(1)
             .justifyContent(FlexAlign.Center)
-          } else if (this.stills.length === 0) {
-            Column({ space: 8 }) {
-              Text('该频道暂未匹配到高纯净度剧照')
+          } else if (this.stillsError.length > 0) {
+            Column({ space: 10 }) {
+              Text(this.stillsError)
                 .fontSize(13)
                 .fontColor(Theme.TEXT_DIM)
-              Text('可在右上角「管理」中新增或调整画廊主题')
-                .fontSize(11)
-                .fontColor(Theme.TEXT_FAINT)
+              Text('重试')
+                .fontSize(12.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Theme.ACCENT_INK)
+                .padding({ left: 16, right: 16, top: 7, bottom: 7 })
+                .backgroundColor(Theme.accentAlpha(0.18))
+                .border({ width: 0.6, color: Theme.inkAlpha(0.38) })
+                .borderRadius(14)
+                .onClick(() => {
+                  if (this.similarMode) {
+                    this.findSimilarByRef(this.lastSimilarKey, this.lastSimilarUrl, this.lastSimilarMid, this.lastSimilarLabel);
+                  } else if (this.activeChannel !== undefined) {
+                    this.openChannel(this.activeChannel, this.lastChannelShuffle);
+                  }
+                })
+            }
+            .width('100%')
+            .layoutWeight(1)
+            .justifyContent(FlexAlign.Center)
+          } else if (this.stills.length === 0) {
+            Column({ space: 8 }) {
+              Text(this.similarMode ? '暂未检索到相似画面' : '该频道暂未匹配到高纯净度剧照')
+                .fontSize(13)
+                .fontColor(Theme.TEXT_DIM)
+              if (!this.similarMode) {
+                Text('可在右上角「管理」中新增或调整画廊主题')
+                  .fontSize(11)
+                  .fontColor(Theme.TEXT_FAINT)
+              }
+              Text('重试')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Theme.ACCENT_INK)
+                .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+                .backgroundColor(Theme.accentAlpha(0.18))
+                .border({ width: 0.6, color: Theme.inkAlpha(0.38) })
+                .borderRadius(13)
+                .onClick(() => {
+                  if (this.similarMode) {
+                    this.findSimilarByRef(this.lastSimilarKey, this.lastSimilarUrl, this.lastSimilarMid, this.lastSimilarLabel);
+                  } else if (this.activeChannel !== undefined) {
+                    this.openChannel(this.activeChannel, this.lastChannelShuffle);
+                  }
+                })
             }
             .width('100%')
             .layoutWeight(1)

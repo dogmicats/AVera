@@ -95,7 +95,20 @@ class Scope:
         self.nested = [Path(r["root_path"]) for r in rows if r["root_path"] and r["library_key"] != key
                        and Path(r["root_path"]).is_relative_to(self.root)]
         self.identity = None
-        if self.lib["provider"] != "local" or key in clouds or is_path_on_cloud_mount(self.root, self.cloud_roots):
+        self.cloud = key in clouds and self.lib["provider"] == "local"
+        self.grant = None
+        self.revision = ""
+        if self.cloud:
+            from server.media.cloud_permissions import verify
+            try:
+                with service.db.catalog_db() as db:
+                    _, _, self.grant, self.revision = verify(db, key)
+                require(self.grant.writing, "尚未开放写入。")
+            except (ValueError, OSError):
+                self.block.append("网盘未授权整理或挂载已变更，请核对网盘高级权限。")
+                return
+            self.cloud_roots = [p for p in self.cloud_roots if Path(p) != self.root]
+        if self.lib["provider"] != "local" or is_path_on_cloud_mount(self.root, self.cloud_roots):
             self.block.append("仅支持本地片库，网盘挂载和远程来源不可整理。")
         elif self.root in self.nested:
             self.block.append("多个库共用同一目录，请先核对片库授权。")
@@ -119,6 +132,19 @@ class Scope:
         require(not any(p.is_relative_to(sub) for sub in self.nested)
                 and not is_path_on_cloud_mount(p, self.cloud_roots), "路径位于其他片库或网盘。")
         return safe(self.root, p)
+
+    def validate_cloud(self, ops):
+        if not self.cloud:
+            return
+        for op in ops:
+            kind = op["kind"]
+            if kind in {"image", "nfo"}:
+                require(self.grant.images if kind == "image" else self.grant.nfo,
+                        "该片库未授权写入" + ("图片。" if kind == "image" else " NFO。"))
+                require(not op.get("before"), "网盘保留已有资料，请选择仅补缺失。")
+            else:
+                require(self.grant.move and op.get("mode") in {"rename", "move"},
+                        "尚未授权移动，或挂载不支持此整理方式。")
 
     def assert_write(self):
         if self.block or not self.identity:

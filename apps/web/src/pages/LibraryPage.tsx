@@ -252,22 +252,6 @@ export const LibraryPage: React.FC = () => {
   const customWallActive = Boolean(creatorKind || studioWallActive);
   const summarySessionKey = authUser ? getAccountSessionKey(authUser, transportCfg) : 'anon';
   const canShowPicks = Boolean(authUser) && !transport.isDemoMode() && connected !== false && !bossMode;
-  const { data: poolSummary } = useQuery({
-    queryKey: ['v1-pool-summary', summarySessionKey, transportCfg.serverBase],
-    queryFn: () =>
-      transport.request<{
-        review: number;
-        recent: number;
-        wanted: number;
-        issues: number;
-        catalog_total?: number;
-        owned?: number;
-        metadata_only?: number;
-      }>('/api/v1/pool/summary'),
-    enabled: canShowPicks,
-    retry: false,
-    staleTime: 30_000,
-  });
   const shortForm = contentType === 'cn_selfie' || contentType === 'clip';
   const markOptions = !contentType || contentType === 'jav' ? MARK_OPTIONS : shortForm ? [] : ['中字'];
   const [expandedLibraries, setExpandedLibraries] = useState(false);
@@ -562,6 +546,7 @@ export const LibraryPage: React.FC = () => {
       setMarks(sv.marks || []);
       setMinRating(sv.minRating || 0);
       setQ(sv.q || '');
+      setDebouncedQ(sv.q || '');
       setCollectionId(sv.collectionId || 0);
       setFacetKind(sv.facetKind || '');
       setFacetName(sv.facetName || '');
@@ -596,6 +581,7 @@ export const LibraryPage: React.FC = () => {
     setLibraryIds(requested === 'missing' || !lib ? [] : [Number(lib)].filter(Boolean));
     const qs = params.get('q');
     setQ(qs || '');
+    setDebouncedQ(qs || '');
     const col = params.get('collection');
     setCollectionId(col ? Number(col) || 0 : 0);
     const fk = params.get('facetKind');
@@ -767,7 +753,16 @@ export const LibraryPage: React.FC = () => {
   const browseSignature = JSON.stringify(browseQueryKey);
   const latestBrowseSignatureRef = useRef(browseSignature);
   latestBrowseSignatureRef.current = browseSignature;
-  const fetchBrowsePage = (offset: number) => fetchBrowse({ ...browseQuery, limit: 48, offset });
+  const fetchBrowsePage = async (offset: number, signal?: AbortSignal) => {
+    try {
+      const page = await fetchBrowse({ ...browseQuery, limit: 48, offset }, signal ? { signal } : undefined);
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      return page;
+    } catch (err) {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      throw err;
+    }
+  };
 
   const {
     data,
@@ -782,12 +777,29 @@ export const LibraryPage: React.FC = () => {
     enabled: !customWallActive && (!activeGroupKey || !!activeGroup),
     queryKey: browseQueryKey,
     initialPageParam: 0,
-    queryFn: ({ pageParam }) => fetchBrowsePage(pageParam),
+    queryFn: ({ pageParam, signal }) => fetchBrowsePage(pageParam, signal),
     getNextPageParam: (lastPage) => {
       if (!lastPage.items?.length) return undefined;
       const next = (lastPage.offset || 0) + lastPage.items.length;
       return next < (lastPage.total || 0) ? next : undefined;
     },
+  });
+
+  const { data: poolSummary } = useQuery({
+    queryKey: ['v1-pool-summary', summarySessionKey, transportCfg.serverBase],
+    queryFn: () =>
+      transport.request<{
+        review: number;
+        recent: number;
+        wanted: number;
+        issues: number;
+        catalog_total?: number;
+        owned?: number;
+        metadata_only?: number;
+      }>('/api/v1/pool/summary'),
+    enabled: canShowPicks && !isLoading,
+    retry: false,
+    staleTime: 30_000,
   });
 
   const rawItems = useMemo(() => data?.pages.flatMap((p) => p.items || []) ?? [], [data]);
@@ -848,6 +860,7 @@ export const LibraryPage: React.FC = () => {
   const [syncedDiscovered, setSyncedDiscovered] = useState(0);
   const [driftExhaustedTotal, setDriftExhaustedTotal] = useState(0);
   const [refreshingNextBatch, setRefreshingNextBatch] = useState(false);
+  const refreshNextBatchAbortRef = useRef<AbortController | null>(null);
   const watchDiscovery = initialBrowse;
 
   const discovery = useQuery<AveraLibraryDiscovery[]>({
@@ -941,6 +954,16 @@ export const LibraryPage: React.FC = () => {
   }, [browseSignature, isAdmin, hasActiveFilter]);
 
   useEffect(() => {
+    refreshNextBatchAbortRef.current?.abort();
+    refreshNextBatchAbortRef.current = null;
+    setRefreshingNextBatch(false);
+    return () => {
+      refreshNextBatchAbortRef.current?.abort();
+      refreshNextBatchAbortRef.current = null;
+    };
+  }, [browseSignature, customWallActive]);
+
+  useEffect(() => {
     if (!initialBrowse || !isDefaultSort) {
       pinnedOrderRef.current.clear();
       return;
@@ -1006,16 +1029,17 @@ export const LibraryPage: React.FC = () => {
 
   useEffect(() => {
     if (!shouldAutoSyncBrowse) return;
+    const sig = browseSignature;
     const target = effectiveDiscovered;
     syncTargetRef.current = Math.max(syncTargetRef.current, target);
     void refetch().then((res) => {
-      if (!res.isError) {
+      if (!res.isError && res.status === 'success' && latestBrowseSignatureRef.current === sig) {
         setSyncedDiscovered((prev) => Math.max(prev, target));
       }
     });
     void qc.invalidateQueries({ queryKey: ['client-config'] });
     void qc.invalidateQueries({ queryKey: ['smart-groups'] });
-  }, [shouldAutoSyncBrowse, effectiveDiscovered, refetch, qc]);
+  }, [shouldAutoSyncBrowse, effectiveDiscovered, refetch, qc, browseSignature]);
 
   const refreshNextBatch = async () => {
     if (refreshingNextBatch || isFetching || isFetchingNextPage) return;
@@ -1027,10 +1051,13 @@ export const LibraryPage: React.FC = () => {
       : 0;
     const knownIds = new Set(items.map((item) => item.id));
 
+    refreshNextBatchAbortRef.current?.abort();
+    const controller = new AbortController();
+    refreshNextBatchAbortRef.current = controller;
     setRefreshingNextBatch(true);
     try {
-      const tailPage = await fetchBrowsePage(nextTailOffset);
-      if (latestBrowseSignatureRef.current !== sig) return;
+      const tailPage = await fetchBrowsePage(nextTailOffset, controller.signal);
+      if (controller.signal.aborted || latestBrowseSignatureRef.current !== sig) return;
 
       const tailNewCount = (tailPage.items || []).filter((item) => !knownIds.has(item.id)).length;
       const tailTotal = Number(tailPage.total || 0);
@@ -1055,8 +1082,8 @@ export const LibraryPage: React.FC = () => {
       }
 
       if (nextTailOffset > 0 && (tailTotal > knownIds.size || effectiveDiscovered > knownIds.size)) {
-        const headPage = await fetchBrowsePage(0);
-        if (latestBrowseSignatureRef.current !== sig) return;
+        const headPage = await fetchBrowsePage(0, controller.signal);
+        if (controller.signal.aborted || latestBrowseSignatureRef.current !== sig) return;
 
         const headNewCount = (headPage.items || []).filter((item) => !knownIds.has(item.id)).length;
         const headTotal = Number(headPage.total || 0);
@@ -1096,11 +1123,15 @@ export const LibraryPage: React.FC = () => {
       syncTargetRef.current = Math.max(syncTargetRef.current, effectiveDiscovered, tailTotal);
       setDriftExhaustedTotal(Math.max(tailTotal, browseTotal));
     } catch {
+      if (controller.signal.aborted) return;
       if (latestBrowseSignatureRef.current === sig) {
         pushToast('暂时无法刷新下一批影片，请检查连接后重试。', 'info');
       }
     } finally {
-      setRefreshingNextBatch(false);
+      if (refreshNextBatchAbortRef.current === controller) {
+        refreshNextBatchAbortRef.current = null;
+        setRefreshingNextBatch(false);
+      }
     }
   };
 

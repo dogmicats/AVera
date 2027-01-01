@@ -3,7 +3,7 @@
   "info": {
     "title": "AVera Server API",
     "description": "AVera unified private media management & AI curation brain (PolyForm Noncommercial 1.0.0).",
-    "version": "1.0.2"
+    "version": "1.0.3"
   },
   "paths": {
     "/api/v1/preview-limits": {
@@ -124,6 +124,344 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloud-permissions/{key}": {
+      "get": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Show",
+        "operationId": "show_api_v1_cloud_permissions__key__get",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Update",
+        "operationId": "update_api_v1_cloud_permissions__key__put",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/server__api__v1__cloud_permissions__Change"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloud-permissions/{key}/sources": {
+      "get": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Listing",
+        "operationId": "listing_api_v1_cloud_permissions__key__sources_get",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Key"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 150,
+              "default": "",
+              "title": "Q"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloud-permissions/{key}/prepare": {
+      "post": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Prepare",
+        "operationId": "prepare_api_v1_cloud_permissions__key__prepare_post",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RequestRead"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloud-permissions/{key}/read": {
+      "post": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Run",
+        "operationId": "run_api_v1_cloud_permissions__key__read_post",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RequestRead"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cloud-permissions/{key}/wash": {
+      "get": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Wash",
+        "operationId": "wash_api_v1_cloud_permissions__key__wash_get",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Key"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?:[0-3]-[0-9]{1,18})?$",
+              "default": "",
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Decide",
+        "operationId": "decide_api_v1_cloud_permissions__key__wash_post",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/server__api__v1__cloud_permissions__Decision"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1590,15 +1928,48 @@
         ],
         "summary": "Filter Facets",
         "operationId": "filter_facets_api_v1_filter_facets_get",
+        "parameters": [
+          {
+            "name": "section",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "visual",
+                    "plot",
+                    "counts"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Section"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
                   "type": "object",
+                  "additionalProperties": true,
                   "title": "Response Filter Facets Api V1 Filter Facets Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -5514,7 +5885,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Change"
+                "$ref": "#/components/schemas/server__api__v1__server_update__Change"
               }
             }
           },
@@ -8945,7 +9316,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Decision"
+                "$ref": "#/components/schemas/server__api__v1__site_rules__Decision"
               }
             }
           },
@@ -20622,7 +20993,8 @@
                 "",
                 "javdb",
                 "javbus",
-                "sukebei"
+                "sukebei",
+                "bt4g"
               ],
               "type": "string",
               "default": "",
@@ -28333,6 +28705,16 @@
               "type": "boolean",
               "default": false,
               "title": "Refresh"
+            }
+          },
+          {
+            "name": "background",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Background"
             }
           }
         ],
@@ -41450,6 +41832,66 @@
         }
       }
     },
+    "/api/user/update/harmony/{digest}": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Harmony Package",
+        "operationId": "compat_harmony_package_api_user_update_harmony__digest__get",
+        "parameters": [
+          {
+            "name": "digest",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Digest"
+            }
+          },
+          {
+            "name": "exp",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Exp"
+            }
+          },
+          {
+            "name": "sig",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Sig"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/user/trailer/{item_id}": {
       "get": {
         "tags": [
@@ -42141,15 +42583,37 @@
         ],
         "summary": "Compat Vision Engine Status",
         "operationId": "compat_vision_engine_status_api_user_vision_engine_status_get",
+        "parameters": [
+          {
+            "name": "onboarding_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Onboarding Only"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
                   "type": "object",
+                  "additionalProperties": true,
                   "title": "Response Compat Vision Engine Status Api User Vision Engine Status Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -42164,15 +42628,37 @@
         ],
         "summary": "Compat Vision Engine Status",
         "operationId": "compat_vision_engine_status_api_user_vision_engine_get",
+        "parameters": [
+          {
+            "name": "onboarding_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Onboarding Only"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
                   "type": "object",
+                  "additionalProperties": true,
                   "title": "Response Compat Vision Engine Status Api User Vision Engine Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -42848,6 +43334,26 @@
               "default": "",
               "title": "Actor Name"
             }
+          },
+          {
+            "name": "compact",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Compact"
+            }
+          },
+          {
+            "name": "take",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Take"
+            }
           }
         ],
         "responses": {
@@ -42978,6 +43484,49 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Compat Radar Follow Api User Radar Follow Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/radar/cover-recovery": {
+      "post": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Radar Cover Recovery",
+        "operationId": "radar_cover_recovery_api_user_radar_cover_recovery_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object",
+                "title": "Payload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -43785,9 +44334,9 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
-            "title": "File"
+            "title": "File",
+            "format": "binary"
           }
         },
         "type": "object",
@@ -43843,9 +44392,9 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
-            "title": "File"
+            "title": "File",
+            "format": "binary"
           }
         },
         "type": "object",
@@ -43858,9 +44407,9 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
-            "title": "File"
+            "title": "File",
+            "format": "binary"
           }
         },
         "type": "object",
@@ -44214,53 +44763,6 @@
           "key"
         ],
         "title": "CatalogKey"
-      },
-      "Change": {
-        "properties": {
-          "action": {
-            "type": "string",
-            "enum": [
-              "upgrade",
-              "schedule",
-              "now",
-              "tonight",
-              "cancel",
-              "rollback"
-            ],
-            "title": "Action"
-          },
-          "instance": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_-]{1,64}$",
-            "title": "Instance"
-          },
-          "target": {
-            "type": "string",
-            "pattern": "^[a-f0-9]{64}$",
-            "title": "Target"
-          },
-          "job_id": {
-            "type": "string",
-            "pattern": "^([0-9a-f]{32})?$",
-            "title": "Job Id"
-          },
-          "revision": {
-            "type": "integer",
-            "maximum": 9007199254740991.0,
-            "minimum": 0.0,
-            "title": "Revision"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "action",
-          "instance",
-          "target",
-          "job_id",
-          "revision"
-        ],
-        "title": "Change"
       },
       "ChangeTargetItem": {
         "properties": {
@@ -45073,55 +45575,6 @@
         },
         "type": "object",
         "title": "DailyDismissPayload"
-      },
-      "Decision": {
-        "properties": {
-          "site": {
-            "type": "string",
-            "pattern": "^(?:drama\\.[a-z][a-z0-9_]{0,31}|[a-z0-9][a-z0-9_]{0,39})$",
-            "title": "Site"
-          },
-          "base": {
-            "type": "string",
-            "pattern": "^(builtin|[0-9a-f]{24})$",
-            "title": "Base"
-          },
-          "action": {
-            "type": "string",
-            "enum": [
-              "test",
-              "apply",
-              "dismiss",
-              "pause",
-              "resume",
-              "rollback",
-              "reset",
-              "clear-address",
-              "unpin"
-            ],
-            "title": "Action"
-          },
-          "digest": {
-            "type": "string",
-            "maxLength": 64,
-            "title": "Digest",
-            "default": ""
-          },
-          "fingerprint": {
-            "type": "string",
-            "maxLength": 64,
-            "title": "Fingerprint",
-            "default": ""
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "site",
-          "base",
-          "action"
-        ],
-        "title": "Decision"
       },
       "DedupIndexPayload": {
         "properties": {
@@ -48336,6 +48789,113 @@
         "type": "object",
         "title": "PluginUpdatePayload"
       },
+      "Policy": {
+        "properties": {
+          "probe": {
+            "type": "string",
+            "enum": [
+              "off",
+              "manual",
+              "auto"
+            ],
+            "title": "Probe",
+            "default": "off"
+          },
+          "cover": {
+            "type": "string",
+            "enum": [
+              "off",
+              "manual",
+              "auto"
+            ],
+            "title": "Cover",
+            "default": "off"
+          },
+          "subtitle": {
+            "type": "string",
+            "enum": [
+              "off",
+              "manual",
+              "auto"
+            ],
+            "title": "Subtitle",
+            "default": "off"
+          },
+          "nfo": {
+            "type": "boolean",
+            "title": "Nfo",
+            "default": false
+          },
+          "images": {
+            "type": "boolean",
+            "title": "Images",
+            "default": false
+          },
+          "move": {
+            "type": "boolean",
+            "title": "Move",
+            "default": false
+          },
+          "interval": {
+            "type": "integer",
+            "maximum": 86400.0,
+            "minimum": 0.0,
+            "title": "Interval",
+            "default": 45
+          },
+          "per_mib": {
+            "type": "integer",
+            "maximum": 1024.0,
+            "minimum": 1.0,
+            "title": "Per Mib",
+            "default": 8
+          },
+          "daily_mib": {
+            "type": "integer",
+            "maximum": 1048576.0,
+            "minimum": 1.0,
+            "title": "Daily Mib",
+            "default": 256
+          },
+          "daily_files": {
+            "type": "integer",
+            "maximum": 10000.0,
+            "minimum": 1.0,
+            "title": "Daily Files",
+            "default": 30
+          },
+          "group": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{0,32}$",
+            "title": "Group",
+            "default": ""
+          },
+          "wash": {
+            "type": "string",
+            "enum": [
+              "off",
+              "preview",
+              "auto"
+            ],
+            "title": "Wash",
+            "default": "off"
+          },
+          "old": {
+            "type": "string",
+            "enum": [
+              "keep",
+              "prefer",
+              "archive",
+              "recycle"
+            ],
+            "title": "Old",
+            "default": "keep"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "Policy"
+      },
       "PoolBatchDecidePayload": {
         "properties": {
           "revisions": {
@@ -49233,6 +49793,49 @@
           "ms"
         ],
         "title": "RepeatMoment"
+      },
+      "RequestRead": {
+        "properties": {
+          "source_id": {
+            "type": "integer",
+            "maximum": 9007199254740991.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Source Id"
+          },
+          "revision": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Revision"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "probe",
+              "cover",
+              "subtitle"
+            ],
+            "title": "Action"
+          },
+          "full": {
+            "type": "boolean",
+            "title": "Full",
+            "default": false
+          },
+          "consent": {
+            "type": "string",
+            "maxLength": 64,
+            "title": "Consent",
+            "default": ""
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source_id",
+          "revision",
+          "action"
+        ],
+        "title": "RequestRead"
       },
       "ResetPasswordPayload": {
         "properties": {
@@ -50133,6 +50736,11 @@
             "type": "string",
             "title": "Release Date",
             "default": ""
+          },
+          "manual_paste": {
+            "type": "boolean",
+            "title": "Manual Paste",
+            "default": false
           }
         },
         "type": "object",
@@ -50983,6 +51591,70 @@
         "type": "object",
         "title": "_Payload"
       },
+      "server__api__v1__cloud_permissions__Change": {
+        "properties": {
+          "revision": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Revision"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/Policy"
+          },
+          "acknowledge": {
+            "type": "boolean",
+            "title": "Acknowledge",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "revision",
+          "policy"
+        ],
+        "title": "Change"
+      },
+      "server__api__v1__cloud_permissions__Decision": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "maximum": 9007199254740991.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Id"
+          },
+          "version": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Version"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "approve",
+              "archive",
+              "recycle",
+              "restore",
+              "recheck"
+            ],
+            "title": "Action"
+          },
+          "confirm": {
+            "type": "boolean",
+            "title": "Confirm"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "version",
+          "action",
+          "confirm"
+        ],
+        "title": "Decision"
+      },
       "server__api__v1__downloads__ReviewBatch": {
         "properties": {
           "action": {
@@ -51208,6 +51880,53 @@
         ],
         "title": "Selection"
       },
+      "server__api__v1__server_update__Change": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "upgrade",
+              "schedule",
+              "now",
+              "tonight",
+              "cancel",
+              "rollback"
+            ],
+            "title": "Action"
+          },
+          "instance": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "title": "Instance"
+          },
+          "target": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Target"
+          },
+          "job_id": {
+            "type": "string",
+            "pattern": "^([0-9a-f]{32})?$",
+            "title": "Job Id"
+          },
+          "revision": {
+            "type": "integer",
+            "maximum": 9007199254740991.0,
+            "minimum": 0.0,
+            "title": "Revision"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "action",
+          "instance",
+          "target",
+          "job_id",
+          "revision"
+        ],
+        "title": "Change"
+      },
       "server__api__v1__short_dramas__Selection": {
         "properties": {
           "id": {
@@ -51222,6 +51941,55 @@
           "id"
         ],
         "title": "Selection"
+      },
+      "server__api__v1__site_rules__Decision": {
+        "properties": {
+          "site": {
+            "type": "string",
+            "pattern": "^(?:drama\\.[a-z][a-z0-9_]{0,31}|[a-z0-9][a-z0-9_]{0,39})$",
+            "title": "Site"
+          },
+          "base": {
+            "type": "string",
+            "pattern": "^(builtin|[0-9a-f]{24})$",
+            "title": "Base"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "test",
+              "apply",
+              "dismiss",
+              "pause",
+              "resume",
+              "rollback",
+              "reset",
+              "clear-address",
+              "unpin"
+            ],
+            "title": "Action"
+          },
+          "digest": {
+            "type": "string",
+            "maxLength": 64,
+            "title": "Digest",
+            "default": ""
+          },
+          "fingerprint": {
+            "type": "string",
+            "maxLength": 64,
+            "title": "Fingerprint",
+            "default": ""
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "site",
+          "base",
+          "action"
+        ],
+        "title": "Decision"
       },
       "server__api__v1__source_review__ReviewBatch": {
         "properties": {

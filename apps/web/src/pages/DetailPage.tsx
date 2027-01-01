@@ -689,7 +689,7 @@ export const DetailPage: React.FC = () => {
   const revokedHandledVisitRef = useRef<number | null>(null);
   const detailQuery = useQuery({
     queryKey: isProtectedDetail ? ['item', metaId, localCopiesUserScope, detailVisitId] : ['item', metaId, localCopiesUserScope],
-    queryFn: () => fetchItemDetail(metaId),
+    queryFn: ({ signal }) => fetchItemDetail(metaId, signal),
     enabled: metaId > 0 && detailVisitReady,
     ...(isProtectedDetail ? { gcTime: 0, refetchOnMount: 'always' as const } : {}),
     retry: (failureCount, err) => !(isProtectedDetail && isDetailAccessDeniedStatus(getErrorStatus(err))) && failureCount < 1,

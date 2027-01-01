@@ -110,7 +110,8 @@ def probe_video_meta(path: Path, *, timeout: float = 3.0, timeout_sec: float | N
     if not p.is_file():
         return {}
     try:
-        proc = subprocess.run(
+        from server.media import isolated_run
+        proc = isolated_run.run(
             [
                 ffprobe,
                 "-v",

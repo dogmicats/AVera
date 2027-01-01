@@ -60,6 +60,8 @@ class TransportAdapterImpl {
   private playbackSource = 'local';
   private listeners = new Set<() => void>();
   private keyringHydrated = false;
+  private readonly measureQueue: string[] = [];
+  private measuringResources = false;
   private keyringOp: Promise<void> = Promise.resolve();
   private sessionGeneration = 0;
 
@@ -301,6 +303,7 @@ class TransportAdapterImpl {
     const changedServer = this.normalizeBase(nextServerBase) !== this.normalizeBase(this.cfg.serverBase)
       && !sameKnownServer;
     const changedIdentity = !!this.cfg.serverId && !!patch.serverId && this.cfg.serverId !== patch.serverId;
+    if (changedServer || changedIdentity) this.measureQueue.length = 0;
     if (isTauriRuntime() && (changedServer || changedIdentity)) {
       // A manually selected server must never receive another server's token.
       void this.clearSession();
@@ -512,6 +515,30 @@ class TransportAdapterImpl {
       }
     }
 
+    let measureStart = -1;
+    if (
+      (method === 'GET' || (method === 'POST' && path === '/api/v1/gallery/browse')) && !isTauriRuntime()
+      && typeof window !== 'undefined' && typeof performance !== 'undefined'
+      && window.location.search.includes('averaMeasure=1') && /^https?:$/.test(window.location.protocol)
+      && !('__TAURI__' in window || '__TAURI_INTERNALS__' in window || 'electronAPI' in window || /electron/i.test(window.navigator?.userAgent || ''))
+    ) {
+      try {
+        if (new URLSearchParams(window.location.search).get('averaMeasure') === '1' && new URL(url, window.location.href).origin === window.location.origin) {
+          // Chromium's default resource buffer fills after a few image walls.
+          // Keep the higher limit local to this opt-in review document.
+          if (!this.measuringResources) {
+            performance.setResourceTimingBufferSize?.(4096);
+            this.measuringResources = true;
+          }
+          const prev = this.measureQueue.splice(0, 8);
+          const parts = prev.map(s => s.split('|'));
+          headers.set('X-AVera-Measure', parts.length ? `1;${parts.map(([s]) => s).join(';')}` : '1');
+          const phases = parts.map(([, p]) => p).filter(Boolean);
+          if (phases.length) headers.set('X-AVera-Phases', phases.join(';'));
+          measureStart = performance.now();
+        }
+      } catch { /* ignore */ }
+    }
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);
     const abort = () => controller.abort();
@@ -519,12 +546,13 @@ class TransportAdapterImpl {
     else rest.signal?.addEventListener('abort', abort, { once: true });
     try {
       const resp = await fetch(url, {
+        priority: 'high' as const,
         ...rest,
         method,
         headers,
         credentials: this.cfg.mode === 'proxy' ? 'same-origin' : 'include',
         signal: controller.signal,
-      });
+      } as RequestInit);
       if (!resp.ok) {
         let msg = `HTTP ${resp.status}`;
         const retryHeader = resp.headers.get('Retry-After');
@@ -551,7 +579,45 @@ class TransportAdapterImpl {
       }
       const ct = resp.headers.get('content-type') || '';
       if (ct.includes('application/json')) {
-        return (await resp.json()) as T;
+        const data = (await resp.json()) as T;
+        if (measureStart >= 0) {
+          try {
+            const sample = resp.headers.get('x-avera-sample')?.trim() || '';
+            if (/^\d{13}$/.test(sample) && resp.url && typeof performance.getEntriesByName === 'function') {
+              const entries = performance.getEntriesByName(resp.url, 'resource') as PerformanceResourceTiming[];
+              for (let i = entries.length - 1; i >= 0; i -= 1) {
+                const e = entries[i];
+                if (e && e.requestStart > 0 && e.responseStart > 0 && e.responseEnd > 0 && e.fetchStart >= measureStart && (!e.initiatorType || e.initiatorType === 'fetch')) {
+                  const clamp = (v: number) => Math.min(99999, Math.max(0, Math.round(Number.isFinite(v) ? v : 0)));
+                  if (this.measureQueue.length >= 8) this.measureQueue.shift();
+                  const base = [sample, ...[e.requestStart - e.fetchStart, e.responseStart - e.requestStart,
+                    e.responseEnd - e.responseStart, performance.now() - e.responseEnd].map(clamp)].join(',');
+                  let phases = '';
+                  if (typeof performance.getEntriesByType === 'function' && e.requestStart > 0) {
+                    // Only completed resources can be counted. Keep counters, never URLs.
+                    let images = 0, active = 0, other = 0, chunkWait = 0;
+                    for (const r of performance.getEntriesByType('resource') as PerformanceResourceTiming[]) {
+                      if (r.responseEnd < e.fetchStart - 1500 || r.requestStart >= e.requestStart ||
+                        r.requestStart <= 0 || !r.name.startsWith(window.location.origin + '/')) continue;
+                      if (r.initiatorType === 'script') chunkWait = Math.max(chunkWait, r.requestStart - r.fetchStart);
+                      if (r.responseEnd <= e.fetchStart) continue;
+                      if (r.initiatorType === 'img') images++;
+                      else other++;
+                      if (r.requestStart <= e.fetchStart) active++;
+                    }
+                    const protocol = ({ 'http/1.1': 1, h2: 2, h3: 3 } as Record<string, number>)[e.nextHopProtocol] ?? 0;
+                    phases = '|' + [sample, ...[e.domainLookupStart - e.fetchStart, e.domainLookupEnd - e.domainLookupStart,
+                      e.connectStart - e.domainLookupEnd, e.connectEnd - e.connectStart, e.requestStart - e.connectEnd,
+                      images, active, other, chunkWait, Number(window.document?.hidden ?? false), protocol].map(clamp)].join(',');
+                  }
+                  this.measureQueue.push(base + phases);
+                  break;
+                }
+              }
+            }
+          } catch { /* ignore */ }
+        }
+        return data;
       }
       const txt = await resp.text();
       if (!txt) return {} as T;

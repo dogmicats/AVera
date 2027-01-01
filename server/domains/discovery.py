@@ -20,8 +20,10 @@ import io
 import time
 import threading
 import urllib.parse
-from functools import lru_cache
-from itertools import islice
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from functools import cached_property, lru_cache
+from itertools import chain, islice
 
 import httpx
 
@@ -40,12 +42,14 @@ from server.media.live_portrait import (
 from server.media.portrait_verify import extract_face_features, inspect_portrait_bytes, verify_actor_identity
 from collections import Counter
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 from server.ai.search_and_curate import SearchAndCurateService
 from server.ai.vision import VisionIntelligenceService
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.db.personal_catalog import FIRST_PERSONAL_ID
 from server.db.text_norm import norm_query
+from server.db.packed_rows import packed_rows
 from server.domains.query_builder import UnifiedQueryBuilder, _age_at_release, _best_score_of, _parse_str_csv
 from server.media.classifier import catalog_content_type, content_type_filter
 from server.providers.base import compute_marks
@@ -59,6 +63,47 @@ MAX_COLLECTION_NAME = 24
 MAX_UPLOAD_BYTES = 12 * 1024 * 1024
 _PREFIX_EXTRACT_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9]{1,11})[\s_-]")
 _ALLOWED_IMG_EXTS = {"jpg", "png", "webp", "gif"}
+_POOL_ART = re.compile(r"/api/v1/pool/art/[0-9]{1,19}/[0-9a-f]{32}")
+
+
+def _sample_art(iid: int, poster: str, fanart: str = "") -> bool | str:
+    """Keep only the presence of shared art or an account-checked relative URL."""
+    if isinstance(poster, str) and poster.startswith("/api/v1/pool/art/"):
+        # A merged work may have a shared ID and a different personal artwork ID.
+        if _POOL_ART.fullmatch(poster):
+            return poster
+        return False
+    return iid < FIRST_PERSONAL_ID and bool(poster or fanart)
+
+
+def _sample_url(sign_fn, iid: int, art: bool | str) -> str:
+    if not sign_fn or not art:
+        return ""
+    # Never make a private picture accessible through a shareable signature.
+    return art if isinstance(art, str) else sign_fn(iid).get("thumb_md", "")
+
+
+class _FacetMembers(list):
+    """Built once in release order. Signatures stay outside this snapshot."""
+
+    @cached_property
+    def summary(self):
+        # Keep an extra related tag so the tag page can omit its own label.
+        # Iteration order breaks ties in both counters.
+        tags = Counter(chain.from_iterable(member[3] for member in self))
+        prefixes = Counter(member[2] for member in self if member[2])
+        return tuple(tags.most_common(6)), tuple(p for p, _ in prefixes.most_common(3))
+
+
+class _FacetWork(NamedTuple):
+    member: tuple[int, bool | str, str, tuple[str, ...]]
+    release: str
+    ingest: str
+    series: str
+    studio: str
+    publisher: str
+    director: str
+    user_tags: tuple[str, ...]
 
 
 def stable_facet_id(kind: str, name: str) -> int:
@@ -223,6 +268,8 @@ def _is_visual_dup(fp_a: dict[str, Any] | None, fp_b: dict[str, Any] | None) -> 
         return False
     d_full = _dhash_hamming(fp_a.get("full"), fp_b.get("full"))
     d_center = _dhash_hamming(fp_a.get("center"), fp_b.get("center"))
+    if d_full > 13 and d_center > 10:
+        return False  # No colour score can pass any of the four rules below.
     ccos = _color_cos(fp_a.get("color") or (), fp_b.get("color") or ())
     # 1. Exact / near-exact full-frame match (same image or light JPEG recompress)
     if d_full <= 6 and ccos >= 0.80:
@@ -238,17 +285,48 @@ def _is_visual_dup(fp_a: dict[str, Any] | None, fp_b: dict[str, Any] | None) -> 
     return False
 
 
-@lru_cache(maxsize=6000)
-def _file_photo_fp(path: Path, mtime_ns: int) -> dict[str, Any] | None:
+# One optional parallel read across all actor requests. Busy callers run
+# inline rather than joining a queue behind unrelated images.
+_image_slot = threading.BoundedSemaphore(1)
+_image_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="actor-image")
+
+
+def _read_pair(read, pair):
+    if len(pair) != 2 or not _image_slot.acquire(blocking=False):
+        return list(map(read, pair))
+    try:
+        second = _image_worker.submit(copy_context().run, read, pair[1])
+    except RuntimeError:
+        _image_slot.release()
+        return list(map(read, pair))
+    second.add_done_callback(lambda _: _image_slot.release())
+    return read(pair[0]), second.result()
+
+
+# Same size and lifetime as the original LRU, but simultaneous profile
+# and photo-tab requests decode each version only once.
+_photo_fingerprints = TTLCache(float("inf"), 6000)
+
+
+def _photo_stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _file_photo_fp(path: Path, stamp: tuple) -> dict[str, Any] | None:
     with path.open("rb") as fh:
-        return _calc_photo_fp_bytes(fh.read(12 << 20))
+        data = fh.read(12 << 20)
+        if _photo_stamp(path.stat()) != stamp:
+            raise OSError("Photo changed during fingerprinting")
+    return _calc_photo_fp_bytes(data)
 
 
 def _photo_fp(path: Path | None) -> dict[str, Any] | None:
     if not path:
         return None
     try:
-        return _file_photo_fp(path, path.stat().st_mtime_ns)
+        stamp = _photo_stamp(path.stat())
+        return _photo_fingerprints.get_or_create(
+            (path,), lambda: _file_photo_fp(path, stamp), version=stamp, shared=True)
     except OSError:
         return None
 
@@ -399,8 +477,11 @@ class DiscoveryDomainService:
         self.assets_dir = Path(assets_dir)
         self._actors_base = TTLCache(60, 1)
         self._similar_index_cache = TTLCache(300, 1)
+        self._facet_rows = TTLCache(300, 4)
+        self._facet_catalog = TTLCache(300, 1)
         self._actors_gallery = TTLCache(60, 16)
         self._actors_pages = TTLCache(60, 128)
+        self._photo_folders = TTLCache(60, 256)
         self.photos_dir = self.assets_dir / "photos"
         self.photos_dir.mkdir(parents=True, exist_ok=True)
         self.qb = query_builder
@@ -554,21 +635,100 @@ class DiscoveryDomainService:
         allowed_library_keys: set[str] | None = None,
         user_id: int = 1,
         group_item_ids: set[int] | None = None,
+        requested: frozenset[str] | None = None,
     ) -> dict[str, dict[str, Any]]:
+        # Store only membership facts. Never share signed artwork or personal
+        # ratings. A visibility or group change must not reuse previous members.
+        scope = None if allowed_library_keys is None else frozenset(allowed_library_keys)
+        group = None if group_item_ids is None else frozenset(group_item_ids)
+        version = self.db.version("catalog_items", "catalog_sources", "libraries", "users",
+                                  "personal_works", "personal_tags", "personal_hidden_metadata")
+        if requested is not None and not requested:
+            return {}
+        return self._facet_rows.get_or_create(
+            (user_id, kind, scope, group, requested),
+            lambda: self._facet_members(kind, user_id, scope, group, requested, version),
+            version=version, shared=True,
+        )
+
+    def _facet_members(self, kind, user_id, allowed_library_keys, group_item_ids, requested, version):
         """Aggregate catalog_items into facet buckets keyed by canonical facet name."""
         if allowed_library_keys is not None and len(allowed_library_keys) == 0:
             return {}
+
+        # Only numeric selectors need legacy ID matching. Preserve literal
+        # names too, including numeric names or multiple names with the same ID.
+        numeric = any(isinstance(v, str) and v.isdecimal() for v in requested or ())
+
+        @lru_cache(maxsize=1024)
+        def wanted(name):
+            return name in requested or (numeric and str(stable_facet_id(kind, name)) in requested)
+
+        def load():
+            personal_filter = wanted if requested is not None and kind == "user_tag" else None
+            return self._facet_catalog_rows(kind, user_id, allowed_library_keys, group_item_ids, personal_filter)
+
+        # The category tabs and concurrent favorites requests use the same
+        # ordered, visibility-scoped works. Personal tags have their own lookup.
+        if kind != "user_tag":
+            facts = self._facet_catalog.get_or_create(
+                (user_id, allowed_library_keys, group_item_ids), load, version=version, shared=True,
+            )
+        else:
+            facts = load()
+        buckets: dict[str, dict[str, Any]] = {}
+        for fact in facts:
+            if kind == "user_tag":
+                names = fact.user_tags
+            elif kind == "tag":
+                names = fact.member[3]
+            elif kind in ("series", "studio", "publisher", "director"):
+                value = str(getattr(fact, kind) or "").strip()
+                names = (value,) if value else ()
+            else:
+                continue
+            for nm in names:
+                if requested is not None and not wanted(nm):
+                    continue
+                slot = buckets.get(nm)
+                if slot is None:
+                    slot = {
+                        "id": stable_facet_id(kind, nm),
+                        "name": nm,
+                        "count": 0,
+                        "members": _FacetMembers(),
+                        "lastRelease": "",
+                        "lastIngest": "",
+                        "virtual": False,
+                    }
+                    buckets[nm] = slot
+                slot["count"] += 1
+                slot["members"].append(fact.member)
+                if fact.release > slot["lastRelease"]:
+                    slot["lastRelease"] = fact.release
+                if fact.ingest > slot["lastIngest"]:
+                    slot["lastIngest"] = fact.ingest
+        return buckets
+
+    def _facet_catalog_rows(self, kind, user_id, allowed_library_keys, group_item_ids, personal_filter):
+        def tags_for(raw):
+            try:
+                values = json.loads(raw or "[]")
+            except (TypeError, ValueError):
+                return ()
+            return tuple(name for t in values if (name := str(t).strip())) if isinstance(values, list) else ()
+
         personal: dict[str, list[str]] = {}
         if kind == "user_tag":
             with self.db.user_db() as conn:
                 for ck, name in conn.execute(
                     "SELECT canonical_key,name FROM personal_tags WHERE user_id=? AND removed=0", (user_id,),
                 ):
-                    personal.setdefault(ck, []).append(name)
+                    if personal_filter is None or personal_filter(name):
+                        personal.setdefault(ck, []).append(name)
             if not personal:
-                return {}
-        buckets: dict[str, dict[str, Any]] = {}
-        with self.db.catalog_for_user(user_id) as cconn:
+                return []
+        with self.db.catalog_for_user(user_id, item_ids=group_item_ids) as cconn:
             allowed_ids: set[int] | None = None
             if allowed_library_keys is not None:
                 lkeys = sorted(allowed_library_keys)
@@ -581,73 +741,81 @@ class DiscoveryDomainService:
                     ).fetchall()
                 }
                 if not allowed_ids:
-                    return {}
+                    return []
+            where, args = "", ()
+            if personal:
+                where, args = "WHERE canonical_key IN (SELECT value FROM json_each(?)) ", (json.dumps(list(personal)),)
+            key = "canonical_key" if personal else "NULL"
             rows = cconn.execute(
-                "SELECT id, canonical_key, number, tags_json, series, studio, publisher, director, "
+                f"SELECT id, {key}, number, tags_json, series, studio, publisher, director, "
                 "release_date, updated_at, poster_path FROM catalog_items "
-                + ("WHERE canonical_key IN (SELECT value FROM json_each(?)) " if personal else "")
-                + "ORDER BY release_date DESC, id DESC",
-                (json.dumps(list(personal)),) if personal else (),
+                + where + "ORDER BY release_date DESC, id DESC", args,
             ).fetchall()
 
-        for r in rows:
-            iid = int(r["id"])
+        facts = []
+        for iid, ck, number, raw_tags, series, studio, publisher, director, release, updated, poster in rows:
+            iid = int(iid)
             if group_item_ids is not None and iid not in group_item_ids:
                 continue
             if allowed_ids is not None and iid not in allowed_ids:
                 continue
-            tags = json.loads(r["tags_json"] or "[]")
-            if kind == "user_tag":
-                names = personal.get(r["canonical_key"], [])
-            elif kind == "tag":
-                names = [str(t).strip() for t in tags if str(t).strip()]
-            elif kind in ("series", "studio", "publisher", "director"):
-                v = str(r[kind] or "").strip()
-                names = [v] if v else []
-            else:
-                names = []
-
-            poster_url = (sign_fn(iid).get("thumb_md", "") if sign_fn else "") if r["poster_path"] else ""
-            m_pref = _PREFIX_EXTRACT_RE.match(str(r["number"] or ""))
+            tags = tags_for(raw_tags)
+            m_pref = _PREFIX_EXTRACT_RE.match(str(number or ""))
             pref = m_pref.group(1).upper() if m_pref else ""
 
-            for nm in names:
-                slot = buckets.get(nm)
-                if slot is None:
-                    slot = {
-                        "id": stable_facet_id(kind, nm),
-                        "name": nm,
-                        "count": 0,
-                        "item_ids": [],
-                        "posters": [],
-                        "posterItems": [],
-                        "tag_counter": Counter(),
-                        "prefix_counter": Counter(),
-                        "lastRelease": "",
-                        "lastIngest": "",
-                        "virtual": False,
-                    }
-                    buckets[nm] = slot
-                slot["count"] += 1
-                slot["item_ids"].append(iid)
-                if poster_url and len(slot["posters"]) < 4 and poster_url not in slot["posters"]:
-                    slot["posters"].append(poster_url)
-                    slot["posterItems"].append({"id": iid, "url": poster_url})
-                for t in tags:
-                    ts = str(t).strip()
-                    if ts and (kind != "tag" or ts != nm):
-                        slot["tag_counter"][ts] += 1
-                if pref:
-                    slot["prefix_counter"][pref] += 1
-                rel = str(r["release_date"] or "")[:10]
-                if rel > slot["lastRelease"]:
-                    slot["lastRelease"] = rel
-                upd = str(r["updated_at"] or "")[:10]
-                if upd > slot["lastIngest"]:
-                    slot["lastIngest"] = upd
-        return buckets
+            member = (iid, _sample_art(iid, poster), pref, tags)
+            facts.append(_FacetWork(member, str(release or "")[:10], str(updated or "")[:10],
+                                    series, studio, publisher, director, tuple(personal.get(ck, ()))))
+        return facts
+
+    def _plot_facet_name(self, facet_id, explicit_name, user_id, allowed_library_keys):
+        """A plot favorite must identify a visible shelf tag, not a movie genre."""
+        from server.ai.chapter_scope import CHOICE_TABLES, chapter_ids
+        from server.ai.plot_read import current_libraries, tag_names
+
+        tables = (*CHOICE_TABLES, "catalog_items", "catalog_sources", "source_observations",
+                  "media_plot_tags", "media_chapters", "smart_groups", "group_members",
+                  "personal_hidden_metadata", "personal_works", "removed_review_sources")
+        version = self.db.version(*tables)
+        allowed = current_libraries(self.db, user_id, allowed_library_keys)
+        if allowed == set():
+            return ""
+        hidden = self.qb.smart_groups.get_hidden_item_ids(
+            scope="catalog", user_id=user_id) if self.qb.smart_groups is not None else set()
+        with self.db.user_db() as conn:
+            names = (explicit_name,) if explicit_name else tag_names(conn)
+            matches = [name for name in names if name and stable_facet_id("plot_tag", name) == facet_id]
+            if len(matches) != 1:
+                # A colliding numeric ID requires the client's exact label.
+                return ""
+            name = matches[0]
+            keys = conn.execute(
+                "SELECT t.canonical_key,EXISTS (SELECT 1 FROM media_chapters m "
+                "WHERE m.canonical_key=t.canonical_key AND m.status='ok') "
+                "FROM media_plot_tags t WHERE t.tag_name=?", (name,))
+            predicate, args = "", ()
+            if allowed is not None:
+                predicate = (" AND EXISTS (SELECT 1 FROM catalog_sources s WHERE s.item_id=i.id "
+                             "AND s.library_key IN (SELECT value FROM json_each(?)))")
+                args = (json.dumps(sorted(allowed)),)
+            with self.db.catalog_db() as catalog:
+                while batch := keys.fetchmany(128):
+                    visible = {ck for iid, ck in catalog.execute(
+                        "SELECT id,canonical_key FROM catalog_items i "
+                        "WHERE i.canonical_key IN (SELECT value FROM json_each(?))" + predicate,
+                        (json.dumps([r[0] for r in batch]), *args)) if iid not in hidden}
+                    if not visible:
+                        continue
+                    # Mirror the shelf's exclusion of unresolved editions.
+                    analyzed = {ck for ck, yes in batch if yes and ck in visible}
+                    _, ambiguous = chapter_ids(self.db, conn, analyzed, user_id, allowed=allowed)
+                    if visible - ambiguous:
+                        return name if self.db.version(*tables) == version else ""
+        return ""
 
     def resolve_facet_name(self, kind: str, facet_id: int, explicit_name: str = "", *, user_id: int = 1, allowed_library_keys: set[str] | None = None) -> str:
+        if kind == "plot":
+            return self._plot_facet_name(facet_id, explicit_name, user_id, allowed_library_keys)
         buckets = self._collect_native_facets(kind, user_id=user_id, allowed_library_keys=allowed_library_keys)
         names = set(buckets)
         if kind in ("series", "tag"):
@@ -684,7 +852,6 @@ class DiscoveryDomainService:
             raise ValueError(f"不支持的分类类型：{kind}")
         lim = max(1, min(int(limit or 40), 500))
         off = max(0, int(offset or 0))
-        buckets = self._collect_native_facets(kind, sign_fn=sign_fn, allowed_library_keys=allowed_library_keys, user_id=user_id, group_item_ids=group_item_ids)
 
         with self.db.user_db() as uconn:
             hidden_keys = {
@@ -714,6 +881,13 @@ class DiscoveryDomainService:
                 )
             }
 
+        # hiddenCount covers all hidden native names in scope, even if they
+        # are not favorites. Do not estimate it from stale preferences.
+        requested = frozenset(fav_keys | hidden_keys) if favorite is True else None
+        buckets = {} if requested == frozenset() else self._collect_native_facets(
+            kind, sign_fn=sign_fn, allowed_library_keys=allowed_library_keys, user_id=user_id,
+            group_item_ids=group_item_ids, requested=requested,
+        )
         hidden_count = 0
         q_low = norm_query(search).lower() if search else ""
         entries: list[dict[str, Any]] = []
@@ -739,17 +913,6 @@ class DiscoveryDomainService:
             if q_low and q_low not in norm_query(nm).lower() and q_low not in nm.lower():
                 continue
 
-            tot = max(1, int(b["count"]))
-            top_tags = [
-                {"id": stable_facet_id("tag", tn), "name": tn, "ratio": round(tc / tot, 3)}
-                for tn, tc in b["tag_counter"].most_common(5)
-            ]
-            logo_url = ""
-            if kind == "studio":
-                for ext in (".png", ".jpg", ".gif", ".svg"):
-                    if (self.photos_dir / f"studio-{fid}{ext}").is_file():
-                        logo_url = self._pub_url(f"/api/user/studio-logo/{fid}")
-                        break
             entries.append({
                 "id": fid,
                 "name": nm,
@@ -758,16 +921,11 @@ class DiscoveryDomainService:
                 "is_favorite": is_fav,
                 "isFavorite": is_fav,
                 "myRating": my_rating,
-                "posters": b["posters"],
-                "posterItems": b["posterItems"],
-                "topTags": top_tags,
-                "prefixes": [p for p, _ in b["prefix_counter"].most_common(3)],
                 "last_release": b["lastRelease"],
                 "lastRelease": b["lastRelease"],
                 "lastIngest": b["lastIngest"],
                 "isHidden": is_hidden,
-                "logo": logo_url,
-                "cover": self._pub_url(cover_map.get(nm, "")),
+                "logo": "",
             })
 
         # Sort entries
@@ -788,9 +946,56 @@ class DiscoveryDomainService:
         total = len(entries)
         page = entries[off : off + lim]
 
+        # Secondary tags, prefixes, logos and signed posters are display data.
+        # Preserve release-order tie breaking while limiting work to this page.
+        # A full Web page previously issued up to 480 negative file stats.
+        # Check only exact candidates from this page, never cache logo state.
+        logo_names = None
+        logo_types = (".png", ".jpg", ".gif", ".svg")
+        if kind == "studio" and len(page) >= 32:
+            wanted = {f"studio-{entry['id']}{ext}" for entry in page for ext in logo_types}
+            try:
+                with os.scandir(self.photos_dir) as photos:
+                    logo_names = wanted.intersection(os.path.normcase(p.name) for p in photos)
+            except OSError:
+                pass  # Keep the direct checks for paths that cannot be listed.
+        signed = {}
+        for entry in page:
+            nm = entry["name"]
+            posters, poster_items = [], []
+            members = buckets[nm]["members"]
+            related, prefixes = members.summary
+            for iid, art, _, _ in members:
+                if not sign_fn or len(posters) == 4:
+                    break
+                if art:
+                    if iid not in signed:
+                        signed[iid] = _sample_url(sign_fn, iid, art)
+                    url = signed[iid]
+                    if url and url not in posters:
+                        posters.append(url)
+                        poster_items.append({"id": iid, "url": url})
+            entry.update(
+                posters=posters, posterItems=poster_items,
+                topTags=[{"id": stable_facet_id("tag", tn), "name": tn,
+                          "ratio": round(tc / max(1, entry["count"]), 3)}
+                         for tn, tc in related if kind != "tag" or tn != nm][:5],
+                prefixes=list(prefixes),
+                cover=self._pub_url(cover_map.get(nm, "")),
+            )
+            if kind == "studio":
+                fid = entry["id"]
+                paths = (f"studio-{fid}{ext}" for ext in logo_types)
+                if any((self.photos_dir / path).is_file() for path in paths
+                       if logo_names is None or path in logo_names):
+                    entry["logo"] = self._pub_url(f"/api/user/studio-logo/{fid}")
+
         # Inject virtual facets on offset == 0 for series/tag (max 20)
-        if off == 0 and kind in ("series", "tag"):
-            vf = self.list_virtual_facets(user_id=user_id, sign_fn=sign_fn, allowed_library_keys=allowed_library_keys)["items"]
+        if off == 0 and kind in ("series", "tag") and (favorite is not True or fav_keys):
+            vf = self.list_virtual_facets(
+                user_id=user_id, sign_fn=sign_fn, allowed_library_keys=allowed_library_keys,
+                selected=(kind, requested) if requested is not None else None,
+            )["items"]
             native_names = set(buckets.keys())
             injected: list[dict[str, Any]] = []
             for v in vf:
@@ -1016,7 +1221,7 @@ class DiscoveryDomainService:
         # Series-level AND (inherits legacy facets/server_ext.py:1852-1897)
         series_tags: dict[str, set[str]] = {}
         series_counts: Counter[str] = Counter()
-        series_sample: dict[str, int] = {}
+        series_sample: dict[str, tuple[int, bool | str]] = {}
         sg = getattr(self, "smart_groups", None) or getattr(getattr(self, "qb", None), "smart_groups", None)
         hidden = sg.get_hidden_item_ids(scope="catalog", user_id=user_id) if sg is not None and user_id is not None else set()
         with self.db.catalog_for_user(user_id) as cconn:
@@ -1035,8 +1240,8 @@ class DiscoveryDomainService:
                 if overlap:
                     series_tags.setdefault(sname, set()).update(overlap)
                     series_counts[sname] += 1
-                    if sname not in series_sample and r["poster_path"]:
-                        series_sample[sname] = int(r["id"])
+                    if sname not in series_sample and (art := _sample_art(int(r["id"]), r["poster_path"])):
+                        series_sample[sname] = int(r["id"]), art
 
         matched = [sn for sn, tset in series_tags.items() if len(tset) == len(wanted_set)]
         matched.sort(key=lambda sn: (-series_counts[sn], sn))
@@ -1045,14 +1250,19 @@ class DiscoveryDomainService:
                 "id": stable_facet_id("series", sn),
                 "name": sn,
                 "count": int(series_counts[sn]),
-                "poster": sign_fn(series_sample[sn]).get("thumb_md", "") if (sign_fn and sn in series_sample) else "",
+                "poster": _sample_url(sign_fn, *series_sample[sn]) if sn in series_sample else "",
             }
             for sn in matched[:lim]
         ]
         return {"items": items, "total": len(matched), "tags": parsed_ids}
 
     def set_facet_favorite(self, kind: str, facet_id: int, favorite: bool, *, name: str = "", user_id: int = 1) -> dict[str, Any]:
-        resolved = self.resolve_facet_name(kind, facet_id, explicit_name=name, user_id=user_id) or str(facet_id)
+        resolved = self.resolve_facet_name(kind, facet_id, explicit_name=name, user_id=user_id)
+        if not resolved and kind == "plot":
+            # The grant may have disappeared since the route resolved the ID.
+            from fastapi import HTTPException
+            raise HTTPException(status_code=404, detail="分类不存在")
+        resolved = resolved or str(facet_id)
         key = f"facet_favorites:{user_id}:{kind}"
         now = utc_now_iso()
         with self.db.user_db() as uconn:
@@ -1117,15 +1327,29 @@ class DiscoveryDomainService:
         user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
         allowed_library_keys: set[str] | None = None,
+        selected: tuple[str, frozenset[str]] | None = None,
     ) -> dict[str, Any]:
-        native_series = set(self._collect_native_facets("series", user_id=user_id, allowed_library_keys=allowed_library_keys).keys())
-        native_tags = set(self._collect_native_facets("tag", user_id=user_id, allowed_library_keys=allowed_library_keys).keys())
+        # Most accounts have no overrides. Avoid two extra catalog passes.
+        native = {}
+        def matches(kind, name):
+            return selected is None or (kind == selected[0] and name in selected[1])
+
+        def virtual(kind, name):
+            if not matches(kind, name):
+                return False
+            if kind not in native:
+                native[kind] = self._collect_native_facets(
+                    kind, user_id=user_id, allowed_library_keys=allowed_library_keys,
+                    requested=selected[1] if selected else None)
+            return name not in native[kind]
 
         vf_cks: dict[tuple[str, str], set[str]] = {}
         owned: set[tuple[str, str]] = set()
         with self.db.user_db() as uconn:
             for r in uconn.execute("SELECT kind, name FROM self_facets WHERE user_id = ?", (user_id,)):
                 key = (str(r["kind"]), str(r["name"]))
+                if not matches(*key):
+                    continue
                 owned.add(key)
                 vf_cks.setdefault(key, set())
             for r in uconn.execute("SELECT canonical_key, fields_json FROM meta_override WHERE user_id = ?", (user_id,)):
@@ -1134,11 +1358,11 @@ class DiscoveryDomainService:
                 except Exception:
                     continue
                 s = str(f.get("series") or "").strip()
-                if s and s not in native_series:
+                if s and virtual("series", s):
                     vf_cks.setdefault(("series", s), set()).add(str(r["canonical_key"]))
                 for t in (f.get("tags") or []):
                     ts = str(t).strip()
-                    if ts and ts not in native_tags:
+                    if ts and virtual("tag", ts):
                         vf_cks.setdefault(("tag", ts), set()).add(str(r["canonical_key"]))
             cover_map = {
                 (str(r["kind"]), str(r["key"])): str(r["url"] or "")
@@ -1164,8 +1388,9 @@ class DiscoveryDomainService:
                         f"SELECT id, canonical_key, poster_path FROM catalog_items WHERE canonical_key IN ({ph})",
                         tuple(chunk),
                     ):
-                        if r["poster_path"]:
-                            ck_poster[str(r["canonical_key"])] = sign_fn(int(r["id"])).get("thumb_md", "")
+                        iid = int(r["id"])
+                        if art := _sample_art(iid, r["poster_path"]):
+                            ck_poster[str(r["canonical_key"])] = _sample_url(sign_fn, iid, art)
 
         items = []
         for (kind, name), cks in sorted(vf_cks.items(), key=lambda kv: (-len(kv[1]), kv[0][1])):
@@ -1292,12 +1517,15 @@ class DiscoveryDomainService:
             r = cconn.execute("SELECT canonical_name FROM actors WHERE id = ?", (actor_id,)).fetchone()
         return str(r["canonical_name"]) if r else ""
 
-    def _static_avatar(self, actor, aliases: list[str], fallback: str) -> str:
+    def _avatar_ref(self, actor, aliases: list[str], fallback: str) -> str:
         raw = str(actor["avatar_path"] or "").strip()
         if not raw:
             hits = self._gf_urls_for_actor(actor["canonical_name"], aliases, limit=1, blocking=False)
             raw = hits[0] if hits else fallback
-        return self._pub_url(raw)
+        return (raw or "").strip()
+
+    def _static_avatar(self, actor, aliases: list[str], fallback: str) -> str:
+        return self._pub_url(self._avatar_ref(actor, aliases, fallback))
 
     def _live_portrait(self, aid: int, gif: str, *, allow_local: bool = True, still: bool = False) -> tuple[str, str]:
         path = get_live_portrait_path(self.assets_dir, aid) if allow_local else None
@@ -1324,23 +1552,77 @@ class DiscoveryDomainService:
         self._actors_gallery.clear()
         self._actors_pages.clear()
 
-    def _actor_catalog_base(self, user_id):
+    @staticmethod
+    def _actor_rows(conn, keys=None):
+        # An old numeric key may also be another actor's literal name.
+        where, args = "", ()
+        if keys is not None:
+            where = (" WHERE canonical_name IN (SELECT value FROM json_each(?1)) "
+                     "OR CAST(id AS TEXT) IN (SELECT value FROM json_each(?1))")
+            args = (json.dumps(list(keys)),)
+        actors = {}
+        for row in conn.execute(
+            "SELECT id,canonical_name,bio_json,aliases_json,gender,birthday,avatar_path,external_ids_json,updated_at "
+            "FROM actors" + where, args,
+        ):
+            actor = dict(row)
+            actor["bio"] = json.loads(actor.pop("bio_json") or "{}")
+            actor["aliases"] = json.loads(actor.pop("aliases_json") or "[]")
+            actors[actor["id"]] = actor
+        return actors
+
+    def _favorite_actors(self, user_id, keys, allowed, group, types):
+        counts, samples = Counter(), {}
         with self.db.catalog_for_user(user_id) as conn:
-            actors = [dict(r) for r in conn.execute(
-                "SELECT id,canonical_name,bio_json,aliases_json,gender,birthday,avatar_path,external_ids_json,updated_at FROM actors"
-            )]
-            for actor in actors:
-                actor["bio"] = json.loads(actor.pop("bio_json") or "{}")
-                actor["aliases"] = json.loads(actor.pop("aliases_json") or "[]")
+            actors = self._actor_rows(conn, keys)
+            if not actors:
+                return actors, counts, samples
+            encoded = json.dumps(list(actors))
+            ids = {iid for iid, in conn.execute(
+                "SELECT DISTINCT item_id FROM item_actors WHERE actor_id IN (SELECT value FROM json_each(?))",
+                (encoded,),
+            )}
+        if group is not None:
+            ids.intersection_update(group)
+        if not ids:
+            return actors, counts, samples
+        # Count all visible works, including those without artwork, in the
+        # same release-ordered pass that provides the four poster samples.
+        with self.db.catalog_for_user(user_id, item_ids=ids) as conn:
+            for aid, iid, ct, poster, art in conn.execute(
+                "SELECT ia.actor_id, ci.id, ci.content_type, ci.poster_path, ci.fanart_path "
+                "FROM item_actors ia JOIN catalog_items ci ON ci.id=ia.item_id "
+                "WHERE ia.actor_id IN (SELECT value FROM json_each(?)) "
+                "AND ci.id IN (SELECT value FROM json_each(?)) "
+                "AND (? OR EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id "
+                "AND cs.library_key IN (SELECT value FROM json_each(?)))) ORDER BY ci.release_date DESC",
+                (encoded, json.dumps(list(ids)), allowed is None, json.dumps(list(allowed or []))),
+            ):
+                if types and catalog_content_type(ct) not in types:
+                    continue
+                counts[aid] += 1
+                if sample := _sample_art(iid, poster, art):
+                    slot = samples.setdefault(aid, [])
+                    if len(slot) < 4:
+                        slot.append((iid, sample))
+        return actors, counts, samples
+
+    def _actor_catalog_base(self, user_id, *, scoped):
+        with self.db.catalog_for_user(user_id) as conn:
+            actors = self._actor_rows(conn)
             counts: Counter[int] = Counter()
             by_type: dict[str, Counter[int]] = {}
-            for aid, ct, n in conn.execute(
-                "SELECT ia.actor_id, ci.content_type, count(*) FROM item_actors ia "
-                "JOIN catalog_items ci ON ci.id=ia.item_id GROUP BY ia.actor_id, ci.content_type"
+            if scoped:
+                # The caller computes counts in the requested group and libraries.
+                return actors, counts, by_type
+            for aid, ct, n in packed_rows(
+                conn, "SELECT ia.actor_id, ci.content_type, count(*) FROM item_actors ia "
+                "JOIN catalog_items ci ON ci.id=ia.item_id GROUP BY ia.actor_id, ci.content_type",
+                columns=("actor_id", "content_type", "count"),
             ):
                 counts[aid] += n
                 by_type.setdefault(catalog_content_type(ct), Counter())[aid] += n
-        return {a["id"]: a for a in actors}, counts, by_type
+        return actors, counts, by_type
 
     def _actor_gallery_base(self, user_id: int):
         with self.db.user_db() as uconn:
@@ -1390,6 +1672,15 @@ class DiscoveryDomainService:
         user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        favorite_keys = None
+        if favorite:
+            with self.db.user_db() as conn:
+                favorite_keys = frozenset(str(r[0]) for r in conn.execute(
+                    "SELECT actor_key FROM actor_favorites WHERE user_id=?", (user_id,),
+                ))
+            if not favorite_keys:
+                return {"items": [], "total": 0, "offset": max(0, int(offset or 0)),
+                        "limit": max(1, min(int(limit or 30), 200))}
         # “Has avatar” means the same picture the account can actually see. Count
         # generated stills before pagination and scope the cached result to them.
         portraits = frozenset(allowed_portrait_ids(
@@ -1399,7 +1690,7 @@ class DiscoveryDomainService:
                    birthday_max, height_min, height_max, bust_min, bust_max, waist_min, waist_max,
                    hip_min, hip_max, cup_min, cup_max, birthplace, favorite, rating, content_type, user_id, portraits,
                    None if group_item_ids is None else frozenset(group_item_ids),
-                   None if allowed_library_keys is None else frozenset(allowed_library_keys))
+                   None if allowed_library_keys is None else frozenset(allowed_library_keys), favorite_keys)
         version = self.db.version("actors", "item_actors", "catalog_items", "catalog_sources", "actor_gallery",
                                   "actor_favorites", "facet_rating", "personal_works", "personal_cast", "users")
         page = self._actors_pages.get_or_create(
@@ -1415,7 +1706,7 @@ class DiscoveryDomainService:
                 card["avatar"], _ = self._live_portrait(card["id"], "", still=True)
             samples = card.pop("_samples")
             if favorite and sign_fn:
-                card["posters"] = [{"id": iid, "url": sign_fn(iid).get("thumb_md", "")} for iid, _ in samples]
+                card["posters"] = [{"id": iid, "url": _sample_url(sign_fn, iid, art)} for iid, art in samples]
         return page
 
     def _filter_actors(
@@ -1448,58 +1739,53 @@ class DiscoveryDomainService:
         portraits: frozenset[int] = frozenset(),
         group_item_ids: frozenset[int] | None = None,
         allowed_library_keys: frozenset[str] | None = None,
+        favorite_keys: frozenset[str] | None = None,
     ) -> dict[str, Any]:
         lim = max(1, min(int(limit or 30), 200))
         off = max(0, int(offset or 0))
         ct_allowed = content_type_filter(content_type)
         if allowed_library_keys is not None and not allowed_library_keys:
             return {"items": [], "total": 0, "offset": off, "limit": lim}
-        actors, counts, by_type = self._actors_base.get_or_create(
-            (user_id,), lambda: self._actor_catalog_base(user_id),
-            version=self.db.version("actors", "item_actors", "catalog_items", "personal_works", "personal_cast", "users"),
-            shared=True,
-        )
-        if ct_allowed:
-            counts = Counter()
-            for ct in ct_allowed:
-                counts.update(by_type.get(ct, {}))
-        if group_item_ids is not None:
-            counts = Counter()
-            with self.db.catalog_for_user(user_id) as conn:
-                for aid, ct in conn.execute("SELECT ia.actor_id, ci.content_type FROM item_actors ia JOIN catalog_items ci ON ci.id=ia.item_id WHERE ci.id IN (SELECT value FROM json_each(?))", (json.dumps(list(group_item_ids)),)):
-                    if not ct_allowed or catalog_content_type(ct) in ct_allowed:
-                        counts[aid] += 1
-        if allowed_library_keys is not None:
-            counts = Counter()
-            with self.db.catalog_for_user(user_id) as conn:
-                for aid, iid, ct in conn.execute(
-                    "SELECT DISTINCT ia.actor_id, ci.id, ci.content_type FROM item_actors ia "
-                    "JOIN catalog_items ci ON ci.id=ia.item_id WHERE EXISTS "
-                    "(SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id "
-                    "AND cs.library_key IN (SELECT value FROM json_each(?)))",
-                    (json.dumps(list(allowed_library_keys)),),
-                ):
-                    if (group_item_ids is None or iid in group_item_ids) and (not ct_allowed or catalog_content_type(ct) in ct_allowed):
-                        counts[aid] += 1
-        sample_items: dict[int, list[tuple[int, str]]] = {}
         if favorite:
-            with self.db.catalog_for_user(user_id) as cconn:
-                for r in cconn.execute(
-                    "SELECT ia.actor_id, ci.id, ci.poster_path, ci.content_type FROM item_actors ia "
-                    "JOIN catalog_items ci ON ci.id = ia.item_id WHERE (ci.poster_path != '' OR ci.fanart_path != '') "
-                    "AND (? OR EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id AND cs.library_key IN (SELECT value FROM json_each(?)))) ORDER BY ci.release_date DESC",
-                    (allowed_library_keys is None, json.dumps(list(allowed_library_keys or []))),
-                ):
-                    if group_item_ids is not None and int(r["id"]) not in group_item_ids:
-                        continue
-                    if ct_allowed and catalog_content_type(r["content_type"]) not in ct_allowed:
-                        continue
-                    slot = sample_items.setdefault(int(r["actor_id"]), [])
-                    if len(slot) < 4:
-                        slot.append((int(r["id"]), str(r["poster_path"])))
-
+            actors, counts, sample_items = self._favorite_actors(
+                user_id, favorite_keys, allowed_library_keys, group_item_ids, ct_allowed,
+            )
+        else:
+            sample_items = {}
+            scoped = group_item_ids is not None or allowed_library_keys is not None
+            actors, counts, by_type = self._actors_base.get_or_create(
+                (user_id, scoped), lambda: self._actor_catalog_base(user_id, scoped=scoped),
+                version=self.db.version("actors", "item_actors", "catalog_items", "personal_works", "personal_cast", "users"),
+                shared=True,
+            )
+            if ct_allowed and not scoped:
+                counts = Counter()
+                for ct in ct_allowed:
+                    counts.update(by_type.get(ct, {}))
+            if scoped:
+                counts = Counter()
+                # Apply both visibility filters before counting. In a library
+                # scope, keep the previous DISTINCT (actor, work, type) rule.
+                where, args = [], []
+                if group_item_ids is not None:
+                    where.append("ci.id IN (SELECT value FROM json_each(?))")
+                    args.append(json.dumps(list(group_item_ids)))
+                if allowed_library_keys is not None:
+                    where.append("EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id "
+                                 "AND cs.library_key IN (SELECT value FROM json_each(?)))")
+                    args.append(json.dumps(list(allowed_library_keys)))
+                total = "count(DISTINCT ci.id)" if allowed_library_keys is not None else "count(*)"
+                with self.db.catalog_for_user(user_id, item_ids=group_item_ids) as conn:
+                    for aid, ct, n in packed_rows(
+                        conn, f"SELECT ia.actor_id, ci.content_type, {total} FROM item_actors ia "
+                        "JOIN catalog_items ci ON ci.id=ia.item_id WHERE " + " AND ".join(where)
+                        + " GROUP BY ia.actor_id, ci.content_type",
+                        tuple(args), columns=("actor_id", "content_type", "count"),
+                    ):
+                        if not ct_allowed or catalog_content_type(ct) in ct_allowed:
+                            counts[aid] += n
         with self.db.user_db() as uconn:
-            fav_keys = {
+            fav_keys = favorite_keys if favorite_keys is not None else {
                 str(r["actor_key"])
                 for r in uconn.execute("SELECT actor_key FROM actor_favorites WHERE user_id = ?", (user_id,))
             }
@@ -1543,10 +1829,6 @@ class DiscoveryDomainService:
                     continue
                 relevance[aid] = 0 if q_low in names else 1 if any(x.startswith(q_low) for x in names) else 2
 
-            fallback = gallery_first.get(nm) or gallery_first.get(str(aid), "")
-            avatar = self._static_avatar(a, aliases, fallback) if has_image is not None else ""
-            if has_image is not None and (bool(avatar) or aid in portraits) != has_image:
-                continue
             if has_person is not None and bool(a["birthday"] or bio or json.loads(a["external_ids_json"] or "{}")) != has_person:
                 continue
             if birthplace and birthplace.casefold() not in str(bio.get("birthplace") or "").casefold():
@@ -1568,6 +1850,14 @@ class DiscoveryDomainService:
                 ) if lo is not None or hi is not None
             ):
                 continue
+            # The publisher signs nonempty references and may stat local files.
+            # Test presence before pagination but publish only the final page.
+            avatar = ""
+            if has_image is not None:
+                fallback = gallery_first.get(nm) or gallery_first.get(str(aid), "")
+                avatar = self._avatar_ref(a, aliases, fallback)
+                if (bool(avatar) or aid in portraits) != has_image:
+                    continue
             card: dict[str, Any] = {
                 "id": aid,
                 "name": nm,
@@ -1606,6 +1896,8 @@ class DiscoveryDomainService:
             if has_image is None:
                 fallback = gallery_first.get(nm) or gallery_first.get(str(aid), "")
                 card["avatar"] = self._static_avatar(actors[aid], card["aliases"], fallback)
+            else:
+                card["avatar"] = self._pub_url(card["avatar"])
             card["_gif"] = gallery_gif_first.get(nm) or gallery_gif_first.get(str(aid), "")
             card["_samples"] = sample_items.get(aid, [])
         return {"items": page, "total": len(out), "offset": off, "limit": lim}
@@ -2028,23 +2320,36 @@ class DiscoveryDomainService:
     def _scan_local_actor_photos(self, actor_id, name):
         if not name or name in (".", "..") or Path(name).name != name or "/" in name or "\\" in name:
             return
+
+        def names(folder):
+            with os.scandir(folder) as entries:
+                return tuple(entry.path for entry in islice(entries, 80)
+                             if Path(entry.name).suffix.lower() in ALLOWED_IMAGE_EXTS
+                             and entry.is_file(follow_symlinks=False))
+
         rows = []
         for root in (Path(os.environ.get("ACTOR_PHOTOS_DIR") or "/photos"), self.photos_dir):
             base = root / name
             for kind, folder in (("gravure", base / "gravure"), ("sns", base / "sns"), ("gravure", base)):
                 try:
-                    if root.resolve() not in folder.resolve().parents:
+                    resolved = folder.resolve()
+                    if root.resolve() not in resolved.parents:
                         continue
-                    with os.scandir(folder) as entries:
-                        for entry in islice(entries, 80):
-                            if Path(entry.name).suffix.lower() in ALLOWED_IMAGE_EXTS and entry.is_file(follow_symlinks=False):
-                                rows.append((name, kind, entry.path, utc_now_iso()))
+                    # Only cache directory membership. Each file is still resolved,
+                    # authorized and fingerprinted against its own current stamp.
+                    paths = self._photo_folders.get_or_create(
+                        (folder, resolved), lambda: names(folder),
+                        version=_photo_stamp(resolved.stat()), shared=True)
+                    rows.extend((name, kind, path) for path in paths)
                 except OSError:
                     continue
         if rows:
             with self.db.user_db() as conn:
-                conn.executemany("INSERT OR IGNORE INTO actor_photos(actor_key,kind,file_path,created_at) "
-                                 "VALUES(?,?,?,?)", rows)
+                known = {p for p, in conn.execute("SELECT file_path FROM actor_photos WHERE actor_key=?", (name,))}
+                pending = [(*row, utc_now_iso()) for row in rows if row[2] not in known]
+                if pending:
+                    conn.executemany("INSERT OR IGNORE INTO actor_photos(actor_key,kind,file_path,created_at) "
+                                     "VALUES(?,?,?,?)", pending)
 
     def local_actor_photos(self, aid, name, user_id):
         self._scan_local_actor_photos(aid, name)
@@ -2356,8 +2661,6 @@ class DiscoveryDomainService:
         return True
 
     def list_actor_gallery(self, actor_id: int, *, user_id: int = 1, auto_fill: bool = True) -> dict[str, Any]:
-        from server.db.personal_catalog import FIRST_PERSONAL_ID
-
         if actor_id >= FIRST_PERSONAL_ID:
             # A private credit is not a permission to search for photos or generate a portrait.
             if not self._resolve_actor_name_by_id(actor_id, user_id):
@@ -2380,7 +2683,7 @@ class DiscoveryDomainService:
         seen_local_urls: set[str] = set()
         need_bg_fp: list[str] = []
 
-        def add(raw: str, source: str, path: Path | None = None) -> None:
+        def add(raw: str, source: str, path: Path | None = None, prepared=None) -> None:
             key = self._canonical_photo_key(raw)
             if key in seen or fp_store.get(key, {}).get("bad"):
                 return
@@ -2408,7 +2711,9 @@ class DiscoveryDomainService:
                             return
                     except (OSError, ValueError):
                         return
-                fp = _photo_fp(path)
+                    fp = _photo_fp(path)
+                else:
+                    fp = prepared
 
             if fp is not None:
                 if any(_is_visual_dup(fp, prev) for prev in fps):
@@ -2427,8 +2732,16 @@ class DiscoveryDomainService:
                 "height": int(fp["h"]) if fp else 0,
             })
 
-        for raw, source, _, path in local_entries:
-            add(raw, source, path)
+        def fingerprint(entry):
+            raw, _, _, path = entry
+            key = self._canonical_photo_key(raw)
+            if path and key not in seen and not fp_store.get(key, {}).get("bad"):
+                return _photo_fp(path)
+
+        for i in range(0, len(local_entries), 2):
+            pair = local_entries[i:i + 2]
+            for (raw, source, _, path), fp in zip(pair, _read_pair(fingerprint, pair)):
+                add(raw, source, path, fp)
         for raw in actor_imgs:
             add(raw, "wikimedia" if wiki_image(raw) else "avatar")
         for raw in gf_live:
@@ -3203,19 +3516,29 @@ class DiscoveryDomainService:
         items: list[dict[str, Any]] = []
         seen: set[str] = set()
         checked_motion: set[int] = set()
-        # Interleave works. A rejected image does not consume one of the visible places.
-        for round_no in range(min(48, max((len(urls) for _, _, _, urls in lanes), default=0))):
-            for iid, ck, num, urls in lanes:
-                if len(items) >= lim or len(seen) >= lim * 6:
-                    return {"items": items, "actor_id": actor_id}
-                if round_no >= len(urls):
-                    continue
-                raw = urls[round_no]
-                key = still_id(raw)
-                if key in seen:
-                    continue
-                seen.add(key)
-                art = still_art(ctx, raw, roots)
+
+        def candidates():
+            for round_no in range(min(48, max((len(urls) for _, _, _, urls in lanes), default=0))):
+                for iid, ck, num, urls in lanes:
+                    if len(seen) >= lim * 6:
+                        return
+                    if round_no >= len(urls):
+                        continue
+                    raw = urls[round_no]
+                    key = still_id(raw)
+                    if key not in seen:
+                        seen.add(key)
+                        yield iid, ck, num, raw
+
+        # Interleave works in the original order. Never start more inspections
+        # than remaining visible slots, including when a candidate is rejected.
+        pending = candidates()
+        while len(items) < lim:
+            pair = list(islice(pending, min(2, lim - len(items))))
+            if not pair:
+                break
+            checked = _read_pair(lambda row: still_art(ctx, row[3], roots), pair)
+            for (iid, ck, num, raw), art in zip(pair, checked):
                 if not art:
                     continue
                 dims, revision = art
@@ -3242,11 +3565,15 @@ class DiscoveryDomainService:
         lim = max(1, min(int(limit or 24), 60))
         with self.db.catalog_for_user(user_id) as cconn:
             rows = cconn.execute(
-                "SELECT ci.series AS name, COUNT(*) AS n, MAX(ci.release_date) AS last_rel, MIN(ci.id) AS sample_id "
+                "WITH works AS (SELECT ci.series AS name, ci.release_date, ci.id, ci.poster_path, ci.fanart_path "
                 "FROM item_actors ia JOIN catalog_items ci ON ci.id = ia.item_id "
                 "WHERE ia.actor_id = ? AND ci.series != '' AND (? OR EXISTS "
-                "(SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id AND cs.library_key IN (SELECT value FROM json_each(?)))) "
-                "GROUP BY ci.series ORDER BY n DESC, last_rel DESC LIMIT ?",
+                "(SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id AND cs.library_key IN (SELECT value FROM json_each(?))))), "
+                "series AS (SELECT name, COUNT(*) AS n, MAX(release_date) AS last_rel, "
+                "MIN(CASE WHEN poster_path!='' OR fanart_path!='' THEN id END) AS sample_id "
+                "FROM works GROUP BY name ORDER BY n DESC, last_rel DESC LIMIT ?) "
+                "SELECT s.*, w.poster_path, w.fanart_path FROM series s LEFT JOIN works w ON w.id=s.sample_id "
+                "ORDER BY s.n DESC, s.last_rel DESC",
                 (actor_id, allowed_library_keys is None, json.dumps(list(allowed_library_keys or [])), lim),
             ).fetchall()
         items = [
@@ -3254,7 +3581,9 @@ class DiscoveryDomainService:
                 "id": stable_facet_id("series", str(r["name"])),
                 "name": str(r["name"]),
                 "count": int(r["n"]),
-                "poster": sign_fn(int(r["sample_id"])).get("thumb_md", "") if sign_fn else "",
+                "poster": _sample_url(sign_fn, r["sample_id"],
+                                      _sample_art(r["sample_id"], r["poster_path"], r["fanart_path"]))
+                if r["sample_id"] is not None else "",
             }
             for r in rows
         ]
@@ -3300,8 +3629,11 @@ class DiscoveryDomainService:
             })
         return {"items": filtered[off : off + lim], "total": len(filtered), "offset": off, "limit": lim}
 
-    def get_item_cast(self, canonical_key: str, *, user_id: int | None = None) -> dict[str, Any]:
-        reader = self.db.catalog_for_user(user_id) if user_id else self.db.catalog_db()
+    def get_item_cast(
+        self, canonical_key: str, *, user_id: int | None = None, item_id: int | None = None,
+    ) -> dict[str, Any]:
+        ids = (item_id,) if item_id is not None else None
+        reader = self.db.catalog_for_user(user_id, item_ids=ids) if user_id else self.db.catalog_db()
         with reader as cconn:
             item = cconn.execute(
                 "SELECT id, release_date, actors_json FROM catalog_items WHERE canonical_key = ?",
@@ -3312,8 +3644,8 @@ class DiscoveryDomainService:
             rel = str(item["release_date"] or "")
             rows = cconn.execute(
                 "SELECT a.id, a.canonical_name AS name, a.gender, a.birthday, a.avatar_path "
-                "FROM item_actors ia JOIN actors a ON a.id = ia.actor_id "
-                "WHERE ia.item_id = ? ORDER BY a.id ASC",
+                "FROM actors a WHERE a.id IN (SELECT actor_id FROM item_actors WHERE item_id = ?) "
+                "ORDER BY a.id ASC",
                 (item["id"],),
             ).fetchall()
         out = [
@@ -4156,12 +4488,10 @@ class DiscoveryDomainService:
                 state_deny = {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM history WHERE user_id = ? AND position > 0", (user_id,))}
 
         with self.db.catalog_db() as cconn:
+            cconn.execute("BEGIN")
             lib_id_map = {str(r["id"]): str(r["library_key"]) for r in cconn.execute("SELECT id, library_key FROM libraries")}
             plib_keys = {lib_id_map.get(x, x) for x in plib}
             item_libs: dict[int, set[str]] = {}
-            if plib_keys or allowed_library_keys is not None:
-                for s in cconn.execute("SELECT item_id, library_key FROM catalog_sources"):
-                    item_libs.setdefault(int(s["item_id"]), set()).add(str(s["library_key"]))
             # Sample a playable library first. A metadata-heavy import must not
             # dominate the stage. A brand-new metadata-only install still has
             # a useful static selection with an explicit "find sources" action.
@@ -4173,6 +4503,12 @@ class DiscoveryDomainService:
             )]
             if not ids and allowed_library_keys is None:
                 ids = [r[0] for r in cconn.execute("SELECT id FROM catalog_items ORDER BY RANDOM() LIMIT 240")]
+            if ids and (plib_keys or allowed_library_keys is not None):
+                for iid, lib in cconn.execute(
+                    "SELECT item_id,library_key FROM catalog_sources WHERE item_id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(ids),),
+                ):
+                    item_libs.setdefault(int(iid), set()).add(str(lib))
             rows = [dict(r) for r in cconn.execute(
                 "SELECT * FROM catalog_items WHERE id IN (SELECT value FROM json_each(?)) ORDER BY RANDOM()",
                 (json.dumps(ids),),

@@ -1039,7 +1039,7 @@ def upgrade_outdated_policy(ctx: Any, batch_size: int = 512, max_batches: int = 
     if engine is None or not space or batch_size <= 0 or max_batches <= 0:
         return 0
     db = ctx.db
-    reference = _db_reference_baseline(db, engine, space)
+    reference = None
     cursor = ("", "")
     changed = 0
     for batch in range(max_batches):
@@ -1072,6 +1072,10 @@ def upgrade_outdated_policy(ctx: Any, batch_size: int = 512, max_batches: int = 
             except (TypeError, ValueError, AttributeError):
                 continue
         if pending:
+            # Building the reference encodes the entire prompt set on a cold
+            # server. Only a batch with valid proofs to upgrade needs it.
+            if reference is None:
+                reference = _db_reference_baseline(db, engine, space)
             scores = _score(engine, space, [item[-1] for item in pending], reference=reference)
             if scores is None or len(scores) != len(pending) or _active_engine(ctx.vision)[1] != space:
                 break

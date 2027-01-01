@@ -94,15 +94,28 @@ export interface HeroPoolFilter {
   pmin_score?: number;
 }
 
+export type HomeStage = 'first';
+
+export interface FetchHomeOptions {
+  stage?: HomeStage;
+  signal?: AbortSignal;
+}
+
+export type HomeResponseData = HomeData & {
+  partial?: boolean;
+};
+
 export async function fetchHome(
   fresh = false,
   pool?: HeroPoolFilter,
   dailyBatch = 0,
   dailyMode: HomeData['daily_mode'] = 'all',
-): Promise<HomeData> {
+  options?: FetchHomeOptions,
+): Promise<HomeResponseData> {
   if (demo()) return DEMO_HOME;
   const sp = new URLSearchParams();
   if (fresh) sp.set('fresh', '1');
+  if (options?.stage === 'first') sp.set('stage', 'first');
   if (dailyBatch > 0) sp.set('daily_batch', String(dailyBatch));
   if (dailyMode && dailyMode !== 'all') sp.set('daily_mode', dailyMode);
   if (pool?.plib?.length) sp.set('plib', pool.plib.join(','));
@@ -113,7 +126,10 @@ export async function fetchHome(
   if (pool?.pactor?.trim()) sp.set('pactor', pool.pactor.trim());
   if (pool?.pmin_score && pool.pmin_score > 0) sp.set('pmin_score', String(pool.pmin_score));
   const qs = sp.toString();
-  const raw = await transport.request<Record<string, unknown>>(`/api/user/home${qs ? `?${qs}` : ''}`);
+  const raw = await transport.request<Record<string, unknown>>(
+    `/api/user/home${qs ? `?${qs}` : ''}`,
+    options?.signal ? { signal: options.signal } : undefined,
+  );
   const cont = (raw.continue ?? raw.continue_watching ?? []) as MediaItem[];
   const rec = (raw.recommend ?? raw.daily ?? []) as MediaItem[];
   const hero = (raw.hero ?? []) as MediaItem[];
@@ -152,6 +168,7 @@ export async function fetchHome(
     is_empty_setup: raw.is_empty_setup === true,
     generated_at: String(raw.generated_at || ''),
     home_date: typeof raw.home_date === 'string' ? raw.home_date : undefined,
+    ...(raw.partial === true ? { partial: true } : {}),
   };
 }
 
@@ -384,9 +401,9 @@ export async function fetchCastFind(params: CastFindParams): Promise<BrowseResul
   return transport.request<BrowseResult>(`/api/user/cast/find?${sp.toString()}`);
 }
 
-export async function fetchItemDetail(id: number): Promise<ItemDetail> {
+export async function fetchItemDetail(id: number, signal?: AbortSignal): Promise<ItemDetail> {
   if (demo()) return getDemoDetail(id);
-  return transport.request<ItemDetail>(`/api/user/item/${id}`);
+  return transport.request<ItemDetail>(`/api/user/item/${id}`, signal ? { signal } : undefined);
 }
 
 export async function fetchItemSimilar(id: number): Promise<MediaItem[]> {
@@ -1215,7 +1232,7 @@ export async function fetchActors(params: {
   groupKey?: string;
   limit?: number;
   offset?: number;
-}): Promise<{ items: ActorItem[]; total: number }> {
+}, options?: { signal?: AbortSignal }): Promise<{ items: ActorItem[]; total: number }> {
   if (demo()) {
     let list = [...DEMO_ACTORS];
     if (params.q?.trim()) {
@@ -1247,13 +1264,13 @@ export async function fetchActors(params: {
   if (params.cupMax) sp.set('cup_max', params.cupMax);
   if (params.birthplace?.trim()) sp.set('birthplace', params.birthplace.trim());
   if (params.groupKey?.trim()) sp.set('group_key', params.groupKey.trim());
-  const res = await transport.request<{ items?: ActorItem[]; total?: number }>(`/api/user/actors?${sp.toString()}`);
+  const res = await transport.request<{ items?: ActorItem[]; total?: number }>(`/api/user/actors?${sp.toString()}`, { signal: options?.signal });
   return { items: Array.isArray(res.items) ? res.items : [], total: res.total ?? 0 };
 }
 
-export async function fetchActorDetail(id: number): Promise<ActorDetail> {
+export async function fetchActorDetail(id: number, options?: { signal?: AbortSignal }): Promise<ActorDetail> {
   if (demo()) return getDemoActorDetail(id);
-  const data = await transport.request<ActorDetail>(`/api/user/actors/${id}`);
+  const data = await transport.request<ActorDetail>(`/api/user/actors/${id}`, { signal: options?.signal });
   return { ...data, favorite: data.favorite ?? data.isFavorite };
 }
 
@@ -1303,6 +1320,7 @@ export async function fetchActorMediaPage(
     marks?: string[];
     minRating?: number;
     coActorId?: number;
+    signal?: AbortSignal;
   } = {},
 ): Promise<{ items: MediaItem[]; total: number; offset: number }> {
   if (demo()) {
@@ -1320,6 +1338,7 @@ export async function fetchActorMediaPage(
   if (params.coActorId && params.coActorId > 0) sp.set('co_actor_id', String(params.coActorId));
   const res = await transport.request<{ items?: MediaItem[]; total?: number; offset?: number }>(
     `/api/user/actors/${id}/media?${sp.toString()}`,
+    params.signal ? { signal: params.signal } : undefined,
   );
   return {
     items: Array.isArray(res.items) ? res.items : [],
@@ -1712,7 +1731,7 @@ export async function addCustomPlotTag(
 export async function fetchPlotTagMedia(
   tagId: number,
   page = 1,
-  opts: { tagName?: string; pinMid?: number; pinChapter?: number; groupKey?: string; actor?: string } = {},
+  opts: { tagName?: string; pinMid?: number; pinChapter?: number; groupKey?: string; actor?: string; signal?: AbortSignal } = {},
 ): Promise<PlotTagMediaResp> {
   if (demo()) {
     const tag = DEMO_PLOT_TAGS.find((t) => t.id === tagId) ?? DEMO_PLOT_TAGS[0];
@@ -1749,7 +1768,7 @@ export async function fetchPlotTagMedia(
   if (opts.groupKey?.trim()) sp.set('group_key', opts.groupKey.trim());
   if (opts.actor?.trim()) sp.set('actor', opts.actor.trim());
   const keySeg = tagId > 0 ? String(tagId) : encodeURIComponent(opts.tagName?.trim() || '0');
-  return transport.request<PlotTagMediaResp>(`/api/user/plot-tags/${keySeg}/media?${sp.toString()}`);
+  return transport.request<PlotTagMediaResp>(`/api/user/plot-tags/${keySeg}/media?${sp.toString()}`, opts.signal ? { signal: opts.signal } : undefined);
 }
 
 export async function fetchVisualChannels(groupKey?: string): Promise<{ items: VisualChannel[]; indexed_movies?: number; warming?: boolean }> {
@@ -2094,12 +2113,38 @@ export async function addSearchAlias(alias: string, target: string, kind = 'tag'
   });
 }
 
-export async function fetchRadar(tab = 'all', actorId = 0, collection = false, actorName = ''): Promise<RadarResponse> {
+export interface FetchRadarOptions {
+  compact?: boolean;
+  take?: number;
+  signal?: AbortSignal;
+}
+
+export type RadarResponseWithTotal = RadarResponse & {
+  items_total?: number;
+};
+
+export async function fetchRadar(
+  tab = 'all',
+  actorId = 0,
+  collection = false,
+  actorName = '',
+  options?: FetchRadarOptions,
+): Promise<RadarResponseWithTotal> {
   const sp = new URLSearchParams({ tab, include_picks: 'true' });
-  if ((actorId > 0 || actorName) && collection) sp.set('collection', 'true');
+  const isSingleCollection = (actorId > 0 || Boolean(actorName)) && collection;
+  if (isSingleCollection) sp.set('collection', 'true');
   if (actorName) sp.set('actor_name', actorName);
   if (actorId > 0) sp.set('actor_id', String(actorId));
-  const res: RadarResponse & {
+  if (options?.compact !== false) sp.set('compact', '1');
+  if (
+    isSingleCollection &&
+    typeof options?.take === 'number' &&
+    Number.isFinite(options.take) &&
+    options.take > 0
+  ) {
+    sp.set('take', String(Math.floor(options.take)));
+  }
+  const res: RadarResponseWithTotal & {
     regular_items?: RadarResponse['items'];
     folded_compilations?: RadarResponse['items'];
   } = demo() ? {
@@ -2107,7 +2152,10 @@ export async function fetchRadar(tab = 'all', actorId = 0, collection = false, a
     noise_items: actorId && actorId !== 1 ? [] : [
       { number: 'BEST-901', title: '年度精选 12 小时合集', actor_id: 1, actor_name: '星野葵', noise_reason: '合集/精选', state: 'new' },
     ],
-  } : await transport.request(`/api/user/radar?${sp.toString()}`);
+  } : await transport.request(
+    `/api/user/radar?${sp.toString()}`,
+    options?.signal ? { signal: options.signal } : undefined,
+  );
 
   // noise_items 只含前 80 部，展开时沿用同一次响应中的完整合集和当前演员范围。
   if (res.folded_compilations && (res.noise_count ?? 0) > (res.noise_items?.length ?? 0)) {
@@ -2126,8 +2174,10 @@ export async function fetchRadar(tab = 'all', actorId = 0, collection = false, a
     missing_old: missing.filter(it => it.bucket === 'missing_old'),
     wanted: missing.filter(it => it.state === 'wanted'),
   };
+  const groupItems = groups[tab] ?? missing;
   return {
-    ...res, legacyBuckets: true, items: groups[tab] ?? missing, noise_count: res.noise_items?.length ?? res.noise_count,
+    ...res, legacyBuckets: true, items: groupItems, items_total: groupItems.length,
+    noise_count: res.noise_items?.length ?? res.noise_count,
     tab_counts: Object.fromEntries(Object.entries(groups).map(([key, items]) => [key, items.length])),
   };
 }
@@ -2459,36 +2509,101 @@ export async function toggleLlmPause(paused: boolean): Promise<void> {
   });
 }
 
-export async function fetchStorageReport(forceRefresh = false): Promise<StorageReport> {
+export interface FetchStorageReportOptions {
+  refresh?: boolean;
+  background?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface StorageReportStatusFields {
+  refreshing?: boolean;
+  measured_at?: string | null;
+  stale?: boolean;
+  disk_total_mb?: number | null;
+}
+
+export type StorageReportWithStatus = StorageReport & StorageReportStatusFields;
+export type BackgroundStorageReport = Omit<StorageReport, 'total_mb'> & StorageReportStatusFields & {
+  total_mb: number | null;
+};
+
+export async function fetchStorageReport(forceRefresh?: boolean): Promise<StorageReportWithStatus>;
+export async function fetchStorageReport(options: FetchStorageReportOptions): Promise<BackgroundStorageReport>;
+export async function fetchStorageReport(
+  arg: boolean | FetchStorageReportOptions = false,
+): Promise<StorageReportWithStatus | BackgroundStorageReport> {
   if (demo()) return DEMO_STORAGE;
-  const qs = forceRefresh ? '?refresh=1' : '';
+  const opts: FetchStorageReportOptions =
+    typeof arg === 'boolean' ? { refresh: arg, background: false } : arg;
+  const sp = new URLSearchParams();
+  if (opts.background) sp.set('background', '1');
+  if (opts.refresh) sp.set('refresh', '1');
+  const qs = sp.toString();
   const raw = await transport.request<{
     ok?: boolean;
-    total_mb?: number;
-    free_mb?: number;
-    free_gb?: number;
-    reclaimable_mb?: number;
-    protected_mb?: number;
+    total_mb?: number | null;
+    free_mb?: number | null;
+    free_gb?: number | null;
+    disk_total_mb?: number | null;
+    reclaimable_mb?: number | null;
+    protected_mb?: number | null;
+    refreshing?: boolean;
+    measured_at?: string | null;
+    stale?: boolean;
     blocks?: StorageReport['blocks'];
     kinds?: StorageReport['blocks'];
     db_breakdown?: StorageReport['db_breakdown'];
-  }>(`/api/v1/storage${qs}`);
-  const freeMb = raw.free_mb !== undefined ? Number(raw.free_mb) : undefined;
+  }>(`/api/v1/storage${qs ? `?${qs}` : ''}`, opts.signal ? { signal: opts.signal } : undefined);
+  const freeMb =
+    raw.free_mb !== undefined && raw.free_mb !== null && Number.isFinite(Number(raw.free_mb))
+      ? Number(raw.free_mb)
+      : undefined;
   const freeGb =
-    raw.free_gb !== undefined
+    raw.free_gb !== undefined && raw.free_gb !== null && Number.isFinite(Number(raw.free_gb))
       ? Number(raw.free_gb)
       : freeMb !== undefined
         ? Math.round((freeMb / 1024) * 10) / 10
         : undefined;
-  return {
+  const diskTotalMb =
+    raw.disk_total_mb === null
+      ? null
+      : raw.disk_total_mb !== undefined && Number.isFinite(Number(raw.disk_total_mb))
+        ? Number(raw.disk_total_mb)
+        : undefined;
+  const reclaimableMb =
+    raw.reclaimable_mb !== undefined && raw.reclaimable_mb !== null && Number.isFinite(Number(raw.reclaimable_mb))
+      ? Number(raw.reclaimable_mb)
+      : undefined;
+  const protectedMb =
+    raw.protected_mb !== undefined && raw.protected_mb !== null && Number.isFinite(Number(raw.protected_mb))
+      ? Number(raw.protected_mb)
+      : undefined;
+  const measuredAt =
+    raw.measured_at === null
+      ? null
+      : typeof raw.measured_at === 'string'
+        ? raw.measured_at
+        : undefined;
+  const totalMb: number | null =
+    raw.total_mb === null || (opts.background && raw.total_mb === undefined && measuredAt === null)
+      ? (opts.background ? null : 0)
+      : Number(raw.total_mb ?? 0);
+  const base = {
     ok: Boolean(raw.ok ?? true),
-    total_mb: Number(raw.total_mb ?? 0),
     free_mb: freeMb,
     free_gb: freeGb,
-    reclaimable_mb: raw.reclaimable_mb !== undefined ? Number(raw.reclaimable_mb) : undefined,
-    protected_mb: raw.protected_mb !== undefined ? Number(raw.protected_mb) : undefined,
+    reclaimable_mb: reclaimableMb,
+    protected_mb: protectedMb,
     blocks: raw.blocks ?? raw.kinds ?? [],
     db_breakdown: raw.db_breakdown,
+    ...(typeof raw.refreshing === 'boolean' ? { refreshing: raw.refreshing } : {}),
+    ...(measuredAt !== undefined ? { measured_at: measuredAt } : {}),
+    ...(typeof raw.stale === 'boolean' ? { stale: raw.stale } : {}),
+    ...(diskTotalMb !== undefined ? { disk_total_mb: diskTotalMb } : {}),
+  };
+  return {
+    ...base,
+    total_mb: totalMb,
   };
 }
 

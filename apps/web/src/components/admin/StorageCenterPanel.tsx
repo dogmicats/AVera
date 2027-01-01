@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Database,
   HardDrive,
@@ -9,18 +9,26 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { cleanStorageBlock, fetchStorageReport } from '@/api/client';
+import { cleanStorageBlock, fetchStorageReport, type BackgroundStorageReport } from '@/api/client';
 import { MediaSlimmerCard } from '@/components/admin/MigrationAndCaretakerPanels';
 import type { StorageBlock, StorageDbTableStat } from '@/types/amane';
 import { GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
 import { useApp } from '@/state/appStore';
 
-function formatSizeMb(mb: number | undefined): string {
+function formatSizeMb(mb: number | null | undefined): string {
   const v = Number(mb || 0);
   if (!Number.isFinite(v) || v <= 0) return '0 MB';
   if (v >= 1024) return `${(v / 1024).toFixed(2)} GB`;
   if (v >= 10) return `${v.toFixed(1)} MB`;
   return `${v.toFixed(2)} MB`;
+}
+
+function formatMeasuredAt(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 const SEGMENT_COLORS = [
@@ -50,26 +58,71 @@ const RISK_META: Record<string, { label: string; cls: string }> = {
 
 export const StorageCenterPanel: React.FC = () => {
   const { pushToast } = useApp();
+  const qc = useQueryClient();
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [busyLabel, setBusyLabel] = useState<string>('');
-  const [refreshing, setRefreshing] = useState(false);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
 
-  const { data: storage, isLoading, isError, refetch } = useQuery({
+  const [scanFailed, setScanFailed] = useState(false);
+  const [expiredStamp, setExpiredStamp] = useState<string>();
+  const { data: storage, isLoading, isError, refetch, isFetching } = useQuery<BackgroundStorageReport>({
     queryKey: ['v1-storage-center'],
-    queryFn: () => fetchStorageReport(false),
+    queryFn: ({ signal }) => fetchStorageReport({ background: true, signal }),
     staleTime: 30_000,
+    retry: false,
+    refetchInterval: (query) => (query.state.status !== 'error' && query.state.data?.refreshing === true ? 2000 : false),
   });
 
+  const isNoSnapshot = Boolean(
+    storage && (storage.measured_at === null || storage.total_mb === null),
+  );
+  const hasValidSnapshot = Boolean(storage && !isNoSnapshot);
+  const stamp = storage?.measured_at;
+  React.useEffect(() => {
+    if (!stamp) return;
+    const elapsed = Date.now() - Date.parse(stamp);
+    const wait = Number.isFinite(elapsed) && elapsed >= 0 && elapsed < 90_000
+      ? Math.max(0, 45_000 - elapsed) : 45_000;
+    const timer = window.setTimeout(() => setExpiredStamp(stamp), wait);
+    return () => window.clearTimeout(timer);
+  }, [stamp]);
+  const isServerRefreshing = !isError && storage?.refreshing === true;
+  const isRefreshing = manualRefreshing || isServerRefreshing;
+  const isStale = scanFailed || storage?.stale === true || Boolean(stamp && expiredStamp === stamp);
+  const cleanDisabled = isError || isFetching || isRefreshing || isStale || !hasValidSnapshot || busyKey !== null;
+  const measuredAtText = formatMeasuredAt(storage?.measured_at);
+  const diskTotalMb =
+    typeof storage?.disk_total_mb === 'number' && Number.isFinite(storage.disk_total_mb) && storage.disk_total_mb > 0
+      ? storage.disk_total_mb
+      : undefined;
+  const freeMbValue =
+    typeof storage?.free_mb === 'number' && Number.isFinite(storage.free_mb)
+      ? storage.free_mb
+      : typeof storage?.free_gb === 'number' && Number.isFinite(storage.free_gb)
+        ? storage.free_gb * 1024
+        : undefined;
+  const diskUsedPct =
+    diskTotalMb !== undefined && freeMbValue !== undefined
+      ? Math.min(100, Math.max(0, Math.round(((diskTotalMb - freeMbValue) / diskTotalMb) * 100)))
+      : undefined;
+
   const handleForceRefresh = async () => {
-    setRefreshing(true);
+    if (manualRefreshing || busyKey !== null) return;
+    setManualRefreshing(true);
     try {
-      await fetchStorageReport(true);
-      await refetch();
-      pushToast('已重新统计磁盘与数据库占用', 'accent');
+      await qc.cancelQueries({ queryKey: ['v1-storage-center'] });
+      const next = await fetchStorageReport({ background: true, refresh: true });
+      qc.setQueryData<BackgroundStorageReport>(['v1-storage-center'], next);
+      setScanFailed(false);
+      pushToast(
+        next.refreshing ? '已启动后台重新扫描，请稍候…' : '已重新统计磁盘与数据库占用',
+        'accent',
+      );
     } catch {
+      setScanFailed(true);
       pushToast('刷新空间占用失败，请稍后重试', 'danger');
     } finally {
-      setRefreshing(false);
+      setManualRefreshing(false);
     }
   };
 
@@ -78,10 +131,22 @@ export const StorageCenterPanel: React.FC = () => {
     label: string,
     confirmText?: string,
   ) => {
+    if (cleanDisabled) return;
     if (confirmText && !window.confirm(confirmText)) return;
     setBusyKey(key);
     setBusyLabel(label);
+    let submitted = false;
     try {
+      const checked = await fetchStorageReport({ background: true });
+      qc.setQueryData<BackgroundStorageReport>(['v1-storage-center'], checked);
+      const target = key === 'backup_keep3' ? 'backup' : key;
+      if (checked.refreshing || checked.stale || checked.measured_at === null ||
+          checked.measured_at !== storage?.measured_at ||
+          !checked.blocks?.some((block) => block.key === target && block.cleanable)) {
+        pushToast('统计已更新或正在扫描，请核对最新明细后再确认清理。', 'accent');
+        return;
+      }
+      submitted = true;
       const r = await cleanStorageBlock(key);
       const freed = Number(r.freed_mb ?? 0);
       const keptHint = typeof r.kept === 'number' ? `（已保留最近 ${r.kept} 份）` : '';
@@ -91,10 +156,12 @@ export const StorageCenterPanel: React.FC = () => {
           : `「${label}」已清理完成${keptHint}`,
         'accent',
       );
-      await fetchStorageReport(true);
-      await refetch();
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : `清理「${label}」失败`, 'danger');
+      // The clean endpoint has already recomputed the report. Never repeat the mutation.
+      const result = await refetch();
+      if (result.isError) pushToast('清理已完成，空间统计暂时无法更新，请重新扫描。', 'danger');
+    } catch {
+      setScanFailed(true);
+      pushToast(submitted ? '未确认清理结果，请先重新扫描并核对，避免重复操作。' : '无法核对最新空间统计，未执行清理。', 'danger');
     } finally {
       setBusyKey(null);
       setBusyLabel('');
@@ -102,8 +169,8 @@ export const StorageCenterPanel: React.FC = () => {
   };
 
   const blocks = useMemo<StorageBlock[]>(
-    () => (storage?.blocks || []).slice().sort((a, b) => (b.used_mb || 0) - (a.used_mb || 0)),
-    [storage],
+    () => (hasValidSnapshot ? (storage?.blocks || []).slice().sort((a, b) => (b.used_mb || 0) - (a.used_mb || 0)) : []),
+    [storage, hasValidSnapshot],
   );
 
   // Exclude scrape_raw_cache (nested inside catalog.db) from physical top-level sum bar
@@ -222,14 +289,21 @@ export const StorageCenterPanel: React.FC = () => {
             title="空间占用与存储治理"
             subtitle="清晰拆分活跃数据库、历史备份、剧照资产与可安全清理缓存；所有清理操作均不触碰影片原盘"
           />
-          <GlassCapsule
-            size="sm"
-            disabled={refreshing || busyKey !== null}
-            onClick={() => void handleForceRefresh()}
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-            {refreshing ? '扫描中…' : '重新扫描'}
-          </GlassCapsule>
+          <div className="flex flex-wrap items-center gap-2">
+            {measuredAtText ? (
+              <span className="text-[11px] text-[var(--text-faint)] tabular-nums">
+                最近统计：{measuredAtText}
+              </span>
+            ) : null}
+            <GlassCapsule
+              size="sm"
+              disabled={isRefreshing || busyKey !== null}
+              onClick={() => void handleForceRefresh()}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              {isRefreshing ? '扫描中…' : '重新扫描'}
+            </GlassCapsule>
+          </div>
         </div>
 
         {isLoading && !storage ? (
@@ -242,8 +316,104 @@ export const StorageCenterPanel: React.FC = () => {
             <span>读取空间占用报告失败，请重试。</span>
             <GlassCapsule size="sm" onClick={() => void refetch()}>重试</GlassCapsule>
           </div>
+        ) : isNoSnapshot ? (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {isRefreshing ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-amber-300 shrink-0" />
+                ) : (
+                  <HardDrive className="w-4 h-4 text-amber-300 shrink-0" />
+                )}
+                <span>
+                  {isRefreshing
+                    ? '正在后台首次统计磁盘与数据库占用，完成后将自动展示明细，期间暂不可执行清理…'
+                    : '尚未生成有效空间快照，点击重新扫描以获取完整占用明细。'}
+                </span>
+              </div>
+              {!isRefreshing ? (
+                <GlassCapsule size="sm" onClick={() => void handleForceRefresh()}>
+                  重新扫描
+                </GlassCapsule>
+              ) : null}
+            </div>
+
+            {isError ? (
+              <div className="rounded-xl border border-rose-400/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200 flex items-center justify-between gap-2">
+                <span>轮询最新扫描进度失败，请重试。</span>
+                <GlassCapsule size="sm" disabled={isFetching} onClick={() => void refetch()}>
+                  重试
+                </GlassCapsule>
+              </div>
+            ) : null}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="rounded-2xl border border-[var(--stroke)] bg-white/[0.04] p-4 space-y-1">
+                <div className="text-[11px] text-[var(--text-dim)]">宿主机磁盘剩余</div>
+                <div className="text-xl font-bold text-sky-300 tabular-nums">
+                  {typeof storage?.free_mb === 'number'
+                    ? formatSizeMb(storage.free_mb)
+                    : typeof storage?.free_gb === 'number'
+                      ? `${storage.free_gb.toFixed(1)} GB`
+                      : '—'}
+                </div>
+              </div>
+              <div className="rounded-2xl border border-[var(--stroke)] bg-white/[0.04] p-4 space-y-1">
+                <div className="text-[11px] text-[var(--text-dim)]">宿主机磁盘总量</div>
+                <div className="text-xl font-bold text-white/90 tabular-nums">
+                  {diskTotalMb !== undefined ? formatSizeMb(diskTotalMb) : '—'}
+                </div>
+              </div>
+            </div>
+
+            {diskUsedPct !== undefined ? (
+              <div className="space-y-1.5 text-xs">
+                <div className="flex items-center justify-between text-[var(--text-dim)] tabular-nums">
+                  <span>磁盘空间使用进度</span>
+                  <span>已用 {diskUsedPct}%</span>
+                </div>
+                <div className="h-2 rounded-full bg-white/[0.07] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-[var(--accent)]/80 to-[var(--ink)]/80 transition-all"
+                    style={{ width: `${Math.max(2, diskUsedPct)}%` }}
+                  />
+                </div>
+              </div>
+            ) : null}
+          </div>
         ) : (
           <>
+            {isError ? (
+              <div className="rounded-xl border border-rose-400/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200 flex items-center justify-between gap-2">
+                <span>刷新空间占用失败，当前仍显示上次统计快照。</span>
+                <GlassCapsule size="sm" disabled={isFetching} onClick={() => void refetch()}>
+                  重试
+                </GlassCapsule>
+              </div>
+            ) : null}
+
+            {(isServerRefreshing || isStale) ? (
+              <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  {isServerRefreshing ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300 shrink-0" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  )}
+                  <span>
+                    {isServerRefreshing
+                      ? '正在后台更新最新空间占用快照，扫描完成前已暂时禁用清理操作…'
+                      : '当前空间快照已过期，为保证准确已暂时禁用清理操作，请先重新扫描。'}
+                  </span>
+                </div>
+                {!isServerRefreshing ? (
+                  <GlassCapsule size="sm" disabled={isRefreshing || busyKey !== null} onClick={() => void handleForceRefresh()}>
+                    立即重新扫描
+                  </GlassCapsule>
+                ) : null}
+              </div>
+            ) : null}
+
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
               <div className="rounded-2xl border border-[var(--stroke)] bg-white/[0.04] p-4 space-y-1">
                 <div className="text-[11px] text-[var(--text-dim)]">AVera 数据总占用</div>
@@ -266,6 +436,11 @@ export const StorageCenterPanel: React.FC = () => {
                       ? formatSizeMb(storage.free_mb)
                       : '—'}
                 </div>
+                {diskTotalMb !== undefined ? (
+                  <div className="text-[11px] text-[var(--text-faint)] tabular-nums">
+                    总量 {formatSizeMb(diskTotalMb)}
+                  </div>
+                ) : null}
               </div>
             </div>
 
@@ -355,7 +530,7 @@ export const StorageCenterPanel: React.FC = () => {
                       <>
                         <PrimaryCta
                           size="sm"
-                          disabled={isBusy || busyKey !== null || isEmpty}
+                          disabled={isBusy || cleanDisabled || isEmpty}
                           onClick={() =>
                             void handleClean(
                               'backup_keep3',
@@ -373,7 +548,7 @@ export const StorageCenterPanel: React.FC = () => {
                         </PrimaryCta>
                         <GlassCapsule
                           size="sm"
-                          disabled={isBusy || busyKey !== null || isEmpty}
+                          disabled={isBusy || cleanDisabled || isEmpty}
                           onClick={() =>
                             void handleClean(
                               b.key,
@@ -388,7 +563,7 @@ export const StorageCenterPanel: React.FC = () => {
                     ) : (
                       <GlassCapsule
                         size="sm"
-                        disabled={isBusy || busyKey !== null || isEmpty}
+                        disabled={isBusy || cleanDisabled || isEmpty}
                         onClick={() =>
                           void handleClean(
                             b.key,
@@ -419,7 +594,7 @@ export const StorageCenterPanel: React.FC = () => {
       ) : null}
 
       {/* 分区 2：活跃数据库内部占用明细 */}
-      {storage?.db_breakdown && (storage.db_breakdown.catalog || storage.db_breakdown.user) ? (
+      {hasValidSnapshot && storage?.db_breakdown && (storage.db_breakdown.catalog || storage.db_breakdown.user) ? (
         <div className="glass-card p-6 space-y-4">
           <SectionHeader
             title="活跃数据库内部体检"
@@ -433,7 +608,7 @@ export const StorageCenterPanel: React.FC = () => {
               scrapeCacheBlock && (scrapeCacheBlock.used_mb || 0) >= 5 ? (
                 <GlassCapsule
                   size="sm"
-                  disabled={busyKey !== null}
+                  disabled={cleanDisabled}
                   onClick={() =>
                     void handleClean(
                       'scrape_raw_cache',

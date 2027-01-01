@@ -1,12 +1,27 @@
 import { useEffect } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
-  browseParams, fetchActorDetail, fetchActors, fetchBrowse, fetchClientConfig,
+  browseParams, fetchActorDetail, fetchActors, fetchBrowse,
   type BrowseQueryParams,
 } from '@/api/client';
 
 let interactiveBusyCount = 0;
 let searchOverlayBusy = false;
+let lastConnectionHint = -Infinity;
+
+// An idle HTTP/1 connection may already have closed on the server. Hint on
+// intent only. Do not send a probe, prefetch private data, or poll to keep it open.
+function hintConnection(el: Element) {
+  if (!/^https?:$/.test(window.location.protocol) || !el.closest('a,button,input,textarea,[role="button"]')) return;
+  const now = performance.now();
+  if (now - lastConnectionHint < 5000 || !available()) return;
+  lastConnectionHint = now;
+  const link = document.createElement('link');
+  link.rel = 'preconnect';
+  link.href = window.location.origin;
+  document.head.appendChild(link);
+  window.setTimeout(() => link.remove(), 1500);
+}
 
 export function setSearchOverlayBusy(busy: boolean) {
   searchOverlayBusy = busy;
@@ -43,7 +58,7 @@ function warmShelf(qc: ReturnType<typeof useQueryClient>, route: string) {
   if (route === '/actors') {
     return qc.prefetchInfiniteQuery({
       queryKey: ['actors', defaultActors], initialPageParam: 0, getNextPageParam: () => undefined, retry: false,
-      queryFn: () => fetchActors({ ...defaultActors, limit: 60, offset: 0 }),
+      queryFn: ({ signal }) => fetchActors({ ...defaultActors, limit: 60, offset: 0 }, { signal }),
     });
   }
   if (route === '/library') {
@@ -59,13 +74,10 @@ function warmShelf(qc: ReturnType<typeof useQueryClient>, route: string) {
       if (sort) params.sort = sort;
       if (localStorage.getItem('avera_lib_order') === 'asc') params.order = 'asc';
     } catch { /* use the initial layout */ }
-    return Promise.all([
-      qc.prefetchQuery({ queryKey: ['client-config'], queryFn: fetchClientConfig, retry: false }),
-      qc.prefetchInfiniteQuery({
-        queryKey: browsePageKey(params), initialPageParam: 0, getNextPageParam: () => undefined, retry: false,
-        queryFn: () => fetchBrowse({ ...params, limit: 48, offset: 0 }),
-      }),
-    ]);
+    return qc.prefetchInfiniteQuery({
+      queryKey: browsePageKey(params), initialPageParam: 0, getNextPageParam: () => undefined, retry: false,
+      queryFn: ({ signal }) => fetchBrowse({ ...params, limit: 48, offset: 0 }, { signal }),
+    });
   }
 }
 
@@ -82,6 +94,7 @@ export function useNavigationWarmup(scope: string, route: string) {
     };
     const plan = (e: Event) => {
       if (!(e.target instanceof Element)) return;
+      hintConnection(e.target);
       const el = e.target.closest<HTMLElement>('[data-actor-id],nav a[href]');
       if (el === target && e.type === 'pointerover') return;
       cancel();
@@ -94,7 +107,7 @@ export function useNavigationWarmup(scope: string, route: string) {
         active = true;
         try {
           if (id > 0 && el.dataset.actorId) {
-            await qc.prefetchQuery({ queryKey: ['actor', id], queryFn: () => fetchActorDetail(id), retry: false });
+            await qc.prefetchQuery({ queryKey: ['actor', id], queryFn: ({ signal }) => fetchActorDetail(id, { signal }), retry: false });
           } else if (next && next !== route) {
             await warmShelf(qc, next);
           }

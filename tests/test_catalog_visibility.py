@@ -93,3 +93,27 @@ def test_stale_batch_fails_closed_and_group_members_remain_shared(api):
         return next(row["item_count"] for row in ctx.smart_groups.list_groups(user_id=user)
                     if row["group_key"]==grp["group_key"])
     assert result(1) == 0 and result(2) == 1
+
+
+def test_removed_subscriptions_across_batches_are_owner_only(api):
+    from server.db.connection import utc_now_iso
+    from test_subscription_inventory import upsert_catalog_item
+
+    _, ctx = api
+    ids = []
+    with ctx.db.catalog_db() as c:
+        for i in range(502):
+            key = f"TEST-{i}"
+            iid = upsert_catalog_item(c, canonical_key=key, number=key, title=key)
+            ids.append(iid)
+            c.execute("INSERT INTO removed_review_sources VALUES(?,?,'sample',?,1,'',0,'{}','1')",
+                      (i + 1, iid, key))
+    with ctx.db.user_db() as u:
+        now = utc_now_iso()
+        for i in (0, 501, 999):
+            u.execute("INSERT INTO personal_works(id,user_id,canonical_key,first_origin,created_at,updated_at) "
+                      "VALUES(?,1,?,'sample',?,?)", ((1 << 46) + i, f"TEST-{i}", now, now))
+    hidden = ctx.smart_groups.get_hidden_item_ids
+    assert hidden(user_id=1) == set(ids[1:-1])
+    assert hidden(user_id=2) == set(ids)
+    assert not hidden(user_id=1, include_removed=True)

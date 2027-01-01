@@ -887,6 +887,7 @@ export interface RadarItem {
   matches?: RadarItemMatch[];
   release_date?: string;
   cover?: string;
+  cover_alternatives?: string[];
   owned?: boolean;
   bucket?: string;
   state?: string;

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "avera-server"
-version = "1.0.2"
+version = "1.0.3"
 description = "AVera unified private media management and AI curation brain"
 readme = "README.md"
 license = { text = "PolyForm-Noncommercial-1.0.0" }

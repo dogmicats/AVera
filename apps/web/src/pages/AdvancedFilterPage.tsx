@@ -263,7 +263,7 @@ async function browsePage(
   signal: AbortSignal,
 ) {
   signal.throwIfAborted();
-  const result = await fetchBrowse({ ...params, limit: pageSize, offset });
+  const result = await fetchBrowse({ ...params, limit: pageSize, offset }, { signal });
   return {
     items: result.items,
     total: Math.max(0, result.total),
@@ -606,10 +606,31 @@ export const AdvancedFilterPage: React.FC = () => {
     [smartGroups, f.groupKey],
   );
 
-  const facets = useQuery({
-    queryKey: ['v1-filter-facets'],
-    queryFn: fetchFilterFacetsV1,
+  const countsFacets = useQuery({
+    queryKey: ['v1-filter-facets', accountOwner, 'counts'],
+    queryFn: ({ signal }) => fetchFilterFacetsV1('counts', { signal }),
+    enabled: panelOpen && activeTab === 'base',
     staleTime: 60_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+
+  const visualFacets = useQuery({
+    queryKey: ['v1-filter-facets', accountOwner, 'visual'],
+    queryFn: ({ signal }) => fetchFilterFacetsV1('visual', { signal }),
+    enabled: (panelOpen && activeTab === 'visual') || f.visualTerms.length > 0 || f.excludeVisualTerms.length > 0,
+    staleTime: 60_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+
+  const plotFacets = useQuery({
+    queryKey: ['v1-filter-facets', accountOwner, 'plot'],
+    queryFn: ({ signal }) => fetchFilterFacetsV1('plot', { signal }),
+    enabled: panelOpen && activeTab === 'plot',
+    staleTime: 60_000,
+    retry: false,
+    refetchOnWindowFocus: false,
   });
 
   const tags = useInfiniteQuery({
@@ -638,27 +659,27 @@ export const AdvancedFilterPage: React.FC = () => {
 
   const visualTermNameMap = useMemo(() => {
     const map = new Map<string, string>();
-    const v = facets.data?.visual;
+    const v = visualFacets.data?.visual;
     if (!v) return map;
     for (const grp of Object.values(v)) {
       for (const item of grp) map.set(item.id, item.name);
     }
     return map;
-  }, [facets.data]);
+  }, [visualFacets.data]);
 
   const filteredVisualTerms = useMemo(() => {
-    const list = facets.data?.visual?.[visualGroup] ?? [];
+    const list = visualFacets.data?.visual?.[visualGroup] ?? [];
     const kw = visualSearch.trim().toLowerCase();
     if (!kw) return list;
     return list.filter((it) => it.name.toLowerCase().includes(kw) || it.id.toLowerCase().includes(kw));
-  }, [facets.data, visualGroup, visualSearch]);
+  }, [visualFacets.data, visualGroup, visualSearch]);
 
   const filteredPlotTags = useMemo(() => {
-    const list = facets.data?.plot_tags ?? [];
+    const list = plotFacets.data?.plot_tags ?? [];
     const kw = plotSearch.trim().toLowerCase();
     if (!kw) return list;
     return list.filter((it) => it.name.toLowerCase().includes(kw));
-  }, [facets.data, plotSearch]);
+  }, [plotFacets.data, plotSearch]);
 
   const params = useMemo(
     () => toBrowseQuery(
@@ -681,7 +702,8 @@ export const AdvancedFilterPage: React.FC = () => {
   const page = history.length + 1;
   const offset = history.at(-1)?.nextOffset ?? 0;
   const results = useQuery({
-    queryKey: ['advanced-filter-v2', params, offset],
+    queryKey: ['advanced-filter-v2', accountOwner, params, offset],
+    retry: false,
     queryFn: ({ signal }) => browsePage(params, offset, signal),
     staleTime: f.sort === 'random' ? Infinity : 0,
   });
@@ -1054,7 +1076,8 @@ export const AdvancedFilterPage: React.FC = () => {
     );
   }
 
-  const facetCounts = facets.data?.counts;
+  const facetCounts = countsFacets.data?.counts;
+  const visualHasCount = visualFacets.data?.counts?.has_visual;
   const builderTabs: { key: BuilderTabKey; label: string; icon: React.ReactNode; badge: number }[] = [
     { key: 'base', label: '基础与片源', icon: <Layers className="size-3.5" />, badge: tabCounts.base },
     { key: 'visual', label: '视觉造型', icon: <Eye className="size-3.5" />, badge: tabCounts.visual },
@@ -1216,25 +1239,30 @@ export const AdvancedFilterPage: React.FC = () => {
                   <span className="w-16 shrink-0 text-[var(--text-dim)]">AI 与加工</span>
                   <Pill active={f.hasStory} onClick={() => update({ hasStory: !f.hasStory })}>
                     有视觉小说
-                    {facetCounts && facetCounts.has_story > 0 && (
+                    {typeof facetCounts?.has_story === 'number' && facetCounts.has_story > 0 && (
                       <span className="ml-1 text-[11px] opacity-65 tabular-nums">{facetCounts.has_story}</span>
                     )}
                   </Pill>
                   <Pill active={f.hasChapters} onClick={() => update({ hasChapters: !f.hasChapters })}>
                     已拆解剧情
-                    {facetCounts && facetCounts.has_chapters > 0 && (
+                    {typeof facetCounts?.has_chapters === 'number' && facetCounts.has_chapters > 0 && (
                       <span className="ml-1 text-[11px] opacity-65 tabular-nums">{facetCounts.has_chapters}</span>
                     )}
                   </Pill>
                   <Pill active={f.hasVisual} onClick={() => update({ hasVisual: !f.hasVisual })}>
                     有剧照索引
-                    {facetCounts && facetCounts.has_visual > 0 && (
-                      <span className="ml-1 text-[11px] opacity-65 tabular-nums">{facetCounts.has_visual}</span>
+                    {typeof visualHasCount === 'number' && visualHasCount > 0 && (
+                      <span className="ml-1 text-[11px] opacity-65 tabular-nums">{visualHasCount}</span>
                     )}
                   </Pill>
                   <Pill active={f.sub === 'zh'} onClick={() => update({ sub: f.sub === 'zh' ? '' : 'zh' })}>
                     有中文字幕
                   </Pill>
+                  {countsFacets.isError && (
+                    <GlassCapsule size="sm" disabled={countsFacets.isFetching} onClick={() => void countsFacets.refetch()}>
+                      {countsFacets.isFetching ? '重试中…' : '统计加载失败，重试'}
+                    </GlassCapsule>
+                  )}
                 </div>
 
                 <div className={ROW}>
@@ -1285,7 +1313,7 @@ export const AdvancedFilterPage: React.FC = () => {
                     onClick={() => update({ satisfied: !(f.satisfied && f.minSatisfaction === 0), minSatisfaction: 0 })}
                   >
                     已打卡
-                    {facetCounts && facetCounts.satisfied > 0 && (
+                    {typeof facetCounts?.satisfied === 'number' && facetCounts.satisfied > 0 && (
                       <span className="ml-1 text-[11px] opacity-65 tabular-nums">{facetCounts.satisfied}</span>
                     )}
                   </Pill>
@@ -1297,7 +1325,7 @@ export const AdvancedFilterPage: React.FC = () => {
                   </Pill>
                   <Pill active={f.hasPicks} onClick={() => update({ hasPicks: !f.hasPicks })}>
                     有高光瞬间
-                    {facetCounts && facetCounts.has_picks > 0 && (
+                    {typeof facetCounts?.has_picks === 'number' && facetCounts.has_picks > 0 && (
                       <span className="ml-1 text-[11px] opacity-65 tabular-nums">{facetCounts.has_picks}</span>
                     )}
                   </Pill>
@@ -1359,7 +1387,7 @@ export const AdvancedFilterPage: React.FC = () => {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className={ROW}>
                     {VISUAL_SUBTABS.map((sub) => {
-                      const list = facets.data?.visual?.[sub.key] ?? [];
+                      const list = visualFacets.data?.visual?.[sub.key] ?? [];
                       const selectedInGroup = list.filter(
                         (it) => f.visualTerms.includes(it.id) || f.excludeVisualTerms.includes(it.id),
                       ).length;
@@ -1370,7 +1398,9 @@ export const AdvancedFilterPage: React.FC = () => {
                           onClick={() => setVisualGroup(sub.key)}
                         >
                           {sub.label}
-                          <span className="ml-1 text-[11px] opacity-65 tabular-nums">{list.length}</span>
+                          {visualFacets.data && (
+                            <span className="ml-1 text-[11px] opacity-65 tabular-nums">{list.length}</span>
+                          )}
                           {selectedInGroup > 0 && (
                             <span className="ml-1 rounded-full bg-[var(--ink)] px-1.5 text-[10px] text-[var(--on-accent)]">
                               {selectedInGroup}
@@ -1397,10 +1427,10 @@ export const AdvancedFilterPage: React.FC = () => {
                 </div>
 
                 <div className={`${ROW} max-h-44 overflow-y-auto pr-1`} aria-live="polite">
-                  {facets.isLoading ? (
+                  {visualFacets.isLoading || (visualFacets.isFetching && !visualFacets.data) ? (
                     <span className="text-[var(--text-dim)]">正在加载视觉造型词条…</span>
-                  ) : facets.isError ? (
-                    <GlassCapsule size="sm" onClick={() => void facets.refetch()}>加载失败，重试</GlassCapsule>
+                  ) : visualFacets.isError ? (
+                    <GlassCapsule size="sm" onClick={() => void visualFacets.refetch()}>加载失败，重试</GlassCapsule>
                   ) : !filteredVisualTerms.length ? (
                     <span className="text-[var(--text-dim)]">
                       {visualSearch.trim() ? '没有匹配的造型词条' : '当前分类暂无已索引的视觉造型'}
@@ -1428,7 +1458,7 @@ export const AdvancedFilterPage: React.FC = () => {
                   <div className="flex items-center gap-2">
                     <ModeSwitch mode={f.plotMode} onChange={(plotMode) => update({ plotMode })} />
                     <span className="text-[11px] text-[var(--text-dim)]">
-                      共 {facets.data?.plot_tags.length ?? 0} 个已拆解桥段 · 点击包含，点 − 排除
+                      {plotFacets.data ? `共 ${plotFacets.data.plot_tags.length} 个已拆解桥段 · ` : ''}点击包含，点 − 排除
                     </span>
                   </div>
                   <input
@@ -1442,10 +1472,10 @@ export const AdvancedFilterPage: React.FC = () => {
                 </div>
 
                 <div className={`${ROW} max-h-48 overflow-y-auto pr-1`} aria-live="polite">
-                  {facets.isLoading ? (
+                  {plotFacets.isLoading || (plotFacets.isFetching && !plotFacets.data) ? (
                     <span className="text-[var(--text-dim)]">正在加载剧情桥段…</span>
-                  ) : facets.isError ? (
-                    <GlassCapsule size="sm" onClick={() => void facets.refetch()}>加载失败，重试</GlassCapsule>
+                  ) : plotFacets.isError ? (
+                    <GlassCapsule size="sm" onClick={() => void plotFacets.refetch()}>加载失败，重试</GlassCapsule>
                   ) : !filteredPlotTags.length ? (
                     <span className="text-[var(--text-dim)]">
                       {plotSearch.trim() ? '没有匹配的剧情桥段' : '暂无已拆解的剧情标签'}

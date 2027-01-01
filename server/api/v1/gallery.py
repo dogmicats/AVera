@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Annotated, Literal
+from anyio import CapacityLimiter, to_thread
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
@@ -85,27 +86,39 @@ def _owner(user: AuthPrincipal = Depends(_private_view)):
 def build_gallery_router():
     router = APIRouter(prefix="/api/v1/gallery", tags=["gallery"])
 
+    # Keep queued full-album work off the shared FastAPI worker budget.
+    gallery_workers = CapacityLimiter(2)
+
     @router.get("/status")
     def status(user: AuthPrincipal = Depends(_owner)):
         return {"available": True}
 
-    @router.post("/browse")
-    def browse(body: Browse, user: AuthPrincipal = Depends(_owner), ctx: AppContext = Depends(get_ctx)):
-        result = explorer.Gallery(ctx, user, incognito=body.incognito).browse(body)
+    def load(body, user, ctx):
+        gallery = explorer.Gallery(ctx, user, incognito=body.incognito)
+        if isinstance(body, ActorBrowse):
+            return gallery.actors(body)
+        result = gallery.browse(body)
         if user.role == "admin" and not body.incognito:
             result["can_review"] = True
         return result
 
+    @router.post("/browse")
+    async def browse(body: Browse, user: AuthPrincipal = Depends(_owner), ctx: AppContext = Depends(get_ctx)):
+        return await to_thread.run_sync(load, body, user, ctx, limiter=gallery_workers)
+
     @router.post("/actors")
-    def actors(body: ActorBrowse, user: AuthPrincipal = Depends(_owner), ctx: AppContext = Depends(get_ctx)):
-        return explorer.Gallery(ctx, user, incognito=body.incognito).actors(body)
+    async def actors(body: ActorBrowse, user: AuthPrincipal = Depends(_owner), ctx: AppContext = Depends(get_ctx)):
+        return await to_thread.run_sync(load, body, user, ctx, limiter=gallery_workers)
 
     @router.post("/manage")
     def manage(body: Action, user: AuthPrincipal = Depends(_owner), ctx: AppContext = Depends(get_ctx)):
         needs_pictures = body.photo or (body.query and body.query.refs)
         photos = library.visible(ctx, user) if needs_pictures else {}
         result = personal.manage(ctx, user, body, photos)
-        if body.op != "visit":
+        # Preferences are re-read per request. Corrections and marks already
+        # participate in the derived index key. Only removing a like can evict
+        # a picture visible solely via the favourites overlay.
+        if body.op == "like" and body.value is False:
             library.invalidate_cache(ctx)
         return result
 

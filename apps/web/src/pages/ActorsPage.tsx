@@ -1,3 +1,4 @@
+import { QueuedImage } from '@/components/MemoryImage';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
@@ -527,12 +528,7 @@ export const ActorsPage: React.FC = () => {
                 >
                   <div className="relative w-full aspect-square rounded-2xl overflow-hidden bg-black/40 border border-[var(--stroke)] mb-3">
                     {avatar && !brokenAvatars[avatar] ? (
-                      <img
-                        ref={(img) => {
-                          if (img && img.complete && img.naturalWidth === 0) {
-                            queueMicrotask(() => markAvatarBroken(avatar));
-                          }
-                        }}
+                      <QueuedImage
                         src={avatar}
                         alt={actor.name}
                         loading="lazy"

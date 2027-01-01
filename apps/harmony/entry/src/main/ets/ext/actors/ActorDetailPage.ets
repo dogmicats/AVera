@@ -317,10 +317,12 @@ struct ActorDetailPage {
     }
   }
 
+  private worksRequest: number = 0;
   aboutToDisappear(): void {
     this.destroyed = true;
     this.contrastRequest++;
     this.stillRequest++;
+    this.worksRequest++;
     this.detailRequest++;
     this.livePortraitRequest++;
     this.liveTaskRequest++;
@@ -2046,16 +2048,24 @@ struct ActorDetailPage {
     }
   }
 
+  private isWorksValid(seq: number, session: AccountSession, append: boolean, offset: number): boolean {
+    return !this.destroyed && seq === this.worksRequest && Store.I.isSessionCurrent(session) && (!append || offset === this.works.length);
+  }
   private async loadWorks(offset: number, append: boolean): Promise<void> {
+    const seq: number = ++this.worksRequest;
+    const session: AccountSession = Store.I.captureSession();
+    if (!append) { this.loadingMore = false; }
     const url: string = `${Store.I.user}/api/user/actors/${this.actorId}/media` +
       `?offset=${offset}&limit=${WORK_PAGE}&sort_by=release&order=desc`;
     try {
       const text: string = await httpGet(url, Store.I.token);
+      if (!this.isWorksValid(seq, session, append, offset)) { return; }
       const r: ActorMediaList = safeActorMediaList(JSON.parse(text) as ActorMediaList);
       this.works = append ? this.works.concat(r.items) : r.items;
       this.total = r.total;
       this.rows = this.chunk(this.works);
     } catch (err) {
+      if (!this.isWorksValid(seq, session, append, offset)) { return; }
       const e = err as BusinessError;
       console.error(`[amane] actor works: ${e.code} ${e.message}`);
       if (!append) {
@@ -2070,7 +2080,11 @@ struct ActorDetailPage {
       return;
     }
     this.loadingMore = true;
-    this.loadWorks(this.works.length, true).catch(() => {
+    const offset: number = this.works.length;
+    const session: AccountSession = Store.I.captureSession();
+    const seq: number = this.worksRequest + 1;
+    this.loadWorks(offset, true).catch(() => {
+      if (!this.isWorksValid(seq, session, true, offset)) { return; }
       this.loadingMore = false;
     });
   }

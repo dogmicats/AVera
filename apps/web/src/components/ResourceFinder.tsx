@@ -2,8 +2,9 @@ import type { FormEvent } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
-import { Bookmark, Check, Copy, Download, Loader2, RefreshCw, X } from 'lucide-react';
+import { Bookmark, Check, Copy, Download, Loader2, Plus, RefreshCw, X } from 'lucide-react';
 import {
+  pasteLinksForItem,
   sniffLinksForItem,
   type SniffLinkItem,
   type SniffSource,
@@ -39,6 +40,7 @@ const ALL_SOURCES: ReadonlyArray<{ id: SniffSource; label: string }> = [
   { id: 'javdb', label: 'JavDB' },
   { id: 'javbus', label: 'JavBus' },
   { id: 'sukebei', label: 'Sukebei' },
+  { id: 'bt4g', label: 'BT4G' },
 ];
 
 const FILTER_OPTIONS: ReadonlyArray<{ value: ResourceFilter; label: string }> = [
@@ -182,7 +184,11 @@ export function ResourceFinder({
     javdb: { state: 'idle' },
     javbus: { state: 'idle' },
     sukebei: { state: 'idle' },
+    bt4g: { state: 'idle' },
   });
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteText, setPasteText] = useState('');
+  const [pasting, setPasting] = useState(false);
   const [busyUri, setBusyUri] = useState('');
   const [savedUris, setSavedUris] = useState<Record<string, true>>({});
   const [queuedUris, setQueuedUris] = useState<Record<string, true>>({});
@@ -236,7 +242,7 @@ export function ResourceFinder({
     const failedSet = new Set(failed || []);
     setSourcesState((prev) => {
       const next = { ...prev };
-      const targets: SniffSource[] = targetSource ? [targetSource] : ['javdb', 'javbus', 'sukebei'];
+      const targets: SniffSource[] = targetSource ? [targetSource] : ['javdb', 'javbus', 'sukebei', 'bt4g'];
       for (const s of targets) {
         const rec = (checked || []).find((c) => c.source === s);
         if (!rec) {
@@ -277,6 +283,7 @@ export function ResourceFinder({
           javdb: { state: 'searching' },
           javbus: { state: 'searching' },
           sukebei: { state: 'searching' },
+          bt4g: { state: 'searching' },
         });
       }
 
@@ -289,6 +296,7 @@ export function ResourceFinder({
             javdb: { state: 'empty' },
             javbus: { state: 'empty' },
             sukebei: { state: 'empty' },
+            bt4g: { state: 'empty' },
           });
           return;
         }
@@ -305,6 +313,7 @@ export function ResourceFinder({
             javdb: { state: 'error', message: '请求失败' },
             javbus: { state: 'error', message: '请求失败' },
             sukebei: { state: 'error', message: '请求失败' },
+            bt4g: { state: 'error', message: '请求失败' },
           });
         }
       } finally {
@@ -489,7 +498,57 @@ export function ResourceFinder({
           {searching ? <Loader2 className="size-3.5 animate-spin" /> : null}
           {searching ? '搜索中…' : '搜资源'}
         </PrimaryCta>
+        <GlassCapsule size="sm" active={pasteOpen} onClick={() => setPasteOpen((v) => !v)}>
+          <Plus className="size-3.5" /> 贴链接
+        </GlassCapsule>
       </form>
+      {pasteOpen && (
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            const raw = pasteText.trim();
+            if (!raw || pasting) return;
+            setPasting(true);
+            try {
+              const targetCode = canonicalKey || activeQuery || queryInput.trim();
+              const res = await pasteLinksForItem(targetCode, raw);
+              if (res.conflicting_codes?.length) {
+                pushToast(`粘贴的链接属于 ${res.conflicting_codes.join('、')}，与当前 ${targetCode} 不一致`, 'danger');
+                return;
+              }
+              if (!res.saved) {
+                pushToast('未识别到有效的磁力或电驴视频链接', 'info');
+                return;
+              }
+              const incoming = dedupeLinks(res.all_items || res.items || []);
+              setItems((prev) => dedupeLinks([...incoming, ...prev]));
+              setFilter('all');
+              setPasteText('');
+              setPasteOpen(false);
+              pushToast(`已绑定 ${res.saved} 条资源链接，可直接在下方点击下载`, 'accent');
+            } catch (err) {
+              pushToast(err instanceof Error ? err.message : '粘贴链接失败，请重试', 'danger');
+            } finally {
+              if (mountedRef.current) setPasting(false);
+            }
+          }}
+          className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--stroke-hi)] bg-white/[0.04] p-2"
+        >
+          <input
+            autoFocus
+            type="text"
+            value={pasteText}
+            disabled={pasting}
+            onChange={(e) => setPasteText(e.target.value)}
+            placeholder={`粘贴 ${canonicalKey || queryInput || '当前作品'} 的 magnet:? 或 ed2k:// 链接…`}
+            aria-label="粘贴外部磁力或电驴链接"
+            className="min-w-44 flex-1 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-1.5 font-mono text-xs text-white placeholder:text-[var(--text-faint)] focus:border-[var(--ink)] focus:outline-none"
+          />
+          <PrimaryCta size="sm" type="submit" disabled={pasting || !pasteText.trim()}>
+            {pasting ? '绑定中…' : '绑定链接'}
+          </PrimaryCta>
+        </form>
+      )}
 
       {/* 筛选版本胶囊（镜像搜字幕的语言筛选行） */}
       <div className="flex flex-wrap items-center gap-1.5">

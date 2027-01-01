@@ -97,6 +97,8 @@ class AppContext:
 
         self.db = DatabaseManager(settings.db_dir, settings.backups_dir)
         self.schema_versions = self.db.init_and_migrate()
+        from server.media.cloud_permissions import install
+        install(self.db)
         # Only an explicit boolean preference overrides the configured default.
         with self.db.user_db() as conn:
             saved_trailers = conn.execute("SELECT value_json FROM app_settings WHERE key='trailers_enabled'").fetchone()
@@ -375,6 +377,10 @@ class AppContext:
         self.cloud_cover_drip = CloudCoverDripWorker(
             self.db, self.media_exp, playback_active=self.ingest_pipeline.playback_active,
         )
+        from server.media.cloud_reads import tick
+        self.cloud_cover_drip.advanced_tick = lambda: tick(self)
+        from server.scraper.cloud_wash import tick as wash_tick
+        self.ingest_pipeline.cloud_wash_tick = lambda: wash_tick(self)
         setattr(self.shorts, "sign_media_fn", self.sign_media_urls)
 
     def reload_path_mappings(self) -> None:

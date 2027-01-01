@@ -1,6 +1,7 @@
 """Per-picture semantic tagger: existing local vectors only, no image encoding."""
 import json
 import math
+import struct
 
 import pytest
 
@@ -310,6 +311,44 @@ def test_cold_boot_model_id_uses_store_locate():
     assert siglip.SiglipEngine(MissingStore()).model_id == siglip.MODEL
     cold._model = ((), "existing", "int8", 0)
     assert cold.model_id == siglip.MODEL
+
+
+def test_boot_policy_skips_text_encoder_until_first_upgradable_batch(api, monkeypatch):
+    _client, ctx = api
+    engine = ctx.vision.local_encoder = FakeEngine()
+    vector = struct.pack("<768e", *_still_vector({"office": 1.0}))
+    proof = dict(method="verified_still", model=engine.model_id, ver=tagger.TAGGER_VER, policy=tagger.POLICY,
+                 sha256="a" * 64)
+    with ctx.db.user_db() as db:
+        for i in range(tagger._DEBIAS_MIN_BATCH):
+            key = f"BOOT-{i:02}"
+            db.execute("INSERT INTO still_embeddings(canonical_key,still_ref,model,vector_blob,updated_at)"
+                       " VALUES(?,?,?,?,?)", (key, "ref", engine.model_id, vector, "now"))
+            db.execute("INSERT INTO still_attrs(canonical_key,still_ref,attrs_json,updated_at) VALUES(?,?,?,?)",
+                       (key, "ref", json.dumps({"gallery_v1": proof}), "now"))
+
+    loads = []
+    baseline = tagger._db_reference_baseline
+
+    def count(*args):
+        loads.append(1)
+        return baseline(*args)
+
+    monkeypatch.setattr(tagger, "_db_reference_baseline", count)
+    assert tagger.upgrade_outdated_policy(ctx) == 0
+    with ctx.db.user_db() as db:
+        db.execute("UPDATE still_attrs SET attrs_json=json_set(attrs_json,'$.gallery_v1.policy',0,"
+                   "'$.gallery_v1.sha256','') WHERE canonical_key='BOOT-00'")
+    assert tagger.upgrade_outdated_policy(ctx) == 0
+    assert not loads and not engine.calls
+
+    with ctx.db.user_db() as db:
+        db.execute("UPDATE still_attrs SET attrs_json=json_set(attrs_json,'$.gallery_v1.policy',0)"
+                   " WHERE canonical_key IN ('BOOT-01','BOOT-02')")
+    assert tagger.upgrade_outdated_policy(ctx, batch_size=1) == 2
+    assert tagger.upgrade_outdated_policy(ctx) == 0
+    assert len(loads) == 1
+    assert sum(map(len, engine.calls)) == len(tagger._ALL_PROMPTS)
 
 
 def test_policy_upgrade_preserves_manual_marks_and_skips_unverified(api):

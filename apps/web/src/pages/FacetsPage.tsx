@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { QueuedImage } from '@/components/MemoryImage';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Bookmark, Building2, Clapperboard, Heart, Layers, Layers3, Search, Tag, X, type LucideIcon } from 'lucide-react';
@@ -414,7 +415,7 @@ export const FacetsPage: React.FC = () => {
                 {/* 铺满整条的海报墙（优先自定义封面，否则均分展示海报） */}
                 <div className="absolute inset-0 flex bg-gradient-to-r from-[#1c1526] via-[#15121d] to-[#120f17]">
                   {coverUrl ? (
-                    <img
+                    <QueuedImage
                       src={transport.resolveMediaUrl(coverUrl)}
                       alt={f.name}
                       loading="lazy"
@@ -430,7 +431,7 @@ export const FacetsPage: React.FC = () => {
                     </div>
                   ) : (
                     posters.slice(0, 8).map((p, idx) => (
-                      <img
+                      <QueuedImage
                         key={`${fKey}-lp-${idx}`}
                         src={transport.resolveMediaUrl(p)}
                         alt=""
@@ -459,7 +460,7 @@ export const FacetsPage: React.FC = () => {
                   {kind === 'studio' ? (
                     <div className="w-11 h-11 rounded-full overflow-hidden bg-[var(--card-hi)] border border-white/20 shrink-0 flex items-center justify-center shadow-lg">
                       {f.logo && !logoFailed[fKey] ? (
-                        <img
+                        <QueuedImage
                           src={transport.resolveMediaUrl(f.logo)}
                           alt={f.name}
                           onLoad={(e) => {
@@ -535,7 +536,7 @@ export const FacetsPage: React.FC = () => {
                 {/* 最多 3 张海报无缝并排铺满卡片 */}
                 <div className="absolute inset-0 flex gap-[1px] bg-gradient-to-br from-[#22172c] via-[#171220] to-[#110e17]">
                   {coverUrl ? (
-                    <img
+                    <QueuedImage
                       src={transport.resolveMediaUrl(coverUrl)}
                       alt={f.name}
                       loading="lazy"
@@ -551,7 +552,7 @@ export const FacetsPage: React.FC = () => {
                     </div>
                   ) : (
                     posters.slice(0, 3).map((p, idx) => (
-                      <img
+                      <QueuedImage
                         key={`${fKey}-fp-${idx}`}
                         src={transport.resolveMediaUrl(p)}
                         alt=""

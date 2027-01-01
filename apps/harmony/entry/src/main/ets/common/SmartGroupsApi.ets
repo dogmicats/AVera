@@ -40,7 +40,7 @@ interface SmartGroupCreateResp {
 export async function fetchSmartGroups(): Promise<SmartGroupItem[]> {
   try {
     const raw: string = await httpGet(
-      `${Store.I.user}/api/v1/groups?include_previews=true`,
+      `${Store.I.user}/api/v1/groups?include_previews=false`,
       Store.I.token
     );
     const parsed: SmartGroupsResp = JSON.parse(raw) as SmartGroupsResp;

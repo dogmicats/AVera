@@ -315,6 +315,7 @@ class SniffIngestPayload(BaseModel):
     raw_text: str = ""
     links: list[str] = Field(default_factory=list)
     release_date: str = ""
+    manual_paste: bool = False
 
 
 class PluginInstallationPayload(BaseModel):
@@ -2507,14 +2508,16 @@ def build_m3_router() -> APIRouter:
         return ctx.sniffer.ingest_links_for_item(
             payload.canonical_key,
             payload.links or payload.raw_text,
-            release_date=payload.release_date, user_id=_user.user_id,
+            release_date=payload.release_date,
+            user_id=_user.user_id,
+            manual_paste=payload.manual_paste,
         )
 
     @router.post("/ingest/sniff/{canonical_key}/active")
     def sniff_active(
         canonical_key: str,
         release_date: str = Query(default=""),
-        source: Literal["", "javdb", "javbus", "sukebei"] = Query(default=""),
+        source: Literal["", "javdb", "javbus", "sukebei", "bt4g"] = Query(default=""),
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:

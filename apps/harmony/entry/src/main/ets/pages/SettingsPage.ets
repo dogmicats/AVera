@@ -5,7 +5,7 @@ import { Personalize } from '../common/Personalize';
 import { setPageFullScreen } from '../common/PageFullscreen';
 import { AppConfig } from '../common/AppConfig';
 import { AppLog } from '../common/AppLog';
-import { fetchAiConfig } from '../common/ChaptersApi';
+import { refreshAiStatus } from '../common/ChaptersApi';
 import { common } from '@kit.AbilityKit';
 import { GlassSearchBar, PageTitle, GlassBack } from '../view/GlassKit';
 import {
@@ -160,7 +160,7 @@ struct SettingsPage {
     setPageFullScreen(getContext(this), true);
     this.syncSummary();
     if (this.canUseAi) {
-      fetchAiConfig().catch(() => {});
+      refreshAiStatus().catch(() => {});
     }
   }
 

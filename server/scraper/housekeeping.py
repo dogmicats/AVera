@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from server.db.connection import DatabaseManager, utc_now_iso
-from server.media.cloud_guard import looks_like_cloud_mount
+from server.media.cloud_guard import looks_like_cloud_mount, get_cloud_mount_scope, is_path_on_cloud_mount
 from server.providers.base import canonical_source_path
 from server.providers.local_dir import VIDEO_EXTS
 from server.scraper.quality import RECYCLE_DIR_NAME
@@ -143,6 +143,8 @@ class LibraryHousekeepingService:
         """Move confirmed empty dirs / orphan files into same-volume `.avera_recycle/` (never hard-delete)."""
         libs = self._get_target_libraries(include_cloud=True)
         lib_roots = [Path(str(l["root_path"])).resolve() for l in libs]
+        _, cloud_roots = get_cloud_mount_scope(self.db)
+        blocked = cloud_roots + [str(l["root_path"]) for l in libs if l["read_only"]]
 
         valid_targets: list[tuple[Path, Path]] = []
         rejected: list[dict[str, str]] = []
@@ -166,6 +168,9 @@ class LibraryHousekeepingService:
                     continue
             if owner_root is None:
                 rejected.append({"path": p_str, "reason": "安全拦截：仅允许清理已登记媒体库内部路径"})
+                continue
+            if is_path_on_cloud_mount(rp, blocked) or any(Path(p).is_relative_to(rp) for p in blocked):
+                rejected.append({"path": p_str, "reason": "只读或网盘目录禁止通用清理。"})
                 continue
             if not rp.exists():
                 rejected.append({"path": p_str, "reason": "路径已不存在"})

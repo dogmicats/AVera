@@ -778,6 +778,8 @@ class QualityVersionManager:
             if rec["restored_at"]:
                 return {"ok": True, "already_restored": True, "recycle_id": recycle_id}
 
+            if rec["reason"] == "cloud_wash":
+                raise ValueError("请在原片库的网盘高级权限中核对并恢复旧版。")
             orig_p = Path(rec["original_path"])
             sid = offline_id(conn, rec)
             try:
@@ -883,6 +885,9 @@ class QualityVersionManager:
                     "SELECT * FROM recycle_bin_records WHERE restored_at = '' ORDER BY id DESC LIMIT 100"
                 ).fetchall()
             for rec in rows:
+                if rec["reason"] == "cloud_wash":
+                    skipped += 1
+                    continue
                 try:
                     original = Path(rec["original_path"])
                     root, key = self._recycle_root(conn, original)

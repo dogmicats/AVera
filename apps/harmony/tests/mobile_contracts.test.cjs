@@ -139,3 +139,37 @@ test('ChaptersApi: 新配置映射、暂停校验、混合账本、预估与切�
   assert.deepEqual([calls.length, storageWrites], [0, 0]);
   storeI.user = BASE;
 });
+
+test('Status-only badge matches full config without profile snapshots, stale sessions or overriding a save', async () => {
+  const badges = () => ['Known', 'Configured', 'Paused', 'Ready', 'Model'].map(k => appMap.get('amaneAi' + k));
+  for (const config of [
+    { base_url: 'https://example.invalid', has_api_key: true, model: 'v1', paused: true },
+    { base_url: 'http://127.0.0.1:11434', has_api_key: false, model: 'local' },
+    { base_url: '', model: '', llm_configured: false },
+    { llm_model: 'legacy', llm_configured: true, paused: false },
+  ]) {
+    router = (_method, url) => url.endsWith('/llm/profiles')
+      ? JSON.stringify({ ok: true, items: [{ name: 'active', active: true }] })
+      : JSON.stringify({ ok: true, config });
+    appMap.clear();
+    const complete = await ChaptersApi.fetchAiConfig();
+    if (complete.is_v1) assert.equal(complete.active_profile_name, 'active');
+    const expected = badges();
+    calls = []; appMap.clear();
+    await ChaptersApi.refreshAiStatus();
+    assert.deepEqual(badges(), expected);
+    assert.deepEqual(calls.map(v => v.url), [BASE + '/api/user/ai/config']);
+  }
+  let send;
+  router = () => new Promise(resolve => { send = resolve; });
+  const older = ChaptersApi.refreshAiStatus();
+  ChaptersApi.syncAiStatusStorage({ llm_configured: true, paused: false, llm_model: 'saved' });
+  send(JSON.stringify({ ok: true, config: { model: 'stale' } }));
+  await older;
+  assert.deepEqual(badges(), [true, true, false, true, 'saved']);
+  const switched = ChaptersApi.refreshAiStatus();
+  ++sessionVer;
+  send(JSON.stringify({ ok: true, config: { model: 'other-user' } }));
+  await assert.rejects(switched, /登录状态已变化/);
+  assert.equal(badges().at(-1), 'saved');
+});

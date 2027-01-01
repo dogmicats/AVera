@@ -155,6 +155,7 @@ function SubPills<K extends string>({ label, options, active, counts, onChange }
 
 function useMinePages<T extends { id: number }>(
   key: readonly unknown[], size: number, load: (offset: number) => Promise<{ items: T[]; total: number }>,
+  enabled = true,
 ) {
   const { authUser } = useApp();
   const query = useInfiniteQuery({
@@ -162,6 +163,7 @@ function useMinePages<T extends { id: number }>(
     initialPageParam: 0,
     queryFn: ({ pageParam }) => load(pageParam),
     getNextPageParam: (last, _pages, offset) => offset + size < last.total ? offset + size : undefined,
+    enabled,
     retry: false,
   });
   const items = [...new Map(query.data?.pages.flatMap(page => page.items.map(item => [item.id, item] as const))).values()];
@@ -413,8 +415,9 @@ const MineContent: React.FC = () => {
   const favorites = useMinePages(['favorites'], 120, offset => fetchMinePage('favorites', offset));
   const watchLater = useMinePages(['watch-later'], 120, offset => fetchMinePage('watch_later', offset));
   const history = useHistoryPages('recent');
-  const { data: stats } = useQuery({ queryKey: ['stats-overview'], queryFn: fetchStatsOverview });
-  const { data: calendar = [] } = useQuery({ queryKey: ['stats-calendar'], queryFn: fetchStatsCalendar });
+  const favoritesSettled = route.tab !== 'favorites' || route.sub !== 'movies' || favorites.isPaused || favorites.data !== undefined || favorites.isError;
+  const { data: stats } = useQuery({ queryKey: ['stats-overview'], queryFn: fetchStatsOverview, enabled: favoritesSettled });
+  const { data: calendar = [] } = useQuery({ queryKey: ['stats-calendar'], queryFn: fetchStatsCalendar, enabled: favoritesSettled });
   const favoriteCount = favorites.total;
   const { hours, days } = watchTotals(stats);
   const metrics = [
@@ -736,11 +739,12 @@ function facetUrl(kind: string, name: string) {
   return `/library?facetKind=${kind}&facetName=${encodeURIComponent(name)}`;
 }
 
-function useFavoriteFacets(kind: 'tag' | 'series' | 'director') {
+function useFavoriteFacets(kind: 'tag' | 'series' | 'director', enabled = true) {
   return useQuery({
     queryKey: ['fav-facets', kind],
     queryFn: () => fetchFacets(kind, '', { favorite: true, limit: 500 }),
     select: (items) => items.filter((item) => item.favorite ?? item.is_favorite),
+    enabled,
   });
 }
 
@@ -754,15 +758,16 @@ function Favorites({ active, onChange, movies, count, memoryFocusToken, onMemory
 }) {
   const navigate = useNavigate();
   const { openLightbox } = useApp();
+  const secondaryReady = active !== 'movies' || movies.isPaused || movies.data !== undefined || movies.isError;
   const stills = useQuery({
     queryKey: ['v1-liked-stills'],
     queryFn: fetchLikedStills,
-    enabled: !transport.isDemoMode(),
+    enabled: !transport.isDemoMode() && secondaryReady,
   });
-  const actors = useMinePages(['fav-actors'], 80, offset => fetchActors({ favorite: true, limit: 80, offset }));
-  const tag = useFavoriteFacets('tag');
-  const series = useFavoriteFacets('series');
-  const director = useFavoriteFacets('director');
+  const actors = useMinePages(['fav-actors'], 80, offset => fetchActors({ favorite: true, limit: 80, offset }), secondaryReady);
+  const tag = useFavoriteFacets('tag', secondaryReady);
+  const series = useFavoriteFacets('series', secondaryReady);
+  const director = useFavoriteFacets('director', secondaryReady);
   const queries = { movies, stills, actors, tag, series, director };
   const facets = active === 'tag' || active === 'series' || active === 'director' ? queries[active].data : undefined;
   const counts = {

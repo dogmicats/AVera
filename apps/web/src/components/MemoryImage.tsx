@@ -1,8 +1,24 @@
-import { type ImgHTMLAttributes, useEffect, useRef, useState } from 'react';
+import { type ImgHTMLAttributes, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Film } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
+import { scheduleImage } from '@/adapters/imageQueue';
+
+export function QueuedImage({ src, loading, ...rest }: ImgHTMLAttributes<HTMLImageElement>) {
+  const imgRef = useRef<HTMLImageElement>(null);
+  const eager = loading === 'eager';
+  useLayoutEffect(() => {
+    const img = imgRef.current;
+    if (!img) return;
+    if (typeof src !== 'string' || !src) {
+      img.removeAttribute('src');
+      return;
+    }
+    return scheduleImage(img, src, eager);
+  }, [src, eager]);
+  return <img ref={imgRef} loading={loading} {...rest} />;
+}
 
 const HIGHLIGHT_ART_RE = /^\/api\/user\/highlights\/(live|pick)\/\d+\/\d+\.(webp|jpg)(?:\?v=\d+)?$/;
 const POOL_ART_RE = /^\/api\/v1\/pool\/art\/\d+\/[0-9a-f]{32}$/;
@@ -157,7 +173,7 @@ export function ReviewArtwork({ url, alt, className, loading, onUnavailable, onE
   if (!src) return null;
 
   return (
-    <img
+    <QueuedImage
       {...props}
       alt={alt ?? ''}
       loading={loading}

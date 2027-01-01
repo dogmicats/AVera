@@ -302,8 +302,7 @@ struct Index {
   }
 
   private async connect(): Promise<void> {
-    await Store.I.loadConfig();
-    await Store.I.loadFavIds();
+    await Store.I.loadConfig(true);
     Personalize.pullCloudPreferences().catch(() => {});
   }
 

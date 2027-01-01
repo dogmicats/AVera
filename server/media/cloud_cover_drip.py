@@ -139,6 +139,11 @@ class CloudCoverDripWorker:
         from server.domains.cn_discovery import pack_key
         from server.domains.creators import _NOT_PRIVATE
         keys, roots = get_cloud_mount_scope(self.db)
+        from server.media.cloud_permissions import legacy_keys, legacy_path
+        legacy = legacy_keys(self.db)
+        if legacy is not None:
+            keys.intersection_update(legacy)
+            roots = []
         if not keys and not roots:
             return [], 0, {}
         with self.db.user_db() as c:
@@ -177,6 +182,8 @@ class CloudCoverDripWorker:
                 continue
             lib = row["library_key"]
             if lib not in keys and not is_path_on_cloud_mount(row["file_path"], roots):
+                continue
+            if not legacy_path(legacy, lib, row["file_path"]):
                 continue
             pending.add(iid)
             if row["canonical_key"] in frames:
@@ -238,7 +245,14 @@ class CloudCoverDripWorker:
         state = self.get_state()
         def result(action, ok=True):
             return dict(ok=ok, action=action, state=state, canonical_key=state["last_ck"])
+        selected = mapped = None
         def busy():
+            if selected:
+                from server.media.cloud_permissions import legacy_keys, legacy_path
+                remaining = legacy_keys(self.db)
+                if (not legacy_path(remaining, selected, row["file_path"])
+                        or mapped and not legacy_path(remaining, selected, mapped, opening=True)):
+                    return True
             return self._stop.is_set() or self._paused() or (not ignore_busy and self._is_user_busy())
         if busy():
             return result("yield_busy")
@@ -258,6 +272,7 @@ class CloudCoverDripWorker:
         row = self.pick_next_candidate()
         if not row:
             return result("circuit_open" if cool else "idle")
+        selected = row['library_key']
         # Selection may have taken long enough for playback or a copy to start.
         if busy():
             return result("yield_busy")
@@ -277,6 +292,7 @@ class CloudCoverDripWorker:
             if busy():
                 return yield_sample()
             path = self.media_exp._local_resolver(row["file_path"]) if callable(getattr(self.media_exp, "_local_resolver", None)) else Path(row["file_path"])
+            mapped = path
             if busy():
                 return yield_sample()
             with path.open("rb", buffering=0) as f:
@@ -373,8 +389,18 @@ class CloudCoverDripWorker:
     def _loop(self) -> None:
         if self.initial_delay_sec > 0 and self._stop.wait(self.initial_delay_sec):
             return
+        next_legacy = 0.0
         while not self._stop.is_set():
+            if hasattr(self, "advanced_tick"):
+                try:
+                    self.advanced_tick()
+                except Exception as exc:
+                    logger.warning("Cloud read paused (%s)", type(exc).__name__)
             try:
+                remaining = next_legacy - time.monotonic()
+                if remaining > 0:
+                    self._stop.wait(min(15.0, remaining))
+                    continue
                 res = self.run_one_step()
                 act = res.get("action")
                 if act in ("circuit_open", "daily_cap_reached"):
@@ -387,7 +413,8 @@ class CloudCoverDripWorker:
                     lo, hi = self.interval_range
                     wait_sec = random.uniform(lo, hi)
             except Exception as exc:
-                logger.debug("CloudCoverDrip loop error: %s", exc)
+                logger.warning("Cloud cover check stopped (%s)", type(exc).__name__)
                 wait_sec = 120.0
-            if self._stop.wait(wait_sec):
+            next_legacy = time.monotonic() + wait_sec
+            if self._stop.wait(min(15.0, wait_sec) if hasattr(self, "advanced_tick") else wait_sec):
                 return

@@ -477,6 +477,8 @@ def build_v1_router() -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["v1"])
     from server.api.v1.preview_limits import preview_router
     router.include_router(preview_router())
+    from server.api.v1.cloud_permissions import cloud_router
+    router.include_router(cloud_router())
 
     # --- System & Capabilities ---
 
@@ -1071,13 +1073,21 @@ def build_v1_router() -> APIRouter:
     @router.get("/filter/facets")
     def filter_facets(
         response: Response,
+        section: Literal["visual", "plot", "counts"] | None = None,
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = "private, no-store"
-        return ctx.query_builder.filter_facets(
+        access = ("users", "libraries", "catalog_items", "catalog_sources", "smart_groups", "group_members",
+                  "personal_hidden_metadata", "personal_works", "removed_review_sources")
+        revision = ctx.db.version(*access)
+        result = ctx.query_builder.filter_facets(
+            section=section,
             user_id=principal.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
         )
+        if revision != ctx.db.version(*access):
+            raise HTTPException(409, "可访问的片库已变化，请重新加载筛选条件。")
+        return result
 
     @router.get("/libraries")
     def list_libraries(
@@ -1090,6 +1100,7 @@ def build_v1_router() -> APIRouter:
             rows = conn.execute("SELECT * FROM libraries ORDER BY id ASC").fetchall()
         counts_by_lib = ctx.query_builder.library_item_counts()
         role_l = (role or "all").strip().lower()
+        local = []
         out = []
         for r in rows:
             d = dict(r)
@@ -1129,8 +1140,12 @@ def build_v1_router() -> APIRouter:
             )
             d["is_cloud_mount"] = configured_cloud_mount(provider, d["name"], d["root_path"], cfg)
             if principal.role == "admin" and provider in ("local", "strm"):
-                d.update(ctx.ingest_pipeline.local_scan_status(d["library_key"]))
+                local.append(d)
             out.append(d)
+        if local:
+            statuses = ctx.ingest_pipeline.local_scan_statuses([d["library_key"] for d in local])
+            for d in local:
+                d.update(statuses[d["library_key"]])
         return {"items": out}
 
     def local_path(raw: str, ctx: AppContext, old: str = "") -> str:
@@ -2601,6 +2616,32 @@ def build_v1_router() -> APIRouter:
 
     _ALLOWED_IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"}
 
+    from server.cache import TTLCache
+
+    # Share only catalog inputs across sizes of the same image. Authorization,
+    # mapped paths, private directories and the actual file are checked each time.
+    _image_inputs = TTLCache(ttl=60, maxsize=1024)
+
+    def _image_input(ctx: AppContext, key, table: str, load):
+        db = ctx.db
+
+        def stamp(path):
+            st = path.stat()
+            return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+        # Also invalidate on an external catalog replacement or SQLite writer.
+        try:
+            catalog = stamp(db.catalog_path)
+            try:
+                wal = stamp(Path(str(db.catalog_path) + "-wal"))
+            except FileNotFoundError:
+                wal = None
+        except OSError:
+            return load()
+        return _image_inputs.get_or_create(
+            (db, table, key), load, shared=True, version=(db.version(table), catalog, wal)
+        )
+
     def _is_allowed_local_image(img_path: Path, ctx: AppContext) -> bool:
         if img_path.suffix.lower() not in _ALLOWED_IMG_EXTS:
             return False
@@ -2611,12 +2652,20 @@ def build_v1_router() -> APIRouter:
         private_feedback = (ctx.settings.assets_dir / "feedback_reports").resolve()
         if resolved == private_feedback or private_feedback in resolved.parents:
             return False
-        allowed_roots: list[Path] = [ctx.settings.assets_dir]
+        try:
+            if resolved.is_relative_to(ctx.settings.assets_dir.resolve()):
+                return True
+        except OSError:
+            pass
+        allowed_roots: list[Path] = []
         with ctx.db.catalog_db() as cconn:
             for r in cconn.execute("SELECT root_path FROM libraries WHERE root_path != ''").fetchall():
                 allowed_roots.append(Path(ctx.path_mapper.to_local(str(r["root_path"]))))
             for r in cconn.execute("SELECT target_prefix FROM path_mappings WHERE target_prefix != ''").fetchall():
                 allowed_roots.append(Path(str(r["target_prefix"])))
+        # A resolve() on an unrelated mount can block. Lexical containment
+        # changes the order only. Keep all alias roots and verify the real path.
+        allowed_roots.sort(key=lambda root: not resolved.is_relative_to(root))
         for root in allowed_roots:
             try:
                 rr = root.resolve()
@@ -2658,8 +2707,11 @@ def build_v1_router() -> APIRouter:
             raise HTTPException(status_code=404, detail="Asset file not found")
         st = img_path.stat()
         etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
-        _, cloud_roots = get_cloud_mount_scope(ctx.db)
-        if 0 < w <= 1280 and img_path.suffix.lower() != ".gif" and not is_path_on_cloud_mount(img_path, cloud_roots):
+        resize = 0 < w <= 1280 and img_path.suffix.lower() != ".gif"
+        if resize:
+            cloud_roots = _image_input(ctx, "cloud", "libraries", lambda: get_cloud_mount_scope(ctx.db)[1])
+            resize = not is_path_on_cloud_mount(img_path, cloud_roots)
+        if resize:
             try:
                 import io
                 from PIL import Image
@@ -2761,8 +2813,14 @@ def build_v1_router() -> APIRouter:
             if not hit:
                 raise HTTPException(status_code=404, detail="此桥段暂时没有可用画面")
             return FileResponse(hit[0], media_type=hit[1], headers={"Cache-Control": "private, max-age=86400"})
-        with ctx.db.catalog_db() as cconn:
-            row = cconn.execute("SELECT poster_path, fanart_path, content_type FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
+
+        def poster_record():
+            with ctx.db.catalog_db() as cconn:
+                return cconn.execute(
+                    "SELECT poster_path, fanart_path, content_type FROM catalog_items WHERE id = ?", (item_id,)
+                ).fetchone()
+
+        row = _image_input(ctx, item_id, "catalog_items", poster_record)
         if not row:
             raise HTTPException(status_code=404, detail="Item not found")
         item_ct = str(row["content_type"] or "").strip().lower()

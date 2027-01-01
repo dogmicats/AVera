@@ -1,6 +1,7 @@
 import { useReplayMoment } from '@/components/PersonalMemory';
 import { useChapterJump } from '@/components/PersonalMemory';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { QueuedImage } from '@/components/MemoryImage';
 import { useLocation, useNavigationType, useNavigate, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -445,13 +446,14 @@ export const DiscoverPage: React.FC = () => {
   const filmsQuery = useInfiniteQuery({
     queryKey: ['plot-tag-media-paged', viewer, activePlotTagId, activePlotTagName, activePinMid, activePinChapter, groupKey, activePlotActor],
     initialPageParam: 1,
-    queryFn: ({ pageParam }) =>
+    queryFn: ({ pageParam, signal }) =>
       fetchPlotTagMedia(activePlotTagId, pageParam, {
         tagName: activePlotTagName || undefined,
         pinMid: activePinMid,
         pinChapter: activePinChapter,
         groupKey: groupKey || undefined,
         actor: activePlotActor || undefined,
+        signal,
       }),
     getNextPageParam: (p, pages) => p.items.length && pages.length * 40 < p.total ? pages.length + 1 : undefined,
     enabled: view === 'plot' && (activePlotTagId > 0 || Boolean(activePlotTagName)) && !bossMode,
@@ -1055,20 +1057,31 @@ export const DiscoverPage: React.FC = () => {
               return (
                 <div className="space-y-6">
                   <PlotTagDetailHero
-                    key={`hero-${activePlotTagId}-${activePlotTagName}-${activePlotActor}`}
+                    key={`hero-${activePlotTagId}-${activePlotTagName}`}
                     tagId={activePlotTagId}
                     name={heroName}
                     count={heroCount}
                     hookQuote={heroQuote}
                     covers={heroCovers}
-                    origin={activePlotActor ? null : activeHeroOrigin}
+                    origin={activeHeroOrigin}
                     spotlightScene={spotlightScene}
                     backLabel={activeHeroOrigin?.fromLabel || '全部桥段'}
                     onBack={closePlotTag}
                     onJumpSpotlight={(sc) => void jumpChapter(sc.metadata_id, sc.start_ms)}
                   />
 
-                  <div key={`body-${activePlotTagId}-${activePlotTagName}-${activePlotActor}`} className="space-y-6 plot-hero-rise">
+                  <div key={`body-${activePlotTagId}-${activePlotTagName}`} className="space-y-6 plot-hero-rise">
+                    {!plotTagDetail && activePlotActor && (
+                      <div className="glass-card px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-2 text-sm min-w-0">
+                          <span className="shrink-0 text-[var(--text-dim)]">
+                            {filmsQuery.isError ? '按演员筛选失败，' : '正在按演员筛选 '}
+                          </span>
+                          <span className="font-medium text-[var(--ink)] truncate">{activePlotActor}</span>
+                        </div>
+                        <GlassCapsule onClick={() => setActivePlotActor('')}>清除</GlassCapsule>
+                      </div>
+                    )}
                     {!plotTagDetail ? (
                       filmsQuery.isError ? (
                         <GlassCapsule onClick={() => void filmsQuery.refetch()}>影片读取失败，重试</GlassCapsule>
@@ -1148,7 +1161,7 @@ export const DiscoverPage: React.FC = () => {
                                         }`}
                                       >
                                         {firstArt(act.avatar) ? (
-                                          <img
+                                          <QueuedImage
                                             src={transport.resolveMediaUrl(act.avatar!)}
                                             alt={act.name}
                                             loading="lazy"

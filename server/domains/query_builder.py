@@ -13,15 +13,17 @@ import json
 import re
 import sqlite3
 import threading
-from collections import Counter
+import time
+from collections import Counter, OrderedDict
 from contextlib import nullcontext
+from functools import lru_cache
 from typing import Any, Callable
 
-from server.ai import still_index
 from server.ai.gallery.terms import TERMS, ACTIVE_ONLY
 from server.ai.gallery.curation import LAYOUT
 from server.cache import TTLCache
 from server.db.connection import DatabaseManager
+from server.db.packed_rows import packed_rows
 from server.db.release_year import matches_release_year, year_bounds
 from server.db.text_norm import load_builtin_aliases, norm_query
 from server.domains import keyword
@@ -44,6 +46,11 @@ def _number_family(number: str) -> str:
     match = re.match(r"^([A-Z][A-Z0-9]{1,11})[\s_-]", value) or re.match(r"^([A-Z]{2,8})\d", value)
     return match.group(1) if match else ""
 
+
+
+def _director_matches(raw, name):
+    credit = str(raw or "").strip()
+    return credit == name or any(part.strip() == name for part in re.split(r"[/,、]", credit))
 
 
 def visible_categories(conn, allowed_library_keys: set[str] | None, hidden_ids: set[int] | None = None):
@@ -262,6 +269,85 @@ def _matches_virtual_library(row: dict[str, Any], sinfo: dict[str, Any], cfg: di
     return True
 
 
+_ORDER_TABLES = ("catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
+                 "source_observations", "catalog_metadata_changes", "local_copy_proofs",
+                 "smart_groups", "group_members", "meta_override", "search_alias", "name_pinyin",
+                 "name_variant", "personal_hidden_metadata", "personal_works", "personal_cast", "users",
+                 "removed_review_sources")
+
+
+def _fold_rows(conn, sql, args, columns, *, collections):
+    """Keep sorted IDs scalar unless the existing fold needs episode or creator fields."""
+    from server.db.packed_rows import _MAX_BATCH_BYTES
+    # SQLite's JSON printer can round a REAL across an episode tie. Fall
+    # back to the scalar reader on lossy values, blobs or oversized batches.
+    fields = ",".join(
+        f"CASE WHEN typeof({v})='real' AND json_extract(json_array({v}),'$[0]') IS NOT {v} "
+        f"THEN zeroblob(0) ELSE {v} END" for v in columns
+    )
+    creator = ("WHEN content_type='cn_selfie' THEN json_array(id,canonical_key,content_type,NULL) "
+               if collections else "")
+    query = (f"SELECT json_group_array(CASE WHEN episode_group_key!='' THEN json_array({fields}) "
+             f"{creator}ELSE id END) FROM ({sql})")
+    limit = conn.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+    try:
+        if limit > _MAX_BATCH_BYTES:
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _MAX_BATCH_BYTES)
+        rows = json.loads(conn.execute(query, args).fetchone()[0])
+        if all(type(r) is int or (isinstance(r, list) and len(r) in (4, len(columns))
+                                  and all(type(v) in (int, str, float, type(None)) for v in r)) for r in rows):
+            return rows
+    except (json.JSONDecodeError, sqlite3.DataError):
+        pass
+    except sqlite3.OperationalError as exc:
+        if not any(reason in str(exc).lower() for reason in (
+            "json cannot hold blob", "no such function: json_", "malformed json",
+            "too many arguments on function json_array",
+        )):
+            raise
+    finally:
+        if limit > _MAX_BATCH_BYTES:
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, limit)
+    return conn.execute(sql, args)
+
+
+class _QueryEntries(OrderedDict):
+    """TTLCache publishes under its lock. Only committed DB counters may replace a query."""
+
+    def __init__(self, common_tables):
+        super().__init__()
+        self.common_tables = common_tables
+
+    def __setitem__(self, key, entry):
+        previous = self.get(key)
+        version = entry[1]
+        # Counters are read atomically and only increase within one DatabaseManager.
+        # A slow old reader still receives its own result, never replaces the new one.
+        if previous and (len(previous[1]) != len(version)
+                         or any(a > b for a, b in zip(previous[1], version))):
+            return
+        now = time.monotonic()
+        common = version[:self.common_tables]
+        for other, (expires, stamp, _) in list(self.items()):
+            # Different filters can hold the same whole catalog alive. Compare
+            # only the fixed dependency prefix, never filter-specific suffixes.
+            if expires <= now or stamp[:self.common_tables] < common:
+                del self[other]
+        super().__setitem__(key, entry)
+
+
+class _QueryCache(TTLCache):
+    def __init__(self, ttl, maxsize, *, common_tables=0):
+        super().__init__(ttl, maxsize)
+        self._entries = _QueryEntries(common_tables)
+
+    def discard_version(self, key, version):
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry and entry[1] == version:
+                del self._entries[key]
+
+
 class UnifiedQueryBuilder:
     """Shared filter/sort/overlay engine for AVera `/api/v1/*` and `/api/user/*`."""
 
@@ -269,10 +355,14 @@ class UnifiedQueryBuilder:
         self.db = db
         self.smart_groups = smart_groups
         self.image_url_fn: Callable[[str], str] | None = None
-        self._snapshots = TTLCache(300, 16)
-        self._results = TTLCache(20, 128)
-        self._ordered = TTLCache(45, 64)
+        self._snapshots = _QueryCache(300, 16)
+        self._results = _QueryCache(20, 128, common_tables=len(_ORDER_TABLES))
+        self._ordered = _QueryCache(45, 64, common_tables=len(_ORDER_TABLES))
         self._library_counts = TTLCache(60, 2)
+        self._tag_postings = TTLCache(600, 3)
+        self._actor_snapshots = _QueryCache(45, 4)
+        self._card_cast = _QueryCache(300, 4)
+        self._folded_ids = _QueryCache(45, 8, common_tables=len(_ORDER_TABLES))
         self._visual_index_cache = None
         self._visual_index_lock = threading.Lock()
 
@@ -287,63 +377,88 @@ class UnifiedQueryBuilder:
 
     def invalidate_snapshot(self) -> None:
         self._snapshots.clear()
+        self._tag_postings.clear()
+        self._actor_snapshots.clear()
+        self._card_cast.clear()
+        self._folded_ids.clear()
         self._results.clear()
         self._ordered.clear()
         self._library_counts.clear()
 
     invalidate_catalog = invalidate_snapshot
 
-    def _visual_term_index(self, wanted=None):
+    def _visual_term_index(self, wanted=None, *, visible=None, owner=None, counts_only=False):
+        """Share overlapping reads only. A changed file need not change any DB table."""
+        from concurrent.futures import Future
         from server.ai.gallery.library import StillChecks
-        checks = StillChecks(self.db)
-        index = {term: frozenset(ck for ck, proof in rows if checks.valid(proof))
-                 for term, rows in self._visual_candidates().items() if not wanted or term in wanted}
-        return index, frozenset(ck for cks in index.values() for ck in cks)
+        if visible is not None and not visible:
+            return {}, frozenset()
+        ticket = (self.db.version("still_attrs"), owner, visible, frozenset(wanted or ()), counts_only)
+        with self._visual_index_lock:
+            flights = self.__dict__.setdefault("_visual_flights", {})
+            pending = flights.get(ticket)
+            if pending is None:
+                flights[ticket] = future = Future()
+        if pending is not None:
+            return pending.result()
+        try:
+            checks = StillChecks(self.db)
+            found = {}
+            for ck, observations in self._visual_candidates().items():
+                if visible is not None and ck not in visible:
+                    continue
+                # One valid witness per work and term suffices. A failed witness must
+                # not suppress later observations of that term on the same work.
+                confirmed = set()
+                candidates = observations.items()
+                if counts_only and len(observations) > 1:
+                    # Prefer one picture supporting several terms to opening a
+                    # separate file per term. Keep all fallback witnesses.
+                    candidates = sorted(candidates, key=lambda row: len(row[1]), reverse=True)
+                for (proof, review), labels in candidates:
+                    missing = (labels & wanted if wanted else labels) - confirmed
+                    if not missing:
+                        continue
+                    reviewed = counts_only and review and checks.current_review(proof, review, summary=True)
+                    if reviewed or checks.valid(proof):
+                        confirmed.update(missing)
+                        if wanted and confirmed.issuperset(wanted):
+                            break
+                for term in confirmed:
+                    found.setdefault(term, set()).add(ck)
+            result = ({term: frozenset(cks) for term, cks in found.items()},
+                      frozenset().union(*found.values()))
+            future.set_result(result)
+            return result
+        except BaseException as error:
+            future.set_exception(error)
+            raise
+        finally:
+            with self._visual_index_lock:
+                flights.pop(ticket)
 
     def _visual_candidates(self):
-        from server.ai.gallery.library import still_proof
+        from server.ai.gallery.observations import visual_candidates
         version = self.db.version("still_attrs")
         with self._visual_index_lock:
             cached = self._visual_index_cache
             if cached is not None and cached[0] == version:
                 return cached[1]
-            terms = {}
-            with self.db.user_db() as conn:
-                for ck, ref, raw in conn.execute("SELECT canonical_key, still_ref, attrs_json FROM still_attrs WHERE canonical_key != '_dims'"):
-                    try:
-                        data = json.loads(raw or "{}")
-                    except (ValueError, TypeError):
-                        continue
-                    if not still_index.usable(data):
-                        continue
-                    proof = data.get("gallery_v1")
-                    if not isinstance(proof, dict):
-                        continue
-                    labels = proof.get("labels") if isinstance(proof.get("labels"), list) else []
-                    subjects = proof.get("subjects") if isinstance(proof.get("subjects"), list) else []
-                    values = labels + [t for subject in subjects if isinstance(subject, list) for t in subject]
-                    for term in values:
-                        if isinstance(term, str) and term in TERMS and term not in ACTIVE_ONLY and term not in LAYOUT:
-                            terms.setdefault(term, set()).add((str(ck), still_proof(ref, data)))
-            self._visual_index_cache = (version, terms)
-            return terms
+            works = visual_candidates(self.db, TERMS, ACTIVE_ONLY, LAYOUT)
+            self._visual_index_cache = (version, works)
+            return works
 
     def _catalog_ver_token(self) -> tuple[int, ...]:
         return self.db.version(
-            "catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
-            "source_observations", "catalog_metadata_changes", "local_copy_proofs",
+            *_ORDER_TABLES,
             "still_attrs", "media_plot_tags", "story_scripts", "media_chapters", "user_satisfactions", "frame_picks",
-            "smart_groups", "group_members", "favorites", "collection_items", "history",
-            "user_ratings", "watch_later", "meta_override", "cover_override", "temp_cover",
-            "search_alias", "name_pinyin", "name_variant", "personal_tags", "scrape_raw_cache", "personal_hidden_metadata", "personal_works", "personal_cast", "users",
+            "favorites", "collection_items", "history", "user_ratings", "watch_later",
+            "cover_override", "temp_cover", "personal_tags", "scrape_raw_cache",
         )
 
     def _ordered_ver_token(self, params: dict[str, Any]) -> tuple[int, ...]:
         # Dependencies which can change membership, order, or collapsed metadata.
-        tables = ["catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
-                  "source_observations", "catalog_metadata_changes", "local_copy_proofs",
-                  "smart_groups", "group_members", "meta_override", "search_alias", "name_pinyin",
-                  "name_variant", "personal_hidden_metadata", "personal_works", "personal_cast", "users"]
+        tables = list(_ORDER_TABLES)
         def has(*names):
             return any(params.get(name) not in (None, "", False) for name in names)
         state = str(params.get("state") or "").strip().lower()
@@ -440,11 +555,67 @@ class UnifiedQueryBuilder:
         excluded = set(excluded_directors)
         return {**snap, "rows": [r for r in snap["rows"] if excluded.isdisjoint(r["_directors"])]}
 
-    def _load_snapshot(self, *, connection=None, focus: int | None = None,
-                       allowed: set[str] | None = None, lazy: bool = False) -> dict[str, Any]:
+    def _focused_browse(self, owner, allowed, facet_kind, facet_name, actor_ids, *, lazy):
+        """Only narrow with complete candidates. Authoritative checks still run below."""
+        with self.db.catalog_for_user(owner) as conn:
+            ids = None
+            if actor_ids:
+                ids = {r[0] for r in conn.execute(
+                    "SELECT item_id FROM item_actors WHERE actor_id=?", (actor_ids[0],))}
+            elif facet_kind == "tag":
+                def build():
+                    postings = {}
+                    for iid, raw in conn.execute("SELECT id,tags_json FROM catalog_items"):
+                        try:
+                            names = json.loads(raw or "[]")
+                        except (ValueError, TypeError):
+                            continue
+                        if isinstance(names, list):
+                            for name in names:
+                                if isinstance(name, str):
+                                    postings.setdefault(name, []).append(iid)
+                    return postings
+                postings = self._tag_postings.get_or_create(
+                    (owner,), build, shared=True, version=self.db.version(
+                        "catalog_items", "personal_works", "users", "personal_hidden_metadata"))
+                ids = set(postings.get(facet_name, ()))
+            elif facet_kind in ("series", "studio", "publisher"):
+                ids = {r[0] for r in conn.execute(
+                    f"SELECT id FROM catalog_items WHERE {facet_kind}=?", (facet_name,))}
+            if ids is None:
+                raise ValueError("Missing browse constraint")
+            if not actor_ids:
+                # Include *all* edited records, even removals or legacy scalar
+                # values. The effective field check below decides membership.
+                with self.db.user_db() as db:
+                    edited = [r[0] for r in db.execute(
+                        "SELECT canonical_key FROM meta_override WHERE user_id=?", (owner,))]
+                if edited:
+                    ids.update(r[0] for r in conn.execute(
+                        "SELECT id FROM catalog_items WHERE canonical_key IN (SELECT value FROM json_each(?))",
+                        (json.dumps(edited),)))
+            return self._load_snapshot(connection=conn, focus=sorted(ids), allowed=allowed, lazy=lazy)
+
+    @staticmethod
+    def _read_card_cast(conn):
+        # The account's cast view is independent of page IDs. Include unlinked
+        # names too: a metadata override can refer to any actor in that view.
+        columns = ("id", "canonical_name", "gender", "birthday")
+        rows = packed_rows(conn, "SELECT id, canonical_name, gender, birthday FROM actors",
+                           columns=columns)
+        by_id = {int(row[0]): dict(zip(columns, row)) for row in rows}
+        return by_id, {str(r["canonical_name"]): r for r in by_id.values()}
+
+    def _load_snapshot(self, *, connection=None, focus: int | list[int] | None = None,
+                       allowed: set[str] | None = None, lazy: bool = False, card_cast=None) -> dict[str, Any]:
         cloud_keys, roots = get_cloud_mount_scope(self.db)
-        arg = (focus,) if focus is not None else ()
-        only = " WHERE item_id=?" if arg else ""
+        if isinstance(focus, list):
+            arg = (json.dumps(focus),)
+            predicate = " IN (SELECT value FROM json_each(?))"
+        else:
+            arg = (focus,) if focus is not None else ()
+            predicate = "=?"
+        only = " WHERE item_id" + predicate if arg else ""
         with (nullcontext(connection) if connection is not None else self.db.catalog_db()) as cconn:
             lib_rows = [dict(r) for r in cconn.execute("SELECT id, library_key, name, provider, root_path, config_json FROM libraries")]
             lib_id_to_key = {int(r["id"]): str(r["library_key"]) for r in lib_rows}
@@ -460,9 +631,14 @@ class UnifiedQueryBuilder:
 
             # Virtual library rules can inspect any item metadata.
             lazy = lazy and not virtual_libs
-            actor_rows = cconn.execute("SELECT id, canonical_name, gender, birthday, aliases_json, bio_json FROM actors").fetchall()
-            actor_by_id = {int(r["id"]): dict(r) for r in actor_rows}
-            actor_by_name = {str(r["canonical_name"]): r for r in actor_by_id.values()}
+            if card_cast is None:
+                actor_rows = cconn.execute(
+                    "SELECT id, canonical_name, gender, birthday, aliases_json, bio_json FROM actors").fetchall()
+                actor_by_id = {int(r["id"]): dict(r) for r in actor_rows}
+                actor_by_name = {str(r["canonical_name"]): r for r in actor_by_id.values()}
+            else:
+                actor_by_id, actor_by_name = card_cast
+                actor_rows = ()
             actor_alias_pairs: list[tuple[str, str]] = []
             for r in actor_rows:
                 cname = str(r["canonical_name"] or "").strip()
@@ -544,7 +720,7 @@ class UnifiedQueryBuilder:
                 "episode_sort_num,series_title,has_metadata,locked_fields_json,"
                 "extrafanart_json NOT IN ('','[]','null','{}') AS has_stills,"
                 "trailer_urls_json NOT IN ('','[]','null','{}') AS has_trailer "
-                "FROM catalog_items" + (" WHERE id=?" if arg else ""), arg,
+                "FROM catalog_items" + (" WHERE id" + predicate if arg else ""), arg,
             )]
 
         hydration_lock = threading.RLock()
@@ -933,40 +1109,83 @@ class UnifiedQueryBuilder:
     # Unified Browse / Catalog / CastFinder Query Executor
     # ------------------------------------------------------------------
 
-    def filter_facets(self, *, user_id: int, allowed_library_keys: set[str] | None):
-        snap = self._catalog_snapshot(allowed=allowed_library_keys, owner=user_id)
-        ids = set(self._query_items_uncached({}, user_id=user_id, allowed_library_keys=allowed_library_keys,
+    def _facet_scope(self, user_id, allowed, *, stock):
+        """Project the empty browse predicate without constructing every film card."""
+        counts = {"local": 0, "no_local": 0}
+        if allowed == set():
+            return frozenset(), counts
+        with self.db.catalog_for_user(user_id) as conn:
+            # Virtual membership uses the full predicate (paths, editions and metadata).
+            virtual = allowed and any(key in allowed for key, in conn.execute(
+                "SELECT library_key FROM libraries WHERE provider='virtual'"))
+            if not virtual:
+                hidden = self.smart_groups.get_hidden_item_ids(
+                    scope="catalog", user_id=user_id) if self.smart_groups is not None else set()
+                sql = "SELECT id,canonical_key FROM catalog_items"
+                args = ()
+                if allowed is not None:
+                    sql += (" WHERE id IN (SELECT item_id FROM catalog_sources WHERE library_key != '' "
+                            "AND library_key IN (SELECT value FROM json_each(?)))")
+                    args = (json.dumps(sorted(allowed)),)
+                # Always project the live owner view, including newly hidden
+                # IDs. Batch the narrow rows so a busy interpreter cannot stall
+                # an SQLite reader on each work as the GIL changes hands.
+                rows = packed_rows(conn, sql, args, columns=("id", "canonical_key"))
+                visible = {iid: ck for iid, ck in rows if iid not in hidden}
+                if stock and visible:
+                    clouds, roots = get_cloud_mount_scope(self.db)
+                    predicate, args = source_condition(allowed)
+                    owned, local = set(), set()
+                    for row in conn.execute(
+                        "SELECT item_id,provider,library_key,file_path,is_strm,1 AS owned "
+                        "FROM catalog_sources cs WHERE " + predicate, args):
+                        iid = row["item_id"]
+                        if iid in visible and iid not in local:
+                            owned.add(iid)
+                            if file_kind(row, clouds, roots) == "local":
+                                local.add(iid)
+                    counts = {"local": len(local), "no_local": len(owned) - len(local)}
+                return frozenset(visible.values()), counts
+        snap = self._catalog_snapshot(allowed=allowed, owner=user_id)
+        ids = set(self._query_items_uncached({}, user_id=user_id, allowed_library_keys=allowed,
                                              card_style="membership", snapshot=snap)["items"])
-        rows = [row for row in snap["rows"] if int(row["id"]) in ids]
-        visible = {str(row["canonical_key"]) for row in rows}
-        index, all_visual = self._visual_term_index()
-        visual = {group: [] for group in ("outfit", "look", "state", "scene")}
-        for term, cks in index.items():
-            spec = TERMS[term]
-            count = len(visible & cks)
-            if count and spec.group in visual:
-                visual[spec.group].append({"id": term, "name": spec.name, "count": count})
-        for items in visual.values():
-            items.sort(key=lambda item: (-item["count"], item["name"]))
-        with self.db.user_db() as conn:
-            tags = {}
-            for ck, name in conn.execute("SELECT DISTINCT canonical_key, tag_name FROM media_plot_tags"):
-                if ck in visible:
-                    tags[name] = tags.get(name, 0) + 1
-            plots = sorted(({"name": name, "count": count} for name, count in tags.items()),
-                           key=lambda item: (-item["count"], item["name"]))[:160]
-            counts = {}
-            for name, sql, args in (
-                ("has_story", "SELECT DISTINCT canonical_key FROM story_scripts WHERE pages_json NOT IN ('', '[]')", ()),
-                ("has_chapters", "SELECT DISTINCT canonical_key FROM media_chapters WHERE status = 'ok' AND chapters_json NOT IN ('', '[]')", ()),
-                ("satisfied", "SELECT DISTINCT canonical_key FROM user_satisfactions WHERE user_id = ?", (user_id,)),
-                ("has_picks", "SELECT DISTINCT canonical_key FROM frame_picks WHERE user_id = ?", (user_id,)),
-            ):
-                counts[name] = len(visible.intersection(r[0] for r in conn.execute(sql, args)))
-        counts["has_visual"] = len(visible & all_visual)
-        for key in ("no_local", "local"):
-            counts[key] = sum(stock_matches(key, snap["src_info"].get(int(row["id"])) or {}) for row in rows)
-        return {"ok": True, "visual": visual, "plot_tags": plots, "counts": counts}
+        if stock:
+            for key in counts:
+                counts[key] = sum(stock_matches(key, snap["src_info"].get(iid) or {}) for iid in ids)
+        return frozenset(row["canonical_key"] for row in snap["rows"] if row["id"] in ids), counts
+
+    def filter_facets(self, *, user_id: int, allowed_library_keys: set[str] | None, section=None):
+        if section not in (None, "counts", "visual", "plot"):
+            raise BadFilterError("未知的筛选分区")
+        result = {"ok": True}
+        needs_counts = section in (None, "counts")
+        visible, counts = self._facet_scope(user_id, allowed_library_keys, stock=needs_counts)
+        if section in (None, "visual"):
+            index, all_visual = self._visual_term_index(visible=visible, owner=user_id, counts_only=True)
+            visual = {group: [] for group in ("outfit", "look", "state", "scene")}
+            for term, cks in index.items():
+                spec = TERMS[term]
+                if cks and spec.group in visual:
+                    visual[spec.group].append({"id": term, "name": spec.name, "count": len(cks)})
+            for items in visual.values():
+                items.sort(key=lambda item: (-item["count"], item["name"]))
+            result["visual"] = visual
+            result["counts"] = {"has_visual": len(all_visual)}
+        if section in (None, "plot"):
+            from server.ai.plot_read import filter_tags
+            with self.db.user_db() as conn:
+                result["plot_tags"] = filter_tags(conn, visible)
+        if needs_counts:
+            with self.db.user_db() as conn:
+                for name, sql, args in (
+                    ("has_story", "SELECT DISTINCT canonical_key FROM story_scripts WHERE pages_json NOT IN ('', '[]')", ()),
+                    ("has_chapters", "SELECT DISTINCT canonical_key FROM media_chapters WHERE status = 'ok' AND chapters_json NOT IN ('', '[]')", ()),
+                    ("satisfied", "SELECT DISTINCT canonical_key FROM user_satisfactions WHERE user_id = ?", (user_id,)),
+                    ("has_picks", "SELECT DISTINCT canonical_key FROM frame_picks WHERE user_id = ?", (user_id,)),
+                ):
+                    counts[name] = len(visible.intersection(r[0] for r in conn.execute(sql, args)))
+            result.setdefault("counts", {}).update(counts)
+        return result
 
     def query_items(
         self,
@@ -991,8 +1210,8 @@ class UnifiedQueryBuilder:
             return load()
         libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
         options = tuple(sorted((k, repr(v)) for k, v in params.items()))
-        key = (user_id, card_style, libs, exclude_director, options, self._catalog_ver_token())
-        return self._results.get_or_create(key, load, version=sign_fn is not None)
+        key = (user_id, card_style, libs, exclude_director, options, sign_fn is not None)
+        return self._results.get_or_create(key, load, version=self._catalog_ver_token())
 
     def _build_ordered(self, params, *, user_id, exclude_director, card_style,
                        allowed_library_keys, snapshot, q_raw, q_norm, qmode, sort_key,
@@ -1174,12 +1393,60 @@ class UnifiedQueryBuilder:
         directors = tuple(dict.fromkeys(name.strip() for name in excluded.split(",") if name.strip()))
         # These filters only need inventory, episode keys or searchable metadata.
         # Any filter inspecting a particular file still takes the full path.
+        facet_kind = str(params.get("facet_kind") or "").strip().lower()
+        facet_name = str(params.get("facet_name") or "").strip()
+        req_actor_ids = _parse_int_csv(str(params.get("actor_id") or ""), max_items=20)
+        # Harmony sends the numeric IDs from /facets/tag. All selected tags
+        # must match, including those after the first page of the picker.
+        raw_tag_ids = str(params.get("tag_id") or "").strip()
+        try:
+            req_tag_ids = {int(part) for part in raw_tag_ids.split(",")} if raw_tag_ids else set()
+        except ValueError as exc:
+            raise BadFilterError("标签 ID 必须是用逗号分隔的整数") from exc
+        if req_tag_ids:
+            from server.domains.discovery import stable_facet_id
+
+            @lru_cache(maxsize=1024)
+            def tag_key(name):
+                return stable_facet_id("tag", name)
+
         simple_keys = {"limit", "offset", "sort", "sort_by", "order", "stock", "series_collapse",
-                       "library_key", "online_only", "q", "search", "qmode", "tag"}
+                       "library_key", "online_only", "q", "search", "qmode", "tag", "tag_id"}
+        simple_facet = facet_kind in ("tag", "series", "studio", "publisher") and bool(facet_name)
+        if simple_facet:
+            simple_keys.update(("facet_kind", "facet_name"))
+        if req_actor_ids:
+            simple_keys.add("actor_id")
         lazy = (snapshot is None and not directors and card_style != "membership"
                 and sort_key in {"recent", "created_at", "updated_at", "release", "number", "title", "runtime", "random", "versions", "file_count", "myrating", "rated_at"}
                 and not any(k not in simple_keys and v not in (None, "") for k, v in params.items()))
-        snap = snapshot or self._catalog_snapshot(directors, allowed_library_keys, owner=user_id, lazy=lazy)
+        if (snapshot is None and not directors and card_style != "membership" and not q_raw
+                and sort_key != "random" and allowed_cks is not None and len(allowed_cks) <= 2048):
+            # Ratings, favourites and watch-later already have an exact per-account
+            # candidate set. Resolve their current IDs within this user's view.
+            with self.db.catalog_for_user(user_id) as conn:
+                conn.execute("BEGIN")
+                ids = [row[0] for row in conn.execute(
+                    "SELECT id FROM catalog_items WHERE canonical_key IN (SELECT value FROM json_each(?))",
+                    (json.dumps(sorted(allowed_cks)),))]
+                snap = self._load_snapshot(connection=conn, focus=ids, allowed=allowed_library_keys, lazy=lazy)
+        elif (snapshot is None and not directors and card_style != "membership"
+                and sort_key != "random" and (req_actor_ids or (simple_facet and not q_raw))):
+            def focus():
+                return self._focused_browse(user_id, allowed_library_keys, facet_kind, facet_name,
+                                            req_actor_ids, lazy=lazy)
+            if req_actor_ids:
+                # The first actor is mandatory even for OR keyword searches.
+                # Reuse the complete candidate set across keystrokes. Each read
+                # still applies all actor, text, privacy and file filters below.
+                scope = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
+                snap = self._actor_snapshots.get_or_create(
+                    (user_id, scope, req_actor_ids[0], lazy), focus, shared=True,
+                    version=self._snapshot_ver_token())
+            else:
+                snap = focus()
+        else:
+            snap = snapshot or self._catalog_snapshot(directors, allowed_library_keys, owner=user_id, lazy=lazy)
         lazy = snap.get("lazy", False)
         lib_id_to_key = snap["lib_id_to_key"]
         src_info = snap["src_info"]
@@ -1202,8 +1469,6 @@ class UnifiedQueryBuilder:
             elif raw_lk:
                 req_lib_keys.append(raw_lk)
 
-        facet_kind = str(params.get("facet_kind") or "").strip().lower()
-        facet_name = str(params.get("facet_name") or "").strip()
 
         # Direct named filters (used by v1 & cast/find)
         series_name = str(params.get("series_name") or params.get("series") or "").strip()
@@ -1227,7 +1492,7 @@ class UnifiedQueryBuilder:
                 if len(exact) == 1:
                     linked_filter.update(exact)
         tag_filter = str(params.get("tag") or "").strip()
-        req_actor_ids = _parse_int_csv(str(params.get("actor_id") or ""), max_items=20)
+
         req_tag_names = _parse_str_csv(str(params.get("tag_names") or ""), max_items=12)
         exclude_actor_ids = set(_parse_int_csv(str(params.get("exclude_actor_id") or ""), max_items=20))
         exclude_tag_names = {v.casefold() for v in _parse_str_csv(str(params.get("exclude_tag_names") or ""), max_items=12)}
@@ -1400,10 +1665,17 @@ class UnifiedQueryBuilder:
                 if req_lib_keys and not all(lk in sinfo["libs"] for lk in req_lib_keys):
                     continue
 
-                if lazy and (tokens or tag_filter):
-                    snap["hydrate_row"](r, names_only=True)
-                if tag_filter and tag_filter not in _effective_tags(r, user_override_fields.get(ck, {})):
+                if req_actor_ids and not all(aid in item_actor_ids.get(iid, ()) for aid in req_actor_ids):
                     continue
+                if lazy and (tokens or tag_filter or req_tag_ids or facet_kind == "tag"):
+                    snap["hydrate_row"](r, names_only=True)
+                if tag_filter or req_tag_ids:
+                    effective = _effective_tags(r, user_override_fields.get(ck, {}))
+                    if tag_filter and tag_filter not in effective:
+                        continue
+                    if req_tag_ids and not req_tag_ids.issubset(
+                            tag_key(name) for t in effective if (name := str(t).strip())):
+                        continue
 
                 rel_rank, reasons = 4, ()
                 if tokens:
@@ -1419,6 +1691,19 @@ class UnifiedQueryBuilder:
                     rel_rank, reasons = match
 
                 if lazy:
+                    if simple_facet:
+                        fields = user_override_fields.get(ck, {})
+                        value = fields.get("tags" if facet_kind == "tag" else facet_kind)
+                        overridden = (facet_name in value if isinstance(value, list) else value == facet_name)
+                        if not overridden:
+                            if facet_kind == "tag":
+                                if facet_name not in _effective_tags(r, fields):
+                                    continue
+                            elif facet_kind == "publisher":
+                                if str(r["publisher"] or "") != facet_name:
+                                    continue
+                            elif str(value or r[facet_kind] or "") != facet_name:
+                                continue
                     # One visible file cannot borrow availability from another library or source type.
                     # Resolve ambiguous candidates before counting or slicing the page.
                     if scoped_online and (sinfo["count"] > 1 or len(sinfo["base_libs"]) > 1):
@@ -1519,11 +1804,8 @@ class UnifiedQueryBuilder:
                             continue
                         if facet_kind == "publisher" and str(r["publisher"] or "") != facet_name:
                             continue
-                        if facet_kind == "director":
-                            dir_raw = str(r["director"] or "").strip()
-                            dir_parts = [p.strip() for p in re.split(r"[/,、]", dir_raw) if p.strip()]
-                            if dir_raw != facet_name and facet_name not in dir_parts:
-                                continue
+                        if facet_kind == "director" and not _director_matches(r["director"], facet_name):
+                            continue
                         if facet_kind == "actor" and not any(facet_name in str(a) for a in actors):
                             continue
                         if facet_kind == "tag" and facet_name not in tags:
@@ -1554,10 +1836,6 @@ class UnifiedQueryBuilder:
                 if req_tag_names and not all(tn in tags for tn in req_tag_names):
                     continue
 
-                if req_actor_ids:
-                    aids_here = set(item_actor_ids.get(iid, []))
-                    if not all(aid in aids_here for aid in req_actor_ids):
-                        continue
 
                 if mosaic_vals:
                     ok_m = False
@@ -1714,6 +1992,16 @@ class UnifiedQueryBuilder:
                 matched.sort(key=lambda e: e["rel_rank"])
 
         series_collapse = str(params.get("series_collapse") or "").strip().lower() in ("1", "true", "yes")
+        matched, series_meta_by_ck, collection_info = self._fold_cards(
+            matched, user_id, series_collapse,
+            series_collapse and not content_types_filter and not q_raw and not ep_group_filter,
+            params.get("unfiled") == "1")
+        total = len(matched)
+        return (matched, total, series_meta_by_ck, collection_info, user_override_fields,
+                snap, lazy, facts_limits, req_marks_filter, sub_raw, stock, online_only,
+                req_lib_keys, folder_scopes_parsed)
+
+    def _fold_cards(self, matched, user_id, series_collapse, collapse_collections, unfiled):
         series_meta_by_ck: dict[str, dict[str, Any]] = {}
         if series_collapse and matched:
             # Collapse multi-episode AI comic-drama / anime items sharing `episode_group_key` into ONE clean Series Card!
@@ -1787,8 +2075,7 @@ class UnifiedQueryBuilder:
             matched = collapsed
 
         collection_info = {}
-        unfiled = params.get("unfiled") == "1"
-        if unfiled or (series_collapse and not content_types_filter and not q_raw and not ep_group_filter):
+        if unfiled or collapse_collections:
             from server.domains.collection_cards import index
             selected = [e["row"]["canonical_key"] for e in matched if e["row"]["content_type"] == "cn_selfie"]
             if selected or unfiled:
@@ -1810,10 +2097,153 @@ class UnifiedQueryBuilder:
                 if unfiled:
                     collection_info = {}
 
-        total = len(matched)
-        return (matched, total, series_meta_by_ck, collection_info, user_override_fields,
-                snap, lazy, facts_limits, req_marks_filter, sub_raw, stock, online_only,
-                req_lib_keys, folder_scopes_parsed)
+        return matched, series_meta_by_ck, collection_info
+
+    def _ordinary_page(self, params, user_id, allowed, sort, order, limit, offset):
+        """Order small projections, then open the owner's view for this page only."""
+        simple = {"qmode", "limit", "offset", "sort", "sort_by", "order", "series_collapse",
+                  "library_key", "library_id", "libs", "stock", "group_key", "content_type",
+                  "content_types", "facet_kind", "facet_name"}
+        stock = str(params.get("stock") or "all").strip()
+        facet = str(params.get("facet_kind") or "").strip().lower()
+        name = str(params.get("facet_name") or "").strip()
+        group = str(params.get("group_key") or "").strip()
+        if (type(user_id) is not int or user_id < 1
+                or sort not in {"recent", "created_at", "updated_at", "release", "number"}
+                or stock not in {"all", "owned", "missing"}
+                or (facet and facet != "director") or (name and not facet)
+                or (group and self.smart_groups is None)
+                or any(k not in simple and v not in ("", None) for k, v in params.items())):
+            return None
+        folded = str(params.get("series_collapse") or "").strip().lower() in ("1", "true", "yes")
+        channels = content_type_filter(str(params.get("content_types") or params.get("content_type") or ""))
+        version = self._ordered_ver_token(params)
+        scope = None if allowed is None else tuple(sorted(allowed))
+        options = tuple(sorted((k, repr(v)) for k, v in params.items() if k not in ("offset", "limit")))
+        key = (user_id, scope, options)
+
+        def load():
+            hidden = (self.smart_groups.get_hidden_item_ids(scope="catalog", active_group_key=group,
+                                                           user_id=user_id) if self.smart_groups else set())
+            members = None
+            if group:
+                meta, ids = self.smart_groups.get_group_member_ids(group)
+                members = sorted(ids) if meta is not None else []
+            with self.db.catalog_for_user(user_id, item_ids=members) as conn:
+                conn.execute("BEGIN")
+                libraries = list(conn.execute("SELECT id,library_key,provider FROM libraries"))
+                if any(lib[2] == "virtual" for lib in libraries):
+                    return None
+                names = {lib[0]: lib[1] for lib in libraries}
+                raw = str(params.get("libs") or "").strip()
+                requested = (_parse_str_csv(raw, max_items=12) if raw else
+                             [str(params.get("library_key") or params.get("library_id") or "").strip()])
+                libs = [names.get(int(s), s) if s.isdigit() else s for s in requested if s]
+                clauses, args = [], []
+                if members is not None:
+                    clauses.append("id IN (SELECT value FROM json_each(?))")
+                    args.append(json.dumps(members))
+                if hidden:
+                    clauses.append("id NOT IN (SELECT value FROM json_each(?))")
+                    args.append(json.dumps(sorted(hidden)))
+                if allowed is not None:
+                    if not allowed or "" in allowed or not set(libs).issubset(allowed):
+                        return None
+                    # Missing inventory is not a permission grant. Even metadata-only
+                    # works need a source reference in the viewer's library scope.
+                    if stock != "owned":
+                        clauses.append("id IN (SELECT item_id FROM catalog_sources WHERE library_key IN "
+                                       "(SELECT value FROM json_each(?)))")
+                        args.append(json.dumps(scope))
+                for lib in libs:
+                    clauses.append("id IN (SELECT item_id FROM catalog_sources WHERE library_key=?)")
+                    args.append(lib)
+                if stock != "all":
+                    owned, values = source_condition(allowed)
+                    op = "IN" if stock == "owned" else "NOT IN"
+                    clauses.append(f"id {op} (SELECT cs.item_id FROM catalog_sources cs WHERE {owned})")
+                    args.extend(values)
+                if channels:
+                    conn.create_function("in_channel", 1, lambda raw: catalog_content_type(raw) in channels)
+                    clauses.append("in_channel(content_type)")
+                if facet == "director" and name:
+                    # Director overrides are additive, including legacy lists. The
+                    # original complete string and each trimmed credit still match.
+                    overrides = []
+                    for ck, raw in conn.execute(
+                            "SELECT canonical_key,fields_json FROM personal.meta_override WHERE user_id=?",
+                            (user_id,)):
+                        try:
+                            value = json.loads(raw or "{}").get("director")
+                        except (ValueError, TypeError, AttributeError):
+                            continue
+                        if (name in value if isinstance(value, list) else name == value):
+                            overrides.append(ck)
+                    conn.create_function("director_matches", 1, lambda raw: _director_matches(raw, name))
+                    clauses.append("((instr(director, ?) > 0 AND director_matches(director)) OR "
+                                   "canonical_key IN (SELECT value FROM json_each(?)))")
+                    args.extend((name, json.dumps(overrides)))
+                where = " WHERE " + " AND ".join(clauses) if clauses else ""
+                expr = {"updated_at": "coalesce(updated_at,'')", "release": "coalesce(release_date,'')",
+                        "number": "coalesce(number,'')"}.get(sort, "coalesce(nullif(created_at,''),updated_at,'')")
+                ordering = " ORDER BY " + expr + (" ASC" if order == "asc" else " DESC") + ",id DESC"
+                if not folded:
+                    ids = packed_rows(conn, "SELECT id FROM catalog_items" + where + ordering,
+                                      args, columns=("id",))
+                    ordered = tuple(i for i, in ids)
+                    return ordered, {}, {}, libs
+                # Preserve the first slot of each visible group. Only actual
+                # episode or collection candidates need a dict and card folding.
+                sql = ("SELECT id,canonical_key,content_type,episode_group_key,episode_sort_num,episode_no,"
+                       "CASE WHEN episode_group_key!='' THEN poster_path END AS poster_path,"
+                       "CASE WHEN episode_group_key!='' THEN fanart_path END AS fanart_path,"
+                       "CASE WHEN episode_group_key!='' THEN title END AS title,series_title,"
+                       "CASE WHEN episode_group_key!='' THEN series END AS series FROM catalog_items")
+                columns = ("id", "canonical_key", "content_type", "episode_group_key", "episode_sort_num",
+                           "episode_no", "poster_path", "fanart_path", "title", "series_title", "series")
+                ordered, seeds, slots = [], [], {}
+                for row in _fold_rows(conn, sql + where + ordering, args, columns, collections=not channels):
+                    if type(row) is int:
+                        ordered.append(row)
+                        continue
+                    group_key = str(row[3] or "").strip()
+                    if group_key or (not channels and row[2] == "cn_selfie"):
+                        slots.setdefault(group_key or row[0], len(ordered))
+                        seeds.append({"row": dict(zip(columns, row))})
+                        ordered.append(None)
+                    else:
+                        ordered.append(row[0])
+                entries, meta, groups = self._fold_cards(seeds, user_id, True, not channels, False)
+                for entry in entries:
+                    row = entry["row"]
+                    slot = str(row["episode_group_key"] or "").strip() or row["id"]
+                    ordered[slots[slot]] = row["id"]
+                return tuple(i for i in ordered if i is not None), meta, groups, libs
+
+        page_order = self._folded_ids.get_or_create(key, load, version=version, shared=True)
+        if page_order is None:
+            return None
+        ordered, series, collections, libs = page_order
+        ids = list(ordered[offset:offset + limit])
+        # Limiting the outer SELECT alone does not limit the UNION over
+        # personal cast. Bind both branches to the exact requested IDs.
+        cast_version = self.db.version("actors", "personal_cast", "personal_works", "users")
+        with self.db.catalog_for_user(user_id, item_ids=ids) as conn:
+            conn.execute("BEGIN")
+            cast = self._card_cast.get_or_create(
+                (user_id, scope), lambda: self._read_card_cast(conn), version=cast_version, shared=True)
+            snap = self._load_snapshot(connection=conn, focus=ids, allowed=allowed, lazy=True, card_cast=cast)
+        by_id = {r["id"]: r for r in snap["rows"]}
+        if len(by_id) != len(ids) or self._ordered_ver_token(params) != version:
+            self._folded_ids.discard_version(key, version)
+            return None
+        items = []
+        for iid in ids:
+            slot = snap["src_info"].get(iid) or dict(libs=set(), base_libs=set(), lib_rels=[], max_duration=0,
+                                                     count=0, online=False, vtags=set(), has_sub=False, mosaics=set())
+            items.append({"row": by_id[iid], "sinfo": slot})
+        return (items, len(ordered), series, collections, {}, snap, True, file_facts.bounds(params),
+                [], "", stock, False, libs, [])
 
     def _query_items_uncached(
         self,
@@ -1854,11 +2284,16 @@ class UnifiedQueryBuilder:
         can_cache = (snapshot is None and card_style != "membership"
                      and not (sort_key == "random" and not params.get("random_seed"))
                      and not any(params.get(k) for k in ("visual_terms", "exclude_visual_terms", "has_visual")))
-        if can_cache:
+        direct = None
+        if can_cache and not exclude_director:
+            direct = self._ordinary_page(params, user_id, allowed_library_keys, sort_key, order, limit, offset)
+        if direct is not None:
+            result = direct
+        elif can_cache:
             libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
             options = tuple(sorted((k, repr(v)) for k, v in params.items() if k not in ("offset", "limit")))
-            key = (user_id, card_style, libs, exclude_director, options, self._ordered_ver_token(params))
-            result = self._ordered.get_or_create(key, build_ordered, shared=True)
+            key = (user_id, card_style, libs, exclude_director, options)
+            result = self._ordered.get_or_create(key, build_ordered, version=self._ordered_ver_token(params), shared=True)
         else:
             result = build_ordered()
         if isinstance(result, dict):
@@ -1867,7 +2302,11 @@ class UnifiedQueryBuilder:
          snap, lazy, facts_limits, req_marks_filter, sub_raw, stock, online_only,
          req_lib_keys, folder_scopes_parsed) = result
         # Page entries are request-local; lazy hydration must not mutate cached entries.
-        page = [dict(entry) for entry in matched[offset : offset + limit]]
+        page = matched if direct is not None else [dict(entry) for entry in matched[offset : offset + limit]]
+        page_cks = [str(e["row"]["canonical_key"]) for e in page]
+        overrides = self.load_overrides_map(page_cks, user_id=user_id)
+        if direct is not None:
+            user_override_fields = {k: v["fields"] for k, v in overrides.items() if isinstance(v["fields"], dict)}
 
         if lazy:
             for e in page:
@@ -1886,8 +2325,6 @@ class UnifiedQueryBuilder:
                                   metadata_updated_at=snap["metadata_changes"].get(r["id"], ""))
 
         # 6. Enrich page cards with overrides, cover_override, temp_cover, marks, collections, history progress (P1-8)
-        page_cks = [str(e["row"]["canonical_key"]) for e in page]
-        overrides = self.load_overrides_map(page_cks, user_id=user_id)
         coll_map: dict[str, list[int]] = {}
         hist_map: dict[str, dict[str, Any]] = {}
         cover_ov_map: dict[str, tuple[str, str, str]] = {}
@@ -2113,8 +2550,9 @@ class UnifiedQueryBuilder:
                 card["match_reasons"] = list(e["match_reasons"])
             items_out.append(card)
 
-        if any(c['source_count'] == 0 for c in items_out):
-            with self.db.catalog_for_user(user_id) as conn:
+        unowned = [int(c["id"]) for c in items_out if c["source_count"] == 0]
+        if unowned:
+            with self.db.catalog_for_user(user_id, item_ids=unowned) as conn:
                 attach_origins(conn, items_out)
 
         return {

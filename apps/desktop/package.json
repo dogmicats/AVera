@@ -1,7 +1,7 @@
 {
   "name": "avera-desktop",
   "private": true,
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "AVera Tauri 2 Desktop Shell with Native libmpv & OS Keyring",
   "scripts": {
     "dev": "tauri dev --no-default-features",

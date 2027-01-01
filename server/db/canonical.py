@@ -140,7 +140,7 @@ _KEEP_2DIGIT_PREFIXES = {
 
 _VERSION_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("中字", re.compile(r"(?:[-_\s\.\[\(](?:C|CH|CHS|CHT|CN|SUB)(?=$|[-_\s\.\]\)\b])|中字|中文|字幕)", re.I)),
-    ("破解", re.compile(r"(?:[-_\s\.\[\(]UC(?=$|[-_\s\.\]\)\b])|破解|无码破解|無碼破解|cracked)", re.I)),
+    ("破解", re.compile(r"(?:[-_\s\.\[\(]UC(?=$|[-_\s\.\]\)\b])|破解|无码破解|無碼破解|モザイク破壊|破壊版|無修正破壊|马赛克破坏|馬賽克破壞|去码|去马|除码|demosaic|de-mosaic|decensored|cracked)", re.I)),
     ("无码流出", re.compile(r"(?:流出|leaked|uncensored[\s_-]?leak)", re.I)),
     ("无码", re.compile(r"(?:[-_\s\.\[\(]U(?=$|[-_\s\.\]\)\b])|无码|無碼|uncensored)", re.I)),
     ("4K", re.compile(r"(?:\b4k\b|2160p)", re.I)),

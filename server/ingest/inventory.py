@@ -251,6 +251,8 @@ def _heal_item_offline_sources(ctx, item_id: int) -> int:
             found.append((int(size), row["id"], row["file_path"]))
         elif row["is_online"] and result.state == PathState.MISSING and _library_root_actively_mounted(ctx, row["library_key"], cache):
             missing.append((row["id"], row["file_path"]))
+    if not found and not missing:
+        return 0
     changed = 0
     previous_version = (ctx.query_builder._snapshot_ver_token()
                         if callable(getattr(ctx.query_builder, "_snapshot_ver_token", None)) else None)
@@ -273,10 +275,19 @@ def _heal_item_offline_sources(ctx, item_id: int) -> int:
 
 def heal_false_offline_sources(ctx, *, max_checks: int = 800) -> int:
     from server.providers.fs_probe import PathState, probe_path
+    if max_checks <= 0:
+        return 0
     with ctx.db.catalog_db() as conn:
-        libs = conn.execute("SELECT library_key,root_path FROM libraries WHERE provider IN ('local','legacy_amane') AND root_path!=''").fetchall()
-        reachable = [r["library_key"] for r in libs if probe_path(ctx.resolve_local_media_path(r["root_path"])).state == PathState.PRESENT_DIR]
-        if not reachable or max_checks <= 0:
-            return 0
+        libs = conn.execute(
+            "SELECT library_key,root_path FROM libraries WHERE provider IN ('local','legacy_amane') "
+            "AND root_path!='' AND library_key IN (SELECT library_key FROM catalog_sources WHERE "
+            "is_online=0 AND is_strm=0 AND provider IN ('local','legacy_amane') AND file_path!='')"
+        ).fetchall()
+    # Mounts can stall independently. Never hold the database while checking a root.
+    reachable = [r["library_key"] for r in libs
+                 if probe_path(ctx.resolve_local_media_path(r["root_path"])).state == PathState.PRESENT_DIR]
+    if not reachable:
+        return 0
+    with ctx.db.catalog_db() as conn:
         rows = conn.execute("SELECT id,file_path FROM catalog_sources WHERE is_online=0 AND is_strm=0 AND provider IN ('local','legacy_amane') AND file_path!='' AND library_key IN (SELECT value FROM json_each(?)) LIMIT ?", (json.dumps(reachable), max_checks)).fetchall()
     return _heal_rows(ctx, rows)

@@ -2497,34 +2497,77 @@ class VisionIntelligenceService:
         return None
 
     def probe_image_dims(self, ref: str, *, allow_remote: bool = True) -> tuple[int, int] | None:
-        """Probe image (w, h) using at most 128KB header bytes (local or HTTP Range), cached in still_attrs."""
+        """Cache header measurements separately from searchable image attributes."""
         if not ref:
             return None
-        # Check cache in still_attrs
-        with self.db.user_db() as uconn:
-            cached = uconn.execute(
-                "SELECT attrs_json FROM still_attrs WHERE still_ref = ? LIMIT 1", (ref,)
-            ).fetchone()
-        if cached:
-            try:
-                at = json.loads(cached["attrs_json"] or "{}")
-                if at.get("w") and at.get("h"):
-                    return int(at["w"]), int(at["h"])
-            except Exception:
-                pass
+        remote = ref.lower().startswith(("http://", "https://"))
+        prefix = "avera-probe-v1:" + hashlib.sha256(ref.encode()).hexdigest() + ":"
+        cache_key = prefix + "remote"
+        path = None
+        stamp = None
 
-        blob: bytes | None = None
-        if not ref.lower().startswith(("http://", "https://")):
-            _ckeys, cloud_roots = get_cloud_mount_scope(self.db)
+        def identity(info):
+            # Windows path stat and fstat may disagree on the meaning of ctime.
+            changed = info.st_ctime_ns if os.name == "posix" else getattr(info, "st_birthtime_ns", 0)
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed
+
+        def cached(db, name):
+            row = db.execute("SELECT w,h FROM img_dims WHERE url=?", (name,)).fetchone()
+            if row and all(type(n) is int and n > 0 for n in row):
+                return row[0], row[1]
+
+        if not remote:
+            _, cloud_roots = get_cloud_mount_scope(self.db)
             if not is_path_on_cloud_mount(ref, cloud_roots):
-                p = Path(ref)
-                if p.is_file():
-                    try:
-                        with p.open("rb") as fh:
-                            blob = fh.read(131072)
-                    except OSError:
-                        blob = None
-        elif allow_remote:
+                import stat
+                path = Path(ref)
+                try:
+                    meta = path.stat()
+                except OSError:
+                    return None
+                if not stat.S_ISREG(meta.st_mode):
+                    return None
+                stamp = identity(meta)
+                # A restored mtime cannot hide a POSIX content change. Where a
+                # change time isn't available, read the short header each time.
+                cache_key = (prefix + hashlib.sha256(repr(stamp).encode()).hexdigest()
+                             if os.name == "posix" and stamp[-1] > 0 else None)
+
+        if cache_key or path is None:
+            with self.db.user_db() as db:
+                if dims := cached(db, cache_key):
+                    return dims
+                if path is None:
+                    # Historical remote/cloud measurements are keyed by the full
+                    # reference, including any version. They never validate a local replacement.
+                    old = db.execute("SELECT attrs_json FROM still_attrs WHERE canonical_key='_dims' "
+                                     "AND still_ref=?", (ref,)).fetchone()
+                    if not old:
+                        old = db.execute("SELECT attrs_json FROM still_attrs WHERE still_ref=? LIMIT 1",
+                                         (ref,)).fetchone()
+                    if old:
+                        try:
+                            data = json.loads(old[0])
+                            width, height = int(data["w"]), int(data["h"])
+                            if width > 0 and height > 0:
+                                return width, height
+                        except (ValueError, TypeError, KeyError, OverflowError):
+                            pass
+                    if dims := cached(db, ref):
+                        return dims
+
+        blob = None
+        if path is not None:
+            try:
+                with path.open("rb") as fh:
+                    if identity(os.fstat(fh.fileno())) != stamp:
+                        return None
+                    blob = fh.read(131072)
+                    if identity(os.fstat(fh.fileno())) != stamp or identity(path.stat()) != stamp:
+                        return None
+            except OSError:
+                return None
+        elif remote and allow_remote:
             try:
                 status, _, data = public_fetch(
                     self.proxy_router, ref, timeout=6.0, headers={"Range": "bytes=0-131071"},
@@ -2533,20 +2576,20 @@ class VisionIntelligenceService:
                 if status in (200, 206):
                     blob = data[:131072]
             except Exception:
-                blob = None
-
+                pass
         dims = self.parse_image_size(blob) if blob else None
-        if dims and dims[0] > 0 and dims[1] > 0:
-            now = utc_now_iso()
-            with self.db.user_db() as uconn:
-                uconn.execute(
-                    "INSERT INTO still_attrs(canonical_key, still_ref, attrs_json, updated_at) "
-                    "VALUES('_dims', ?, ?, ?) "
-                    "ON CONFLICT(canonical_key, still_ref) DO UPDATE SET attrs_json=excluded.attrs_json, updated_at=excluded.updated_at",
-                    (ref, json.dumps({"w": dims[0], "h": dims[1]}), now),
-                )
-            return dims
-        return None
+        if not dims or min(dims) <= 0:
+            return None
+        if cache_key:
+            with self.db.user_db() as db:
+                # Replace only our own prior generation. Preserve legacy rows.
+                db.execute("DELETE FROM img_dims WHERE url GLOB ?", (prefix + "*",))
+                stored = db.execute("INSERT INTO img_dims(url,w,h,updated_at) VALUES(?,?,?,?)",
+                                    (cache_key, *dims, utc_now_iso()))
+                if stored.lastrowid % 256 == 0:
+                    db.execute("DELETE FROM img_dims WHERE rowid IN (SELECT rowid FROM img_dims "
+                               "WHERE url GLOB 'avera-probe-v1:*' ORDER BY rowid DESC LIMIT -1 OFFSET 65536)")
+        return dims
 
     def build_contrast_blindbox(
         self,
@@ -2878,6 +2921,24 @@ class VisionIntelligenceService:
                           backfilling=False, backfill={"running": False, "current_number": "", "total": 0, "done": 0})
         return status
 
+    def _vision_engine_inputs(self):
+        ml_cfg = self.get_ml_config(include_secret=False)
+        cfg = self.get_vision_engine_settings()
+        local = self.local_encoder.status(cfg["enabled"])
+        needed = bool(not cfg["onboard_dismissed"] and cfg["enabled"] and not ml_cfg["enabled"]
+                      and not local["files_ready"] and local["hardware"]["tiers"]
+                      and not local["download"]["downloading"])
+        return ml_cfg, cfg, local, needed
+
+    def vision_onboarding_hint(self) -> dict[str, Any]:
+        """Search and gallery need only the prompt, without catalogue or index counts."""
+        _, _, local, needed = self._vision_engine_inputs()
+        return {
+            "need_onboarding": needed,
+            "free_mb": local["free_mb"],
+            "hardware": {"best_tier_label": local["hardware"]["best_tier_label"]},
+        }
+
     def vision_status(self) -> dict[str, Any]:
         with self.db.user_db() as uconn:
             emb_cnt, sem_cnt, size = uconn.execute(
@@ -2896,9 +2957,7 @@ class VisionIntelligenceService:
             with_stills = int(
                 cconn.execute("SELECT COUNT(*) FROM catalog_items WHERE extrafanart_json != '[]' AND extrafanart_json != ''").fetchone()[0]
             )
-        ml_cfg = self.get_ml_config(include_secret=False)
-        cfg = self.get_vision_engine_settings()
-        local = self.local_encoder.status(cfg["enabled"])
+        ml_cfg, cfg, local, needed = self._vision_engine_inputs()
         bf = getattr(self, "_vision_bf_state", None) or {
             "running": False, "total": 0, "done": 0, "indexed": 0, "skipped_cloud": 0, "errors": 0, "current_number": "",
         }
@@ -2910,9 +2969,7 @@ class VisionIntelligenceService:
             **local,
             "local_ready": local["ready"], "external_configured": bool(ml_cfg.get("enabled")),
             "onboard_dismissed": cfg["onboard_dismissed"],
-            "need_onboarding": bool(not cfg["onboard_dismissed"] and cfg["enabled"] and not ml_cfg["enabled"]
-                                    and not local["files_ready"] and local["hardware"]["tiers"]
-                                    and not local["download"]["downloading"]),
+            "need_onboarding": needed,
             "output_mb": round(size/1048576, 1), "sem_stills": sem_cnt, "total_stills": max(attr_cnt, emb_cnt),
             "backfilling": bool(bf.get("running")),
             "ml_enabled": bool(ml_cfg.get("ml_base_url")),

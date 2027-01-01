@@ -1,7 +1,10 @@
 """Storage accounting and allowlisted maintenance of AVera-managed files."""
 from __future__ import annotations
 
+import datetime as dt
 import json
+import logging
+import os
 import tempfile
 import zipfile
 import zlib
@@ -10,6 +13,8 @@ import shutil
 import sqlite3
 import stat
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 from pathlib import Path
 
 from server.db.connection import DatabaseManager
@@ -121,6 +126,124 @@ def linked(path: Path) -> bool:
     except OSError:
         return True
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+# One bounded, atomic, display-only snapshot. Never use it to choose files for deletion.
+_REPORT_NAME = "storage-report-v1.json"
+_REPORT_LIMIT = 256 * 1024
+
+
+def load_report(root: Path) -> dict | None:
+    path = root / _REPORT_NAME
+    try:
+        if linked(path) or not path.is_file() or path.stat().st_size > _REPORT_LIMIT:
+            return None
+        data = json.loads(path.read_text(encoding="utf8"))
+        if not isinstance(data, dict) or not data.get("ok"):
+            return None
+        measured = dt.datetime.fromisoformat(data["measured_at"].replace("Z", "+00:00"))
+        age = dt.datetime.now(dt.timezone.utc) - measured
+        if not dt.timedelta() <= age <= dt.timedelta(days=7):
+            return None
+        if not all(isinstance(data[name], list) and all(isinstance(v, dict) for v in data[name])
+                   for name in ("groups", "blocks", "kinds")):
+            return None
+        if not all(isinstance(g.get("sub_items"), list) and all(isinstance(v, dict) for v in g["sub_items"])
+                   for g in data["groups"]):
+            return None
+        if not isinstance(data["total_mb"], (float, int)) or not isinstance(data["db_breakdown"], dict):
+            return None
+        return data
+    except (OSError, KeyError, AttributeError, ValueError, TypeError, RecursionError):
+        return None
+
+
+def save_report(root: Path, report: dict) -> None:
+    raw = json.dumps(report, ensure_ascii=False).encode("utf8")
+    if len(raw) > _REPORT_LIMIT:
+        return
+    try:
+        with tempfile.TemporaryDirectory(dir=root, prefix=".storage-") as scratch:
+            path = Path(scratch) / _REPORT_NAME
+            path.write_bytes(raw)
+            path.replace(root / _REPORT_NAME)
+    except OSError:
+        logging.getLogger(__name__).warning("Storage report persistence unavailable")
+
+
+def _by_inode(entries):
+    """Read nearby inodes together on NAS. Never materialize a whole large directory."""
+    if os.name != "posix":
+        yield from entries
+        return
+    while batch := list(islice(entries, 2048)):
+        try:
+            batch.sort(key=lambda entry: entry.inode())
+        except OSError:
+            pass  # A disappearing entry is handled by the per-file checks below.
+        yield from batch
+
+
+def report_stem(value: str) -> str:
+    """Avoid building a Path for every ordinary artwork name during a report."""
+    leaf = value.rsplit("/", 1)[-1]
+    if (not leaf or leaf.startswith(".") or leaf.endswith(".")
+            or ":" in value or "\\" in value or value.startswith("//")):
+        return Path(value).stem
+    return leaf.rpartition(".")[0] or leaf
+
+
+def _resource_branch(folder, relative, refs, stems, shards=None):
+    protected = protected_count = expendable = expendable_count = 0
+    stack = [(folder, relative)]
+    while stack:
+        path, prefix = stack.pop()
+        if linked(path):
+            continue
+        try:
+            with os.scandir(path) as entries:
+                for entry in _by_inode(entries):
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            child = (Path(entry.path), prefix + entry.name + "/")
+                            (shards if shards is not None else stack).append(child)
+                        elif entry.is_file(follow_symlinks=False):
+                            size = entry.stat(follow_symlinks=False).st_size
+                            rel = (prefix + entry.name).replace("\\", "/").lower()
+                            if rel in refs or report_stem(entry.name).lower() in stems:
+                                protected += size
+                                protected_count += 1
+                            else:
+                                expendable += size
+                                expendable_count += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return protected, protected_count, expendable, expendable_count
+
+
+def resource_totals(root, refs, stems):
+    """One walk per shard, two lanes at most. No assumptions about in-place file changes."""
+    shards = []
+    totals = list(_resource_branch(root, "", refs, stems, shards))
+
+    def scan(branch):
+        return _resource_branch(*branch, refs, stems)
+
+    def add(result):
+        for i, amount in enumerate(result):
+            totals[i] += amount
+
+    if len(shards) < 8:
+        for branch in shards:
+            add(scan(branch))
+    else:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="storage-art") as workers:
+            for offset in range(0, len(shards), 32):
+                for result in workers.map(scan, shards[offset:offset + 32]):
+                    add(result)
+    return dict(zip(("ref_bytes", "ref_files", "cache_bytes", "cache_files"), totals))
 
 
 def active_files(db: DatabaseManager, *, catalog_only: bool = False):

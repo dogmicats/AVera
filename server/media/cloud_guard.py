@@ -71,6 +71,20 @@ def is_path_on_cloud_mount(path: str | Path, cloud_roots: list[str]) -> bool:
     return False
 
 
+def cloud_mount_matcher(cloud_roots: list[str]):
+    """Snapshot the same normalized, boundary-aware rule for a single batch."""
+    roots = frozenset(name for root in cloud_roots if (name := _norm_path_str(root)))
+    prefixes = tuple(root + "/" for root in roots)
+
+    def matches(path: str | Path) -> bool:
+        raw = str(path or "").strip()
+        if not raw or raw.startswith(("http://", "https://")):
+            return False
+        name = _norm_path_str(raw)
+        return name in roots or name.startswith(prefixes)
+    return matches
+
+
 def configured_cloud_mount(provider: str, name: str, root_path: str, cfg: dict) -> bool:
     """A generic old 'not FUSE' flag never opted a STRM library into local watching."""
     if provider == "virtual":

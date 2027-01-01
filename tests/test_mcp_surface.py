@@ -230,6 +230,14 @@ def test_public_http_inventory_has_no_unreviewed_methods(api):
     table = verify(api.client.app)
     assert table["GET /api/v1/downloads/activity"]["access"] == "owner"
     for route in (
+        "POST /api/user/radar/cover-recovery",
+        "GET /api/v1/cloud-permissions/{key}",
+        "PUT /api/v1/cloud-permissions/{key}",
+        "GET /api/v1/cloud-permissions/{key}/sources",
+        "POST /api/v1/cloud-permissions/{key}/prepare",
+        "POST /api/v1/cloud-permissions/{key}/read",
+        "GET /api/v1/cloud-permissions/{key}/wash",
+        "POST /api/v1/cloud-permissions/{key}/wash",
         "GET /api/v1/local-copies/batch-history", "GET /api/v1/scraper/quality-check",
         "POST /api/v1/items/{item_id}/scrape-preview", "POST /api/v1/items/{item_id}/scrape-apply",
         "POST /api/v1/radar/check-selected", "POST /api/v1/downloads/work-status",
@@ -248,6 +256,7 @@ def test_public_http_inventory_has_no_unreviewed_methods(api):
     for route in ("GET /api/v1/update/server", "POST /api/v1/update/server", "POST /api/v1/update/enrollment",
                   "PUT /api/v1/network/home", "GET /api/v1/creators/cn-feed", "GET /api/v1/creators/discover/stream",
                   "GET /api/v1/update/client/android", "GET /api/v1/update/client/android/{digest}",
+                  "GET /api/user/update/harmony/{digest}", "HEAD /api/user/update/harmony/{digest}",
                   "GET /api/v1/gallery/images/{iid}/{pid}", "GET /api/v1/pool/art/{item_id}/{token}",
                   "GET /api/user/story/{item_id}/clip/{idx}", "HEAD /api/user/story/{item_id}/clip/{idx}"):
         assert table[route]["access"] == "blocked" and not table[route]["tools"]

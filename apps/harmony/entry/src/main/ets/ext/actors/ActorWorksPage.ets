@@ -2,7 +2,7 @@ import { router } from '@kit.ArkUI';
 import { setPageFullScreen } from '../../common/PageFullscreen';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { httpGet } from '../../common/Http';
-import { Store } from '../../common/Store';
+import { AccountSession, Store } from '../../common/Store';
 import { Theme } from '../../common/Theme';
 import { Personalize } from '../../common/Personalize';
 import { DetailParams, MediaItem } from '../../common/Types';
@@ -132,7 +132,14 @@ struct ActorWorksPage {
     { key: 'min2', label: '≥2 男' }
   ];
 
+  private destroyed: boolean = false;
+  private worksSeq: number = 0;
+  aboutToDisappear(): void {
+    this.destroyed = true;
+    this.worksSeq++;
+  }
   aboutToAppear(): void {
+    this.destroyed = false;
     const p = router.getParams() as ActorParams;
     if (p !== undefined && p !== null) {
       this.actorId = Number(p.id);
@@ -198,16 +205,24 @@ struct ActorWorksPage {
     this.total = 0;
     this.error = '';
     this.loading = true;
+    this.loadingMore = false;
     this.load(0, false);
   }
 
+  private isWorksValid(seq: number, session: AccountSession, append: boolean, offset: number): boolean {
+    return !this.destroyed && seq === this.worksSeq && Store.I.isSessionCurrent(session) && (!append || offset === this.works.length);
+  }
   private async load(offset: number, append: boolean): Promise<void> {
+    const seq: number = ++this.worksSeq;
+    const session: AccountSession = Store.I.captureSession();
     try {
       const text: string = await httpGet(this.buildUrl(offset), Store.I.token);
+      if (!this.isWorksValid(seq, session, append, offset)) { return; }
       const r: CastFindList = safeCastFindList(JSON.parse(text) as CastFindList);
       this.works = append ? this.works.concat(r.items) : r.items;
       this.total = r.total;
     } catch (err) {
+      if (!this.isWorksValid(seq, session, append, offset)) { return; }
       const e = err as BusinessError;
       console.error(`[amane] actor works: ${e.code} ${e.message}`);
       if (!append) {
@@ -223,7 +238,11 @@ struct ActorWorksPage {
       return;
     }
     this.loadingMore = true;
-    this.load(this.works.length, true).catch(() => {
+    const offset: number = this.works.length;
+    const session: AccountSession = Store.I.captureSession();
+    const seq: number = this.worksSeq + 1;
+    this.load(offset, true).catch(() => {
+      if (!this.isWorksValid(seq, session, true, offset)) { return; }
       this.loadingMore = false;
     });
   }

@@ -6,6 +6,7 @@ import hashlib
 import mimetypes
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -112,26 +113,37 @@ class ThumbnailPipeline:
                 Path(handle.name).unlink(missing_ok=True)
 
     def purge_stale_versions(self) -> int:
-        """Delete cached thumbnails belonging to older THUMB_ASSET_VERSION generations."""
+        """Only poster tiers use THUMB_ASSET_VERSION; all tiers still share the quota."""
         prefix = f"v{THUMB_ASSET_VERSION}_"
         removed = 0
         cutoff = time.time() - 3600
-        for p in self.thumbs_dir.rglob("*"):
-            if p.suffix not in {".webp", ".part"} or p.is_symlink():
-                continue
-            staging = re.fullmatch(r"v\d+_[a-f0-9]{24}\.(?:tmp\.webp|[a-z0-9_]+\.part)", p.name)
+        for tier in TIER_SPECS:
+            directory = self.thumbs_dir / tier
             try:
-                if staging:
-                    if p.stat().st_mtime >= cutoff:
-                        continue
-                elif p.suffix != ".webp" or p.name.startswith(prefix):
-                    continue
-                if p.is_file():
-                    p.unlink(missing_ok=True)
-                    removed += 1
+                info = directory.lstat()
             except (FileNotFoundError, PermissionError):
-                # The writer or a concurrent cleanup may already own this file.
                 continue
+            # Never walk through a substituted symlink or Windows junction.
+            if not stat.S_ISDIR(info.st_mode) or (
+                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                continue
+            for p in directory.glob("v*"):
+                match = re.fullmatch(r"v[0-9]+_[a-f0-9]{24}\.(webp|tmp\.webp|[a-z0-9_]+\.part)", p.name)
+                if not match:
+                    continue
+                staging = match[1] != "webp"
+                if not staging and p.name.startswith(prefix):
+                    continue
+                try:
+                    info = p.lstat()
+                    if not stat.S_ISREG(info.st_mode) or (staging and info.st_mtime >= cutoff):
+                        continue
+                    p.unlink()
+                    removed += 1
+                except (FileNotFoundError, PermissionError):
+                    # The writer or a concurrent cleanup may already own this file.
+                    continue
         return removed
 
     def enforce_lru_quota(self) -> dict[str, int]:

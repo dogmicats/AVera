@@ -118,13 +118,7 @@ def _prewarm_gallery(ctx: AppContext) -> None:
     owner = ctx.auth.principal_for_user(1, auth_mode="cookie")
     if owner is not None:
         from server.ai.gallery import library
-        with ctx.db.user_db() as db:
-            enough = db.execute("SELECT count(*) FROM (SELECT 1 FROM still_attrs LIMIT 101)").fetchone()[0] > 100
-        if enough:
-            from server.ai.gallery.explorer import Gallery
-            Gallery(ctx, owner, incognito=False)
-        else:
-            library.visible(ctx, owner)
+        library.prewarm(ctx, owner)
 
 
 def _desktop_radar_catchup(ctx, state: dict, now: float) -> None:
@@ -159,6 +153,16 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        from server.media import isolated_run
+        await asyncio.to_thread(isolated_run.start)
+        try:
+            async with _services():
+                yield
+        finally:
+            await asyncio.to_thread(isolated_run.stop)
+
+    @asynccontextmanager
+    async def _services():
         stop_evt = asyncio.Event()
         finish_jobs = threading.Event()
         interval = ctx.caretaker.watchdog_interval_sec
@@ -204,6 +208,9 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                             if desktop_boot:
                                 desktop_maintenance_attempted = True
                             await asyncio.to_thread(ctx.run_periodic_maintenance)
+                        if tick > 0 and not stop_evt.is_set() and getattr(ctx.vision, "_pending_frames", None):
+                            from server.ai.gallery import frames
+                            await asyncio.to_thread(frames.flush, ctx, finish_jobs)
                 except Exception:
                     logging.getLogger("avera.watchdog").exception("Watchdog/scheduler tick failed")
                 # External short-drama board auto-polling is retired by default (Route C:
@@ -221,23 +228,30 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                     continue
 
         if not os.getenv("PYTEST_CURRENT_TEST"):
-            def _prewarm():
+            def _heal_inventory():
                 try:
                     from server.ingest.inventory import heal_false_offline_sources
                     heal_false_offline_sources(ctx)
                 except Exception:
                     logging.getLogger("avera.startup").exception("Offline source healing failed")
-                try:
-                    if finish_jobs.wait(2):
-                        return
-                    _prewarm_gallery(ctx)
-                except Exception:
-                    logging.getLogger("avera.startup").exception("Gallery prewarm failed")
+
+            def _prewarm():
+                if finish_jobs.wait(2):
+                    return
                 try:
                     from server.ai.gallery.tagger import upgrade_outdated_policy
                     upgrade_outdated_policy(ctx)
                 except Exception:
                     logging.getLogger("avera.startup").exception("Gallery policy upgrade failed")
+                if finish_jobs.is_set():
+                    return
+                try:
+                    _prewarm_gallery(ctx)
+                except Exception:
+                    logging.getLogger("avera.startup").exception("Gallery prewarm failed")
+            # Inventory checks include network mounts. Gallery reads use their
+            # own versioned membership and must never wait for all mount stats.
+            threading.Thread(target=_heal_inventory, name="avera-inventory-heal", daemon=True).start()
             threading.Thread(target=_prewarm, name="avera-prewarm", daemon=True).start()
         ctx.subtitles.resume_auto_tasks()
         ctx.creator_enrichment.resume_sweeps()
@@ -306,7 +320,9 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
     async def memory_conflict(_request: Request, exc: ConcurrentMemoryEdit) -> JSONResponse:
         return JSONResponse({"detail": str(exc)}, status_code=409, headers={"Cache-Control": "private, no-store"})
 
+    from server.load_metrics import LoadMetrics
     app.add_middleware(_SafeGZipMiddleware, minimum_size=500)
+    app.add_middleware(LoadMetrics)
     # P0-1: Controlled CORS middleware for Tauri 2 WebView & dev frontends (never '*' with credentials)
     cors_origins = [o for o in (cfg.cors_allowed_origins or []) if o and o != "*"]
     if cors_origins:

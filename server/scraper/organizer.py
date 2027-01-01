@@ -13,7 +13,6 @@ from typing import Any
 
 from server.db.connection import DatabaseManager, utc_now_iso
 from .organize_guard import Scope, digest, exclusive, require, stamp
-from server.media.cloud_guard import get_cloud_mount_scope
 from .organize_export import exports, OPTIONS, values, VIDEO
 from . import organize_journal as journal
 from server.providers.base import canonical_source_path
@@ -261,11 +260,15 @@ class FileOrganizerService:
             row = uconn.execute(
                 "SELECT * FROM organize_policies WHERE library_key = ?", (library_key,)
             ).fetchone()
+        return self._format_policy(library_key, row, self._options(library_key) if row else {})
+
+    @staticmethod
+    def _format_policy(library_key, row, options):
         if row:
             d = dict(row)
             for b in ("enabled", "write_nfo", "write_images", "auto_on_tier0", "cleanup_empty_dirs"):
                 d[b] = bool(d[b])
-            return {**d, **self._options(library_key)}
+            return {**d, **options}
         return {
             **OPTIONS,
             "library_key": library_key,
@@ -287,13 +290,34 @@ class FileOrganizerService:
             libs = [
                 dict(r)
                 for r in cconn.execute(
-                    "SELECT library_key, name, provider, root_path, read_only, writeback_enabled FROM libraries ORDER BY id ASC"
+                    "SELECT id, created_at, library_key, name, provider, root_path, config_json, "
+                    "read_only, writeback_enabled FROM libraries ORDER BY id ASC"
                 ).fetchall()
             ]
+            # Include the identity binding in the batched view. Execution
+            # still reloads the exact grant and rechecks the mounted filesystem.
+            from server.media.cloud_permissions import eligible, identity, Policy, writable
+            clouds = {lib["library_key"] for lib in libs if eligible(lib)}
+            grants = {r["library"]: r for r in cconn.execute(
+                "SELECT library,binding,policy FROM cloud_grants WHERE policy IS NOT NULL"
+            )} if clouds else {}
+        if not libs:
+            return []
+        # Read only configuration belonging to a listed library. Keep the
+        # individual policy read for guard and write paths uncached.
+        with self.db.user_db() as conn:
+            policies = {r["library_key"]: dict(r) for r in conn.execute(
+                "SELECT p.*,s.value_json AS export_options FROM organize_policies p "
+                "LEFT JOIN app_settings s ON s.key='organizer.export.'||p.library_key "
+                "WHERE p.library_key IN (SELECT value FROM json_each(?))",
+                (json.dumps([lib["library_key"] for lib in libs]),))}
         out: list[dict[str, Any]] = []
-        clouds, _ = get_cloud_mount_scope(self.db)
         for lib in libs:
-            pol = self.get_policy(lib["library_key"])
+            key = lib["library_key"]
+            row = policies.get(key)
+            raw = row.pop("export_options") if row else None
+            options = {**OPTIONS, **(json.loads(raw) if raw is not None else {})}
+            pol = self._format_policy(key, row, options)
             pol["library_name"] = lib["name"]
             pol["provider"] = lib["provider"]
             pol["root_path"] = lib["root_path"]
@@ -301,6 +325,12 @@ class FileOrganizerService:
             pol["writeback_enabled"] = bool(lib["writeback_enabled"])
             pol["eligible"] = (lib["provider"] == "local" and not pol["read_only"]
                                and pol["writeback_enabled"] and lib["library_key"] not in clouds)
+            if lib["library_key"] in clouds and lib["provider"] == "local":
+                pol["cloud"] = True
+                grant = grants.get(lib["id"])
+                pol["eligible"] = bool(grant and grant["binding"] == identity(lib)
+                                       and Policy.model_validate_json(grant["policy"]).writing
+                                       and writable(lib))
             out.append(pol)
         return out
 
@@ -415,6 +445,13 @@ class FileOrganizerService:
                                     version_tags=tags, src_path=str(src))
         mode = policy["mode"]
         require(mode in VALID_MODES, "无效整理方式。")
+        if scope.cloud:
+            require(mode in {"keep", "rename", "move"} and not policy["subtitle_copy"],
+                    "网盘只支持原地写回、同库改名或移动，不复制字幕。")
+            require(mode == "keep" or scope.grant.move, "请先授权网盘文件移动。")
+            require(not policy["write_nfo"] or scope.grant.nfo, "请先授权写入 NFO。")
+            require(not any(policy[k] for k in ("write_images", "thumb", "stills", "avatars"))
+                    or scope.grant.images, "请先授权写入图片。")
         root = (scope.root if mode in {"keep", "rename"} else scope.path(scope.root / policy["target_root"]))
         dst = root / rel.parent / f"{rel.name}{src.suffix}"
         if mode == "rename":
@@ -478,6 +515,7 @@ class FileOrganizerService:
                 ops.append(dict(kind="companion", src=str(old), dst=str(target), mode=mode,
                                 proof=stamp(old, content=True), before=None))
         exports(scope, row, dst, policy, ops, notes)
+        scope.validate_cloud(ops)
         destinations = [canonical_source_path(op["dst"]).lower() for op in ops]
         exclusive_dsts = [d for d in destinations if Path(d).parent.name != ".actors"]
         require(len(set(destinations)) == len(destinations) and planned.isdisjoint(exclusive_dsts),
@@ -503,7 +541,9 @@ class FileOrganizerService:
         scope = Scope(self, library_key)
         policy = self._save(library_key, draft, draft=True) if draft else self.get_policy(library_key)
         if metadata_only:
-            policy.update(mode="keep", write_nfo=True)
+            policy.update(mode="keep")
+            if not scope.cloud:
+                policy["write_nfo"] = True
         reasons = list(scope.block)
         if draft:
             reasons.append("这是未保存策略的预览。保存后请重新核对再执行。")
@@ -516,6 +556,9 @@ class FileOrganizerService:
                "c.fanart_path,c.extrafanart_json,c.director,c.series,c.runtime_sec,"
                "(SELECT COUNT(*) FROM catalog_sources v WHERE v.item_id=s.item_id AND v.library_key=s.library_key) AS variants "
                "FROM catalog_sources s JOIN catalog_items c ON c.id=s.item_id WHERE s.library_key=?")
+        if scope.cloud:
+            from server.media.cloud_permissions import PUBLIC_SOURCE
+            sql += " AND " + PUBLIC_SOURCE
         if canonical_keys:
             sql += " AND c.canonical_key IN (SELECT value FROM json_each(?))"
             params.append(json.dumps(canonical_keys))
@@ -553,7 +596,7 @@ class FileOrganizerService:
                                          for f in entry["files"]))
             items.append(entry)
         until = int(time.time()) + 600 if _until is None else _until
-        revision = digest([library_key, owner, until, scope.identity, scope.lib["updated_at"], reasons, policy,
+        revision = digest([library_key, owner, until, scope.identity, scope.revision, scope.lib["updated_at"], reasons, policy,
                            items, metadata_only, folder, offset, limit])
         signature = hmac.new(self._secret, revision.encode(), hashlib.sha256).hexdigest()
         return dict(ok=True, dry_run=True, library_key=library_key, library_name=scope.lib["name"],
@@ -568,6 +611,7 @@ class FileOrganizerService:
             scope = Scope(self, library_key)
             scope.assert_write()
             if automatic:
+                require(not scope.cloud, "网盘仅允许按洗版授权自动整理新文件。")
                 policy = self.get_policy(library_key)
                 require(policy["auto_on_tier0"] and policy["update_mode"] != "force"
                         and len(filters.get("canonical_keys", [])) == 1 and source_path,

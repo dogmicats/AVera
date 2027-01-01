@@ -1,6 +1,7 @@
 import { curves, router } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { httpGet, httpGetCached, cachedBody, dropPageCache } from '../common/Http';
+import { httpGet, cachedBody, dropPageCache } from '../common/Http';
+import { cachePut, cacheRead, pageSession } from '../common/PageCache';
 import { createSmartGroup, SmartGroupCreateBody } from '../common/SmartGroupsApi';
 import { Store } from '../common/Store';
 import { Theme } from '../common/Theme';
@@ -206,6 +207,8 @@ export struct BrowseGrid {
   @State sort: string = 'recent';
   @State order: string = 'desc';
   @State fStock: string = '';
+  private inFlightKey: string = '';
+  private inFlightReq: Promise<string> | undefined = undefined;
   @State fHasStory: boolean = false;
   @State fHasChapters: boolean = false;
   @State fHasVisual: boolean = false;
@@ -244,8 +247,27 @@ export struct BrowseGrid {
    * 表现就是「点了抽卡中退不回来」。现在只有父组件持有，子组件直接读写。
    */
   @Link gachaOn: boolean;
+  private alive: boolean = true;
+  private listGen: number = 0;
+  private readingFirst: boolean = false;
+  private moreSeq: number = 0;
+  private colReqSeq: number = 0;
+  private lastSessionSig: string = '';
+
+  private browseSessionSig(): string {
+    return `${pageSession()}|${Store.I.captureSession().accountEpoch}`;
+  }
+
+  private isBrowseCurrent(gen: number, append: boolean, mSeq: number, sess: string): boolean {
+    if (!this.alive || this.listGen !== gen || this.browseSessionSig() !== sess) {
+      return false;
+    }
+    return !append || this.moreSeq === mSeq;
+  }
 
   aboutToAppear(): void {
+    this.alive = true;
+    this.lastSessionSig = this.browseSessionSig();
     // 抽卡的初始状态由父组件按偏好设定（@Link），这里不再自行覆盖
     // 外部带入的初值必须先落进 @State 再发第一次请求，否则第一屏还是默认的
     // 「最近更新 + 全部」，看起来像点了岁数没反应。
@@ -262,7 +284,9 @@ export struct BrowseGrid {
       ? this.initialAgeGender : Store.I.prefString(PREF_AGE_GENDER, 'female');
     if (AppConfig.ENABLE_INGEST) {
       IngestTriageApi.loadTriageLibs().then(() => {
-        this.triageReady = true;
+        if (this.alive) {
+          this.triageReady = true;
+        }
       });
     }
     this.loadCollections();
@@ -270,6 +294,12 @@ export struct BrowseGrid {
   }
 
   onExternalChange(): void {
+    const sess: string = this.browseSessionSig();
+    if (this.lastSessionSig.length > 0 && this.lastSessionSig !== sess) {
+      this.lastSessionSig = sess;
+      this.collectionOptions = [];
+      this.selectedIds = [];
+    }
     if (!this.isTriageScope()) {
       this.fIngest = '';
       if (this.multiSelect) {
@@ -346,6 +376,10 @@ export struct BrowseGrid {
   private timers: TimerBag = new TimerBag();
 
   aboutToDisappear(): void {
+    this.alive = false;
+    this.listGen++;
+    this.moreSeq++;
+    this.colReqSeq++;
     this.timers.clearAll();
   }
 
@@ -378,8 +412,13 @@ export struct BrowseGrid {
     if (!AppConfig.ENABLE_COLLECTIONS) {
       return;
     }
+    const seq: number = ++this.colReqSeq;
+    const sess: string = this.browseSessionSig();
     try {
       const lists: CollectionInfo[] = await fetchCollections();
+      if (!this.alive || this.colReqSeq !== seq || this.browseSessionSig() !== sess) {
+        return;
+      }
       const opts: ChipOption[] = [
         { key: '', label: '全部' },
         { key: 'none', label: '未归类' }
@@ -389,6 +428,9 @@ export struct BrowseGrid {
       }
       this.collectionOptions = opts;
     } catch (err) {
+      if (!this.alive || this.colReqSeq !== seq || this.browseSessionSig() !== sess) {
+        return;
+      }
       const e = err as BusinessError;
       console.error(`[amane] collections: ${e.code} ${e.message}`);
     }
@@ -593,6 +635,13 @@ export struct BrowseGrid {
   }
 
   private reload(): void {
+    const sess: string = this.browseSessionSig();
+    this.lastSessionSig = sess;
+    const gen: number = ++this.listGen;
+    this.moreSeq++;
+    this.pulling = false;
+    this.loadingMore = false;
+    this.readingFirst = true;
     this.error = '';
     // 筛选条件一改就会走到这里：先把「现在有几个筛选项」报给顶栏（七改）
     if (this.onFilterChange !== undefined) {
@@ -614,6 +663,7 @@ export struct BrowseGrid {
           this.items = list;
           this.reportHead();
           this.total = d.total === undefined || d.total === null ? list.length : d.total;
+          this.loading = false;
           showed = true;
         }
       } catch (err) {
@@ -622,10 +672,11 @@ export struct BrowseGrid {
     }
     if (!showed) {
       this.items = [];
+      this.reportHead();
       this.total = 0;
       this.loading = true;
     }
-    this.load(0, false);
+    this.load(0, false, false, gen, 0);
   }
 
   /**
@@ -633,15 +684,24 @@ export struct BrowseGrid {
    * 其它排序同样重拉第一页（顺便把服务端新入库的片带进来）。
    */
   private async pullDown(): Promise<void> {
+    this.inFlightKey = '';
+    this.inFlightReq = undefined;
+    const gen: number = ++this.listGen;
+    this.moreSeq++;
+    this.lastSessionSig = this.browseSessionSig();
     this.pulling = true;
+    this.readingFirst = true;
+    this.loadingMore = false;
     this.items = [];
     this.total = 0;
     this.error = '';
     this.loading = true;
     try {
-      await this.load(0, false, true);
+      await this.load(0, false, true, gen, 0);
     } finally {
-      this.pulling = false;
+      if (this.alive && this.listGen === gen) {
+        this.pulling = false;
+      }
     }
   }
 
@@ -660,42 +720,82 @@ export struct BrowseGrid {
     this.onHeadPosters(out);
   }
 
-  private async load(offset: number, append: boolean, fresh: boolean = false): Promise<void> {
+  private async load(offset: number, append: boolean, fresh: boolean,
+    gen: number, mSeq: number): Promise<void> {
+    const sess: string = this.browseSessionSig();
+    let activeReq: Promise<string> | undefined = undefined;
     try {
       // 带缓存：命中就立刻返回（同时也把这次结果写进磁盘，下次进来先铺这份）。
       // TTL 压到 2 分钟；下拉刷新或批量操作后传 fresh=true 直连服务端拿最新角标/状态。
       const url: string = this.buildUrl(offset);
-      const text: string = fresh
-        ? await httpGet(url, Store.I.token)
-        : await httpGetCached(url, Store.I.token, 120000);
+      // 缓存写入与列表展示共用同一代校验，旧响应不能覆盖下拉得到的新一页。
+      const canJoin: boolean = !fresh && !append && offset === 0 && mSeq === 0 && this.sort !== 'random';
+      if (fresh || (!append && !canJoin)) { this.inFlightKey = ''; this.inFlightReq = undefined; }
+      const reqKey: string = canJoin ? `${sess}\n${url}` : '';
+      const hit: string | undefined = fresh ? undefined : cacheRead(url);
+      let text: string = hit !== undefined ? hit : '';
+      if (hit === undefined) {
+        const req: Promise<string> = canJoin && this.inFlightReq !== undefined && this.inFlightKey === reqKey
+          ? this.inFlightReq : httpGet(url, Store.I.token);
+        if (canJoin) { this.inFlightKey = reqKey; this.inFlightReq = req; activeReq = req; }
+        text = await req;
+      }
+      if (!this.isBrowseCurrent(gen, append, mSeq, sess)) {
+        return;
+      }
       const result: BrowseResult = JSON.parse(text) as BrowseResult;
+      if (!Array.isArray(result.items)) {
+        throw new Error('片库列表格式错误');
+      }
       const list: MediaItem[] = safeItems(result.items);
-      this.items = append ? this.items.concat(list) : list;
+      if (hit === undefined) {
+        cachePut(url, text, 120000);
+      }
       if (!append) {
+        this.items = list;
+        this.moreSeq++;
+        this.loadingMore = false;
+        this.error = '';
         // 换了一批（切库 / 改排序 / 筛选）→ 顶栏那片「海报光晕」的取色对象也要换
         this.reportHead();
+      } else {
+        this.items = this.items.concat(list);
       }
       const total: number = result.total === undefined || result.total === null ? list.length : result.total;
       this.total = total;
     } catch (err) {
+      if (!this.isBrowseCurrent(gen, append, mSeq, sess)) {
+        return;
+      }
       const e = err as BusinessError;
-      console.error(`[amane] browse: ${e.code} ${e.message}`);
+      console.error(`[amane] browse: ${e.code}`);
       if (!append) {
         this.error = '加载失败，点这里重试';
       }
+    } finally {
+      if (activeReq !== undefined && this.inFlightReq === activeReq) {
+        this.inFlightKey = '';
+        this.inFlightReq = undefined;
+      }
+      if (this.isBrowseCurrent(gen, append, mSeq, sess)) {
+        if (!append) {
+          this.loading = false;
+          this.readingFirst = false;
+        }
+        this.loadingMore = false;
+      }
     }
-    this.loading = false;
-    this.loadingMore = false;
   }
 
   private loadMore(): void {
-    if (this.loadingMore || this.items.length >= this.total) {
+    if (!this.alive || this.readingFirst || this.loading || this.pulling || this.loadingMore ||
+      this.items.length >= this.total || this.browseSessionSig() !== this.lastSessionSig) {
       return;
     }
+    const gen: number = this.listGen;
+    const mSeq: number = ++this.moreSeq;
     this.loadingMore = true;
-    this.load(this.items.length, true).catch(() => {
-      this.loadingMore = false;
-    });
+    this.load(this.items.length, true, false, gen, mSeq);
   }
 
   private openDetail(item: MediaItem): void {

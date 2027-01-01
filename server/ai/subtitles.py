@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import heapq
 import html
 import inspect
 import io
@@ -1085,12 +1086,21 @@ class SubtitlePlotService:
         self._estimate_cache = TTLCache(60, 32)
         self._analyzed_films_cache = TTLCache(60, 64)
         self._analyzed_index_cache = TTLCache(60, 32)
+        self._shelf_choices = TTLCache(60, 4)
         self._chapter_start_lock = threading.Lock()
         self.playback_active = lambda: False
         self._plot_tags_summary_cache: tuple[float, list[dict[str, Any]], tuple] | None = None
         self._plot_tags_summary_caches: dict[tuple, tuple] = {}
+        self._shelf_layout = None
+        self._plot_names = TTLCache(60, 1)
+        self._plot_bindings = TTLCache(60, 16)
+        self._plot_evidence = TTLCache(60, 16)
+        self._plot_editions = TTLCache(60, 8)
+        self._plot_films = TTLCache(60, 8)
         self.story_jobs = StoryJobs()
         self._plot_tags_lock = threading.Lock()
+        self._health_lock = threading.Lock()
+        self._health_snapshot = None
         self._batch_lock = threading.Lock()
         self._batch_stop = threading.Event()
         self._batch_threads: dict[int, threading.Thread] = {}
@@ -4430,6 +4440,53 @@ class SubtitlePlotService:
                 )
             return max(0, int(cur.rowcount or 0))
 
+    def _health_inputs(self):
+        # Health and autopilot open together. Share only the underlying
+        # evidence, never the filtered lists, counters or current clock.
+        tables = ("catalog_items", "catalog_sources", "watch_later", "subtitle_owned",
+                  "subtitle_item", "media_chapters", "subtitle_queue")
+        with self._health_lock:
+            version = self.db.version(*tables)
+            prior = self._health_snapshot
+            if prior and prior[0] == version and time.monotonic() < prior[1]:
+                return prior[2]
+            data = self._read_health_inputs()
+            if self.db.version(*tables) == version:
+                self._health_snapshot = version, time.monotonic() + 3, data
+            return data
+
+    def _read_health_inputs(self):
+        from server.db.packed_rows import packed_rows
+        from server.domains.queue_scope import auto_queue_eligible_keys
+
+        eligible_keys = auto_queue_eligible_keys(self.db)
+        with self.db.catalog_db() as cconn:
+            all_rows = tuple(packed_rows(cconn,
+                "SELECT id,canonical_key,number,title,content_type FROM catalog_items ORDER BY id DESC",
+                columns=("id", "canonical_key", "number", "title", "content_type")))
+            sub_by_item = {int(iid) for iid, external, tags in packed_rows(cconn,
+                "SELECT item_id,has_external_sub,version_tags_json FROM catalog_sources",
+                columns=("item_id", "has_external_sub", "version_tags_json"))
+                if external or "中字" in json.loads(tags or "[]")}
+        with self.db.user_db() as uconn:
+            subtitled = {str(key) for key, in packed_rows(uconn,
+                "SELECT DISTINCT canonical_key FROM subtitle_owned UNION ALL "
+                "SELECT DISTINCT canonical_key FROM subtitle_item UNION ALL "
+                "SELECT DISTINCT canonical_key FROM media_chapters WHERE status='ok'",
+                columns=("canonical_key",))}
+            q_states = {str(key): str(state) for key, state in packed_rows(uconn,
+                "SELECT canonical_key,state FROM subtitle_queue", columns=("canonical_key", "state"))}
+            cooldown_map = self._subtitle_cooldown_map(uconn, include_expired=True)
+
+        rows = []
+        for iid, key, number, title, raw_type in all_rows:
+            ck, iid = str(key), int(iid)
+            ct = catalog_content_type(raw_type)
+            group = "native_cn" if ct in NATIVE_CN_TYPES else ("jav" if ct in ("jav", "fc2", "") else ct)
+            st = "ok" if ck in subtitled or iid in sub_by_item else ("native_cn" if ct in NATIVE_CN_TYPES else "none")
+            rows.append((iid, ck, str(number or ck), str(title or ""), ct, group, st, ck in eligible_keys))
+        return tuple(rows), q_states, cooldown_map
+
     def health_scan(self, *, limit: int = 500, offset: int = 0, q: str = "", status: str = "",
                     content_type: str = "", scope: str = "all", include_cooldown: bool = True) -> dict[str, Any]:
         lim = max(1, min(2000, int(limit or 500)))
@@ -4437,53 +4494,31 @@ class SubtitlePlotService:
         q_low = str(q or "").strip().lower()
         st_filter = str(status or "").strip().lower()
         scope_norm = str(scope or "all").strip().lower() or "all"
-        from server.domains.queue_scope import auto_queue_eligible_keys
-
-        eligible_keys = auto_queue_eligible_keys(self.db)
-        with self.db.catalog_db() as cconn:
-            all_rows = cconn.execute(
-                "SELECT id, canonical_key, number, title, content_type FROM catalog_items ORDER BY id DESC"
-            ).fetchall()
-            sub_by_item: dict[int, bool] = {}
-            for s in cconn.execute("SELECT item_id, has_external_sub, version_tags_json FROM catalog_sources"):
-                iid = int(s["item_id"])
-                if s["has_external_sub"] or "中字" in json.loads(s["version_tags_json"] or "[]"):
-                    sub_by_item[iid] = True
-        with self.db.user_db() as uconn:
-            owned_cks = {str(r[0]) for r in uconn.execute("SELECT DISTINCT canonical_key FROM subtitle_owned")}
-            item_sub_cks = {str(r[0]) for r in uconn.execute("SELECT DISTINCT canonical_key FROM subtitle_item")}
-            analyzed_ch_cks = {str(r[0]) for r in uconn.execute("SELECT DISTINCT canonical_key FROM media_chapters WHERE status='ok'")}
-            q_states = {str(r["canonical_key"]): str(r["state"]) for r in uconn.execute("SELECT canonical_key, state FROM subtitle_queue")}
-            cooldown_map = self._subtitle_cooldown_map(uconn, include_expired=True)
-
+        all_rows, q_states, cooldown_map = self._health_inputs()
         ct_filter = content_type.strip().lower()
         by_ct = {k: {"total": 0, "with_sub": 0, "missing": 0} for k in ("jav", "anime", "western", "native_cn")}
         counts = {"ok": 0, "none": 0, "foreign": 0, "native_cn": 0}
-        matched: list[dict[str, Any]] = []
+        matched_total = direct = 0
+        page, retries = [], []
         excluded_no_source = 0
         cooldown_count = 0
         actionable_missing = 0
         now = utc_now_iso()
-        for r in all_rows:
-            ck = str(r["canonical_key"])
-            iid = int(r["id"])
-            ct = catalog_content_type(r["content_type"])
-            group = "native_cn" if ct in NATIVE_CN_TYPES else ("jav" if ct in ("jav", "fc2", "") else ct)
-            has_cn = ck in owned_cks or ck in item_sub_cks or sub_by_item.get(iid, False) or ck in analyzed_ch_cks
-            st = "ok" if has_cn else ("native_cn" if ct in NATIVE_CN_TYPES else "none")
-            if scope_norm == "owned" and ck not in eligible_keys:
-                if not has_cn and ct not in NATIVE_CN_TYPES:
+        for row in all_rows:
+            iid, ck, num_s, title_s, ct, group, st, eligible = row
+            if scope_norm == "owned" and not eligible:
+                if st == "none":
                     excluded_no_source += 1
                 continue
             counts[st] += 1
             if group in by_ct:
                 by_ct[group]["total"] += 1
-                by_ct[group]["with_sub"] += int(has_cn)
+                by_ct[group]["with_sub"] += int(st == "ok")
                 by_ct[group]["missing"] += int(st == "none")
             cd = cooldown_map.get(ck) if st == "none" else None
             if cd and cd["cooldown_until"] <= now:
                 cd = None
-            if st == "none" and ck in eligible_keys:
+            if st == "none" and eligible:
                 if cd:
                     cooldown_count += 1
                 else:
@@ -4492,17 +4527,31 @@ class SubtitlePlotService:
                 continue
             if st_filter == "none" and not include_cooldown and cd:
                 continue
-            num_s = str(r["number"] or ck)
-            title_s = str(r["title"] or "")
             if q_low and q_low not in num_s.lower() and q_low not in title_s.lower() and q_low not in ck.lower():
                 continue
-            matched.append({
+            matched_total += 1
+            if direct >= off + lim:
+                continue
+            if st_filter == "none" and ck in cooldown_map:
+                # Untouched titles always precede retries. Retain the original
+                # id-descending tie break for both expired and active misses.
+                retries.append((bool(cd), cooldown_map[ck]["updated_at"], -iid, row, cd))
+                continue
+            if direct >= off:
+                page.append((row, cd))
+            direct += 1
+        if retries and direct < off + lim:
+            selected = heapq.nsmallest(off + lim - direct, retries)
+            page.extend((r, cd) for _, _, _, r, cd in selected[max(0, off - direct):])
+        page_items = []
+        for (iid, ck, num_s, title_s, ct, _, st, _), cd in page:
+            page_items.append({
                 "metadata_id": iid,
                 "canonical_key": ck,
                 "number": num_s,
                 "title": title_s,
                 "status": st,
-                "langs": ["chs"] if has_cn else [],
+                "langs": ["chs"] if st == "ok" else [],
                 "content_type": ct,
                 "detail": {"ok": "已有中文字幕", "native_cn": "原生中文/无须外挂字幕", "none": "缺少外挂/缓存中文字幕"}[st],
                 "checked_at": now,
@@ -4511,17 +4560,7 @@ class SubtitlePlotService:
                 "last_miss_reason": str(cd.get("reason_code") or "") if cd else "",
                 "last_miss_error": str(cd.get("error") or "") if cd else "",
             })
-        if st_filter == "none":
-            # Stable sort retains descending catalog id for untouched titles and tied timestamps.
-            def retry_order(item):
-                miss = cooldown_map.get(item["canonical_key"])
-                if not miss:
-                    return (0, "")
-                return (2 if item["cooldown_until"] else 1, miss["updated_at"])
-
-            matched.sort(key=retry_order)
         total = sum(counts.values())
-        page_items = matched[off : off + lim]
         return {
             "scope": scope_norm,
             "total": total,
@@ -4532,7 +4571,7 @@ class SubtitlePlotService:
             "cooldown_count": cooldown_count,
             "actionable_missing": actionable_missing,
             "by_content_type": by_ct,
-            "matched_total": len(matched),
+            "matched_total": matched_total,
             "items": page_items,
             "meta": {
                 "scanned": total,
@@ -5036,16 +5075,16 @@ class SubtitlePlotService:
     def _plot_art_for_page(
         self,
         page: list[dict[str, Any]],
-        art_rng: random.Random | None = None, *, user_id=0, allowed=None,
+        art_rng: random.Random | None = None,
     ) -> tuple[dict[str, list[str]], dict[str, dict[str, Any]]]:
-        # Read chapters once for this page only. Keep signed URLs out of the shared summary cache.
-        candidates = {ck for tag in page for _, _, _, ck in tag["_art_ids"]}
-        keys = sorted(candidates)
+        # The scoped summary already chose each chapter edition. Never cache signed URLs.
+        ids = {a[3]: a[4] for tag in page for a in tag["_art_ids"] if a[4] is not None}
+        keys = sorted(ids)
+        raw_chapters = {}
         chapters: dict[str, list] = {}
         aliases_by_target: dict[str, list[str]] = {}
         if keys:
             with self.db.user_db() as conn:
-                ids, _ = chapter_ids(self.db, conn, keys, user_id, allowed=allowed)
                 for target_raw, alias_raw in conn.execute("SELECT target, alias FROM plot_tag_aliases"):
                     t_low = str(target_raw or "").strip().lower()
                     a_str = str(alias_raw or "").strip()
@@ -5058,12 +5097,7 @@ class SubtitlePlotService:
                         f"SELECT canonical_key,chapters_json FROM media_chapters "
                         f"WHERE status='ok' AND id IN ({ph})", tuple(ids.get(k) for k in batch)
                     ):
-                        try:
-                            rows = json.loads(raw)
-                        except (TypeError, ValueError):
-                            continue
-                        if isinstance(rows, list):
-                            chapters[ck] = rows
+                        raw_chapters[ck] = raw
         output: dict[str, list[str]] = {}
         spotlights: dict[str, dict[str, Any]] = {}
         _BAD_QUOTES = {"undefined", "null", "none", "n/a"}
@@ -5076,10 +5110,18 @@ class SubtitlePlotService:
             covers: list[str] = []
             spotlight: dict[str, Any] | None = None
             fallback_candidates: list[tuple[int, int, dict[str, Any]]] = []
-            for iid, _, _, ck in item["_art_ids"]:
+            for iid, _, _, ck, _ in item["_art_ids"]:
                 if len(covers) >= 3:
                     break
-                ch_list = [ch for ch in chapters.get(ck, []) if isinstance(ch, dict)]
+                # Only decode alternatives actually tried before the three-cover cutoff.
+                if ck in raw_chapters:
+                    try:
+                        rows = json.loads(raw_chapters.pop(ck))
+                    except (ValueError, TypeError):
+                        rows = []
+                    if isinstance(rows, list):
+                        chapters[ck] = [row for row in rows if isinstance(row, dict)]
+                ch_list = chapters.get(ck, [])
                 if not ch_list:
                     continue
                 options = [
@@ -5188,6 +5230,60 @@ class SubtitlePlotService:
         scored.sort(key=lambda x: (-x[0], x[1]))
         return [row for _, _, row in scored]
 
+    def _shelf_chapter_ids(self, conn, keys, user_id, allowed):
+        """Share only read-only edition choices for the exact visible work set.
+
+        Unlike a single-work request these lists never attempt track recovery.
+        Different sorts, pages and the draft spotlight use the same evidence.
+        """
+        scope = None if allowed is None else frozenset(allowed)
+        works = frozenset(keys)
+        return self._shelf_choices.get_or_create(
+            (user_id, scope, works), lambda: chapter_ids(self.db, conn, works, user_id, allowed=allowed),
+            version=self.db.version("catalog_items", "catalog_sources", "source_observations",
+                                    "media_chapters", *CHOICE_TABLES), shared=True,
+        )
+
+    @staticmethod
+    def _build_shelf_layout(uconn, art_by_ck, picked, ambiguous, tag_status):
+        """Keep the global lead-cover history, even for tags outside this page."""
+        from server.ai import plot_read
+
+        tag_art_cks = {}
+        summary: list[dict[str, Any]] = []
+        for tn, count, latest, pool in plot_read.shelf_samples(uconn, art_by_ck, picked, ambiguous):
+            tag_art_cks[tn] = pool
+            canonical = CANONICAL_PLOT_SYNONYMS.get(tn, tn)
+            st = tag_status.get(tn, "seed" if canonical in _SEED_NAMES else "candidate")
+            summary.append({
+                "tag": tn,
+                "status": st,
+                "film_count": count,
+                "scene_count": count,
+                "latest_at": latest or "",
+            })
+        summary.sort(key=lambda x: (-x["film_count"], x["tag"]))
+
+        # Sample hook quotes across up to 180 active curated tags so discovered / fresh /
+        # hidden-gem tags carry real dialogue hooks too (not just the top-count 40).
+        top_for_quotes = [
+            str(x["tag"]) for x in summary if x["status"] in ("seed", "custom", "promoted")
+        ][:180]
+        # Reuse one tuple per work across labels instead of copying all album rows per tag.
+        artwork = {ck: (*art, picked.get(ck)) for ck, art in art_by_ck.items()}
+        used_art_ids: set[int] = set()
+        for item in summary:
+            tn = str(item["tag"])
+            cands = [artwork[ck] for ck in tag_art_cks[tn]]
+            cands.sort(key=lambda x: (x[4] is None, x[0] in used_art_ids, not x[1]))
+            if cands:
+                used_art_ids.add(cands[0][0])
+            item["_art_ids"] = cands
+            item["hook_quote"] = ""
+        # Quote selection uses the first three unsorted samples. Preserve
+        # their order, but keep chapter text and signatures out of this plan.
+        return summary, {tag: tag_art_cks[tag][:3] for tag in top_for_quotes}
+
     def list_plot_tags_summary(
         self,
         *,
@@ -5217,119 +5313,62 @@ class SubtitlePlotService:
             "popular": "popular",
             "count": "popular",
         }
+        from server.ai import plot_read
+        from server.db.packed_rows import packed_rows
         sort_mode = sort_aliases.get(str(sort or "").strip().lower(), "discover")
         with self._plot_tags_lock:
+            tables = ("catalog_items", "media_plot_tags", "plot_tags", "media_chapters",
+                      "catalog_sources", "source_observations", *CHOICE_TABLES)
+            version = self.db.version(*tables)
+            allowed_library_keys = plot_read.current_libraries(self.db, user_id, allowed_library_keys)
             visibility = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
-            version = self.db.version("catalog_items", "media_plot_tags", "plot_tags", "media_chapters", "catalog_sources", *CHOICE_TABLES)
-            version = (version, user_id, visibility, None if group_canonical_keys is None else tuple(sorted(group_canonical_keys)))
-            cached = self._plot_tags_summary_caches.get(version)
+            scope = (user_id, visibility, None if group_canonical_keys is None else tuple(sorted(group_canonical_keys)))
+            # Each entry owns the entire tag shelf and its artwork samples. No
+            # older generation can be reused, even by another group or owner.
+            now = time.monotonic()
+            for key in tuple(self._plot_tags_summary_caches):
+                if (self._plot_tags_summary_caches[key][0] <= now
+                        or self._plot_tags_summary_caches[key][2] != version):
+                    del self._plot_tags_summary_caches[key]
+            cached = self._plot_tags_summary_caches.get(scope)
             self._plot_tags_summary_cache = cached
-            if not cached or time.monotonic() >= cached[0] or cached[2] != version:
+            if not cached:
                 # Don't read the catalog on a fresh install with no bindings.
                 with self.db.user_db() as uconn:
+                    uconn.execute("BEGIN")
+                    revision = plot_read.shelf_revision(uconn)
                     art_by_ck = {}
-                    if uconn.execute("SELECT 1 FROM media_plot_tags LIMIT 1").fetchone():
+                    table = "plot_facet_works" if revision is not None else "media_plot_tags"
+                    if uconn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
                         with self.db.catalog_db() as cconn:
-                            where = ""
-                            if visibility is not None:
-                                marks = ",".join("?" for _ in visibility) or "NULL"
-                                where = (" WHERE id IN (SELECT item_id FROM catalog_sources "
-                                         f"WHERE library_key IN ({marks}))")
-                            art_by_ck = {
-                                ck: (iid, bool(fan), bool(stills), ck)
-                                for ck, iid, fan, stills in cconn.execute(
-                                    "SELECT canonical_key,id,fanart_path!='',extrafanart_json!='[]' "
-                                    "FROM catalog_items" + where, visibility or ()
-                                )
-                            }
-                            if group_canonical_keys is not None:
-                                art_by_ck = {ck: art for ck, art in art_by_ck.items() if ck in group_canonical_keys}
+                            art_by_ck = plot_read.shelf_works(
+                                uconn, cconn, revision, visibility, group_canonical_keys)
                     tag_status = {
-                        str(r["name"]): str(r["status"] or "candidate")
-                        for r in uconn.execute("SELECT name, status FROM plot_tags").fetchall()
+                        str(name): str(status or "candidate")
+                        for name, status in packed_rows(uconn, "SELECT name,status FROM plot_tags",
+                                                        columns=("name", "status"))
                     }
-                    analyzed_cks = {
-                        str(r[0])
-                        for r in uconn.execute("SELECT canonical_key FROM media_chapters WHERE status='ok'")
-                    }
-                    picked, ambiguous = chapter_ids(self.db, uconn, analyzed_cks & art_by_ck.keys(),
-                                                      user_id, allowed=allowed_library_keys)
-                    analyzed_cks = picked.keys()
-                    # Aggregate ONLY real catalog canonical_keys & collect art-bearing sample cks for EVERY tag
-                    # (canonical_key, tag_name) is unique. Stream once ordered newest-first per tag so we
-                    # also capture each tag's latest arrival timestamp for freshness sorting.
-                    counts: dict[str, int] = {}
-                    latest_by_tag: dict[str, str] = {}
-                    tag_analyzed_cks: dict[str, list[str]] = {}
-                    tag_analyzed_seen: dict[str, int] = {}
-                    tag_fallback_cks: dict[str, list[str]] = {}
-                    tag_fallback_seen: dict[str, int] = {}
-                    tag_sample_rng: dict[str, random.Random] = {}
-                    for tn, ck, created_at in uconn.execute(
-                        "SELECT tag_name, canonical_key, created_at FROM media_plot_tags "
-                        "ORDER BY tag_name, created_at DESC, canonical_key"
-                    ):
-                        art = art_by_ck.get(ck)
-                        if not tn or not art or ck in ambiguous:
-                            continue
-                        counts[tn] = counts.get(tn, 0) + 1
-                        ts = str(created_at or "")
-                        if ts > latest_by_tag.get(tn, ""):
-                            latest_by_tag[tn] = ts
-                        # Reservoir-sample up to 24 chapter-analyzed works (so card covers + quotes always
-                        # pull from real jumpable scenes and rotate widely!) plus up to 16 fallback works.
-                        if ck in analyzed_cks:
-                            n_a = tag_analyzed_seen.get(tn, 0) + 1
-                            tag_analyzed_seen[tn] = n_a
-                            pool = tag_analyzed_cks.setdefault(tn, [])
-                            if len(pool) < 24:
-                                pool.append(ck)
-                            else:
-                                srng = tag_sample_rng.get(tn)
-                                if srng is None:
-                                    srng = random.Random(hashlib.md5(tn.encode("utf-8")).digest()[:8])
-                                    tag_sample_rng[tn] = srng
-                                j = srng.randint(0, n_a - 1)
-                                if j < 24:
-                                    pool[j] = ck
-                        else:
-                            n_f = tag_fallback_seen.get(tn, 0) + 1
-                            tag_fallback_seen[tn] = n_f
-                            pool = tag_fallback_cks.setdefault(tn, [])
-                            if len(pool) < 16:
-                                pool.append(ck)
-                            else:
-                                srng = tag_sample_rng.get(tn)
-                                if srng is None:
-                                    srng = random.Random(hashlib.md5(tn.encode("utf-8")).digest()[:8])
-                                    tag_sample_rng[tn] = srng
-                                j = srng.randint(0, n_f - 1)
-                                if j < 16:
-                                    pool[j] = ck
-
-                    tag_art_cks: dict[str, list[str]] = {
-                        tn: (tag_analyzed_cks.get(tn, []) + tag_fallback_cks.get(tn, []))
-                        for tn in counts
-                    }
-
-                    summary: list[dict[str, Any]] = []
-                    for tn, count in counts.items():
-                        canonical = CANONICAL_PLOT_SYNONYMS.get(tn, tn)
-                        st = tag_status.get(tn, "seed" if canonical in _SEED_NAMES else "candidate")
-                        summary.append({
-                            "tag": tn,
-                            "status": st,
-                            "film_count": count,
-                            "scene_count": count,
-                            "latest_at": latest_by_tag.get(tn, ""),
-                        })
-                    summary.sort(key=lambda x: (-x["film_count"], x["tag"]))
-
-                    # Sample hook quotes across up to 180 active curated tags so discovered / fresh /
-                    # hidden-gem tags carry real dialogue hooks too (not just the top-count 40).
-                    top_for_quotes = [
-                        str(x["tag"]) for x in summary if x["status"] in ("seed", "custom", "promoted")
-                    ][:180]
+                    choices_sql = ("SELECT DISTINCT canonical_key FROM media_chapters m WHERE status='ok' "
+                                   "AND canonical_key IN (SELECT value FROM json_each(?))")
+                    if revision is None:
+                        choices_sql += (" AND EXISTS (SELECT 1 FROM media_plot_tags t "
+                                        "WHERE t.canonical_key=m.canonical_key)")
+                    analyzed_cks = {str(ck) for ck, in packed_rows(
+                        uconn, choices_sql, (json.dumps(list(art_by_ck)),), columns=("canonical_key",))}
+                    picked, ambiguous = self._shelf_chapter_ids(
+                        uconn, analyzed_cks, user_id, allowed_library_keys,
+                    )
+                    # Revalidate membership, artwork and the selected edition
+                    # at the original expiry. The durable clock detects even
+                    # updates to an individual binding's timestamp.
+                    inputs = (scope, revision, art_by_ck, picked, ambiguous, tag_status)
+                    layout = self._shelf_layout
+                    if revision is None or layout is None or layout[0] != inputs:
+                        self._shelf_layout = None
+                        layout = (inputs, *self._build_shelf_layout(
+                            uconn, art_by_ck, picked, ambiguous, tag_status))
+                    _, ordered, tag_art_cks = layout
+                    top_for_quotes = tag_art_cks.keys()
                     quote_by_tag: dict[str, str] = {}
                     sample_cks = list({ck_s for tn in top_for_quotes for ck_s in (tag_art_cks.get(tn) or [])[:3]})
                     if sample_cks:
@@ -5374,24 +5413,16 @@ class SubtitlePlotService:
                                 quote_by_tag[tn] = best_q
                                 used_quotes.add(best_q)
 
-                used_art_ids: set[int] = set()
-                for item in summary:
-                    tn = str(item["tag"])
-                    a_ids = {art_by_ck[ck][0] for ck in tag_analyzed_cks.get(tn, []) if ck in art_by_ck}
-                    cands = [art_by_ck[ck] for ck in tag_art_cks.get(tn, []) if ck in art_by_ck]
-                    cands.sort(key=lambda x: (0 if x[0] in a_ids else 1, 1 if x[0] in used_art_ids else 0, 0 if x[1] else 1))
-                    # Keep the bounded alternatives until the requested page can
-                    # rule out missing art and unidentifiable edits.
-                    if cands:
-                        used_art_ids.add(cands[0][0])
-                    item["_art_ids"] = cands
-                    item["_analyzed_ids"] = a_ids
-                    item["hook_quote"] = quote_by_tag.get(tn, "")
+                summary = [dict(item, hook_quote=quote_by_tag[item["tag"]]) if item["tag"] in quote_by_tag
+                           else item for item in ordered]
 
-                cached = self._plot_tags_summary_cache = (time.monotonic() + 60, summary, version)
-                self._plot_tags_summary_caches[version] = cached
-                if len(self._plot_tags_summary_caches) > 32:
-                    self._plot_tags_summary_caches.pop(next(iter(self._plot_tags_summary_caches)))
+                cached = (time.monotonic() + 60, summary, version)
+                if self.db.version(*tables) == version:
+                    if revision is not None and ordered:
+                        self._shelf_layout = layout
+                    self._plot_tags_summary_cache = self._plot_tags_summary_caches[scope] = cached
+                    if len(self._plot_tags_summary_caches) > 32:
+                        self._plot_tags_summary_caches.pop(next(iter(self._plot_tags_summary_caches)))
 
             ql = (q or "").strip().lower()
             if ql:
@@ -5519,11 +5550,10 @@ class SubtitlePlotService:
                 rotated_page: list[dict[str, Any]] = []
                 for tag_item in page:
                     cands = list(tag_item.get("_art_ids") or [])
-                    a_ids = tag_item.get("_analyzed_ids") or ()
                     if len(cands) > 1:
                         art_rng.shuffle(cands)
                         cands.sort(key=lambda x: (
-                            0 if x[0] in a_ids else 1,
+                            0 if x[4] is not None else 1,
                             1 if x[0] in used_page_art else 0,
                             0 if x[1] else 1,
                         ))
@@ -5537,11 +5567,10 @@ class SubtitlePlotService:
 
             options = scene_options(self.db, (a[0] for tag in page for a in tag["_art_ids"]))
             page = [dict(tag, _art_ids=[a for a in tag["_art_ids"] if a[0] in options][:12]) for tag in page]
-            art, spotlights = self._plot_art_for_page(page, art_rng=art_rng, user_id=user_id,
-                                                       allowed=allowed_library_keys)
+            art, spotlights = self._plot_art_for_page(page, art_rng=art_rng)
         items = []
         for raw_item in page:
-            d = {k: v for k, v in raw_item.items() if k not in ("_art_ids", "_analyzed_ids")}
+            d = {k: v for k, v in raw_item.items() if k != "_art_ids"}
             covers = list(art.get(d["tag"], []))
             spot = spotlights.get(d["tag"])
             # Old native clients consume name/count; the v1 API also exposes
@@ -5551,7 +5580,7 @@ class SubtitlePlotService:
             if callable(sign_fn):
                 # The generic film thumbnail can return a poster. Use only the
                 # landscape-checked scene route and never retry the same stills.
-                for iid, _, _, _ in raw_item["_art_ids"]:
+                for iid, _, _, _, _ in raw_item["_art_ids"]:
                     if len(covers) >= 3:
                         break
                     if not options[iid] or any(f"/chapters/{iid}/" in url for url in covers):
@@ -5594,6 +5623,22 @@ class SubtitlePlotService:
             "seed": eff_seed,
         }
 
+    def plot_tag_names(self, facet_id: int) -> tuple[str, ...]:
+        """Numeric links do not require a shelf, quotes, cover sampling or a page walk."""
+        from server.ai.plot_read import tag_names
+        from server.domains.discovery import stable_facet_id
+
+        def load():
+            names = {}
+            with self.db.user_db() as conn:
+                for name in tag_names(conn):
+                    if name:
+                        names.setdefault(stable_facet_id("plot_tag", name), []).append(name)
+            return names
+
+        by_id = self._plot_names.get_or_create((), load, version=self.db.version("media_plot_tags"), shared=True)
+        return tuple(by_id.get(facet_id, ()))
+
     def list_plot_tag_scenes(
         self,
         tag: str,
@@ -5610,7 +5655,9 @@ class SubtitlePlotService:
     ) -> dict[str, Any]:
         """Return PlotTagMediaResp (`tag` object, best jumpable `scenes`, and deduplicated real film `items`)."""
         from server.domains.discovery import stable_facet_id
-        from server.providers.base import compute_marks
+        from server.ai import plot_read
+
+        allowed_library_keys = plot_read.current_libraries(self.db, user_id, allowed_library_keys)
 
         def chapter_rows(raw: str) -> list[dict[str, Any]]:
             try:
@@ -5641,17 +5688,15 @@ class SubtitlePlotService:
             # Imported libraries may still use the older spelling. An exact
             # wall card must lead to the same titles counted on that card,
             # even when a chapter has not yet been generated.
-            tagged_cks = []
-            for label in dict.fromkeys((want_raw.lower(), want)):
-                tagged_cks = [
-                    str(r["canonical_key"])
-                    for r in uconn.execute(
-                        "SELECT DISTINCT canonical_key FROM media_plot_tags "
-                        "WHERE lower(tag_name) = ? ORDER BY created_at DESC", (label,),
-                    )
-                ]
-                if tagged_cks:
-                    break
+            def bindings():
+                for label in dict.fromkeys((want_raw.lower(), want)):
+                    matches = plot_read.tagged_keys(uconn, label)
+                    if matches:
+                        return matches
+                return ()
+
+            tagged_cks = self._plot_bindings.get_or_create(
+                (want_raw.lower(), want), bindings, version=self.db.version("media_plot_tags"), shared=True)
             if want != want_raw.lower():
                 aliases.append(want)
             ch_by_ck: dict[str, list[dict[str, Any]]] = {}
@@ -5671,19 +5716,61 @@ class SubtitlePlotService:
                         if score >= 4.0:
                             quote = want_raw.lower() in str(ch.get("quote_text") or "").lower()
                             scores[ck] = max(scores.get(ck, (False, 0)), (quote, score))
-                return probe_batch(self.db, user_id, scores)
+                return scores
 
-            picked, ambiguous = chapter_ids(self.db, uconn, candidates, user_id, allowed=allowed_library_keys,
-                                             recovery=matching_drafts)
-            for ck, raw in uconn.execute(
-                "SELECT canonical_key,chapters_json FROM media_chapters WHERE id IN (SELECT value FROM json_each(?))",
-                (json.dumps(list(picked.values())),),
-            ):
-                ch_by_ck[ck] = chapter_rows(raw)
+            scope = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
+
+            def choose_editions():
+                # Record unresolved source bindings only. Local recovery must retry for each reader.
+                pending = set()
+
+                def remember(missing):
+                    pending.update(missing)
+                    return ()
+
+                chosen, uncertain = chapter_ids(self.db, uconn, candidates, user_id,
+                                                allowed=allowed_library_keys, recovery=remember)
+                return chosen, uncertain, pending
+
+            picked, ambiguous, pending = self._plot_editions.get_or_create(
+                (user_id, scope, tuple(candidates)), choose_editions,
+                version=self.db.version("catalog_items", "catalog_sources", "source_observations",
+                                        "media_chapters", *CHOICE_TABLES), shared=True)
+            evidence = (user_id, scope, want_raw, tuple(aliases))
+            evidence_ver = self.db.version("media_chapters", "plot_tag_aliases")
+            if pending:
+                # Only text scores can be reused: rotate the probe window and verify the current
+                # source and local sidecar on every attempt, even after a prior negative result.
+                scores = self._plot_evidence.get_or_create(
+                    ("draft", evidence, frozenset(pending)), lambda: matching_drafts(pending),
+                    version=evidence_ver, shared=True)
+                batch = probe_batch(self.db, user_id, scores)
+                if batch:
+                    recovered, _ = chapter_ids(self.db, uconn, batch, user_id, allowed=allowed_library_keys,
+                                               recovery=lambda missing: (k for k in batch if k in missing))
+                    picked = {**picked, **recovered}
+
+            def read_chapters(conn, keys):
+                ids = [picked[k] for k in keys if k in picked and k not in ch_by_ck]
+                if ids:
+                    for ck, raw in conn.execute(
+                        "SELECT canonical_key,chapters_json FROM media_chapters WHERE id IN (SELECT value FROM json_each(?))",
+                        (json.dumps(ids),),
+                    ):
+                        ch_by_ck[ck] = chapter_rows(raw)
+
+            # Explicit work-level tags are already evidence except across ambiguous editions.
             explicit = bool(tagged_cks)
-            tagged_cks = [ck for ck in candidates if (explicit and ck not in ambiguous) or any(
-                self._score_chapter_for_tag(ch, want_raw, aliases) >= 4.0 for ch in ch_by_ck.get(ck, ())
-            )]
+            proofs = frozenset((ck, picked[ck]) for ck in (ambiguous if explicit else candidates) if ck in picked)
+
+            def matching_editions():
+                read_chapters(uconn, (ck for ck, _ in proofs))
+                return frozenset(ck for ck, chapters in ch_by_ck.items()
+                                 if any(self._score_chapter_for_tag(ch, want_raw, aliases) >= 4.0 for ch in chapters))
+
+            verified = self._plot_evidence.get_or_create(
+                ("selected", evidence, proofs), matching_editions, version=evidence_ver, shared=True) if proofs else ()
+            tagged_cks = [ck for ck in candidates if (explicit and ck not in ambiguous) or ck in verified]
 
         if not tagged_cks:
             return {"ok": True, "tag": tag_obj, "scenes": [], "items": [], "total": 0, "top_actors": []}
@@ -5691,117 +5778,29 @@ class SubtitlePlotService:
         if group_canonical_keys is not None:
             tagged_cks = [ck for ck in tagged_cks if ck in group_canonical_keys]
 
-        # Resolve ONLY real catalog_items (strictly drop LEGACY-ID-* ghosts!)
-        meta_map: dict[str, dict[str, Any]] = {}
-        marks_by_id: dict[int, list[str]] = {}
-        with self.db.catalog_db() as cconn:
-            if allowed_library_keys is not None:
-                marks = ",".join("?" for _ in allowed_library_keys) or "NULL"
-                visible = {row[0] for row in cconn.execute(
-                    "SELECT canonical_key FROM catalog_items WHERE id IN "
-                    f"(SELECT item_id FROM catalog_sources WHERE library_key IN ({marks}))",
-                    sorted(allowed_library_keys)
-                )}
-                tagged_cks = [ck for ck in tagged_cks if ck in visible]
-            for start in range(0, len(tagged_cks), 500):
-                chunk = tagged_cks[start : start + 500]
-                ph = ",".join("?" * len(chunk))
-                rows = cconn.execute(
-                    f"SELECT id, canonical_key, number, title, actors_json, tags_json, studio, release_date, "
-                    f"runtime_sec, scores_json, poster_path, fanart_path, updated_at "
-                    f"FROM catalog_items WHERE canonical_key IN ({ph})",
-                    tuple(chunk),
-                ).fetchall()
-                ids = [int(cr["id"]) for cr in rows]
-                for cr in rows:
-                    meta_map[str(cr["canonical_key"])] = dict(cr)
-                if ids:
-                    ph_i = ",".join("?" * len(ids))
-                    by_tags: dict[int, set[str]] = {}
-                    by_sub: dict[int, bool] = {}
-                    for sr in cconn.execute(
-                        f"SELECT item_id, version_tags_json, has_external_sub, library_key FROM catalog_sources WHERE item_id IN ({ph_i})",
-                        tuple(ids),
-                    ):
-                        if allowed_library_keys is not None and sr["library_key"] not in allowed_library_keys:
-                            continue
-                        sid = int(sr["item_id"])
-                        by_tags.setdefault(sid, set()).update(json.loads(sr["version_tags_json"] or "[]"))
-                        if sr["has_external_sub"]:
-                            by_sub[sid] = True
-                    for iid in ids:
-                        marks_by_id[iid] = compute_marks(by_tags.get(iid, set()), has_external_sub=by_sub.get(iid, False))
-
-        valid_cks = [ck for ck in tagged_cks if ck in meta_map]
-        # Build the actor bar before applying the actor filter or pagination.
-        with self.db.catalog_db() as conn:
-            actor_rows = list(conn.execute("SELECT id, canonical_name, gender, avatar_path, aliases_json FROM actors"))
-            actor_by_name = {str(r[1]): r for r in actor_rows}
-            from server.db.text_norm import to_simplified
-            import unicodedata
-            def actor_norm(value):
-                return "".join(to_simplified(unicodedata.normalize("NFKC", str(value))).casefold().split())
-            actor_equivalents = {actor_norm(actor)} if actor.strip() else set()
-            for row in actor_rows:
-                try:
-                    aliases = json.loads(row[4] or "[]")
-                    aliases = aliases if isinstance(aliases, list) else []
-                except (ValueError, TypeError):
-                    aliases = []
-                names = {actor_norm(n) for n in [row[1], *aliases] if isinstance(n, str) and n.strip()}
-                if actor_norm(actor) in names:
-                    actor_equivalents.update(names)
-            linked = {}
-            if meta_map:
-                mids = [int(m["id"]) for m in meta_map.values()]
-                for mid, name in conn.execute(
-                    "SELECT ia.item_id, a.canonical_name FROM item_actors ia JOIN actors a ON a.id=ia.actor_id "
-                    "WHERE ia.item_id IN (SELECT value FROM json_each(?))", (json.dumps(mids),)):
-                    linked.setdefault(int(mid), set()).add(str(name))
-        actor_works = {}
-        for ck in valid_cks:
-            m = meta_map[ck]
-            try:
-                names = json.loads(m.get("actors_json") or "[]")
-                names = {n for n in names if isinstance(n, str)} if isinstance(names, list) else set()
-            except (ValueError, TypeError):
-                names = set()
-            names |= linked.get(int(m["id"]), set())
-            m["_actor_names"] = names
-            for name in names:
-                ar = actor_by_name.get(name)
-                if ar and str(ar[2] or "").lower() not in ("male", "m", "\u7537"):
-                    actor_works.setdefault(name, []).append(ck)
+        # Candidate order and actor counts are independent of page, pinned scene and actor.
+        films, leaders = self._plot_films.get_or_create(
+            (user_id, scope, tuple(tagged_cks)), lambda: plot_read.film_index(self.db, tagged_cks, allowed_library_keys),
+            version=self.db.version("catalog_items", "catalog_sources", "actors", "item_actors", "users", "libraries"),
+            shared=True,
+        )
         top_actors = []
         pub = getattr(self, "image_url_fn", None)
-        for name, keys in actor_works.items():
-            ar = actor_by_name[name]
-            mid = int(meta_map[keys[0]]["id"])
+        for name, count, aid, avatar, mid in leaders:
             urls = sign_fn(mid) if callable(sign_fn) else {}
-            avatar = str(ar[3] or "")
-            top_actors.append({"actor_id": int(ar[0]), "name": name,
-                               "avatar": pub(avatar) if avatar and callable(pub) else avatar,
-                               "count": len(keys), "cover": urls.get("thumb_md", "")})
-        top_actors.sort(key=lambda r: (-r["count"], r["name"]))
-        top_actors = top_actors[:16]
+            top_actors.append({"actor_id": int(aid), "name": name,
+                               "avatar": pub(avatar) if avatar and callable(pub) else str(avatar or ""),
+                               "count": count, "cover": urls.get("thumb_md", "")})
         if actor.strip():
-            valid_cks = [ck for ck in valid_cks if any(actor_norm(n) in actor_equivalents for n in meta_map[ck]["_actor_names"])]
-        # Prefer items with cover artwork first
-        valid_cks.sort(
-            key=lambda ck: (
-                0 if (meta_map[ck].get("poster_path") or meta_map[ck].get("fanart_path")) else 1,
-                str(meta_map[ck].get("updated_at") or ""),
-            ),
-            reverse=False,
-        )
+            with self.db.catalog_db() as conn:
+                equivalents = plot_read.actor_names(conn, actor)
+            films = [f for f in films if any(plot_read.actor_key(n) in equivalents for n in f[2])]
+        valid_cks = [f[0] for f in films]
         pin_mid_int = max(0, int(pin_mid or 0))
         pin_ch_int = max(0, int(pin_chapter or 0))
         pinned_ck = ""
         if pin_mid_int > 0:
-            for ck in valid_cks:
-                if int(meta_map[ck]["id"]) == pin_mid_int:
-                    pinned_ck = ck
-                    break
+            pinned_ck = next((ck for ck, iid, _ in films if iid == pin_mid_int), "")
             if pinned_ck:
                 valid_cks.remove(pinned_ck)
                 valid_cks.insert(0, pinned_ck)
@@ -5810,6 +5809,11 @@ class SubtitlePlotService:
         off = max(0, int(offset or 0))
         lim = max(1, min(100, int(limit or 40)))
         page_cks = valid_cks[off : off + lim]
+
+        meta_map, marks_by_id = plot_read.page_cards(self.db, page_cks, allowed_library_keys)
+        page_cks = [ck for ck in page_cks if ck in meta_map]
+        with self.db.user_db() as uconn:
+            read_chapters(uconn, page_cks)
 
         from server.media.live_portrait import get_live_cover_path
         from server.media.scene_art import scene_options
@@ -5979,12 +5983,14 @@ class SubtitlePlotService:
         allowed_library_keys: set[str] | None = None, hidden_ids: set[int] | None = None,
     ) -> dict[str, Any]:
         # Cache unsigned data, then issue fresh URLs for each caller.
+        from server.ai.plot_read import current_libraries
+        allowed_library_keys = current_libraries(self.db, user_id, allowed_library_keys)
         libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
         hidden = None if hidden_ids is None else tuple(sorted(hidden_ids))
         key = (limit, offset, content_type, q, story_only, exclude_story, sort, mood, seed,
                user_id, include_counts, libs, hidden)
         version = self.db.version("catalog_items", "catalog_sources", "media_chapters", "story_scripts",
-                                  "favorites", "media_plot_tags", *CHOICE_TABLES)
+                                  "favorites", "media_plot_tags", "source_observations", *CHOICE_TABLES)
         result = self._analyzed_films_cache.get_or_create(
             key, lambda: self._list_analyzed_films_uncached(
                 limit=limit, offset=offset, sign_fn=lambda _: {"thumb_md": "__poster__", "fanart": "__fanart__"},
@@ -6023,14 +6029,14 @@ class SubtitlePlotService:
                 return dict(visible_categories(cconn, allowed_library_keys, hidden_ids))
         categories = self._analyzed_index_cache.get_or_create(
             ("categories", *scope), load_categories,
-            version=self.db.version("catalog_items", "catalog_sources", "libraries"))
+            version=self.db.version("catalog_items", "catalog_sources", "libraries"), shared=True)
         def load_search_index():
             with self.db.catalog_db() as cconn:
                 return [(ck, number, title, json.loads(actors or "[]")) for ck, number, title, actors in cconn.execute(
                     "SELECT canonical_key,number,title,CASE WHEN json_valid(actors_json) "
                     "THEN CASE WHEN json_type(actors_json)='array' THEN actors_json ELSE '[]' END ELSE '[]' END FROM catalog_items")]
         search_rows = (self._analyzed_index_cache.get_or_create(
-            ("search",), load_search_index, version=self.db.version("catalog_items")) if needle else [])
+            ("search",), load_search_index, version=self.db.version("catalog_items"), shared=True) if needle else [])
         matching_keys = {
             ck for ck, number, title, actors in search_rows
             if ck in categories and (needle in (number or "").casefold() or needle in (title or "").casefold()
@@ -6091,7 +6097,7 @@ class SubtitlePlotService:
                         ).fetchall()
                     return [tuple(row) for row in result]
             base_rows = self._analyzed_index_cache.get_or_create(
-                ("chapters",), load_chapter_index, version=self.db.version("media_chapters"))
+                ("chapters",), load_chapter_index, version=self.db.version("media_chapters"), shared=True)
 
             recent_cutoff = ""
             if include_counts or mood_key == "recent":
@@ -6102,8 +6108,9 @@ class SubtitlePlotService:
 
             seen: set[str] = set()
             candidates: list[tuple[int, str, str, int, int, int]] = []
-            picked, ambiguous = chapter_ids(self.db, uconn, (r[1] for r in base_rows if r[1] in categories),
-                                              user_id, allowed=allowed_library_keys)
+            picked, ambiguous = self._shelf_chapter_ids(
+                uconn, (r[1] for r in base_rows if r[1] in categories), user_id, allowed_library_keys,
+            )
             for rid, ck, summary, upd, ch_len, rich_q, raw_len in base_rows:
                 if picked.get(ck) != rid:
                     continue

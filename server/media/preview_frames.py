@@ -21,6 +21,8 @@ def decode(data):
     """Only the bytes already charged to the account can reach the decoder."""
     if data[4:8] in (b"ftyp", b"styp"):
         fmt = "mov"
+    elif data[:4] == bytes.fromhex("1a45dfa3"):
+        fmt = "matroska"
     elif data[:4] == b"RIFF" and data[8:12] == b"AVI ":
         fmt = "avi"
     elif data[0:1] == data[188:189] == b"G":
@@ -342,12 +344,13 @@ class Previews(Permissions):
 
     def _execute(self, job):
         from .preview_store import source_key
+        from .cloud_reads import read_preview
         slot = source_key(job.owner, job.adapter.library)
         store = self.storage()
         self._current = job
         try:
-            segment = store.read(job.frame, job.adapter.limits, permitted=lambda _: self._permitted(job),
-                                 reader=job.adapter.reader)
+            segment = read_preview(self.ctx.db, job.adapter.library, job.adapter.reader, store,
+                                   job.frame, job.adapter.limits, permitted=lambda _: self._permitted(job))
             if not self._permitted(job):
                 return False
             image = decode(segment)

@@ -630,8 +630,18 @@ class SmartGroupService:
         # A personal subscription survives losing the last file of the shared work.
         if removed and user_id:
             with self.db.user_db() as u:
-                personal = {r[0] for r in u.execute(
-                    "SELECT canonical_key FROM personal_works WHERE user_id=?", (user_id,))}
+                # Probe the owner's unique (user_id, canonical_key) index
+                # only for actual removal candidates, not every subscription.
+                personal = set()
+                keys = list(removed.values())
+                if len(keys) > 500:
+                    u.execute("BEGIN")
+                for start in range(0, len(keys), 500):
+                    batch = keys[start:start + 500]
+                    marks = ",".join("?" for _ in batch)
+                    personal.update(r[0] for r in u.execute(
+                        "SELECT canonical_key FROM personal_works WHERE user_id=? "
+                        f"AND canonical_key IN ({marks})", (user_id, *batch)))
             removed = {iid for iid, key in removed.items() if key not in personal}
         return {int(r["item_id"]) for r in rows} | self.hidden_metadata_ids(user_id) | set(removed)
 

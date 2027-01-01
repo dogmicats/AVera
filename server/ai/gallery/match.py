@@ -1,8 +1,9 @@
 """Picture-level predicates. People are anonymous, scoped to one picture only."""
 from __future__ import annotations
 
-from collections import Counter
+from collections import defaultdict
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from itertools import combinations
 
 from .terms import ACTIVE_ONLY, CONTEXT, GROUPS, PARENTS, SEQUENCE, TERMS, parse
@@ -13,6 +14,14 @@ def inherited(values):
         PARENTS[t] for t in values if t in PARENTS)
 
 
+@lru_cache(maxsize=2048)
+def _checked_words(words, person):
+    # Only known vocabulary enters the cache. No picture, proof, identity,
+    # user correction or combination of different people's labels is shared.
+    tags = inherited(words)
+    return tags if person else tags - SEQUENCE - CONTEXT
+
+
 @dataclass(frozen=True, slots=True)
 class Observation:
     common: frozenset[str]
@@ -21,10 +30,10 @@ class Observation:
     @classmethod
     def checked(cls, labels, people):
         """Only a trusted, per-image review can supply these sets, never a film title."""
-        common = inherited([t for t in labels if isinstance(t, str) and t in TERMS and not TERMS[t].person])
-        people = tuple(inherited([t for t in row if isinstance(t, str) and t in TERMS and TERMS[t].person])
-                       for row in people)
-        return cls(common - SEQUENCE - CONTEXT, tuple(s for s in people))
+        common = tuple(t for t in labels if isinstance(t, str) and t in TERMS and not TERMS[t].person)
+        subjects = tuple(_checked_words(tuple(t for t in row if isinstance(t, str) and t in TERMS
+                                               and TERMS[t].person), True) for row in people)
+        return cls(_checked_words(common, False), subjects)
 
     def amend(self, personal: dict, refused: frozenset[str]):
         # With no assigned subject the user's picture mark is a separate observation.
@@ -136,25 +145,38 @@ def select(pictures, query):
     return [p for p in pictures if p.tags.witness(query.groups, query.exclude) is not None]
 
 
+@lru_cache(maxsize=1024)
+def _eligible_pairs(labels):
+    # Content-independent vocabulary rules. Never cache a work, owner or query here.
+    return tuple((a, b) for a, b in combinations(sorted(labels), 2)
+                 if PARENTS.get(a) != b and PARENTS.get(b) != a
+                 and TERMS[a].group != "angle" and TERMS[b].group != "angle")
+
+
 def aggregate(matches, query):
     """Count distinct works, considering only subjects that can extend every current group."""
-    singles = {}
-    pairs = {}
+    singles, pairs = defaultdict(set), defaultdict(set)
+    words = query.words
+    # A work's stills are usually adjacent. Repeated observations count just once.
+    # Bound temporary memory to one work and never merge two people's labels.
+    previous, observed = None, set()
     for hit in matches:
+        if previous != hit.iid:
+            previous = hit.iid
+            observed.clear()
         for bundle in hit.tags.bundles():
-            if not all(not bundle.isdisjoint(group) for group in query.groups):
+            if bundle in observed:
                 continue
-            eligible = bundle - query.words - ACTIVE_ONLY
+            observed.add(bundle)
+            if query.groups and not all(not bundle.isdisjoint(group) for group in query.groups):
+                continue
+            eligible = bundle - words - ACTIVE_ONLY
             for label in eligible:
-                singles.setdefault(label, set()).add(hit.iid)
-            if query.words or not 2 <= len(eligible) <= 32:
-                continue
-            for a, b in combinations(sorted(eligible), 2):
-                if (PARENTS.get(a) == b or PARENTS.get(b) == a
-                        or TERMS[a].group == "angle" or TERMS[b].group == "angle"):
-                    continue
-                pairs.setdefault((a, b), set()).add(hit.iid)
-    return singles, pairs
+                singles[label].add(hit.iid)
+            if not words and 2 <= len(eligible) <= 32:
+                for pair in _eligible_pairs(eligible):
+                    pairs[pair].add(hit.iid)
+    return dict(singles), dict(pairs)
 
 
 def term_info(uid, count):
@@ -179,10 +201,14 @@ def order(matches, *, focus="", affinity=None):
     """One result per work before its second result. Keep the clicked photo first."""
     affinity = affinity or {}
     ranking = sorted(matches, key=lambda p: (p.id != focus, -affinity.get(p.id, 0), -p.quality, p.id))
-    seen = Counter()
-    visits = []
+    # Equivalent to the previous stable second sort by occurrence number.
+    # Preserve the exact first-pass order inside each round, including ties.
+    seen = {}
+    rounds = []
     for hit in ranking:
-        visits.append((seen[hit.iid], hit))
-        seen[hit.iid] += 1
-    visits.sort(key=lambda t: t[0])
-    return [hit for _, hit in visits]
+        occurrence = seen.get(hit.iid, 0)
+        if occurrence == len(rounds):
+            rounds.append([])
+        rounds[occurrence].append(hit)
+        seen[hit.iid] = occurrence + 1
+    return [hit for group in rounds for hit in group]

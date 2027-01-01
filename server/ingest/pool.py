@@ -420,10 +420,10 @@ class SubscriptionPoolService:
         }
 
     def list_channels(self, *, user_id: int = 1) -> dict[str, Any]:
-        self._seed_builtin_channels()
         self.reconcile_fulfilled(user_id=user_id)
         with self.db.user_db() as uconn:
-            # Ensure any custom channels that already have items also appear
+            rows = uconn.execute("SELECT * FROM pool_channels ORDER BY channel ASC").fetchall()
+            existing_slugs = {str(r["channel"]) for r in rows}
             item_channels = [
                 str(r[0])
                 for r in uconn.execute(
@@ -431,20 +431,26 @@ class SubscriptionPoolService:
                     (user_id,),
                 ).fetchall()
             ]
-            for ch in item_channels:
-                slug = normalize_channel_slug(ch)
-                uconn.execute(
-                    "INSERT OR IGNORE INTO pool_channels("
-                    "channel, name, enabled, dispatch_mode, poll_interval_minutes, auto_push_filters_json, updated_at"
-                    ") VALUES(?, ?, 1, 'manual_review', 360, ?, ?)",
-                    (slug, slug, json.dumps(DEFAULT_AUTO_PUSH_FILTERS, ensure_ascii=False), utc_now_iso()),
-                )
-            rows = uconn.execute("SELECT * FROM pool_channels ORDER BY channel ASC").fetchall()
+        missing_builtins = any(ch not in existing_slugs for ch in POOL_CHANNELS)
+        missing_custom = [
+            slug for ch in item_channels
+            if (slug := normalize_channel_slug(ch)) not in existing_slugs and slug not in POOL_CHANNELS
+        ]
+        if missing_builtins:
+            self._seed_builtin_channels()
+        if missing_builtins or missing_custom:
+            with self.db.user_db() as uconn:
+                for slug in dict.fromkeys(missing_custom):
+                    uconn.execute(
+                        "INSERT OR IGNORE INTO pool_channels("
+                        "channel, name, enabled, dispatch_mode, poll_interval_minutes, auto_push_filters_json, updated_at"
+                        ") VALUES(?, ?, 1, 'manual_review', 360, ?, ?)",
+                        (slug, slug, json.dumps(DEFAULT_AUTO_PUSH_FILTERS, ensure_ascii=False), utc_now_iso()),
+                    )
+                rows = uconn.execute("SELECT * FROM pool_channels ORDER BY channel ASC").fetchall()
         # Account and source projection can invoke a local, read-only adapter.
         # Release the seed transaction before entering its installation lock.
-        with self.db.user_db() as uconn:
-            uconn.execute("BEGIN")
-            view = work_cards.index(self, uconn, user_id)
+        with work_cards.indexed_read(self, user_id) as (_, view):
             counts_by_ch = view.per_channel
             older = view.archive
         order_idx = {ch: i for i, ch in enumerate(POOL_CHANNELS)}
@@ -1063,18 +1069,37 @@ class SubscriptionPoolService:
 
     def summary(self, uid: int):
         self.reconcile_fulfilled(user_id=uid)
-        with self.db.user_db() as c:
-            c.execute("BEGIN")
-            counts = work_cards.index(self, c, uid).summary()
+        with work_cards.indexed_read(self, uid) as (_, view):
+            counts = view.summary()
         from server.ingest.inventory import owned_condition
         allowed = inventory_scope(self.db, uid)
-        check, args = owned_condition(allowed)
         hidden = self.reviews.ctx.smart_groups.get_hidden_item_ids(user_id=uid) if self.reviews else set()
-        with self.db.catalog_for_user(uid) as cat:
-            total, owned = cat.execute(
-                f"SELECT count(*),coalesce(sum({check}),0) FROM catalog_items ci "
-                "WHERE ci.id NOT IN (SELECT value FROM json_each(?))", (*args, json.dumps(list(hidden))),
-            ).fetchone()
+        allowed_key = None if allowed is None else tuple(sorted(allowed))
+        hidden_key = tuple(sorted(hidden))
+        cat_stamp = (
+            uid,
+            allowed_key,
+            hidden_key,
+            self.db.version("catalog_items", "catalog_sources", "libraries", "group_members", "smart_groups"),
+            self.db.version("personal_works", "users"),
+        )
+        sum_cache: dict[tuple, tuple[int, int]] = getattr(self, "_summary_cat_cache", None)
+        if sum_cache is None:
+            sum_cache = {}
+            self._summary_cat_cache = sum_cache
+        hit = sum_cache.get(cat_stamp)
+        if hit is not None:
+            total, owned = hit
+        else:
+            check, args = owned_condition(allowed)
+            with self.db.catalog_for_user(uid) as cat:
+                total, owned = cat.execute(
+                    f"SELECT count(*),coalesce(sum({check}),0) FROM catalog_items ci "
+                    "WHERE ci.id NOT IN (SELECT value FROM json_each(?))", (*args, json.dumps(list(hidden))),
+                ).fetchone()
+            if len(sum_cache) >= 16:
+                sum_cache.clear()
+            sum_cache[cat_stamp] = (total, owned)
         counts.update(catalog_total=total if allowed is None else owned, owned=owned,
                       metadata_only=total-owned if allowed is None else 0)
         return counts
@@ -1370,13 +1395,28 @@ class SubscriptionPoolService:
         """Recheck one newly scanned item or the outstanding requests for an account."""
         if canonical_key:
             keys = {canonical_key}
-        else:
-            with self.db.user_db() as conn:
-                keys = {r[0] for r in conn.execute(
-                    "SELECT DISTINCT canonical_key FROM subscription_pool_items WHERE user_id=? "
-                    "AND decision IN ('new','pending','wanted','upgrade_available','deferred')", (user_id,)
-                )}
-        return self._reconcile(user_id, self._inventory_snapshot(user_id, keys))
+            return self._reconcile(user_id, self._inventory_snapshot(user_id, keys))
+        stamps: dict[int, tuple] = getattr(self, "_reconcile_stamps", None)
+        if stamps is None:
+            stamps = {}
+            self._reconcile_stamps = stamps
+        cur_stamp = (
+            self.db.version("catalog_items", "catalog_sources", "libraries", "group_members", "smart_groups"),
+            self.db.version("subscription_pool_items", "users"),
+        )
+        if stamps.get(user_id) == cur_stamp:
+            return 0
+        with self.db.user_db() as conn:
+            keys = {r[0] for r in conn.execute(
+                "SELECT DISTINCT canonical_key FROM subscription_pool_items WHERE user_id=? "
+                "AND decision IN ('new','pending','wanted','upgrade_available','deferred')", (user_id,)
+            )}
+        promoted = self._reconcile(user_id, self._inventory_snapshot(user_id, keys))
+        stamps[user_id] = (
+            self.db.version("catalog_items", "catalog_sources", "libraries", "group_members", "smart_groups"),
+            self.db.version("subscription_pool_items", "users"),
+        )
+        return promoted
 
     def _reconcile(self, user_id: int, inv: dict[str, dict[str, Any]], *, announce: bool = True, only_wanted: bool = False) -> int:
         if not inv:

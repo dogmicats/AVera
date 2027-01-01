@@ -2,7 +2,7 @@ import { router } from '@kit.ArkUI';
 import { setPageFullScreen } from '../common/PageFullscreen';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { httpGet } from '../common/Http';
-import { Store } from '../common/Store';
+import { AccountSession, Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 import { StatsInfo } from '../common/Types';
 import { PageTitle, GlassBack } from '../view/GlassKit';
@@ -34,21 +34,33 @@ struct MyContentPage {
     this.load();
   }
 
+  private statsSeq: number = 0;
+
+  aboutToDisappear(): void {
+    this.statsSeq++;
+  }
+
   private async load(): Promise<void> {
+    const seq: number = ++this.statsSeq;
+    const session: AccountSession = Store.I.captureSession();
+    const tier: Promise<void> = this.loadTierCount(seq, session);
     try {
       const text: string = await httpGet(`${Store.I.user}/api/user/stats`, Store.I.token);
-      this.stats = JSON.parse(text) as StatsInfo;
+      if (seq === this.statsSeq && Store.I.isSessionCurrent(session)) {
+        this.stats = JSON.parse(text) as StatsInfo;
+      }
     } catch (err) {
       const e = err as BusinessError;
       console.error(`[amane] content stats: ${e.code} ${e.message}`);
     }
-    this.loadTierCount();
+    await tier;
   }
 
-  private async loadTierCount(): Promise<void> {
+  private async loadTierCount(seq: number, session: AccountSession): Promise<void> {
     try {
       const raw: string = await httpGet(
         `${Store.I.user}/api/user/tier/snapshots?limit=1`, Store.I.token);
+      if (seq !== this.statsSeq || !Store.I.isSessionCurrent(session)) { return; }
       const res: TierListRes2 = JSON.parse(raw) as TierListRes2;
       if (res.data !== undefined && res.data !== null) {
         this.tierCount = res.data.total === undefined || res.data.total === null
@@ -57,7 +69,7 @@ struct MyContentPage {
     } catch (err) {
       const e = err as BusinessError;
       console.info(`[amane] content tier count: ${e.code} ${e.message}`);
-      this.tierCount = -1;
+      if (seq === this.statsSeq && Store.I.isSessionCurrent(session)) { this.tierCount = -1; }
     }
   }
 

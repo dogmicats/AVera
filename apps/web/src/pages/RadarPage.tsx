@@ -28,7 +28,7 @@ import { SiteRepairLink } from '@/components/SiteRepairLink';
 import type { SniffSource } from '@/api/averaV1';
 import React, { useEffect, useState } from 'react';
 import { useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   BookOpen,
@@ -74,6 +74,7 @@ import {
   fetchPoolItems,
   listReceivingTools,
   fetchPoolTombstones,
+  pasteLinksForItem,
   recheckWantedPool,
   restoreTombstone,
   retryPoolDelivery,
@@ -89,6 +90,8 @@ import {
 } from '@/api/averaV1';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { getAccountSessionKey, useApp } from '@/state/appStore';
+import { isReviewArtworkPath, QueuedImage, ReviewArtwork } from '@/components/MemoryImage';
+import { retryRadarSources } from '@/adapters/radarRetry';
 import { copyToClipboard } from '@/utils/clipboard';
 import {
   AmbientBackdrop,
@@ -1445,23 +1448,170 @@ function StatusBanner({ data, selected, selectedMeta, entries, syncing, syncLabe
     </div>
   );
 }
+const RADAR_COVER_FAIL_TTL_MS = 30_000, RADAR_COVER_FAIL_MAX = 64, radarCoverFailedCache = new Map<string, Map<string, number>>();
+let radarRecoveryActive = 0; const radarRecoveryQueue: Array<() => void> = [];
+const drainRadarRecovery = () => { while (radarRecoveryActive < 2 && radarRecoveryQueue.length) radarRecoveryQueue.shift()?.(); };
+function requestRadarCoverRecovery<T>(signal: AbortSignal, ...args: Parameters<typeof transport.request>): Promise<T> {
+  const abortErr = () => Object.assign(new Error('Aborted'), { name: 'AbortError' });
+  if (signal.aborted) return Promise.reject(abortErr());
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const release = () => { radarRecoveryActive -= 1; drainRadarRecovery(); };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true; const idx = radarRecoveryQueue.indexOf(run); if (idx >= 0) radarRecoveryQueue.splice(idx, 1); reject(abortErr());
+    };
+    const run = () => {
+      if (settled || signal.aborted) { if (!settled) onAbort(); return; }
+      settled = true; signal.removeEventListener('abort', onAbort); radarRecoveryActive += 1;
+      try { transport.request<T>(...args).then(v => { release(); resolve(v); }, e => { release(); reject(e); }); }
+      catch (err) { release(); reject(err); }
+    };
+    if (radarRecoveryActive < 2) { run(); return; }
+    signal.addEventListener('abort', onAbort, { once: true }); radarRecoveryQueue.push(run);
+  });
+}
+function findGoodRadarCoverIndex(list: string[], from: number, scope: string, itemKey: string) {
+  const entry = scope ? radarCoverFailedCache.get(itemKey) : undefined, now = Date.now();
+  if (entry) { for (const [u, exp] of entry) if (exp <= now) entry.delete(u); if (!entry.size) radarCoverFailedCache.delete(itemKey); }
+  for (let i = from; i < list.length; i += 1) if (!entry?.has(list[i])) return i;
+  return -1;
+}
+function rememberRadarCoverFailure(scope: string, itemKey: string, url: string) {
+  if (!scope || !url) return;
+  const now = Date.now(), entry = radarCoverFailedCache.get(itemKey) ?? new Map<string, number>();
+  for (const [u, exp] of entry) if (exp <= now) entry.delete(u);
+  entry.set(url, now + RADAR_COVER_FAIL_TTL_MS); radarCoverFailedCache.delete(itemKey); radarCoverFailedCache.set(itemKey, entry);
+  while (radarCoverFailedCache.size > RADAR_COVER_FAIL_MAX) { const k = radarCoverFailedCache.keys().next().value; if (k === undefined) break; radarCoverFailedCache.delete(k); }
+}
+function radarImageIdentity(item: RadarItem, scope: string) {
+  const urls = Array.from(new Set(
+    [item.cover, ...(item.cover_alternatives ?? []), ...(item.stills ?? [])].filter((src): src is string => Boolean(src))
+  ));
+  const urlsKey = urls.join('\n'), itemKey = `${scope}\n${item.id ?? ''}\n${item.canonical_key ?? item.number}\n${item.actor_id}\n${item.actor_name ?? ''}\n${urlsKey}`;
+  return { urls, urlsKey, itemKey };
+}
 
-function RadarCover({ item, full = false }: { item: RadarItem; full?: boolean }) {
-  const [failed, setFailed] = useState<Set<string>>(() => new Set());
-  const urls = [item.cover, ...(item.stills ?? []).slice(0, 2)];
-  const url = urls.find(src => src && !failed.has(src));
+const RADAR_PUBLIC_PROXY_RE = /^\/api\/v1\/media\/proxy\?[^\s\\#]+$/;
+function fetchRadarCoverAlternatives(signal: AbortSignal, actor: string, number: string, urlsKey: string, proxyOnly = false): Promise<string[]> {
+  return requestRadarCoverRecovery<{ ok?: boolean; cover_alternatives?: string[] }>(signal, '/api/user/radar/cover-recovery', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ actor, number }), signal,
+  }).then(res => {
+    if (signal.aborted) return [];
+    const seen = new Set(urlsKey ? urlsKey.split('\n').flatMap(u => [u, transport.resolveMediaUrl(u)]) : []), extra: string[] = [];
+    for (const raw of res?.ok && Array.isArray(res.cover_alternatives) ? res.cover_alternatives : []) {
+      const s = typeof raw === 'string' ? raw.trim() : '', r = s ? transport.resolveMediaUrl(s) : '';
+      if ((proxyOnly ? RADAR_PUBLIC_PROXY_RE.test(s) : isReviewArtworkPath(s) || RADAR_PUBLIC_PROXY_RE.test(s)) && !seen.has(s) && !seen.has(r)) {
+        seen.add(s); seen.add(r); extra.push(s);
+      }
+    }
+    return extra;
+  });
+}
+function RadarCover({ item, full = false, onRetry }: { item: RadarItem; full?: boolean; onRetry?: () => void }) {
+  const { authUser, transportCfg, bossMode } = useApp();
+  const scope = authUser && !bossMode ? getAccountSessionKey(authUser, transportCfg) : '';
+  const { urls, urlsKey, itemKey } = radarImageIdentity(item, scope);
+  const actor = item.actor_name?.trim() ?? '', number = item.number?.trim() ?? '';
+  const canRecover = Boolean(scope && actor && number && (urls.length || full));
+  const init = (skipCache = false) => {
+    // On a card with no working primary URL a recovered alternative may still be good.
+    // Only suppress the recovery itself if it actually ran out of alternatives.
+    const checked = !skipCache && (radarCoverFailedCache.get(itemKey)?.get('!exhausted') ?? 0) > Date.now();
+    // An interrupted single-image recovery still gets its normal card retry.
+    const skipFailed = full || urls.length > 1 || checked;
+    const first = !skipCache && skipFailed && urls.length ? findGoodRadarCoverIndex(urls, 0, scope, itemKey) : 0;
+    const needsLookup = first < 0 || !urls.length;
+    const request = canRecover && needsLookup && !checked;
+    return {
+      key: itemKey, index: Math.max(0, first), retried: false, extra: [] as string[],
+      recovery: (request ? 'loading' : 'idle') as 'idle' | 'loading' | 'done',
+      exhausted: needsLookup && !request && Boolean(urls.length || canRecover), retrying: false,
+    };
+  };
+  const [state, setState] = useState(() => init());
+  if (state.key !== itemKey) setState(init());
+  const active = state.key === itemKey ? state : init();
+  const genRef = React.useRef(0);
+  useEffect(() => {
+    const gen = ++genRef.current;
+    if (active.exhausted && active.recovery === 'done') rememberRadarCoverFailure(scope, itemKey, '!exhausted');
+    if (active.recovery !== 'loading' || active.retrying || !canRecover) return;
+    const ac = new AbortController();
+    fetchRadarCoverAlternatives(ac.signal, actor, number, urlsKey).then(extra => {
+      if (ac.signal.aborted || genRef.current !== gen) return;
+      const firstExtra = findGoodRadarCoverIndex(extra, 0, scope, itemKey);
+      setState(prev => prev.key !== itemKey || prev.recovery !== 'loading' || prev.retrying ? prev : firstExtra >= 0 ? { ...prev, recovery: 'done', extra, index: firstExtra } : { ...prev, recovery: 'done', exhausted: true });
+    }).catch(() => { if (!ac.signal.aborted && genRef.current === gen) setState(prev => prev.key !== itemKey || prev.recovery !== 'loading' || prev.retrying ? prev : { ...prev, recovery: 'done', exhausted: true }); });
+    return () => { genRef.current += 1; ac.abort(); };
+  }, [active.recovery, active.exhausted, active.retrying, itemKey, urlsKey, actor, number, canRecover, full, scope]);
+  const url = active.exhausted || active.recovery === 'loading' ? undefined : active.recovery === 'done' ? active.extra[active.index] : urls[active.retried ? 0 : active.index];
+  const deferRetryKeyRef = React.useRef<string | null>(null);
+  useEffect(() => {
+    if (active.exhausted) deferRetryKeyRef.current = null;
+  }, [active.exhausted]);
+  const retryAcRef = React.useRef<AbortController | null>(null);
+  useEffect(() => () => { retryAcRef.current?.abort(); retryAcRef.current = null; }, [itemKey, urlsKey, full, scope]);
+  const retryCover = () => {
+    if (retryAcRef.current || active.recovery === 'loading') return;
+    const hasPrivate = urls.some(isReviewArtworkPath) || (item.stills ?? []).some(u => Boolean(u) && isReviewArtworkPath(u));
+    if (scope) radarCoverFailedCache.delete(itemKey);
+    deferRetryKeyRef.current = hasPrivate ? null : itemKey;
+    if (!hasPrivate && full && canRecover && urls.length > 1 && urls.every(u => RADAR_PUBLIC_PROXY_RE.test(u))) {
+      const ac = new AbortController();
+      retryAcRef.current = ac;
+      setState({ key: itemKey, index: 0, retried: false, extra: [], recovery: 'loading', exhausted: false, retrying: true });
+      const finish = (found?: string) => {
+        if (ac.signal.aborted || retryAcRef.current !== ac) return;
+        retryAcRef.current = null;
+        setState(prev => prev.key !== itemKey || !prev.retrying ? prev : found
+          ? { ...prev, recovery: 'done', extra: [found], index: 0, exhausted: false, retrying: false }
+          : { ...prev, recovery: 'done', extra: [], index: 0, exhausted: true, retrying: false });
+      };
+      retryRadarSources(urls, s => transport.resolveMediaUrl(s), ac.signal,
+        () => fetchRadarCoverAlternatives(ac.signal, actor, number, urlsKey, true).catch(() => []),
+        u => { if (!ac.signal.aborted && retryAcRef.current === ac) rememberRadarCoverFailure(scope, itemKey, u); },
+      ).then(finish, () => finish());
+      return;
+    }
+    setState(init(true));
+    if (hasPrivate) onRetry?.();
+  };
+  const markFailed = () => {
+    if (url && (active.recovery === 'done' || active.retried || full || urls.length > 1)) rememberRadarCoverFailure(scope, itemKey, url);
+    setState(prev => {
+      if (prev.key !== itemKey || prev.exhausted || prev.recovery === 'loading' || prev.index !== active.index || prev.retried !== active.retried || prev.recovery !== active.recovery) return prev;
+      const nextOf = (list: string[]) => findGoodRadarCoverIndex(list, prev.index + 1, scope, itemKey);
+      if (prev.recovery === 'done') { const next = nextOf(prev.extra); return next >= 0 ? { ...prev, index: next } : { ...prev, exhausted: true }; }
+      if (prev.retried) return canRecover ? { ...prev, recovery: 'loading' } : { ...prev, exhausted: true };
+      const next = nextOf(urls);
+      return next >= 0 ? { ...prev, index: next } : full ? (canRecover ? { ...prev, recovery: 'loading' } : { ...prev, exhausted: true }) : { ...prev, index: 0, retried: true };
+    });
+  };
   return (
     <span className={`relative grid place-items-center overflow-hidden bg-[var(--bg-root)]/65 ${full ? 'rounded-2xl' : 'aspect-[16/9]'}`}>
-      {!url && <span className="px-3 py-10 text-xs text-[var(--text-dim)]">
-        {failed.size ? '图片暂时无法加载' : '暂无封面'}
+      {!url && <span className="flex flex-col items-center gap-2 px-3 py-10 text-xs text-[var(--text-dim)]">
+        {active.recovery === 'loading' ? '封面加载中…' : active.exhausted && urls.length ? '图片暂时无法加载' : '暂无封面'}
+        {full && active.recovery !== 'loading' && active.exhausted && urls.length > 0 && <span className="text-center text-[11px] opacity-80">原图和备用图均不可用</span>}
+        {full && active.exhausted && (urls.length > 0 || canRecover) && <button type="button" onClick={e => { e.stopPropagation(); retryCover(); }} className="cursor-pointer rounded-lg border border-current/25 bg-[var(--bg-root)] px-3 py-1 text-xs text-[var(--text-dim)] hover:opacity-80">重新加载图片</button>}
       </span>}
       {/* 换图时整体替换容器，图片被外部包装后也无需从原父级移除 img。 */}
-      {url && <span key={url} className="contents"><img src={transport.resolveMediaUrl(url)} alt={item.number}
+      {url && <span key={`${itemKey}#${url}#${active.retried ? 1 : 0}`} className="contents">
+        {isReviewArtworkPath(url) ? <ReviewArtwork url={url} alt={item.number} loading={full ? 'eager' : 'lazy'} onUnavailable={markFailed}
+          className={full ? 'col-start-1 row-start-1 w-full max-h-[46dvh] object-contain' :
+            'absolute inset-0 size-full object-cover transition-transform duration-500 group-hover:scale-[1.035]'} /> :
+        <QueuedImage src={transport.resolveMediaUrl(url)} alt={item.number}
         loading={full ? 'eager' : 'lazy'}
-        onLoad={e => { if (e.currentTarget.naturalWidth === 0) setFailed(prev => new Set(prev).add(url)); }}
-        onError={() => setFailed(prev => new Set(prev).add(url))}
+        onLoad={e => {
+          if (e.currentTarget.naturalWidth === 0) { markFailed(); return; }
+          const failed = radarCoverFailedCache.get(itemKey);
+          failed?.delete(url);
+          failed?.delete('!exhausted');
+          if (deferRetryKeyRef.current === itemKey) { deferRetryKeyRef.current = null; onRetry?.(); }
+        }}
+        onError={markFailed}
         className={full ? 'col-start-1 row-start-1 w-full max-h-[46dvh] object-contain' :
-          'absolute inset-0 size-full object-cover transition-transform duration-500 group-hover:scale-[1.035]'} /></span>}
+          'absolute inset-0 size-full object-cover transition-transform duration-500 group-hover:scale-[1.035]'} />}</span>}
     </span>
   );
 }
@@ -1765,7 +1915,10 @@ export const RadarPage: React.FC = () => {
   const [retryConfirmId, setRetryConfirmId] = useState<number | null>(null);
   const [retryingId, setRetryingId] = useState<number | null>(null);
   const retryBusyRef = React.useRef(false), retryReqRef = React.useRef(0);
-  const busy = handingOff || deciding || batchBusy || savingTargetId !== null || retryingId !== null || quickBusyId !== null;
+  const [pasteOpenId, setPasteOpenId] = useState<number | null>(null);
+  const [pasteDraft, setPasteDraft] = useState('');
+  const [pastingId, setPastingId] = useState<number | null>(null);
+  const busy = handingOff || deciding || batchBusy || savingTargetId !== null || retryingId !== null || quickBusyId !== null || pastingId !== null;
   const busyRef = React.useRef(busy);
   busyRef.current = busy;
   const poolViewRef = React.useRef<PoolView>(poolView);
@@ -1793,13 +1946,27 @@ export const RadarPage: React.FC = () => {
 
   // Actor radar state (support ?actor_id= deep-link from Actor Detail)
   const [radarTab, setRadarTab] = useState('all');
-  const [visibleCards, setVisibleCards] = useState(36);
   const [actorId, setActorNumber] = useState(() => Number(searchParams.get('actor_id') || 0) || 0);
   const [actorName, setActorName] = useState('');
   const setActorId = (id: number, name = '') => {
     setActorNumber(id);
     setActorName(id ? '' : name);
   };
+  const radarTakeScope = `${authKey}:${actorId}:${actorName}:${radarTab}`;
+  const [visibleState, setVisibleState] = useState<{ scope: string; count: number }>({
+    scope: radarTakeScope,
+    count: 36,
+  });
+  const visibleCards = visibleState.scope === radarTakeScope ? visibleState.count : 36;
+  const setVisibleCards = (updater: number | ((prev: number) => number)) => {
+    setVisibleState((prev) => {
+      const base = prev.scope === radarTakeScope ? prev.count : 36;
+      const next = typeof updater === 'function' ? updater(base) : updater;
+      return { scope: radarTakeScope, count: next };
+    });
+  };
+  const isSingleActorRadar = actorId > 0 || Boolean(actorName);
+  const radarTake = isSingleActorRadar ? visibleCards : undefined;
   const [startingSync, setStartingSync] = useState(false);
   const [syncLabel, setSyncLabel] = useState('');
   const [batchNames, setBatchNames] = useState<string[]>([]);
@@ -1817,9 +1984,11 @@ export const RadarPage: React.FC = () => {
   const [preview, setPreview] = useState<RadarItem | null>(null);
   const [failedAvatars, setFailedAvatars] = useState<Set<string>>(() => new Set());
   const [failedStills, setFailedStills] = useState<Set<string>>(() => new Set());
+  const cachedFailedStillsRef = React.useRef<{ key: string; urls: Set<string> }>({ key: '', urls: new Set() });
   const [sniffing, setSniffing] = useState('');
 
   useEffect(() => {
+    cachedFailedStillsRef.current = { key: '', urls: new Set() };
     setFailedStills(new Set());
   }, [preview?.number]);
 
@@ -2172,11 +2341,20 @@ export const RadarPage: React.FC = () => {
     isFetching: fetchingRadar,
     dataUpdatedAt: radarUpdatedAt,
   } = useQuery({
-    queryKey: ['radar', 'feed', radarTab, actorId, authKey, actorName],
-    queryFn: () => fetchRadar(radarTab, actorId, true, actorName),
+    queryKey: ['radar', 'feed', radarTab, actorId, authKey, actorName, radarTake ?? 'all'],
+    queryFn: ({ signal }) => fetchRadar(radarTab, actorId, true, actorName, {
+      compact: true,
+      ...(radarTake !== undefined ? { take: radarTake } : {}),
+      signal,
+    }),
     enabled: mode === 'radar' && !bossMode,
     staleTime: 0,
-    placeholderData: keepPreviousData,
+    placeholderData: (prev, previous) => {
+      const key = previous?.queryKey;
+      return key && key[2] === radarTab && key[3] === actorId && key[4] === authKey &&
+        key[5] === actorName && typeof key[6] === 'number' && radarTake !== undefined && radarTake > key[6]
+        ? prev : undefined;
+    },
     refetchInterval: ({ state: { data } }) => !bossMode && (startingSync || data?.syncing || data?.sync_state?.running) ? 1800 : false,
   });
   const running = Boolean(radarData?.syncing || radarData?.sync_state?.running);
@@ -2346,7 +2524,7 @@ export const RadarPage: React.FC = () => {
   const handleUndoFromToastRef = React.useRef(handleUndoFromToast);
   handleUndoFromToastRef.current = handleUndoFromToast;
 
-  useEffect(() => { targetReqRef.current += 1; retryReqRef.current += 1; retryBusyRef.current = false; setTargetOpenId(null); setRetryConfirmId(null); setRetryingId(null); setQuickPick(null); }, [facetKey, mode, channel, stateFilter, offset, poolSearch, poolView, currentSwipe?.id, authUser]);
+  useEffect(() => { targetReqRef.current += 1; retryReqRef.current += 1; retryBusyRef.current = false; setTargetOpenId(null); setRetryConfirmId(null); setRetryingId(null); setQuickPick(null); setPasteOpenId(null); setPasteDraft(''); }, [facetKey, mode, channel, stateFilter, offset, poolSearch, poolView, currentSwipe?.id, authUser]);
   useEffect(() => () => { targetReqRef.current += 1; retryReqRef.current += 1; }, []);
   useEffect(() => {
     if (targetOpenId !== null && !poolItems.some(x => x.id === targetOpenId && canEditWaitTarget(x))) setTargetOpenId(null);
@@ -2466,6 +2644,65 @@ export const RadarPage: React.FC = () => {
   const handleUndoQuickDownloadRef = React.useRef(handleUndoQuickDownload);
   handleUndoQuickDownloadRef.current = handleUndoQuickDownload;
 
+  const handlePasteCardLink = async (item: ReviewItem, rawOverride?: string) => {
+    const raw = (rawOverride ?? pasteDraft).trim();
+    if (!raw || pastingId !== null || busy || bossMode || transport.isDemoMode()) return;
+    const ck = item.canonical_key;
+    const label = item.number || ck;
+    const owner = authKeyRef.current;
+    setPastingId(item.id);
+    try {
+      const res = await pasteLinksForItem(ck, raw);
+      if (owner !== authKeyRef.current) return;
+      if (res.conflicting_codes?.length) {
+        pushToast(`粘贴的链接属于 ${res.conflicting_codes.join('、')}，与当前 ${label} 不一致`, 'danger');
+        return;
+      }
+      if (!res.saved) {
+        pushToast('未识别到有效的磁力或电驴视频链接（需为大于 50MB 的视频源）', 'info');
+        return;
+      }
+      const toPoolLink = (l: NonNullable<typeof res.items>[number]): PoolLink => ({
+        uri: l.uri,
+        kind: l.kind || l.protocol || 'magnet',
+        label: l.label || l.title || l.uri,
+        size_text: l.size_text || '',
+        score: l.score ?? l.quality_score ?? 0,
+        badges: l.badges || [],
+        marks: l.marks || [],
+        version_key: l.version_key,
+        version_label: l.version_label,
+      });
+      const allLinks = (res.all_items || res.items || [])
+        .filter(l => /^(magnet:\?|ed2k:\/\/)/i.test(l.uri))
+        .map(toPoolLink);
+      const pastedLinks = (res.items || [])
+        .filter(l => /^(magnet:\?|ed2k:\/\/)/i.test(l.uri))
+        .map(toPoolLink);
+      if (allLinks.length) {
+        setSniffedMap(prev => ({ ...prev, [ck]: allLinks }));
+        setSniffedEmptyKeys(prev => ({ ...prev, [ck]: false }));
+      }
+      setPasteOpenId(null);
+      setPasteDraft('');
+      setPastingId(null);
+      const alreadyDelivered = Boolean(item.delivery && item.delivery.state !== 'failed');
+      const topPasted = pastedLinks[0] || allLinks[0];
+      if (topPasted && quickDownloadActive && !alreadyDelivered && item.state !== 'fulfilled') {
+        await handleQuickWant(item, topPasted);
+        return;
+      }
+      pushToast(`已为 ${label} 绑定粘贴的资源链接，可在下方点选下载`, 'accent');
+      void refreshPool();
+    } catch (e) {
+      if (owner === authKeyRef.current) {
+        pushToast(`粘贴链接失败，${radarError(e)}`, 'danger');
+      }
+    } finally {
+      setPastingId(prev => (prev === item.id ? null : prev));
+    }
+  };
+
   const handleCardSniff = async (item: ReviewItem) => {
     if (!authUser || bossMode || sniffing || transport.isDemoMode()) return;
     const seq = ++sniffSequence.current;
@@ -2476,7 +2713,7 @@ export const RadarPage: React.FC = () => {
     try {
       const res = await sniffPoolItem(item.id);
       if (seq !== sniffSequence.current || owner !== authKeyRef.current) return;
-      const failed = (res.failed_sources ?? []).filter(s => ['javdb', 'javbus', 'sukebei'].includes(s));
+      const failed = (res.failed_sources ?? []).filter(s => ['javdb', 'javbus', 'sukebei', 'bt4g'].includes(s));
       setSniffIssues(prev => ({ ...prev, [ck]: failed }));
       if (res.skipped_unreleased || res.resource_state === 'upcoming') {
         setSniffedMap(prev => ({ ...prev, [ck]: [] }));
@@ -3055,7 +3292,7 @@ export const RadarPage: React.FC = () => {
     try {
       const res = await sniffLinksForItem(ck, true, source);
       if (seq !== sniffSequence.current) return;
-      const failed = (res.failed_sources ?? []).filter(s => ['javdb', 'javbus', 'sukebei'].includes(s));
+      const failed = (res.failed_sources ?? []).filter(s => ['javdb', 'javbus', 'sukebei', 'bt4g'].includes(s));
       setSniffIssues(prev => ({ ...prev, [ck]: source && !res.skipped_unreleased
         ? [...(prev[ck] || []).filter(s => s !== source), ...failed] : failed }));
       if (res.skipped_unreleased) {
@@ -3098,7 +3335,7 @@ export const RadarPage: React.FC = () => {
       {issues.map(s => <button key={s} type="button" disabled={!!sniffing || transport.isDemoMode()}
         className="rounded-full border border-[var(--stroke)] min-h-8 px-2 hover:bg-[var(--soft)] disabled:opacity-50"
         onClick={e => { e.stopPropagation(); void handleSniff(ck, s); }}>
-        {sniffing === ck ? '查询中' : '补查'} {{ javdb: 'JavDB', javbus: 'JavBus', sukebei: 'Sukebei' }[s]}
+        {sniffing === ck ? '查询中' : '补查'} {{ javdb: 'JavDB', javbus: 'JavBus', sukebei: 'Sukebei', bt4g: 'BT4G' }[s]}
       </button>)}
       <SiteRepairLink group="资源嗅探" site={issues.length === 1 ? issues[0] : undefined}/>
     </div>;
@@ -3175,6 +3412,9 @@ export const RadarPage: React.FC = () => {
     setSniffedMap({});
     setSniffIssues({});
     setSniffing('');
+    setPasteOpenId(null);
+    setPasteDraft('');
+    setPastingId(null);
     setSyncingFeedKey('');
     setCheckingFeedStatus(false);
     setJustSaved(null);
@@ -3538,10 +3778,24 @@ export const RadarPage: React.FC = () => {
       meta: resolveSubStatus('creator', sub),
     })),
   ];
-  useEffect(() => { setVisibleCards(36); }, [actorId, actorName, radarTab, authKey]);
+  useEffect(() => {
+    setVisibleState({ scope: radarTakeScope, count: 36 });
+  }, [radarTakeScope]);
   const collection = radarData?.collection;
   const tabs = collection || actorId || actorName ? COLLECTION_TABS : RADAR_TABS;
   const radarItems = collection ? radarData?.items ?? [] : dedupeRadarItems(radarData?.items ?? []);
+  const collectionVisibleItems = collection ? radarItems.slice(0, visibleCards) : radarItems;
+  const collectionTotalItems = collection
+    ? Math.max(
+        radarItems.length,
+        typeof radarData?.items_total === 'number' && Number.isFinite(radarData.items_total)
+          ? radarData.items_total
+          : 0,
+      )
+    : radarItems.length;
+  const loadedCollectionCount = collectionVisibleItems.length;
+  const hasMoreCollectionItems = Boolean(collection && collectionTotalItems > loadedCollectionCount);
+  const loadingMoreCollection = Boolean(collection && fetchingRadar && visibleCards > loadedCollectionCount);
   const noiseItems = dedupeRadarItems(radarData?.noise_items ?? []);
   const noiseCount = radarData?.noise_count ?? noiseItems.length;
   const selectedActorEntry = actorName ? actorEntries.find(e => e.name === actorName)
@@ -3702,6 +3956,33 @@ export const RadarPage: React.FC = () => {
         {sniffing === it.canonical_key ? <RefreshCw className="size-3.5 animate-spin" /> : <Search className="size-3.5" />}
       </button>
     );
+    const canPasteLink = !historyOnly && !bossMode && !untitledClue && !isFoldedComp && !transport.isDemoMode();
+    const pasteOpen = canPasteLink && pasteOpenId === it.id;
+    const togglePasteButton = canPasteLink && (
+      <button
+        type="button"
+        disabled={busy}
+        aria-expanded={pasteOpen}
+        title="粘贴从外部网站复制的磁力或电驴链接，一键直下"
+        onClick={() => {
+          if (pasteOpen) {
+            setPasteOpenId(null);
+            setPasteDraft('');
+          } else {
+            setPasteOpenId(it.id);
+            setPasteDraft('');
+          }
+        }}
+        className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+          pasteOpen
+            ? 'border-[var(--ink)] bg-[var(--soft)] text-[var(--ink)]'
+            : 'border-[var(--stroke-hi)] bg-[var(--bg-root)]/45 text-[var(--text-primary)] hover:border-[var(--ink)] hover:text-[var(--ink)]'
+        }`}
+      >
+        <Plus className="size-3" />
+        <span>贴链接</span>
+      </button>
+    );
     const hasCardResourceRow = !historyOnly && !bossMode && !isFoldedComp;
     const canWaitTarget = !historyOnly && canEditWaitTarget(it);
     const targetSummary = formatWaitTarget(it.wait_target);
@@ -3727,6 +4008,7 @@ export const RadarPage: React.FC = () => {
           swipe={swipe}
           canLoadImages={poolReview.canLoadImages}
           onOpenPreview={(el) => openPoolPreview(it, el)}
+          onCopyNumber={!untitledClue && !bossMode ? (num) => void copy(num, `已复制番号 ${num}`) : undefined}
           topLeft={
             <>
               <span className="truncate rounded-full bg-[var(--bg-root)]/75 px-2 py-0.5 text-[var(--text-dim)] backdrop-blur-md" title={displaySource}>{displaySource}</span>
@@ -3760,7 +4042,7 @@ export const RadarPage: React.FC = () => {
                 {cleanedTitle || clueNotes[0] || <span className="font-normal text-[var(--text-dim)]">{number}</span>}
               </h3>
             </button>
-            {swipe ? <div className="shrink-0">{sniffButton}</div> : !hasCardResourceRow ? cardSniffIconButton : null}
+            {swipe ? <div className="flex shrink-0 items-center gap-1.5">{togglePasteButton}{sniffButton}</div> : !hasCardResourceRow ? cardSniffIconButton : null}
           </div>
           <PoolReviewCardDetails
             item={it}
@@ -3812,7 +4094,10 @@ export const RadarPage: React.FC = () => {
                 <Magnet className="size-3.5" />
                 查看资源（{it.work.resource_count}{cardResInfo.crackedCount > 0 ? ` · 含${cardResInfo.crackedCount}破解` : ''}）
               </GlassCapsule>
-              {cardSniffIconButton}
+              <div className="flex shrink-0 items-center gap-1.5">
+                {togglePasteButton}
+                {cardSniffIconButton}
+              </div>
             </div>
           )}
           {!historyOnly && !bossMode && !isFoldedComp && cardResInfo.state === 'edition_missing' && (
@@ -3821,6 +4106,7 @@ export const RadarPage: React.FC = () => {
                 已有 {cardResInfo.totalCount} 条普通源 · 暂无{EDITION_LABELS[targetEdition]}
               </span>
               <div className="flex shrink-0 items-center gap-1.5">
+                {togglePasteButton}
                 {!resources.length && (
                   <button
                     type="button"
@@ -3838,44 +4124,52 @@ export const RadarPage: React.FC = () => {
           {!historyOnly && !bossMode && !isFoldedComp && !resources.length && cardResInfo.state === 'upcoming' && (
             <div className="flex items-center justify-between gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)]/40 px-2.5 py-1.5 text-[11px] text-[var(--text-dim)]">
               <span>待发行{releaseInfo.text ? `（${releaseInfo.text}）` : ''} · 发售后开放搜源</span>
+              {togglePasteButton}
             </div>
           )}
           {!historyOnly && !bossMode && !isFoldedComp && !resources.length && cardResInfo.state === 'searched_empty' && (
             <div className="flex items-center justify-between gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)]/40 px-2.5 py-1.5 text-[11px] text-[var(--text-dim)]">
               <span>已嗅探 · 全网暂无可用源</span>
-              {canCardSniff && (
-                <button
-                  type="button"
-                  disabled={!!sniffing || transport.isDemoMode()}
-                  onClick={() => void handleCardSniff(it)}
-                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--stroke-hi)] px-2 py-0.5 text-[var(--text-primary)] hover:border-[var(--ink)] hover:text-[var(--ink)] disabled:opacity-50"
-                >
-                  {sniffing === it.canonical_key ? <RefreshCw className="size-3 animate-spin" /> : <Search className="size-3" />}
-                  {sniffing === it.canonical_key ? '搜源中…' : '重新搜源'}
-                </button>
-              )}
+              <div className="flex shrink-0 items-center gap-1.5">
+                {togglePasteButton}
+                {canCardSniff && (
+                  <button
+                    type="button"
+                    disabled={!!sniffing || transport.isDemoMode()}
+                    onClick={() => void handleCardSniff(it)}
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--stroke-hi)] px-2 py-0.5 text-[var(--text-primary)] hover:border-[var(--ink)] hover:text-[var(--ink)] disabled:opacity-50"
+                  >
+                    {sniffing === it.canonical_key ? <RefreshCw className="size-3 animate-spin" /> : <Search className="size-3" />}
+                    {sniffing === it.canonical_key ? '搜源中…' : '重新搜源'}
+                  </button>
+                )}
+              </div>
             </div>
           )}
           {!historyOnly && !bossMode && !isFoldedComp && !resources.length && cardResInfo.state === 'unsearched' && (
             <div className="flex items-center justify-between gap-1.5 rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)]/40 px-2.5 py-1.5 text-[11px] text-[var(--text-dim)]">
               <span>尚未嗅探资源</span>
-              {canCardSniff && (
-                <button
-                  type="button"
-                  disabled={!!sniffing || transport.isDemoMode()}
-                  onClick={() => void handleCardSniff(it)}
-                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--stroke-hi)] px-2 py-0.5 text-[var(--ink)] hover:border-[var(--ink)] hover:bg-[var(--soft)]/40 disabled:opacity-50"
-                >
-                  {sniffing === it.canonical_key ? <RefreshCw className="size-3 animate-spin" /> : <Search className="size-3" />}
-                  {sniffing === it.canonical_key ? '搜源中…' : '立即搜源'}
-                </button>
-              )}
+              <div className="flex shrink-0 items-center gap-1.5">
+                {togglePasteButton}
+                {canCardSniff && (
+                  <button
+                    type="button"
+                    disabled={!!sniffing || transport.isDemoMode()}
+                    onClick={() => void handleCardSniff(it)}
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--stroke-hi)] px-2 py-0.5 text-[var(--ink)] hover:border-[var(--ink)] hover:bg-[var(--soft)]/40 disabled:opacity-50"
+                  >
+                    {sniffing === it.canonical_key ? <RefreshCw className="size-3 animate-spin" /> : <Search className="size-3" />}
+                    {sniffing === it.canonical_key ? '搜源中…' : '立即搜源'}
+                  </button>
+                )}
+              </div>
             </div>
           )}
           {!historyOnly && !bossMode && resources.length > 0 && <div className="space-y-1 text-xs">
             <div className="flex items-center justify-between gap-2 pb-1 text-[var(--text-dim)]">
               <span>优选链接</span>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
+                {togglePasteButton}
                 {cardSniffIconButton}
                 <button type="button" className="cursor-pointer text-[var(--ink)] hover:underline" onClick={() => copyAllLinks(resources)}>
                   复制全部（{resources.length}）
@@ -3901,6 +4195,40 @@ export const RadarPage: React.FC = () => {
               triggerLabel={quickDownloadActive ? '选目录 / 存链接' : '下载'}
               onChange={setHandingOff} refresh={refreshPoolAndRadar} />}
           </div>}
+
+          {pasteOpen && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handlePasteCardLink(it);
+              }}
+              className="space-y-1.5 rounded-xl border border-[var(--ink)]/35 bg-[var(--bg-root)]/70 p-2 text-xs"
+            >
+              <div className="flex items-center gap-1.5">
+                <input
+                  autoFocus
+                  type="text"
+                  value={pasteDraft}
+                  disabled={pastingId === it.id}
+                  onChange={(e) => setPasteDraft(e.target.value)}
+                  placeholder={`粘贴 ${number} 的 magnet:? 或 ed2k:// 链接…`}
+                  aria-label={`粘贴 ${number} 的资源链接`}
+                  className="min-w-0 flex-1 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-1.5 font-mono text-xs text-white placeholder:text-[var(--text-faint)] focus:border-[var(--ink)] focus:outline-none"
+                />
+                <PrimaryCta size="sm" type="submit" disabled={pastingId === it.id || !pasteDraft.trim()}>
+                  {pastingId === it.id ? '提交中…' : quickDownloadActive ? '直下' : '绑定'}
+                </PrimaryCta>
+                <button
+                  type="button"
+                  disabled={pastingId === it.id}
+                  onClick={() => { setPasteOpenId(null); setPasteDraft(''); }}
+                  className="cursor-pointer px-1 text-[11px] text-[var(--text-dim)] hover:text-white"
+                >
+                  取消
+                </button>
+              </div>
+            </form>
+          )}
 
           {quickPick?.itemId === it.id && (
             <div
@@ -6568,9 +6896,22 @@ export const RadarPage: React.FC = () => {
           {radarFailed && <GlassCapsule onClick={() => void refetchRadar()}>雷达加载失败，请检查连接后重试</GlassCapsule>}
           {loadingRadar ? <RefreshCw className="mx-auto size-5 animate-spin" aria-label="正在加载雷达" />
             : radarItems.length ? <>
-                <CinemaGrid items={collection ? radarItems.slice(0, visibleCards) : radarItems} {...gridProps} />
-                {collection && radarItems.length > visibleCards && <div className="flex justify-center">
-                  <GlassCapsule onClick={() => setVisibleCards(n => n + 36)}>加载更多 · 已加载 {visibleCards} / {radarItems.length} 个编号</GlassCapsule>
+                <CinemaGrid items={collectionVisibleItems} {...gridProps} />
+                {hasMoreCollectionItems && <div className="flex justify-center">
+                  <GlassCapsule
+                    disabled={loadingMoreCollection}
+                    onClick={() => {
+                      if (visibleCards > loadedCollectionCount) {
+                        void refetchRadar();
+                      } else {
+                        setVisibleCards(n => n + 36);
+                      }
+                    }}
+                  >
+                    {loadingMoreCollection
+                      ? `加载中… · 已加载 ${loadedCollectionCount} / ${collectionTotalItems} 个编号`
+                      : `加载更多 · 已加载 ${loadedCollectionCount} / ${collectionTotalItems} 个编号`}
+                  </GlassCapsule>
                 </div>}
               </>
             : collection && !radarFailed && !isScopeSyncing ? <EmptyGlassState icon={<RadarIcon className="size-6" />}
@@ -6703,7 +7044,7 @@ export const RadarPage: React.FC = () => {
                 {[preview.release_date, preview.runtime ? `${preview.runtime} 分钟` : ''].filter(Boolean).join(' · ')}
               </span>}>
               <div className="space-y-4">
-                <RadarCover key={preview.number} item={preview} full />
+                <RadarCover key={preview.number} item={preview} full onRetry={() => { cachedFailedStillsRef.current = { key: '', urls: new Set() }; setFailedStills(new Set()); }} />
                 <div className="space-y-2">
                   <h3 className="font-semibold leading-relaxed break-words">{preview.title || preview.number}</h3>
                   {preview.pick_state === 'folded_compilation' && <GlassCapsule size="sm" onClick={() => {
@@ -6729,25 +7070,38 @@ export const RadarPage: React.FC = () => {
                   ) : null}
                 </div>
                 {(() => {
-                  const visibleStills = (preview.stills ?? []).filter(url => url && !failedStills.has(url));
+                  const key = radarImageIdentity(preview, authUser && !bossMode ? authKey : '').itemKey;
+                  const failed = radarCoverFailedCache.get(key);
+                  const now = Date.now();
+                  if (cachedFailedStillsRef.current.key !== key) cachedFailedStillsRef.current = { key, urls: new Set() };
+                  const heldFailed = cachedFailedStillsRef.current.urls;
+                  const visibleStills = (preview.stills ?? []).filter(url => {
+                    if (!url) return false;
+                    if ((failed?.get(url) ?? 0) > now) { heldFailed.add(url); return false; }
+                    return !failedStills.has(url) && !heldFailed.has(url);
+                  });
                   if (!visibleStills.length) return null;
+                  const markStillFailed = (url: string) => {
+                    rememberRadarCoverFailure(authUser && !bossMode ? authKey : '', key, url);
+                    setFailedStills(prev => new Set(prev).add(url));
+                  };
                   return (
                     <div className="flex gap-2 overflow-x-auto pb-1">
                       {visibleStills.map((url, index) => (
                         <button key={`${index}-${url}`} type="button" className="shrink-0 cursor-zoom-in"
                           onClick={() => openLightbox(visibleStills.map(src => ({ url: src, title: preview.number })), index)}>
-                          <img
-                            alt={`${preview.number} 剧照 ${index + 1}`}
-                            src={transport.resolveMediaUrl(url)}
-                            className="h-24 rounded-xl object-cover"
-                            loading="lazy"
-                            onLoad={e => {
-                              if (e.currentTarget.naturalWidth === 0) {
-                                setFailedStills(prev => new Set(prev).add(url));
-                              }
-                            }}
-                            onError={() => setFailedStills(prev => new Set(prev).add(url))}
-                          />
+                          {isReviewArtworkPath(url) ? (
+                            <ReviewArtwork url={url} alt={`${preview.number} 剧照 ${index + 1}`} className="h-24 rounded-xl object-cover" onUnavailable={() => markStillFailed(url)} />
+                          ) : (
+                            <QueuedImage
+                              alt={`${preview.number} 剧照 ${index + 1}`}
+                              src={transport.resolveMediaUrl(url)}
+                              className="h-24 rounded-xl object-cover"
+                              loading="lazy"
+                              onLoad={e => { if (e.currentTarget.naturalWidth === 0) markStillFailed(url); }}
+                              onError={() => markStillFailed(url)}
+                            />
+                          )}
                         </button>
                       ))}
                     </div>

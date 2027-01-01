@@ -29,6 +29,7 @@ import {
   fetchHome,
   uploadCoverAny,
   type HeroPoolFilter,
+  type HomeResponseData,
 } from '@/api/client';
 import {
   dismissDailyItemV1,
@@ -229,13 +230,104 @@ export const HomePage: React.FC = () => {
   });
   const [shufflingDaily, setShufflingDaily] = useState(false);
   const [dismissedDailyIds, setDismissedDailyIds] = useState<Record<number, boolean>>({});
+  const homeQueryKey = React.useMemo(
+    () => ['home', smartGroupsOwner, heroPool, dailyBatch] as const,
+    [smartGroupsOwner, heroPool, dailyBatch],
+  );
+  const homeScopeKey = React.useMemo(
+    () => JSON.stringify([smartGroupsOwner, heroPool, dailyBatch]),
+    [smartGroupsOwner, heroPool, dailyBatch],
+  );
+  const activeHomeScopeRef = useRef(homeScopeKey);
+  activeHomeScopeRef.current = homeScopeKey;
+  const homeReqSeqRef = useRef(0);
+  const heroRefreshAbortRef = useRef<AbortController | null>(null);
+  const [refreshingHero, setRefreshingHero] = useState(false);
+  const [partialHomeState, setPartialHomeState] = useState<{
+    scopeKey: string;
+    data: HomeResponseData;
+  } | null>(null);
+  const partialHomeRef = useRef(partialHomeState);
+  partialHomeRef.current = partialHomeState;
 
-  const { data: home, isLoading, isError, refetch, isFetching } = useQuery({
-    queryKey: ['home', smartGroupsOwner, heroPool, dailyBatch],
-    queryFn: () => fetchHome(false, heroPool, dailyBatch, 'all'),
+  useEffect(() => {
+    heroRefreshAbortRef.current?.abort();
+    heroRefreshAbortRef.current = null;
+    setRefreshingHero(false);
+    setPartialHomeState((prev) => (prev && prev.scopeKey === homeScopeKey ? prev : null));
+    return () => {
+      heroRefreshAbortRef.current?.abort();
+      heroRefreshAbortRef.current = null;
+    };
+  }, [homeScopeKey]);
+
+  const {
+    data: fullHome,
+    isLoading,
+    isError,
+    refetch,
+    isFetching,
+    isPlaceholderData,
+  } = useQuery<HomeResponseData>({
+    queryKey: homeQueryKey,
+    queryFn: async ({ signal }) => {
+      const seq = ++homeReqSeqRef.current;
+      const scope = homeScopeKey;
+      const cachedComplete = qc.getQueryData<HomeResponseData>(homeQueryKey);
+      const hasCompleteCached = Boolean(cachedComplete && cachedComplete.partial !== true);
+      const hasPartialForScope = partialHomeRef.current?.scopeKey === scope;
+
+      if (transport.isDemoMode() || hasCompleteCached || hasPartialForScope) {
+        const full = await fetchHome(false, heroPool, dailyBatch, 'all', { signal });
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        if (full.partial === true) {
+          if (seq === homeReqSeqRef.current && activeHomeScopeRef.current === scope) {
+            setPartialHomeState({ scopeKey: scope, data: full });
+          }
+          throw new Error('首页完整数据尚未就绪');
+        }
+        if (seq === homeReqSeqRef.current) {
+          setPartialHomeState((prev) => (prev?.scopeKey === scope ? null : prev));
+        }
+        return full;
+      }
+
+      const first = await fetchHome(false, heroPool, dailyBatch, 'all', { stage: 'first', signal });
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (first.partial !== true) {
+        if (seq === homeReqSeqRef.current) {
+          setPartialHomeState((prev) => (prev?.scopeKey === scope ? null : prev));
+        }
+        return first;
+      }
+
+      if (seq === homeReqSeqRef.current && activeHomeScopeRef.current === scope) {
+        setPartialHomeState({ scopeKey: scope, data: first });
+      }
+
+      const full = await fetchHome(false, heroPool, dailyBatch, 'all', { signal });
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (full.partial === true) {
+        throw new Error('首页完整数据尚未就绪');
+      }
+      if (seq === homeReqSeqRef.current) {
+        setPartialHomeState((prev) => (prev?.scopeKey === scope ? null : prev));
+      }
+      return full;
+    },
     staleTime: 60_000,
-    placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === smartGroupsOwner ? prev : undefined),
+    retry: false,
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === smartGroupsOwner && prev?.partial !== true ? prev : undefined,
   });
+
+  const activePartialHome =
+    partialHomeState && partialHomeState.scopeKey === homeScopeKey ? partialHomeState.data : undefined;
+  const completeHome = !isPlaceholderData ? fullHome : undefined;
+  const home: HomeResponseData | undefined =
+    completeHome ?? activePartialHome ?? (isPlaceholderData ? fullHome : undefined);
+  const isPartialHome = Boolean(!completeHome && activePartialHome && home === activePartialHome);
+  const partialFullFailed = Boolean(isPartialHome && isError);
 
   const { data: smartGroups = [] } = useQuery({
     queryKey: ['smart-groups', smartGroupsOwner],
@@ -262,7 +354,7 @@ export const HomePage: React.FC = () => {
   }, [homeScrollKey]);
 
   useLayoutEffect(() => {
-    if (!home || scrollRestoredRef.current) return;
+    if (!home || isPartialHome || scrollRestoredRef.current) return;
     scrollRestoredRef.current = true;
     if (navigationType !== 'POP') return;
     let savedY = 0;
@@ -283,7 +375,7 @@ export const HomePage: React.FC = () => {
       window.cancelAnimationFrame(raf1);
       window.clearTimeout(t1);
     };
-  }, [home, homeScrollKey, navigationType]);
+  }, [home, isPartialHome, homeScrollKey, navigationType]);
 
 
   const rawHeroes = home?.hero?.length ? home.hero : home?.banners ?? [];
@@ -405,11 +497,11 @@ export const HomePage: React.FC = () => {
     navigate(`/play/${item.id}?t=${pos}`);
   };
   const heroPoolActive = Boolean(heroPool.pstate || heroPool.pyear_from || heroPool.ptag || heroPool.pmin_score);
-  const emptySetup = home && (home.is_empty_setup || (
+  const emptySetup = home && (home.is_empty_setup || (!isPartialHome && (
     !home.libraries?.length && !home.content_categories?.length && !rawHeroes.length && !home.latest?.length
     && !home.continue?.length && !home.recommend?.length && !home.rows?.some(row => row.items.length)
-  ));
-  useHomeWarmup(Boolean(home && !emptySetup && !transport.isDemoMode()), artworkAccountScope);
+  )));
+  useHomeWarmup(Boolean(home && !isPartialHome && !emptySetup && !transport.isDemoMode()), artworkAccountScope);
   const hasRenderedHero = Boolean(!emptySetup && orderedModules.includes('hero') && rawHeroes.length > 0);
 
   useEffect(() => {
@@ -431,25 +523,75 @@ export const HomePage: React.FC = () => {
   }, [hasRenderedHero, nextPoster, poolOpen]);
 
   const handleRefreshHero = async () => {
+    const targetKey = homeQueryKey;
+    const targetScope = homeScopeKey;
+    heroRefreshAbortRef.current?.abort();
+    const controller = new AbortController();
+    heroRefreshAbortRef.current = controller;
+    const seq = ++homeReqSeqRef.current;
+    setRefreshingHero(true);
     try {
-      const fresh = await fetchHome(true, heroPool, dailyBatch, 'all');
-      qc.setQueryData(['home', smartGroupsOwner, heroPool, dailyBatch], fresh);
+      await qc.cancelQueries({ queryKey: targetKey });
+      const fresh = await fetchHome(true, heroPool, dailyBatch, 'all', { signal: controller.signal });
+      if (
+        controller.signal.aborted ||
+        seq !== homeReqSeqRef.current ||
+        activeHomeScopeRef.current !== targetScope
+      ) {
+        return;
+      }
+      if (fresh.partial === true) {
+        setPartialHomeState({ scopeKey: targetScope, data: fresh });
+        const full = await fetchHome(false, heroPool, dailyBatch, 'all', { signal: controller.signal });
+        if (
+          controller.signal.aborted ||
+          seq !== homeReqSeqRef.current ||
+          activeHomeScopeRef.current !== targetScope
+        ) {
+          return;
+        }
+        if (full.partial !== true) {
+          qc.setQueryData<HomeResponseData>(targetKey, full);
+          setPartialHomeState((prev) => (prev?.scopeKey === targetScope ? null : prev));
+        }
+      } else {
+        qc.setQueryData<HomeResponseData>(targetKey, fresh);
+        setPartialHomeState((prev) => (prev?.scopeKey === targetScope ? null : prev));
+      }
       setReplay((n) => n + 1);
       setHeroIdx(0);
-    } catch {
-      pushToast('暂时无法更换推荐，请稍后再试', 'danger');
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
+      if (seq === homeReqSeqRef.current && activeHomeScopeRef.current === targetScope) {
+        pushToast('暂时无法更换推荐，请稍后再试', 'danger');
+      }
+    } finally {
+      if (heroRefreshAbortRef.current === controller) {
+        heroRefreshAbortRef.current = null;
+        setRefreshingHero(false);
+      }
     }
   };
 
   const handleShuffleDaily = async () => {
     if (shufflingDaily || transport.isDemoMode()) return;
     const nextBatch = (dailyBatch + 1) % 1000;
+    const reqScope = homeScopeKey;
+    const targetOwner = smartGroupsOwner;
+    const targetPool = heroPool;
+    const targetBatch = dailyBatch;
     setShufflingDaily(true);
     try {
       const pack = await fetchDailyDecksV1('all', nextBatch, 12);
-      const base = qc.getQueryData<typeof home>(['home', smartGroupsOwner, heroPool, dailyBatch]) ?? home;
-      if (base) {
-        qc.setQueryData<typeof home>(['home', smartGroupsOwner, heroPool, nextBatch], {
+      if (activeHomeScopeRef.current !== reqScope) return;
+      const base = qc.getQueryData<HomeResponseData>(['home', targetOwner, targetPool, targetBatch]) ?? completeHome;
+      if (base && base.partial !== true) {
+        qc.setQueryData<HomeResponseData>(['home', targetOwner, targetPool, nextBatch], {
           ...base,
           recommend: pack.recommend ?? base.recommend,
           daily_decks: pack.decks ?? base.daily_decks,
@@ -463,7 +605,9 @@ export const HomePage: React.FC = () => {
         // ignore storage quota errors
       }
     } catch {
-      pushToast('切换推荐失败，请稍后重试', 'danger');
+      if (activeHomeScopeRef.current === reqScope) {
+        pushToast('切换推荐失败，请稍后重试', 'danger');
+      }
     } finally {
       setShufflingDaily(false);
     }
@@ -698,11 +842,12 @@ export const HomePage: React.FC = () => {
           <GlassCapsule
             size="sm"
             edgeLight
+            disabled={refreshingHero || (isPartialHome && isFetching)}
             onClick={() => void handleRefreshHero()}
             title="刷新随机推荐池"
             className="!bg-black/35 backdrop-blur-md max-sm:!px-2 max-sm:!gap-1"
           >
-            <Wand2 className={`w-3.5 h-3.5 text-[var(--ink)] ${isFetching ? 'animate-spin motion-reduce:animate-none' : ''}`} />
+            <Wand2 className={`w-3.5 h-3.5 text-[var(--ink)] ${isFetching || refreshingHero ? 'animate-spin motion-reduce:animate-none' : ''}`} />
             换一批
           </GlassCapsule>
         </div>
@@ -1365,7 +1510,7 @@ export const HomePage: React.FC = () => {
       </section>
     ) : null,
 
-    recommend: (
+    recommend: isPartialHome && !(home?.recommend?.length) && !(home?.daily_decks?.length) ? null : (
       <section className="max-sm:[&>div:first-child]:flex-wrap max-sm:[&>div:first-child>div]:max-w-full">
         <SectionHeader
           title="每日推荐"
@@ -1544,9 +1689,32 @@ export const HomePage: React.FC = () => {
         )
       ) : (
         /* 按用户在「外观与标题模板」中编排的顺序渲染首页模块 */
-        orderedModules.map((key) => (
-          <React.Fragment key={key}>{sections[key] || null}</React.Fragment>
-        ))
+        <>
+          {orderedModules.map((key) => (
+            <React.Fragment key={key}>{sections[key] || null}</React.Fragment>
+          ))}
+          {partialFullFailed ? (
+            <section className="glass-card p-5 flex flex-wrap items-center justify-between gap-3 text-sm">
+              <div className="space-y-1">
+                <div className="font-semibold text-[var(--text-primary)]">其余首页内容暂时加载失败</div>
+                <p className="text-xs text-[var(--text-dim)]">
+                  已保留首屏内容，可点击重试继续加载片库、分组与每日推荐
+                </p>
+              </div>
+              <PrimaryCta size="sm" disabled={isFetching} onClick={() => void refetch()}>
+                {isFetching ? '重试中…' : '重试加载完整首页'}
+              </PrimaryCta>
+            </section>
+          ) : isPartialHome ? (
+            <section aria-label="正在加载其余首页内容" className="space-y-4">
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-4">
+                {Array.from({ length: 6 }).map((_, i) => (
+                  <SkeletonBlock key={i} className="aspect-[116/164]" />
+                ))}
+              </div>
+            </section>
+          ) : null}
+        </>
       )}
     </div>
   );

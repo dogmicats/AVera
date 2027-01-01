@@ -30,6 +30,12 @@ const mem: Map<string, CacheMeta> = new Map();
 const CAP: number = 80;
 let baseDir: string = '';
 let session: string = '';
+const sessionListeners: Set<() => void> = new Set();
+
+/** Registered once by the in-memory gallery image loader. */
+export function onPageSessionChange(listener: () => void): void {
+  sessionListeners.add(listener);
+}
 
 /** Never put a URL, account name or bearer in a disk key. */
 export function pageSession(): string {
@@ -37,12 +43,18 @@ export function pageSession(): string {
 }
 
 export function bindPageSession(next: string, discardPrevious: boolean = false): void {
+  const changed: boolean = discardPrevious || next !== session;
   if (discardPrevious) {
     cacheClear();
   } else if (next !== session) {
     mem.clear();
   }
   session = next;
+  if (changed) {
+    sessionListeners.forEach((listener: () => void) => {
+      try { listener(); } catch (_err) { console.info('[AVera] view already detached'); }
+    });
+  }
 }
 
 /** 在 EntryAbility.onCreate 里调一次，之后读写才可用。 */
@@ -140,13 +152,14 @@ export function cachePut(key: string, body: string, ttlMs: number = 600000): voi
     }
   }
   const p: string = filePath(key);
-  const text: string = JSON.stringify(meta);
-  // 落盘放到下一轮事件循环：不占当前这一帧，写失败只是没有跨进程缓存
+  // The snapshot contains only scalar values. Defer encoding too so
+  // superseded entries and old sessions never serialize the response.
   setTimeout(() => {
     if (session !== meta.session || mem.get(key) !== meta) {
       return;
     }
     try {
+      const text: string = JSON.stringify(meta);
       const f = fs.openSync(p, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
       try {
         fs.writeSync(f.fd, text);

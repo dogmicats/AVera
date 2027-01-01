@@ -1141,6 +1141,8 @@
     "tools": [],
     "reason": "服务器接入、版本状态、安装包和升级操作只经各端原有身份检查与本人确认。助手不得领取安装包、配对、安排升级或回退。",
     "methods": [
+      "GET /api/user/update/harmony/{digest}",
+      "HEAD /api/user/update/harmony/{digest}",
       "GET /api/v1/update/client/android",
       "GET /api/v1/update/client/android/{digest}",
       "GET /api/v1/update/server",
@@ -1641,6 +1643,30 @@
       "GET /api/v1/feedback/reports/{report_id}",
       "POST /api/v1/pool/intake/dismiss",
       "POST /api/v1/pool/intake/batch"
+    ]
+  },
+  {
+    "subject": "挂载网盘的读取、整理与洗版授权",
+    "access": "owner",
+    "tools": [],
+    "reason": "由管理员按库设置并确认，助手不能代办读取、写入或处置文件。",
+    "methods": [
+      "GET /api/v1/cloud-permissions/{key}",
+      "PUT /api/v1/cloud-permissions/{key}",
+      "GET /api/v1/cloud-permissions/{key}/sources",
+      "POST /api/v1/cloud-permissions/{key}/prepare",
+      "POST /api/v1/cloud-permissions/{key}/read",
+      "GET /api/v1/cloud-permissions/{key}/wash",
+      "POST /api/v1/cloud-permissions/{key}/wash"
+    ]
+  },
+  {
+    "subject": "雷达封面候选恢复",
+    "access": "owner",
+    "tools": [],
+    "reason": "仅由已登录用户在预览时按需查找备选图片，不向助手开放。",
+    "methods": [
+      "POST /api/user/radar/cover-recovery"
     ]
   }
 ]

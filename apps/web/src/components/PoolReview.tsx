@@ -910,12 +910,13 @@ export const PoolReviewCover: React.FC<{
   swipe: boolean;
   canLoadImages: boolean;
   onOpenPreview?: (trigger: HTMLElement | null) => void;
+  onCopyNumber?: (number: string) => void;
   topLeft: React.ReactNode;
   topRight: React.ReactNode;
   bottomRight: React.ReactNode;
 }> = ({
   authKey, itemId, cover, number, fallbackHint, swipe, canLoadImages,
-  onOpenPreview, topLeft, topRight, bottomRight,
+  onOpenPreview, onCopyNumber, topLeft, topRight, bottomRight,
 }) => {
   const safePath = getSafePoolCoverPath(cover);
   const coverSig = `${authKey}|${itemId}|${safePath}`;
@@ -936,7 +937,21 @@ export const PoolReviewCover: React.FC<{
         <div className="pointer-events-none relative z-10 flex items-center justify-between gap-2 text-[11px] font-medium">
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
             {topLeft}
-            <span className="truncate font-mono text-[11px] text-[var(--ink)]">{number}</span>
+            {onCopyNumber ? (
+              <button
+                type="button"
+                title={`点击复制番号 ${number}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCopyNumber(number);
+                }}
+                className="pointer-events-auto truncate rounded-md px-1 py-0.5 font-mono text-[11px] text-[var(--ink)] hover:bg-white/10 cursor-pointer"
+              >
+                {number}
+              </button>
+            ) : (
+              <span className="truncate font-mono text-[11px] text-[var(--ink)]">{number}</span>
+            )}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             {bottomRight && <span className="shrink-0 text-[11px] text-[var(--text-dim)] tabular-nums">{bottomRight}</span>}
@@ -975,7 +990,21 @@ export const PoolReviewCover: React.FC<{
         <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">{topRight}</div>
       </div>
       <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex items-end justify-between gap-2 bg-linear-to-t from-[var(--bg-root)]/90 to-transparent px-3 pt-8 pb-2.5">
-        <strong className="truncate font-mono text-xs tracking-wide">{number}</strong>
+        {onCopyNumber ? (
+          <button
+            type="button"
+            title={`点击复制番号 ${number}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onCopyNumber(number);
+            }}
+            className="pointer-events-auto truncate rounded-md px-1 -ml-1 py-0.5 font-mono text-xs font-bold tracking-wide text-white hover:bg-white/15 hover:text-[var(--ink)] transition-colors cursor-pointer"
+          >
+            {number}
+          </button>
+        ) : (
+          <strong className="truncate font-mono text-xs tracking-wide">{number}</strong>
+        )}
         <span className="shrink-0 text-xs tabular-nums">{bottomRight}</span>
       </div>
     </div>

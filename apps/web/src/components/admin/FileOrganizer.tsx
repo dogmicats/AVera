@@ -42,6 +42,7 @@ type Options = {
   avatars: boolean;
   subtitle_copy: boolean;
   updated_at: string;
+  cloud?: boolean;
 };
 
 type Row = {
@@ -131,6 +132,10 @@ const PRIMARY_CLS =
 const CARD_CLS = 'glass-card rounded-2xl p-4 sm:p-5 space-y-4 min-w-0';
 const MUTED_CLS = 'text-xs text-[var(--text-dim)] leading-relaxed';
 const PAGE = 30;
+const LOCAL_ORGANIZE_MODES = ['move', 'rename', 'hardlink', 'copy'] as const;
+const CLOUD_ORGANIZE_MODES = ['move', 'rename'] as const;
+
+const isCloudModeAllowed = (mode: string) => mode === 'keep' || mode === 'rename' || mode === 'move';
 
 const selectable = (row: Row) => row.files.length > 0;
 
@@ -167,7 +172,11 @@ export function FileOrganizer({ work = '', exportOnly = false }: { work?: string
   };
 
   const choose = (lib: Options) => {
-    const next = lib.updated_at ? lib : { ...lib, mode: 'keep' };
+    const base = lib.updated_at ? lib : { ...lib, mode: 'keep' };
+    const next = base.cloud ? {
+      ...base, mode: isCloudModeAllowed(base.mode) ? base.mode : 'keep',
+      auto_on_tier0: false, cleanup_empty_dirs: false, subtitle_copy: false, update_mode: 'missing',
+    } : base;
     setDraft(next);
     setOnly(exportOnly || next.mode === 'keep');
     setDirty(false);
@@ -210,10 +219,12 @@ export function FileOrganizer({ work = '', exportOnly = false }: { work?: string
     if (!draft) return;
     if (goal === 'metadata') {
       setOnly(true);
-      patch({ mode: 'keep', write_nfo: true, write_images: true });
+      patch(draft.cloud ? { mode: 'keep' } : { mode: 'keep', write_nfo: true, write_images: true });
     } else {
       setOnly(false);
-      patch({ mode: draft.mode === 'keep' ? 'move' : draft.mode });
+      const nextMode =
+        draft.mode === 'keep' || (draft.cloud && !isCloudModeAllowed(draft.mode)) ? 'move' : draft.mode;
+      patch({ mode: nextMode });
     }
   };
 
@@ -238,16 +249,26 @@ export function FileOrganizer({ work = '', exportOnly = false }: { work?: string
 
   const save = async () => {
     if (!draft) return;
+    const payload =
+      draft.cloud && !isCloudModeAllowed(draft.mode) ? { ...draft, mode: 'keep' } : draft;
     if (
-      draft.auto_on_tier0 &&
-      draft.enabled &&
-      !window.confirm('允许新片刮削达标后按此规则自动整理？已有资料不会被自动覆盖。')
+      payload.auto_on_tier0 &&
+      payload.enabled &&
+      !window.confirm(
+        payload.cloud
+          ? '允许新入库影片刮削达标后按此规则自动整理？仅作用于新入库，不会自动全量整理存量，且受网盘高级权限约束。'
+          : '允许新片刮削达标后按此规则自动整理？已有资料不会被自动覆盖。',
+      )
     ) {
       return;
     }
-    const res = await saveOrganizerPolicy(draft.library_key, draft);
-    const saved = { ...draft, ...(res.policy as Partial<Options>) };
-    setLibs((rows) => rows.map((l) => (l.library_key === draft.library_key ? saved : l)));
+    const res = await saveOrganizerPolicy(payload.library_key, payload);
+    const savedRaw = { ...payload, ...(res.policy as Partial<Options>) };
+    const saved =
+      savedRaw.cloud && !isCloudModeAllowed(savedRaw.mode)
+        ? { ...savedRaw, mode: 'keep' }
+        : savedRaw;
+    setLibs((rows) => rows.map((l) => (l.library_key === payload.library_key ? saved : l)));
     setDraft(saved);
     setDirty(false);
     reset();
@@ -387,7 +408,8 @@ export function FileOrganizer({ work = '', exportOnly = false }: { work?: string
                   {libs.map((l) => (
                     <option key={l.library_key} value={l.library_key}>
                       {l.library_name}
-                      {!l.eligible ? '（当前只读，仅可预览）' : ''}
+                      {l.cloud ? '（网盘挂载）' : ''}
+                      {!l.eligible ? (l.cloud ? '（未授权写入）' : '（当前只读，仅可预览）') : ''}
                     </option>
                   ))}
                 </select>
@@ -424,10 +446,20 @@ export function FileOrganizer({ work = '', exportOnly = false }: { work?: string
                 <Link to="/admin?tab=sources" className="text-amber-300 font-medium hover:underline shrink-0">
                   当前为只读（仅可模拟预览）· 去片源目录开启写回 →
                 </Link>
+              ) : draft.cloud ? (
+                <span className="text-[var(--ink)] font-medium shrink-0">
+                  ✓ 已开启写回许可（实际写回受网盘高级权限约束）
+                </span>
               ) : (
                 <span className="text-emerald-300 font-medium shrink-0">✓ 已开启写回权限，可预览并执行</span>
               )}
             </div>
+
+            {draft.cloud ? (
+              <div className="rounded-xl bg-[var(--bg-raised)] border border-[var(--stroke-hi)] px-3 py-2 text-xs text-[var(--gold)] leading-relaxed break-words">
+                当前为网盘挂载片库，所有整理与写回均受「片源目录 → 网盘高级权限」约束：仅允许保持原样、仅重命名或移动归档，不支持本地完整复制、同盘硬链接及自动全量整理；自动整理仅针对新入库影片生效。
+              </div>
+            ) : null}
 
             {/* 二选一核心目标卡片 */}
             <div className="grid gap-3 md:grid-cols-2">
@@ -448,7 +480,9 @@ export function FileOrganizer({ work = '', exportOnly = false }: { work?: string
                   {isMetadataGoal && <span className="text-[11px] font-bold text-[var(--ink)]">当前选择</span>}
                 </div>
                 <p className={MUTED_CLS}>
-                  只在原视频旁边补齐 NFO、海报、剧照等文件，最安全，不影响正在做种或已有目录结构。
+                  {draft.cloud
+                    ? '只在原视频旁边补齐 NFO、海报、剧照等文件，不动视频位置与文件名；实际写回受网盘高级权限约束。'
+                    : '只在原视频旁边补齐 NFO、海报、剧照等文件，最安全，不影响正在做种或已有目录结构。'}
                 </p>
               </button>
 
@@ -469,7 +503,9 @@ export function FileOrganizer({ work = '', exportOnly = false }: { work?: string
                   {!isMetadataGoal && <span className="text-[11px] font-bold text-[var(--ink)]">当前选择</span>}
                 </div>
                 <p className={MUTED_CLS}>
-                  按演员/番号/年份规则整理目录并重命名视频（同步处理同名字幕），可选移动、硬链接或复制。
+                  {draft.cloud
+                    ? '按演员/番号/年份规则整理目录并重命名视频（同步处理同名字幕），网盘挂载仅支持移动归档或仅重命名，且受网盘高级权限约束。'
+                    : '按演员/番号/年份规则整理目录并重命名视频（同步处理同名字幕），可选移动、硬链接或复制。'}
                 </p>
               </button>
             </div>
@@ -480,7 +516,7 @@ export function FileOrganizer({ work = '', exportOnly = false }: { work?: string
                 <div className="space-y-1.5">
                   <div className="text-xs font-medium text-[var(--text-dim)]">文件处理方式</div>
                   <div className="flex flex-wrap gap-2">
-                    {(['move', 'rename', 'hardlink', 'copy'] as const).map((mode) => (
+                    {(draft.cloud ? CLOUD_ORGANIZE_MODES : LOCAL_ORGANIZE_MODES).map((mode) => (
                       <button
                         key={mode}
                         type="button"
@@ -496,13 +532,17 @@ export function FileOrganizer({ work = '', exportOnly = false }: { work?: string
                     ))}
                   </div>
                   <p className={MUTED_CLS}>
-                    {draft.mode === 'hardlink'
-                      ? '同盘硬链接：原路径保留（不影响保种），新目录同时出现整理好的文件，零额外空间。'
-                      : draft.mode === 'copy'
-                        ? '复制归档：保留原件，会额外占用一倍磁盘空间。'
-                        : draft.mode === 'rename'
-                          ? '仅重命名：留在原文件夹，只规范视频和同名字幕的文件名。'
-                          : '移动归档：直接整理到规范目录结构，同时带走同名字幕。'}
+                    {draft.cloud
+                      ? draft.mode === 'rename'
+                        ? '仅重命名：留在原文件夹规范视频和同名字幕名称。网盘挂载不支持本地完整复制或同盘硬链接，且受网盘高级权限约束。'
+                        : '移动归档：直接整理到规范目录结构并带走同名字幕。网盘挂载不支持本地完整复制或同盘硬链接，且受网盘高级权限约束。'
+                      : draft.mode === 'hardlink'
+                        ? '同盘硬链接：原路径保留（不影响保种），新目录同时出现整理好的文件，零额外空间。'
+                        : draft.mode === 'copy'
+                          ? '复制归档：保留原件，会额外占用一倍磁盘空间。'
+                          : draft.mode === 'rename'
+                            ? '仅重命名：留在原文件夹，只规范视频和同名字幕的文件名。'
+                            : '移动归档：直接整理到规范目录结构，同时带走同名字幕。'}
                   </p>
                 </div>
 
@@ -583,10 +623,14 @@ export function FileOrganizer({ work = '', exportOnly = false }: { work?: string
             <div className="rounded-xl bg-[var(--bg-root)]/75 border border-[var(--stroke)] p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-medium text-[var(--text-primary)]">顺手保存哪些资料文件</span>
-                <span className={MUTED_CLS}>Emby / Jellyfin / Kodi 可直接识别</span>
+                <span className={MUTED_CLS}>
+                  {draft.cloud
+                    ? '实际写入受网盘高级权限中对应 NFO 与图片开关约束'
+                    : 'Emby / Jellyfin / Kodi 可直接识别'}
+                </span>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                {ATTACHMENT_FIELDS.map(([k, label]) => (
+                {ATTACHMENT_FIELDS.filter(([k]) => !draft.cloud || k !== 'subtitle_copy').map(([k, label]) => (
                   <label key={k} className="flex gap-2 text-sm items-center cursor-pointer">
                     <input
                       type="checkbox"
@@ -608,6 +652,7 @@ export function FileOrganizer({ work = '', exportOnly = false }: { work?: string
                 <label className="space-y-1">
                   <span className={MUTED_CLS}>遇到已有资料时</span>
                   <select
+                    disabled={draft.cloud}
                     value={draft.update_mode}
                     className={INPUT_CLS}
                     onChange={(e) => patch({ update_mode: e.target.value })}
@@ -642,6 +687,14 @@ export function FileOrganizer({ work = '', exportOnly = false }: { work?: string
                 />
               </label>
               <div className="space-y-2 pt-1 text-sm">
+                {draft.cloud ? (
+                  <label className="flex items-start gap-2 cursor-pointer">
+                    <input type="checkbox" disabled={!draft.eligible} checked={draft.enabled}
+                      onChange={(e) => patch({ enabled: e.target.checked, auto_on_tier0: false })} />
+                    <span>启用本库的整理规则。手动执行需先预览确认，洗版后的自动整理请在「网盘高级权限」中单独开启。已有资料会保留。</span>
+                  </label>
+                ) : (
+                  <>
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
@@ -657,8 +710,14 @@ export function FileOrganizer({ work = '', exportOnly = false }: { work?: string
                     disabled={!draft.eligible}
                     onChange={(e) => patch({ enabled: e.target.checked, auto_on_tier0: e.target.checked })}
                   />
-                  <span>新片刮削达标后自动按本页规则整理（不会自动覆盖旧资料）</span>
+                  <span>
+                    {draft.cloud
+                      ? '新入库影片刮削达标后自动按本页规则整理（仅作用于新入库，不会自动全量整理存量，且受网盘高级权限约束）'
+                      : '新片刮削达标后自动按本页规则整理（不会自动覆盖旧资料）'}
+                  </span>
                 </label>
+                  </>
+                )}
               </div>
             </details>
           </section>

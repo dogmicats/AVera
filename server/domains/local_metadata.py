@@ -21,13 +21,13 @@ _JUNK_CONTAINER_TITLE_RE = None
 def extract_container_metadata(file_path: str) -> dict[str, str]:
     """Read embedded container tags (title/artist/album/comment) from a local video via ffprobe (zero network)."""
     import re
-    import subprocess
 
     p = Path(file_path or "")
     if not p.is_file():
         return {}
     try:
-        proc = subprocess.run(
+        from server.media import isolated_run
+        proc = isolated_run.run(
             [
                 "ffprobe",
                 "-v",

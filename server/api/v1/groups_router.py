@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -160,31 +161,24 @@ def build_groups_router() -> APIRouter:
         all_meta = get_all_content_type_meta()
         all_meta.pop("cn_studio", None)  # The existing `cn` UI entry includes this precise storage type.
         counts: dict[str, int] = {k: 0 for k in all_meta}
+        # Count each work once, including when multiple files are permitted.
+        # Normalize the small set of distinct raw keys, not the full catalog.
+        clauses, args = [], []
+        if hidden_ids:
+            clauses.append("id NOT IN (SELECT value FROM json_each(?))")
+            args.append(json.dumps(sorted(hidden_ids)))
+        if allowed_libs is not None:
+            clauses.append("id IN (SELECT item_id FROM catalog_sources WHERE library_key IN "
+                           "(SELECT value FROM json_each(?)))")
+            args.append(json.dumps(sorted(allowed_libs)))
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with ctx.db.catalog_db() as cconn:
-            allowed_iids: set[int] | None = None
-            if allowed_libs is not None:
-                if not allowed_libs:
-                    allowed_iids = set()
-                else:
-                    lks = sorted(allowed_libs)
-                    ph = ",".join("?" * len(lks))
-                    allowed_iids = {
-                        int(r["item_id"])
-                        for r in cconn.execute(
-                            f"SELECT DISTINCT item_id FROM catalog_sources WHERE library_key IN ({ph})",
-                            tuple(lks),
-                        ).fetchall()
-                    }
-            for r in cconn.execute("SELECT id, content_type FROM catalog_items").fetchall():
-                iid = int(r["id"])
-                if iid in hidden_ids:
-                    continue
-                if allowed_iids is not None and iid not in allowed_iids:
-                    continue
-                ct = normalize_content_type(r["content_type"] or "") or "jav"
+            for raw, count in cconn.execute(
+                    "SELECT content_type,count(*) FROM catalog_items" + where + " GROUP BY content_type", args):
+                ct = normalize_content_type(raw or "") or "jav"
                 if ct == "cn_studio":
                     ct = "cn"  # Compatibility: keep the existing studio category and its count.
-                counts[ct] = counts.get(ct, 0) + 1
+                counts[ct] = counts.get(ct, 0) + count
         items = [
             {
                 "key": k,

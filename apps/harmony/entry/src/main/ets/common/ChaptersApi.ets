@@ -941,7 +941,10 @@ async function ensureAiModeV1(session: AccountSession): Promise<boolean> {
   return isV1;
 }
 
+let aiStatusRevision: number = 0;
+
 export function syncAiStatusStorage(cfg: AiConfigData): void {
+  aiStatusRevision++;
   const configured: boolean = cfg.llm_configured === true;
   const paused: boolean = cfg.paused === true;
   AppStorage.setOrCreate<boolean>('amaneAiKnown', true);
@@ -949,6 +952,23 @@ export function syncAiStatusStorage(cfg: AiConfigData): void {
   AppStorage.setOrCreate<boolean>('amaneAiPaused', paused);
   AppStorage.setOrCreate<boolean>('amaneAiReady', configured && !paused);
   AppStorage.setOrCreate<string>('amaneAiModel', cfg.llm_model !== undefined ? cfg.llm_model : '');
+}
+
+/** The profile and settings badges do not display profile snapshots.
+ * Keep the editor's full read and its active profile selection independent. */
+export async function refreshAiStatus(): Promise<void> {
+  const session: AccountSession = Store.I.captureSession();
+  const revision: number = ++aiStatusRevision;
+  const raw: string = await httpGet(`${Store.I.user}/api/user/ai/config`, Store.I.token);
+  assertAiSession(session);
+  if (revision !== aiStatusRevision) { return; }
+  const data = JSON.parse(raw) as RawAiConfigResp;
+  if (data.ok === false || data.config === undefined) { throw new Error(apiErrMsg(data, '读取 AI 配置失败')); }
+  if (detectV1Config(data.config, Array.isArray(data.presets))) {
+    syncAiStatusStorage(buildV1ConfigData(data.config, []));
+  } else {
+    syncAiStatusStorage((JSON.parse(raw) as AiConfigResp).config);
+  }
 }
 
 export async function fetchAiConfig(): Promise<AiConfigData> {
@@ -1405,6 +1425,7 @@ export async function toggleLlmPause(paused: boolean): Promise<boolean> {
       if (res.ok === false) throw new Error(apiErrMsg(res, '切换暂停状态失败'));
     }
   }
+  aiStatusRevision++;
   AppStorage.setOrCreate<boolean>('amaneAiPaused', actualPaused);
   const configured: boolean = AppStorage.get<boolean>('amaneAiConfigured') === true;
   AppStorage.setOrCreate<boolean>('amaneAiReady', configured && !actualPaused);

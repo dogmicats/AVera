@@ -15,13 +15,13 @@ export interface CapabilityPluginInfo {
 
 export class AppConfig {
   static readonly CHANNEL: string = 'open';
-  static readonly APP_VERSION: string = '1.0.1';
+  static readonly APP_VERSION: string = '1.0.3';
   static readonly MIN_SERVER: string = '0.3.5';
   static readonly DEFAULT_AMANE: string = '';
   static readonly DEFAULT_USER: string = '';
   static readonly DEFAULT_WAN: string = '';
   static readonly DEFAULT_TOKEN: string = '';
-  static readonly BUILD_TIME: string = '2026-12-09';
+  static readonly BUILD_TIME: string = '2026-12-30';
 
   // 核心模块能力开关（默认全开；可通过 /api/v1/capabilities 动态调整）
   static ENABLE_ACTORS: boolean = true;

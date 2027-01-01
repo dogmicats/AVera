@@ -516,7 +516,8 @@ class PluginManager:
             """Generic RSS 2.0 / Atom XML feed reader for external subscription-source plugins."""
             import html as html_lib
             import xml.etree.ElementTree as ET
-            from server.db.canonical import normalize_number
+            from server.db.canonical import extract_version_tags, normalize_number
+            from server.ingest.pool import extract_all_numbers
 
             target = (url or "").strip()
             if not target.startswith(("http://", "https://")):
@@ -524,12 +525,17 @@ class PluginManager:
             with self._make_http_client(channel=channel, target_url=target, timeout=timeout) as cl:
                 resp = cl.get(target)
                 resp.raise_for_status()
+                upstream_health = (resp.headers.get("X-LTX-Health") or resp.headers.get("X-Feed-Health") or "").strip().lower()
+                if upstream_health == "verification_required":
+                    raise RuntimeError("上游源站浏览器验证已过期，请在本机运行续期工具后重试")
                 raw_xml = resp.text
 
             root = ET.fromstring(raw_xml.encode("utf-8", errors="ignore"))
             num_re = re.compile(number_regex, re.I) if (number_regex or "").strip() else None
             mag_re = re.compile(r"magnet:\?xt=urn:btih:[A-Za-z0-9]+[^\s\"'<>]*", re.I)
             ed2k_re = re.compile(r"ed2k://\|file\|[^|\"'<>\r\n]+\|\d+\|[A-Fa-f0-9]{32}\|/?", re.I)
+            img_ext_re = re.compile(r"^https?://[^\s\"'<>]+\.(?:jpe?g|png|webp)(?:\?[^\s\"'<>]*)?$", re.I)
+            size_gb_re = re.compile(r"(?:大小|体积)[：:]\s*(\d+(?:\.\d+)?)\s*GB", re.I)
 
             def _txt(el: Any, *tags: str) -> str:
                 for tg in tags:
@@ -551,35 +557,108 @@ class PluginManager:
                 desc = _txt(el, "description", "summary", "content", "encoded")
                 encoded = _txt(el, "encoded")
                 link = _txt(el, "link")
+                category = _txt(el, "category")
                 enclosures: list[str] = []
+                cover_url = ""
+                enc_bytes = 0
                 for sub in el:
                     tag_local = sub.tag.split("}")[-1]
                     if not link and tag_local == "link" and sub.attrib.get("href"):
                         link = str(sub.attrib.get("href") or "").strip()
-                    elif tag_local == "enclosure" and sub.attrib.get("url"):
-                        enclosures.append(str(sub.attrib.get("url") or "").strip())
+                    elif tag_local in ("enclosure", "thumbnail", "content") and sub.attrib.get("url"):
+                        u = str(sub.attrib.get("url") or "").strip()
+                        mime = str(sub.attrib.get("type") or "").strip().lower()
+                        if not cover_url and (mime.startswith("image/") or img_ext_re.match(u)):
+                            cover_url = u
+                        else:
+                            enclosures.append(u)
+                        if not enc_bytes and sub.attrib.get("length"):
+                            try:
+                                val = int(sub.attrib["length"])
+                                if val >= 50 * 1024 * 1024:
+                                    enc_bytes = val
+                            except (TypeError, ValueError):
+                                pass
                 guid = _txt(el, "guid", "id") or link or title
                 pub = _txt(el, "pubDate", "published", "updated")
+                clean_desc = html_lib.unescape(desc or encoded or "")
                 hay = html_lib.unescape(f"{title} {desc} {encoded} {link} {' '.join(enclosures)}")
                 matched_num = ""
                 if num_re is not None:
                     m = num_re.search(hay)
                     if m:
                         matched_num = normalize_number(m.group(1) if m.groups() else m.group(0))
+                if not matched_num and category:
+                    c_nums = extract_all_numbers(category)
+                    if len(c_nums) == 1:
+                        matched_num = c_nums[0]
+                if not matched_num:
+                    t_nums = extract_all_numbers(title)
+                    if t_nums:
+                        matched_num = t_nums[0]
                 if not matched_num:
                     matched_num = normalize_number(title)
-                    if matched_num and not re.search(r"[A-Z]{2,6}-\d{2,5}|FC2-PPV-\d{5,8}", matched_num):
+                    if matched_num and not re.search(r"(?:\d{1,3}[A-Z]{2,7}|[A-Z]{2,6})-\d{2,5}|FC2-PPV-\d{5,8}|HEYZO-\d{3,5}", matched_num):
                         matched_num = ""
                 links_found = list(dict.fromkeys([*mag_re.findall(hay), *ed2k_re.findall(hay)]))
-                items_out.append({
-                    "title": title,
+
+                # Parse optional structured discovery metadata from description lines
+                actors: list[str] = []
+                studio = ""
+                release_date = ""
+                explicit_tags: list[str] = []
+                file_size = enc_bytes
+                for raw_line in clean_desc.splitlines():
+                    line = raw_line.strip()
+                    if line.startswith(("女优：", "女优:", "演员：", "演员:")):
+                        raw_act = line.split("：", 1)[-1] if "：" in line else line.split(":", 1)[-1]
+                        actors = [a.strip() for a in re.split(r"[/,、，]", raw_act) if a.strip()][:16]
+                    elif line.startswith(("片商：", "片商:", "厂商：", "厂商:")):
+                        studio = (line.split("：", 1)[-1] if "：" in line else line.split(":", 1)[-1]).strip()[:120]
+                    elif line.startswith(("发行日：", "发行日:", "日期：", "日期:")):
+                        dm = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", line)
+                        if dm:
+                            release_date = dm.group(1)
+                    elif line.startswith(("版本：", "版本:")):
+                        raw_vt = line.split("：", 1)[-1] if "：" in line else line.split(":", 1)[-1]
+                        explicit_tags.extend(t.strip() for t in re.split(r"[/,、，\s]+", raw_vt) if t.strip())
+                if not file_size:
+                    sm = size_gb_re.search(clean_desc)
+                    if sm:
+                        try:
+                            file_size = int(float(sm.group(1)) * (1024 ** 3))
+                        except (TypeError, ValueError):
+                            file_size = 0
+                vtags = list(dict.fromkeys([*explicit_tags, *extract_version_tags(f"{title} {clean_desc}")]))[:16]
+
+                clean_title = title
+                if matched_num and clean_title.upper().startswith(matched_num.upper() + " "):
+                    stripped = clean_title[len(matched_num):].strip()
+                    if stripped:
+                        clean_title = stripped
+
+                row_out: dict[str, Any] = {
+                    "title": clean_title,
                     "description": desc,
                     "link": link,
                     "guid": guid,
                     "pub_date": pub,
                     "number": matched_num,
                     "links": links_found,
-                })
+                }
+                if cover_url:
+                    row_out["cover"] = cover_url
+                if actors:
+                    row_out["actors"] = actors
+                if studio:
+                    row_out["studio"] = studio
+                if release_date:
+                    row_out["release_date"] = release_date
+                if file_size > 0:
+                    row_out["file_size"] = file_size
+                if vtags:
+                    row_out["version_tags"] = vtags
+                items_out.append(row_out)
             return items_out
 
         def query_catalog_status(canonical_keys: list[str]) -> dict[str, dict[str, Any]]:
@@ -801,7 +880,7 @@ class PluginManager:
             sid = str(source_id or "").strip()
             if not _SLUG_RE.fullmatch(sid) or not callable(sniff_fn):
                 raise ValueError("资源嗅探来源需要有效的 source_id 与 sniff_fn")
-            if sid in ("javdb", "javbus", "sukebei"):
+            if sid in ("javdb", "javbus", "sukebei", "bt4g"):
                 raise ValueError(f"不能覆盖内置嗅探来源：{sid}")
             if self.sniffer is None:
                 return

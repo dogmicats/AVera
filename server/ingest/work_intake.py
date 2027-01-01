@@ -13,7 +13,7 @@ from server.db.connection import utc_now_iso
 from server.domains.radar_shelf import number_key
 from server.ingest import work_records as works
 from server.ingest import work_index
-from server.ingest.work_cards import index, denied_keys
+from server.ingest.work_cards import indexed_read, denied_keys
 
 
 _ISSUES = """FROM work_unresolved i LEFT JOIN work_issue_details d
@@ -31,8 +31,7 @@ def _rev(uid, row):
 
 
 def _sources(c, uid):
-    return c.execute("SELECT channel,origin,canonical_key,last_seen FROM work_origins WHERE user_id=? "
-                     "ORDER BY channel,origin,canonical_key", (uid,))
+    return c.execute("SELECT channel,origin,canonical_key,last_seen FROM work_origins WHERE user_id=?", (uid,))
 
 
 def source_groups(c, uid, view):
@@ -246,10 +245,8 @@ def extract_intake_candidates(title: str, raw_suggested: str = "") -> list[str]:
 def describe(ctx, uid, offset, limit, *, kind="all"):
     if kind not in ("all", "single", "multi", "none"):
         raise ValueError("无效的核对类型。")
-    with ctx.db.user_db() as c:
-        c.execute("BEGIN")
+    with indexed_read(ctx.pool, uid) as (c, view):
         can = works.can_archive(works.account(c, uid))
-        view = index(ctx.pool, c, uid)
         rows = c.execute(_COLUMNS + _ISSUES + " ORDER BY i.seen_at DESC,i.reference", (uid,)).fetchall()
         prepared = []
         counts = Counter()

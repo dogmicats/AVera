@@ -29,6 +29,7 @@ interface RadarMatch {
 }
 
 interface RadarItem {
+  coverRevision?: number;
   matches?: RadarMatch[];
   kind?: string;
   number: string;
@@ -42,9 +43,30 @@ interface RadarItem {
   owned: boolean;
   bucket: string;
   cover: string;
+  cover_alternatives?: string[];
   stills: string[];
   source: string;
 }
+interface CoverTrial {
+  winner: string;
+  manual: boolean;
+  retryable: Set<string>;
+  previous?: string[];
+}
+interface CoverDecodeEvent {
+  width: number;
+  height: number;
+  componentWidth: number;
+  componentHeight: number;
+  loadingStatus: number;
+  contentWidth: number;
+  contentHeight: number;
+  contentOffsetX: number;
+  contentOffsetY: number;
+}
+
+interface CoverRecoveryReq { actor: string; number: string; }
+interface CoverRecoveryResp { ok?: boolean; cover_alternatives?: string[]; }
 
 interface RadarSyncState {
   running: boolean;
@@ -104,6 +126,7 @@ interface CatalogueWork {
   number?: string;
   title?: string;
   release_date?: string;
+  released?: string;
   owned?: boolean;
   metadata_id?: number;
   poster?: string;
@@ -113,8 +136,46 @@ interface CatalogueWork {
 interface CatalogueResp {
   items?: CatalogueWork[];
   total?: number;
+  matched?: number;
   owned_count?: number;
   missing_count?: number;
+}
+
+@Component
+struct RadarCoverImage {
+  @Prop src: string = '';
+  @Prop spare: string = '';
+  onOk: (src: string) => void = (_src: string): void => {};
+  onFail: (src: string) => void = (_src: string): void => {};
+  @State private mounted: boolean = false;
+  private alive: boolean = true;
+  private gen: number = 0;
+  aboutToDisappear(): void { this.alive = false; this.gen++; }
+  private active(url: string, gen: number): boolean { return this.alive && this.mounted && gen === this.gen && url.length > 0 && (url === this.src || url === this.spare); }
+  private okCb(url: string): (event?: CoverDecodeEvent) => void {
+    const g: number = this.gen;
+    return (event?: CoverDecodeEvent): void => {
+      // Status 0 means bytes arrived. Only status 1 confirms a decoded image.
+      if (!this.active(url, g) || event === undefined || event.loadingStatus !== 1) { return; }
+      if (event.width > 0 && event.height > 0) { this.onOk(url); } else { this.onFail(url); }
+    };
+  }
+  private errCb(url: string): () => void { const g: number = this.gen; return (): void => { if (this.active(url, g)) { this.onFail(url); } }; }
+  build() {
+    Stack() {
+      if (this.mounted && this.spare.length > 0 && this.spare !== this.src) {
+        Image(this.spare).width('100%').aspectRatio(1.48).objectFit(ImageFit.Cover).onComplete(this.okCb(this.spare)).onError(this.errCb(this.spare))
+      }
+      if (this.mounted && this.src.length > 0) {
+        Image(this.src).width('100%').aspectRatio(1.48).objectFit(ImageFit.Cover).onComplete(this.okCb(this.src)).onError(this.errCb(this.src))
+      }
+    }
+    .width('100%').aspectRatio(1.48).backgroundColor(Theme.BG_RAISED)
+    .onVisibleAreaChange([0.0, 0.01], (_isVisible: boolean, ratio: number): void => {
+      const vis: boolean = ratio > 0;
+      if (this.mounted !== vis) { this.gen++; this.mounted = vis; }
+    })
+  }
 }
 
 /**
@@ -141,11 +202,29 @@ struct RadarPage {
   @State catalogueView: string = 'all';
   @State catalogueItems: CatalogueWork[] = [];
   @State catalogueTotal: number = 0;
+  @State catalogueMatched: number = 0;
+  @State catalogueHasMore: boolean = false;
   @State catalogueLoading: boolean = false;
+  @State catalogueLoadingMore: boolean = false;
+  @State catalogueError: string = '';
   @State tabCounts: RadarTabCounts = {};
   @State items: RadarItem[] = [];
   @State noiseItems: RadarItem[] = [];
   @State noiseCount: number = 0;
+  @State failedCovers: string[] = [];
+  // Preserve reactive invalidation while avoiding one linear scan per candidate per card.
+  private nextCoverRevision: number = 0;
+  private activeCoverVersions: Set<number> = new Set<number>();
+  private failedIndex: Set<string> = new Set<string>();
+  private coverTrials: Map<number, CoverTrial> = new Map<number, CoverTrial>();
+  private recovering: Map<string, string[]> = new Map<string, string[]>();
+  private attemptedSources: Map<string, string[]> = new Map<string, string[]>();
+  @State coverRecoveryRev: number = 0;
+  private catalogueSeq: number = 0;
+  private catalogueSession: AccountSession | null = null;
+  private coverRecoveryGen: number = 0;
+  private recoveredCovers: Map<string, string[]> = new Map<string, string[]>();
+  private coverRecoveryTried: string[] = [];
   @State showNoise: boolean = false;
   @State previewItem: RadarItem | undefined = undefined;
   @State showShelf: boolean = false;
@@ -174,7 +253,11 @@ struct RadarPage {
     this.hiddenByLifecycle = false;
     this.pageActive = true;
     this.shelfHostActive = true;
-    if (this.syncSession(true) && wasHidden && (this.syncing || this.loading)) { this.load(); }
+    if (this.syncSession(true) && wasHidden) {
+      if (this.syncing || this.loading) { this.load(); }
+      if (this.showCatalogue && this.catalogueSession !== null && !Store.I.isSessionCurrent(this.catalogueSession)) { this.closeCatalogue(); }
+      else if (this.showCatalogue && (this.catalogueLoading || this.catalogueLoadingMore)) { this.fetchCatalogue(this.catalogueLoadingMore, true); }
+    }
   }
 
   onPageHide(): void {
@@ -193,6 +276,10 @@ struct RadarPage {
     }
     if (this.previewItem !== undefined) {
       this.previewItem = undefined;
+      return true;
+    }
+    if (this.showCatalogue) {
+      this.closeCatalogue();
       return true;
     }
     return false;
@@ -219,23 +306,47 @@ struct RadarPage {
     return '';
   }
 
+  private closeCatalogue(): void {
+    this.catalogueSeq++; this.showCatalogue = false; this.catalogueLoading = false; this.catalogueLoadingMore = false; this.catalogueSession = null;
+    this.catalogueActor = ''; this.catalogueView = 'all'; this.catalogueItems = [];
+    this.catalogueTotal = 0; this.catalogueMatched = 0; this.catalogueHasMore = false; this.catalogueError = '';
+  }
   private async openCatalogue(name: string, view: string = 'all'): Promise<void> {
-    if (name.length === 0) { return; }
-    this.catalogueActor = name;
-    this.catalogueView = view;
-    this.showCatalogue = true;
-    this.catalogueLoading = true;
+    if (name.length === 0 || !this.pageActive) { return; }
+    this.catalogueActor = name; this.catalogueView = view; this.showCatalogue = true;
+    await this.fetchCatalogue(false);
+  }
+  private async fetchCatalogue(append: boolean, resume: boolean = false): Promise<void> {
+    if (this.catalogueActor.length === 0 || !this.pageActive || !this.showCatalogue) { return; }
+    if (append && !resume && (this.catalogueLoading || this.catalogueLoadingMore || !this.catalogueHasMore)) { return; }
+    if (append && this.catalogueSession !== null && !Store.I.isSessionCurrent(this.catalogueSession)) { this.closeCatalogue(); return; }
+    const seq: number = ++this.catalogueSeq; const session: AccountSession = Store.I.captureSession();
+    const offset: number = append ? this.catalogueItems.length : 0;
+    this.catalogueError = '';
+    if (!append) {
+      this.catalogueSession = session; this.catalogueItems = []; this.catalogueTotal = 0;
+      this.catalogueMatched = 0; this.catalogueHasMore = false; this.catalogueLoadingMore = false; this.catalogueLoading = true;
+    } else { this.catalogueLoadingMore = true; }
     try {
-      const url: string = `${Store.I.user}/api/v1/radar/catalogue?name=${encodeURIComponent(name)}&view=${view}&offset=0&limit=40`;
+      const url: string = `${Store.I.user}/api/v1/radar/catalogue?name=${encodeURIComponent(this.catalogueActor)}&view=${encodeURIComponent(this.catalogueView)}&offset=${offset}&limit=40`;
       const raw: string = await httpGet(url, Store.I.token);
+      if (seq !== this.catalogueSeq || !this.showCatalogue || !this.pageActive || !Store.I.isSessionCurrent(session)) { return; }
       const data: CatalogueResp = JSON.parse(raw) as CatalogueResp;
-      this.catalogueItems = Array.isArray(data.items) ? data.items : [];
-      this.catalogueTotal = data.total !== undefined ? data.total : this.catalogueItems.length;
+      if (!Array.isArray(data.items)) { throw new Error('catalogue items missing'); }
+      const page: CatalogueWork[] = data.items;
+      const nextItems: CatalogueWork[] = append ? this.catalogueItems.concat(page) : page;
+      const matched: number = data.matched !== undefined ? data.matched : (data.total !== undefined ? data.total : nextItems.length);
+      this.catalogueItems = nextItems; this.catalogueMatched = matched;
+      this.catalogueTotal = data.total !== undefined ? data.total : matched;
+      this.catalogueHasMore = page.length > 0 && nextItems.length < matched;
     } catch (_err) {
-      this.catalogueItems = [];
-      this.catalogueTotal = 0;
+      if (seq !== this.catalogueSeq || !this.showCatalogue || !this.pageActive || !Store.I.isSessionCurrent(session)) { return; }
+      if (!append) { this.catalogueItems = []; this.catalogueTotal = 0; this.catalogueMatched = 0; this.catalogueHasMore = false; }
+      this.catalogueError = append ? '加载更多失败，请重试' : '目录加载失败，请重试';
     } finally {
-      this.catalogueLoading = false;
+      if (seq === this.catalogueSeq && this.showCatalogue && this.pageActive && Store.I.isSessionCurrent(session)) {
+        if (append) { this.catalogueLoadingMore = false; } else { this.catalogueLoading = false; }
+      }
     }
   }
 
@@ -271,7 +382,11 @@ struct RadarPage {
     this.stopPoll();
     this.syncing = false; this.syncScope = ''; this.syncState = undefined;
     this.follows = []; this.tabCounts = {}; this.items = []; this.noiseItems = [];
-    this.noiseCount = 0; this.showNoise = false; this.previewItem = undefined;
+    this.noiseCount = 0; this.showNoise = false; this.previewItem = undefined; this.failedCovers = [];
+    this.closeCatalogue();
+    this.coverTrials.clear(); this.recovering.clear();
+    this.activeCoverVersions.clear(); this.failedIndex.clear(); this.attemptedSources.clear();
+    this.coverRecoveryGen++; this.recoveredCovers.clear(); this.coverRecoveryTried = []; this.coverRecoveryRev = 0;
   }
 
   private flash(msg: string): void {
@@ -307,7 +422,7 @@ struct RadarPage {
     this.stopPoll();
     try {
       const reqId: number = this.isValidActorId(this.actorId) ? Math.floor(this.actorId) : 0;
-      const qs: string = `?tab=${encodeURIComponent(this.tab)}` + (reqId > 0 ? `&actor_id=${reqId}` : '');
+      const qs: string = `?tab=${encodeURIComponent(this.tab)}` + (reqId > 0 ? `&actor_id=${reqId}` : '') + '&compact=1';
       const raw: string = await httpGet(`${Store.I.user}/api/user/radar${qs}`, Store.I.token);
       if (!this.pageActive || seq !== this.reqSeq) { return; }
       if (!this.hasAccount() || !Store.I.isSessionCurrent(session)) { this.resetState(true, !this.hasAccount()); return; }
@@ -330,10 +445,10 @@ struct RadarPage {
         if (!matched) { this.selectedKey = ''; this.actorId = 0; }
       }
       this.tabCounts = data.tab_counts !== undefined ? data.tab_counts : {};
-      this.items = Array.isArray(data.items) ? data.items : [];
-      this.noiseItems = Array.isArray(data.noise_items) ? data.noise_items : [];
+      this.replaceCoverItems(Array.isArray(data.items) ? data.items : [], Array.isArray(data.noise_items) ? data.noise_items : []);
       this.noiseCount = Math.max(0, Number(data.noise_count || 0));
-      this.loadError = false;
+      this.reconcileCovers();
+    this.loadError = false;
       if (this.syncing && this.pageActive) {
         this.pollTimer = setTimeout(() => {
           if (this.pageActive && this.hasAccount() && Store.I.isSessionCurrent(session)) { this.load(); }
@@ -689,23 +804,266 @@ struct RadarPage {
     }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
   }
 
+  private imgUrl(raw: string): string {
+    const s: string = raw ? raw.trim() : '';
+    return s.length > 0 ? Store.I.imgPlain(s) : '';
+  }
+  private sourceCovers(it: RadarItem): string[] {
+    const rawList: string[] = [it.cover];
+    if (it.cover_alternatives) { for (let i: number = 0; i < it.cover_alternatives.length; i++) { rawList.push(it.cover_alternatives[i]); } }
+    if (it.stills) { for (let i: number = 0; i < it.stills.length; i++) { rawList.push(it.stills[i]); } }
+    return rawList;
+  }
+  private coverCandidates(it: RadarItem): string[] {
+    const rawList: string[] = this.sourceCovers(it);
+    const extra: string[] | undefined = this.coverRecoveryRev > 0 ? this.recoveredCovers.get(this.coverKey(it)) : undefined;
+    const trial: CoverTrial | undefined = it.coverRevision !== undefined ? this.coverTrials.get(it.coverRevision) : undefined;
+    if (trial !== undefined && trial.manual && extra !== undefined && extra !== trial.previous) {
+      // Do not queue an untried, freshly signed source behind 11 failed originals.
+      return extra.concat(rawList, trial.previous !== undefined ? trial.previous : []);
+    }
+    return extra !== undefined ? rawList.concat(extra) : rawList;
+  }
+  // ArkUI retains the original ForEach binding when its key is unchanged.
+  // Use a local revision, never the signed URL itself, as part of that key.
+  private replaceCoverItems(items: RadarItem[], noise: RadarItem[]): void {
+    const previous: Map<string, RadarItem> = new Map<string, RadarItem>();
+    this.items.concat(this.noiseItems).forEach((it: RadarItem) => {
+      previous.set(this.coverKey(it) || it.number, it);
+    });
+    const previewKey: string = this.previewItem !== undefined ? this.coverKey(this.previewItem) : '';
+    this.activeCoverVersions.clear();
+    items.concat(noise).forEach((it: RadarItem) => {
+      const key: string = this.coverKey(it);
+      const old: RadarItem | undefined = previous.get(key || it.number);
+      previous.delete(key || it.number);
+      let revision: number = 0;
+      if (old !== undefined && old.coverRevision !== undefined && old.number === it.number) {
+        const before: string[] = this.sourceCovers(old);
+        const after: string[] = this.sourceCovers(it);
+        if (before.length === after.length && after.every((raw: string, i: number) => raw === before[i])) {
+          revision = old.coverRevision;
+        }
+      }
+      if (revision === 0) { revision = ++this.nextCoverRevision; }
+      it.coverRevision = revision;
+      this.activeCoverVersions.add(revision);
+      if (key.length > 0 && key === previewKey && this.previewItem !== undefined &&
+        this.previewItem.coverRevision !== revision) { this.previewItem = it; }
+    });
+    if (this.previewItem !== undefined && this.previewItem.coverRevision !== undefined) {
+      this.activeCoverVersions.add(this.previewItem.coverRevision);
+    }
+    this.coverTrials.forEach((_trial: CoverTrial, revision: number) => {
+      if (!this.activeCoverVersions.has(revision)) { this.coverTrials.delete(revision); }
+    });
+    this.items = items;
+    this.noiseItems = noise;
+  }
+  // A renewed signature or a new source permits recovery again for this work.
+  // A polling response with unchanged candidates must not restart failed URLs.
+  private reconcileCovers(): void {
+    if (this.failedCovers.length === 0 && this.coverRecoveryTried.length === 0) { return; }
+    const visible: RadarItem[] = this.items.concat(this.noiseItems);
+    if (this.previewItem !== undefined) { visible.push(this.previewItem); }
+    const current: Set<string> = new Set<string>();
+    const keep: Set<string> = new Set<string>();
+    visible.forEach((item: RadarItem) => {
+      const base: string[] = this.sourceCovers(item);
+      base.forEach((raw: string) => { current.add(this.imgUrl(raw)); });
+      const trial: CoverTrial | undefined = item.coverRevision !== undefined ? this.coverTrials.get(item.coverRevision) : undefined;
+      if (trial !== undefined && trial.previous !== undefined) {
+        trial.previous.forEach((raw: string) => { current.add(this.imgUrl(raw)); });
+      }
+      const key: string = this.coverKey(item);
+      const tried: string[] | undefined = this.attemptedSources.get(key);
+      if (tried !== undefined && base.length === tried.length &&
+        base.every((raw: string, i: number) => raw === tried[i])) {
+        keep.add(key);
+        const extras: string[] | undefined = this.recoveredCovers.get(key);
+        if (extras !== undefined) { extras.forEach((raw: string) => { current.add(this.imgUrl(raw)); }); }
+      }
+    });
+    this.coverRecoveryTried = this.coverRecoveryTried.filter((key: string) => {
+      if (keep.has(key)) { return true; }
+      this.attemptedSources.delete(key);
+      this.recovering.delete(key);
+      this.recoveredCovers.delete(key);
+      return false;
+    });
+    const retained: string[] = this.failedCovers.filter((url: string) => current.has(url));
+    if (retained.length !== this.failedCovers.length) {
+      this.failedIndex = new Set<string>(retained);
+      this.failedCovers = retained;
+    }
+  }
+  private pickCover(it: RadarItem): string {
+    const rawList: string[] = this.coverCandidates(it);
+    const trial: CoverTrial | undefined = it.coverRevision !== undefined ? this.coverTrials.get(it.coverRevision) : undefined;
+    if (trial !== undefined && trial.winner.length > 0) { return trial.winner; }
+    for (let i: number = 0; i < rawList.length; i++) {
+      const u: string = this.imgUrl(rawList[i]);
+      if (u.length > 0 && (this.failedCovers.length === 0 || !this.failedIndex.has(u) ||
+        (trial !== undefined && trial.retryable.has(u)))) { return u; }
+    }
+    return '';
+  }
+  // The normal path only loads the primary. A failed primary (or deliberate
+  // retry) enables one distinct spare, never a fan-out to the whole gallery.
+  private spareCover(it: RadarItem): string {
+    if (it.coverRevision === undefined) { return ''; }
+    const trial: CoverTrial | undefined = this.coverTrials.get(it.coverRevision);
+    if (trial === undefined || trial.winner.length > 0) { return ''; }
+    const primary: string = this.pickCover(it);
+    const candidates: string[] = this.coverCandidates(it);
+    for (let i: number = 0; i < candidates.length; i++) {
+      const url: string = this.imgUrl(candidates[i]);
+      if (url.length > 0 && url !== primary && (!this.failedIndex.has(url) || trial.retryable.has(url))) { return url; }
+    }
+    return '';
+  }
+  private coverOkCb(item: RadarItem): (src: string) => void {
+    const session: AccountSession | undefined = this.boundSession;
+    const revision: number | undefined = item.coverRevision;
+    const attempt: CoverTrial | undefined = revision !== undefined ? this.coverTrials.get(revision) : undefined;
+    return (src: string): void => {
+      if (revision === undefined || session === undefined || !this.pageActive ||
+        !Store.I.isSessionCurrent(session) || !this.activeCoverVersions.has(revision) || src.length === 0) { return; }
+      const trial: CoverTrial | undefined = this.coverTrials.get(revision);
+      if (trial === undefined || (trial.manual && trial !== attempt) || trial.winner.length > 0) { return; }
+      if (src !== this.pickCover(item) && src !== this.spareCover(item)) { return; }
+      trial.winner = src;
+      this.coverRecoveryRev++;
+    };
+  }
+  private coverBusy(it: RadarItem): boolean {
+    return this.coverRecoveryRev > 0 && this.recovering.has(this.coverKey(it));
+  }
+  private retryCover(it: RadarItem): void {
+    const session: AccountSession | undefined = this.boundSession;
+    const revision: number | undefined = it.coverRevision;
+    if (session === undefined || revision === undefined || !Store.I.isSessionCurrent(session) ||
+      !this.pageActive || !this.activeCoverVersions.has(revision) || this.coverBusy(it) || this.pickCover(it).length > 0) { return; }
+    // Allow the exact sources of this revision only; no global failure reset.
+    const urls: Set<string> = new Set<string>();
+    const key: string = this.coverKey(it);
+    const previous: string[] | undefined = this.recoveredCovers.get(key);
+    const base: string[] = this.sourceCovers(it);
+    if (previous !== undefined) { base.push(...previous); }
+    base.forEach((raw: string) => { const url: string = this.imgUrl(raw); if (url.length > 0) { urls.add(url); } });
+    this.coverTrials.set(revision, { winner: '', manual: true, retryable: urls, previous: previous });
+    this.attemptedSources.delete(key);
+    this.coverRecoveryTried = this.coverRecoveryTried.filter((v: string) => v !== key);
+    this.coverRecoveryRev++;
+    this.recoverCover(it, session, true);
+  }
+  private markCoverFailed(src: string): void {
+    if (src.length === 0 || this.failedIndex.has(src)) { return; }
+    this.failedIndex.add(src);
+    this.failedCovers.push(src);
+  }
+  private workDate(cw: CatalogueWork): string {
+    const primary: string = typeof cw.release_date === 'string' ? cw.release_date.trim() : '';
+    return primary.length > 0 ? primary : (typeof cw.released === 'string' ? cw.released.trim() : '');
+  }
+  private pickStills(it: RadarItem): string[] {
+    if (!Array.isArray(it.stills)) { return []; }
+    const cover: string = this.pickCover(it);
+    const out: string[] = [];
+    for (let i: number = 0; i < it.stills.length; i++) {
+      const u: string = this.imgUrl(it.stills[i]);
+      if (u.length > 0 && u !== cover && (this.failedCovers.length === 0 || !this.failedIndex.has(u)) && out.indexOf(u) < 0) { out.push(u); }
+    }
+    return out;
+  }
+  private coverFailCb(item?: RadarItem): (src: string) => void {
+    const session: AccountSession | undefined = this.boundSession;
+    const revision: number | undefined = item !== undefined ? item.coverRevision : undefined;
+    const attempt: CoverTrial | undefined = revision !== undefined ? this.coverTrials.get(revision) : undefined;
+    return (src: string): void => {
+      if (src.length === 0 || session === undefined || !this.pageActive || !Store.I.isSessionCurrent(session)) { return; }
+      if (revision !== undefined) {
+        if (!this.activeCoverVersions.has(revision)) { return; }
+        let trial: CoverTrial | undefined = this.coverTrials.get(revision);
+        if (trial === undefined) {
+          trial = { winner: '', manual: false, retryable: new Set<string>() };
+          this.coverTrials.set(revision, trial);
+        }
+        if (trial.manual && trial !== attempt) { return; }
+        if (trial.winner.length > 0 && trial.winner !== src) { return; }
+        trial.winner = '';
+        if (trial.retryable.delete(src)) { this.coverRecoveryRev++; }
+      }
+      this.markCoverFailed(src);
+      if (item !== undefined && this.pickCover(item).length === 0) { this.recoverCover(item, session); }
+    };
+  }
+  private coverErrCb(src: string, item?: RadarItem): () => void {
+    const fn: (failed: string) => void = this.coverFailCb(item);
+    return (): void => { fn(src); };
+  }
+  private coverKey(it: RadarItem): string {
+    const a: string = it.actor_name ? it.actor_name.trim() : '';
+    const n: string = it.number ? it.number.trim() : '';
+    return a.length > 0 && n.length > 0 ? `${a}\u0000${n}` : '';
+  }
+  private async recoverCover(it: RadarItem, session: AccountSession, manual: boolean = false): Promise<void> {
+    const key: string = this.coverKey(it); if (key.length === 0 || this.attemptedSources.has(key)) { return; }
+    const base: string[] = this.sourceCovers(it); const seen: string[] = [];
+    for (let i: number = 0; i < base.length; i++) {
+      const u: string = this.imgUrl(base[i]); if (u.length > 0 && seen.indexOf(u) < 0) { seen.push(u); }
+    }
+    if (seen.length === 0 && !manual) { return; }
+    if (this.coverRecoveryTried.length >= 128) { const d: string | undefined = this.coverRecoveryTried.shift(); if (d !== undefined) { this.recoveredCovers.delete(d); this.attemptedSources.delete(d); this.recovering.delete(d); } }
+    this.attemptedSources.set(key, base);
+    this.recovering.set(key, base);
+    this.coverRecoveryRev++;
+    this.coverRecoveryTried.push(key); const gen: number = this.coverRecoveryGen; const req: CoverRecoveryReq = { actor: it.actor_name.trim(), number: it.number.trim() };
+    try {
+      const raw: string = await httpPost(`${Store.I.user}/api/user/radar/cover-recovery`, Store.I.token, JSON.stringify(req));
+      if (gen !== this.coverRecoveryGen || !this.pageActive || !Store.I.isSessionCurrent(session) || this.attemptedSources.get(key) !== base) { return; }
+      const data: CoverRecoveryResp = JSON.parse(raw) as CoverRecoveryResp; if (data.ok !== true || !Array.isArray(data.cover_alternatives)) { return; }
+      const fresh: string[] = [];
+      for (let i: number = 0; i < data.cover_alternatives.length && fresh.length < 8; i++) {
+        const rawCand: string = data.cover_alternatives[i]; const cand: string = typeof rawCand === 'string' ? rawCand.trim() : '';
+        if (!/^\/api\/v1\/media\/proxy\?[^\s\\#]+$/.test(cand)) { continue; }
+        const full: string = this.imgUrl(cand);
+        if (full.length > 0 && seen.indexOf(full) < 0 && !this.failedIndex.has(full)) { seen.push(full); fresh.push(cand); }
+      }
+      if (fresh.length > 0) { this.recoveredCovers.set(key, fresh); this.coverRecoveryRev++; }
+    } catch (_err) {
+      // The exhausted state remains visible. Do not loop on a failed provider.
+      if (gen === this.coverRecoveryGen && this.pageActive && Store.I.isSessionCurrent(session)) {
+        console.warn('[AVera] Radar image recovery unavailable');
+      }
+    } finally {
+      if (this.recovering.get(key) === base) {
+        this.recovering.delete(key);
+        this.coverRecoveryRev++;
+      }
+    }
+  }
   /** 双列画报级缺片卡片 */
   @Builder
   GalleryCard(it: RadarItem, isNoise: boolean) {
     Column({ space: 0 }) {
       Stack({ alignContent: Alignment.BottomStart }) {
-        if (it.cover.length > 0) {
-          Image(it.cover)
-            .width('100%')
-            .aspectRatio(1.48)
-            .objectFit(ImageFit.Cover)
-            .backgroundColor(Theme.BG_RAISED)
+        if (this.pickCover(it).length > 0) {
+          RadarCoverImage({ src: this.pickCover(it), spare: this.spareCover(it), onOk: this.coverOkCb(it), onFail: this.coverFailCb(it) })
         } else {
           Column() {
-            Text(it.number)
+            Text(this.coverCandidates(it).some((v: string) => !!v) ? it.number + ' · 图片暂时无法加载' : it.number)
               .fontSize(12)
               .fontWeight(FontWeight.Bold)
               .fontColor(Theme.TEXT_FAINT)
+            if (this.coverBusy(it)) {
+              Text('正在找备用图').fontSize(11).fontColor(Theme.TEXT_FAINT).margin({ top: 8 })
+            } else {
+              Button('重试图片').fontSize(11).fontColor(Theme.TEXT_FAINT).backgroundColor(Color.Transparent)
+                .border({ width: 1, color: Theme.TEXT_FAINT, radius: 13 }).height(26).padding({ left: 10, right: 10 }).margin({ top: 8 })
+                .onTouch((e: TouchEvent): void => { e.stopPropagation(); })
+                .onClick((): void => { this.retryCover(it); })
+            }
           }
           .width('100%')
           .aspectRatio(1.48)
@@ -1012,7 +1370,7 @@ struct RadarPage {
                 Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
                   ForEach(this.filterItems(this.items), (it: RadarItem) => {
                     this.GalleryCard(it, false)
-                  }, (it: RadarItem) => `ri-${it.number}-${it.state}-${this.selectedKey.length === 0 ? 0 : 1}`)
+                  }, (it: RadarItem) => `ri-${it.number}-${it.state}-${this.selectedKey.length === 0 ? 0 : 1}-${it.coverRevision}`)
                 }
                 .width('100%')
               }
@@ -1043,7 +1401,7 @@ struct RadarPage {
                     Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
                       ForEach(this.filterItems(this.noiseItems), (it: RadarItem) => {
                         this.GalleryCard(it, true)
-                      }, (it: RadarItem) => `rn-${it.number}-${it.state}-${this.selectedKey.length === 0 ? 0 : 1}`)
+                      }, (it: RadarItem) => `rn-${it.number}-${it.state}-${this.selectedKey.length === 0 ? 0 : 1}-${it.coverRevision}`)
                     }
                     .width('100%')
                   }
@@ -1092,28 +1450,38 @@ struct RadarPage {
                 .onClick(() => { this.previewItem = undefined; })
             }.width('100%')
 
-            if (this.previewItem.cover.length > 0) {
-              Image(this.previewItem.cover)
-                .width('100%')
-                .aspectRatio(1.48)
-                .objectFit(ImageFit.Cover)
-                .borderRadius(14)
+            if (this.previewItem && this.pickCover(this.previewItem).length > 0) {
+              RadarCoverImage({ src: this.pickCover(this.previewItem), spare: this.spareCover(this.previewItem), onOk: this.coverOkCb(this.previewItem), onFail: this.coverFailCb(this.previewItem) })
+                .width('100%').borderRadius(14).clip(true)
+            } else {
+              Column() {
+                Text('封面未能加载').fontSize(12).fontColor(Theme.TEXT_FAINT)
+                if (this.previewItem && this.coverBusy(this.previewItem)) {
+                  Text('正在找备用图').fontSize(11).fontColor(Theme.TEXT_FAINT).margin({ top: 8 })
+                } else if (this.previewItem) {
+                  Button('重试图片').fontSize(11).fontColor(Theme.TEXT_FAINT).backgroundColor(Color.Transparent)
+                    .border({ width: 1, color: Theme.TEXT_FAINT, radius: 13 }).height(26).padding({ left: 10, right: 10 }).margin({ top: 8 })
+                    .onTouch((e: TouchEvent): void => { e.stopPropagation(); })
+                    .onClick((): void => { if (this.previewItem) { this.retryCover(this.previewItem); } })
+                }
+              }.width('100%').aspectRatio(1.48).borderRadius(14).backgroundColor(Theme.BG_RAISED).justifyContent(FlexAlign.Center)
             }
             Text(this.previewItem.title)
               .fontSize(13)
               .fontColor(Theme.TEXT)
               .lineHeight(19.5)
               .width('100%')
-            if (this.previewItem.stills.length > 0) {
+            if (this.pickStills(this.previewItem).length > 0) {
               Scroll() {
                 Row({ space: 8 }) {
-                  ForEach(this.previewItem.stills, (u: string, idx: number) => {
+                  ForEach(this.pickStills(this.previewItem), (u: string) => {
                     Image(u)
                       .width(156)
                       .height(98)
                       .objectFit(ImageFit.Cover)
                       .borderRadius(9)
-                  }, (u: string, idx: number) => `rst-${idx}`)
+                      .onError(this.coverErrCb(u))
+                  }, (u: string) => `rst-${u}`)
                 }
               }
               .scrollable(ScrollDirection.Horizontal)
@@ -1185,7 +1553,7 @@ struct RadarPage {
                 Text('对比全网已知作品与库内已收清单')
                   .fontSize(11).fontColor(Theme.TEXT_DIM)
               }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-              Text('关闭').fontSize(13).fontColor(Theme.TEXT_DIM).onClick(() => { this.showCatalogue = false; })
+              Text('关闭').fontSize(13).fontColor(Theme.TEXT_DIM).onClick(() => { this.closeCatalogue(); })
             }.width('100%')
 
             Row({ space: 8 }) {
@@ -1203,6 +1571,11 @@ struct RadarPage {
             if (this.catalogueLoading) {
               Column() { LoadingProgress().width(24).height(24).color(Theme.ACCENT) }
                 .width('100%').height(140).justifyContent(FlexAlign.Center)
+            } else if (this.catalogueItems.length === 0 && this.catalogueError.length > 0) {
+              Column({ space: 10 }) {
+                Text(this.catalogueError).fontSize(12.5).fontColor(Theme.TEXT_DIM)
+                Text('重试').fontSize(12).fontWeight(FontWeight.Medium).fontColor(Theme.ACCENT).padding({ left: 14, right: 14, top: 6, bottom: 6 }).borderRadius(10).border({ width: 1, color: Theme.ACCENT }).onClick(() => { this.openCatalogue(this.catalogueActor, this.catalogueView); })
+              }.width('100%').padding({ top: 24, bottom: 24 }).alignItems(HorizontalAlign.Center)
             } else if (this.catalogueItems.length === 0) {
               Text('暂无目录记录').fontSize(12.5).fontColor(Theme.TEXT_DIM).padding({ top: 24, bottom: 24 })
             } else {
@@ -1219,8 +1592,8 @@ struct RadarPage {
                             .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
                             .backgroundColor(cw.owned === true ? '#2234D399' : '#22F59E0B')
                             .borderRadius(6)
-                          if (cw.release_date !== undefined && cw.release_date.length > 0) {
-                            Text(cw.release_date).fontSize(10).fontColor(Theme.TEXT_FAINT)
+                          if (this.workDate(cw).length > 0) {
+                            Text(this.workDate(cw)).fontSize(10).fontColor(Theme.TEXT_FAINT)
                           }
                         }
                         Text(cw.title || '').fontSize(12).fontColor(Theme.TEXT)
@@ -1230,12 +1603,27 @@ struct RadarPage {
                     .width('100%').padding(10).backgroundColor(Theme.CARD).borderRadius(10)
                     .onClick(() => {
                       if (cw.metadata_id !== undefined && cw.metadata_id > 0) {
-                        this.showCatalogue = false;
+                        this.closeCatalogue();
                         const dp: DetailParams = { id: cw.metadata_id };
                         router.pushUrl({ url: 'pages/DetailPage', params: dp });
                       }
                     })
                   }, (cw: CatalogueWork, idx: number) => `catw-${cw.number || idx}-${idx}`)
+                  if (this.catalogueLoadingMore) {
+                    Row({ space: 6 }) {
+                      LoadingProgress().width(16).height(16).color(Theme.ACCENT)
+                      Text('正在加载更多...').fontSize(12).fontColor(Theme.TEXT_DIM)
+                    }.width('100%').justifyContent(FlexAlign.Center).padding({ top: 8, bottom: 4 })
+                  } else if (this.catalogueError.length > 0) {
+                    Row({ space: 10 }) {
+                      Text(this.catalogueError).fontSize(12).fontColor(Theme.TEXT_DIM)
+                      Text('重试').fontSize(12).fontWeight(FontWeight.Medium).fontColor(Theme.ACCENT).padding({ left: 10, right: 10, top: 4, bottom: 4 }).borderRadius(10).border({ width: 1, color: Theme.ACCENT }).onClick(() => { this.fetchCatalogue(true); })
+                    }.width('100%').justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center).padding({ top: 8, bottom: 4 })
+                  } else if (this.catalogueHasMore) {
+                    Text(`加载更多 (${this.catalogueItems.length}/${this.catalogueMatched})`).fontSize(12).fontWeight(FontWeight.Medium).fontColor(Theme.ACCENT).padding({ left: 14, right: 14, top: 6, bottom: 6 }).borderRadius(10).border({ width: 1, color: Theme.ACCENT }).margin({ top: 4, bottom: 4 }).onClick(() => { this.fetchCatalogue(true); })
+                  } else {
+                    Text(`已加载全部 ${this.catalogueItems.length} 部`).fontSize(11).fontColor(Theme.TEXT_DIM).padding({ top: 6, bottom: 4 })
+                  }
                 }.width('100%')
               }.constraintSize({ maxHeight: 360 }).scrollBar(BarState.Off).width('100%')
             }
@@ -1247,7 +1635,7 @@ struct RadarPage {
           .onClick(() => {})
         }
         .width('100%').height('100%').backgroundColor('#8C000000')
-        .onClick(() => { this.showCatalogue = false; })
+        .onClick(() => { this.closeCatalogue(); })
       }
 
       if (this.showShelf) {

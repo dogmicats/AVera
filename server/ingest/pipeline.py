@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as dt
 import errno
 import json
+import logging
 import os
 import stat
 import threading
@@ -30,7 +31,7 @@ from server.ai.vision import VisionIntelligenceService
 from server.db.canonical import is_domain_companion, is_junk_ad_video
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.ingest.pool import SubscriptionPoolService
-from server.media.cloud_guard import is_library_cloud_mount
+from server.media.cloud_guard import configured_cloud_mount, is_library_cloud_mount
 from server.providers.fs_probe import PathState, probe_path
 from server.plugins.manager import PluginManager
 from server.providers.local_dir import LocalDirProvider, is_ignored_subdir, is_sidecar_video_file, safe_monitor_path
@@ -237,6 +238,11 @@ class AutoIngestPipeline:
         while not self._stop.is_set():
             try:
                 worked = self.process_next_pending()
+                if not worked and not self._stop.is_set() and hasattr(self, "cloud_wash_tick"):
+                    try:
+                        self.cloud_wash_tick()
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning("Cloud wash paused (%s)", type(exc).__name__)
                 if worked:
                     self.yield_to_playback()
                 if not self.playback_active():
@@ -537,9 +543,11 @@ class AutoIngestPipeline:
             recent = self._recent_jobs(uconn, st_f, lim, allowed, hidden, user_id)
             # Count identical error groups across ALL failed jobs so UI can offer "重试同类 (N)"
             err_group_counts: dict[str, int] = {}
-            for fr in uconn.execute(
+            # Only a returned failed job can expose a retry-group count.
+            failures = uconn.execute(
                 "SELECT last_error, stage_results_json FROM ingest_pipeline_jobs WHERE state = 'failed'"
-            ).fetchall():
+            ) if any(row["state"] == "failed" for row in recent) else ()
+            for fr in failures:
                 try:
                     fsr = json.loads(fr["stage_results_json"] or "{}")
                 except Exception:
@@ -580,17 +588,23 @@ class AutoIngestPipeline:
         cfg = self.get_config()
         try:
             with self.db.catalog_db() as cconn:
+                visible = []
                 for lr in cconn.execute(
                     "SELECT library_key, name, provider, root_path, config_json, last_scan_at FROM libraries ORDER BY id ASC"
-                ).fetchall():
+                ):
                     lkey = str(lr["library_key"])
                     if allowed is not None and lkey not in allowed:
                         continue
+                    lcfg = json.loads(lr["config_json"] or "{}")
+                    # Use the same guard inputs as get_cloud_mount_scope without
+                    # opening and decoding the entire library table for each row.
+                    is_cloud = bool(lkey) and configured_cloud_mount(lr["provider"], lr["name"], lr["root_path"], lcfg)
+                    visible.append((lkey, lr, lcfg, is_cloud))
+                metrics = self._monitor_metrics([key for key, _, _, cloud in visible if cloud])
+                for lkey, lr, lcfg, is_cloud in visible:
                     lname = str(lr["name"] or lkey)
                     lib_name_map[lkey] = lname
-                    lcfg = json.loads(lr["config_json"] or "{}")
                     provider = str(lr["provider"] or "local")
-                    is_cloud = is_library_cloud_mount(self.db, lkey)
                     local_iv = int(lcfg.get("auto_scan_interval_sec", cfg["auto_scan_interval_sec"]))
                     cloud_iv = int(cfg["cloud_watch_interval_sec"])
                     mode = "remote_api" if provider not in ("local", "strm") else ("cloud_adaptive_ring" if is_cloud else "local_realtime")
@@ -610,7 +624,7 @@ class AutoIngestPipeline:
                         "is_cloud_mount": is_cloud,
                         "auto_scan_interval_sec": local_iv if mode == "local_realtime" else 0,
                         "cloud_watch_interval_sec": cloud_iv if mode == "cloud_adaptive_ring" else 0,
-                        **(self._cloud_metrics(lkey) if is_cloud else {}),
+                        **metrics.get(lkey, {}),
                         "monitor_mode": mode,
                         "monitor_status": status,
                         "last_check_at": health.get("last_check_at", ""),
@@ -1473,15 +1487,30 @@ class AutoIngestPipeline:
         }
 
     def _cloud_metrics(self, key):
+        return self._monitor_metrics([key])[key]
+
+    def _monitor_metrics(self, keys):
+        if not keys:
+            return {}
+        raw = json.dumps(keys)
         with self.db.user_db() as conn:
-            total, hot, recent = conn.execute(
-                "SELECT count(*), sum(depth=0 OR is_hot OR pinned_hot), sum(last_checked_ts>=?) "
-                "FROM cloud_dir_index WHERE library_key=?", (time.time() - 86400, key)).fetchone()
-            pins = [r[0] for r in conn.execute("SELECT rel_path FROM cloud_dir_index WHERE library_key=? "
-                                              "AND pinned_hot=1 ORDER BY rel_path", (key,))]
-        return dict(indexed_dirs=total, hot_dirs=hot or 0, pinned_hot_dirs=pins,
-                    coverage_pct=round(100 * recent / total, 1) if total else 0.0,
-                    throttled=bool(self._monitor_health.get(key, {}).get("throttled")))
+            counts = {key: (total, hot, recent) for key, total, hot, recent in conn.execute(
+                "SELECT library_key,count(*),sum(depth=0 OR is_hot OR pinned_hot),sum(last_checked_ts>=?) "
+                "FROM cloud_dir_index WHERE library_key IN (SELECT value FROM json_each(?)) "
+                "GROUP BY library_key", (time.time() - 86400, raw))}
+            pins = {key: [] for key in keys}
+            for key, path in conn.execute(
+                    "SELECT library_key,rel_path FROM cloud_dir_index "
+                    "WHERE library_key IN (SELECT value FROM json_each(?)) AND pinned_hot=1 "
+                    "ORDER BY library_key,rel_path", (raw,)):
+                pins[key].append(path)
+        out = {}
+        for key in keys:
+            total, hot, recent = counts.get(key, (0, 0, 0))
+            out[key] = dict(indexed_dirs=total, hot_dirs=hot or 0, pinned_hot_dirs=pins[key],
+                            coverage_pct=round(100 * recent / total, 1) if total else 0.0,
+                            throttled=bool(self._monitor_health.get(key, {}).get("throttled")))
+        return out
 
     @staticmethod
     def _watch_name(name):
@@ -1734,12 +1763,22 @@ class AutoIngestPipeline:
             self.release_local_scan(key)
 
     def local_scan_status(self, key: str) -> dict[str, Any]:
-        # Store only safe, human-readable summaries, never raw filesystem exceptions.
+        return self.local_scan_statuses([key])[key]
+
+    def local_scan_statuses(self, keys: list[str]) -> dict[str, dict[str, Any]]:
+        if not keys:
+            return {}
+        prefix = "library_scan_result:"
         with self.db.user_db() as conn:
-            row = conn.execute("SELECT value_json FROM app_settings WHERE key=?",
-                               ("library_scan_result:" + key,)).fetchone()
+            rows = dict(conn.execute(
+                "SELECT key,value_json FROM app_settings WHERE key IN (SELECT value FROM json_each(?))",
+                (json.dumps([prefix + key for key in keys]),)))
+        return {key: self._local_scan_summary(key, rows.get(prefix + key)) for key in keys}
+
+    def _local_scan_summary(self, key: str, raw: str | None) -> dict[str, Any]:
+        # Store only safe, human-readable summaries, never raw filesystem exceptions.
         try:
-            saved = json.loads(row[0]) if row else {}
+            saved = json.loads(raw) if raw else {}
             if not isinstance(saved, dict):
                 saved = {}
         except (TypeError, ValueError):

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { QueuedImage } from '@/components/MemoryImage';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
@@ -222,7 +223,7 @@ const SafeGalleryImg: React.FC<{
   useEffect(() => setBroken(false), [src]);
   if (!src || broken) return <>{fallback}</>;
   return (
-    <img
+    <QueuedImage
       src={src}
       alt={alt}
       loading={loading}
@@ -1168,7 +1169,35 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   const actorsAbortRef = useRef<AbortController | null>(null);
   const revisionRef = useRef<string | null>(null);
   const loadedScopeRef = useRef<string | null>(null);
+  const [loadedScopeKey, setLoadedScopeKey] = useState<string | null>(null);
+  const loadedActorsScopeRef = useRef<string | null>(null);
+  const [loadedActorsScopeKey, setLoadedActorsScopeKey] = useState<string | null>(null);
   const failedBrowseRef = useRef<BrowseRunOpts | null>(null);
+
+  const normalizedQuery = useMemo(() => normalizeSelection(query), [query]);
+  const normalizedQueryKey = useMemo(() => JSON.stringify(normalizedQuery), [normalizedQuery]);
+  const effectiveBrowseSeed =
+    mode === 'overview' && view === 'featured' && featuredSeed > 0 ? featuredSeed : 0;
+  const currentBrowseScopeKey = useMemo(
+    () =>
+      JSON.stringify([
+        view,
+        mode,
+        normalizedQuery,
+        focus ?? '',
+        incognito,
+        effectiveBrowseSeed,
+      ]),
+    [view, mode, normalizedQuery, focus, incognito, effectiveBrowseSeed],
+  );
+  const currentActorsScopeKey = useMemo(
+    () => JSON.stringify([view, normalizedQueryKey, actorSort, incognito]),
+    [view, normalizedQueryKey, actorSort, incognito],
+  );
+  const isCurrentBrowseLoaded = Boolean(response) && loadedScopeKey === currentBrowseScopeKey;
+  const isBrowsePending = loading || (!isCurrentBrowseLoaded && !errorMessage);
+  const isCurrentActorsLoaded = Boolean(actorsResp) && loadedActorsScopeKey === currentActorsScopeKey;
+  const isActorsPending = actorsLoading || (!isCurrentActorsLoaded && !actorsError);
   const scrollYRef = useRef(initialSnapshot?.scrollY ?? 0);
   const overviewScrollRef = useRef(initialSnapshot?.overviewScrollY ?? 0);
   const anchorRef = useRef(initialSnapshot?.anchor);
@@ -1258,7 +1287,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
   }, [persistSnapshot]);
 
   React.useLayoutEffect(() => {
-    if (!response || loading || pendingRestoreScrollRef.current === null) return;
+    if (!response || !isCurrentBrowseLoaded || loading || pendingRestoreScrollRef.current === null) return;
     let top = pendingRestoreScrollRef.current;
     pendingRestoreScrollRef.current = null;
     const anchor = anchorRef.current;
@@ -1278,7 +1307,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
     }
     window.scrollTo({ top, behavior: 'instant' });
     scrollYRef.current = window.scrollY;
-  }, [response, loading]);
+  }, [response, isCurrentBrowseLoaded, loading]);
 
   const termMap = useMemo(() => {
     const map = new Map<string, Term>();
@@ -1303,6 +1332,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
     photosRef.current = [];
     revisionRef.current = null;
     loadedScopeRef.current = null;
+    setLoadedScopeKey(null);
     setPhotos([]);
     setResponse((prev) =>
       keepChrome && prev
@@ -1330,6 +1360,24 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
     setActivePhotoId(null);
     setFeedbackDiff(null);
   }, []);
+
+  const clearUnauthorizedGallery = useCallback(() => {
+    ++requestSeqRef.current;
+    ++actorsReqSeqRef.current;
+    browseAbortRef.current?.abort();
+    actorsAbortRef.current?.abort();
+    clearStaleResults();
+    loadedActorsScopeRef.current = null;
+    setLoadedActorsScopeKey(null);
+    setActorsResp(null);
+    setActorCards([]);
+    setLoading(false);
+    setLoadingMore(false);
+    setActorsLoading(false);
+    setActorsLoadingMore(false);
+    setActorsError('访问权限已更新，请重试。');
+    setErrorMessage('访问权限已更新，旧画面已清理，请重试或调整条件。');
+  }, [clearStaleResults]);
 
   const rebuildAuthorizedRefThumbs = useCallback(
     (res: BrowseResponse, activeRefs: readonly string[]): void => {
@@ -1443,9 +1491,6 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
             if (controller.signal.aborted || seq !== requestSeqRef.current) return;
           }
         }
-        if (seq === requestSeqRef.current) {
-          loadedScopeRef.current = scopeKey;
-        }
         if (seq !== requestSeqRef.current || controller.signal.aborted) return;
 
         if (opts.append) {
@@ -1475,12 +1520,15 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
               limit: PAGE_SIZE,
               append: false,
               nextMode: opts.nextMode,
+              seed: effectiveSeed,
               allowRevisionReset: false,
             });
             return;
           }
         }
 
+        loadedScopeRef.current = scopeKey;
+        setLoadedScopeKey(scopeKey);
         revisionRef.current = res.revision ?? '';
         setResponse(res);
         if (opts.append) {
@@ -1532,21 +1580,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
       } catch (err) {
         if (seq !== requestSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
         if (isPermissionError(err)) {
-          clearStaleResults();
-          if (opts.append && opts.allowRevisionReset !== false) {
-            persistSnapshot({ loadedCount: PAGE_SIZE, scrollY: 0 });
-            void runBrowse({
-              nextView: opts.nextView,
-              nextQuery: opts.nextQuery,
-              nextFocus: opts.nextFocus,
-              offset: 0,
-              limit: PAGE_SIZE,
-              append: false,
-              nextMode: opts.nextMode,
-              allowRevisionReset: false,
-            });
-            return;
-          }
+          clearUnauthorizedGallery();
           failedBrowseRef.current = opts;
           setErrorMessage('访问权限已更新，旧画面已清理，请重试或调整条件。');
         } else {
@@ -1560,11 +1594,10 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
         }
       }
     },
-    [incognito, rebuildAuthorizedRefThumbs, clearStaleResults, persistSnapshot],
+    [incognito, rebuildAuthorizedRefThumbs, clearStaleResults, clearUnauthorizedGallery, persistSnapshot],
   );
 
   // Trigger browse whenever view, normalized query, focus, mode, featuredSeed, or incognito changes.
-  const normalizedQueryKey = useMemo(() => JSON.stringify(normalizeSelection(query)), [query]);
   useEffect(() => {
     const limit = initialLimitRef.current;
     initialLimitRef.current = PAGE_SIZE;
@@ -1728,6 +1761,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
           limit: opts?.refreshLimit ?? Math.max(PAGE_SIZE, photos.length),
           append: false,
           nextMode: mode,
+          seed: effectiveBrowseSeed || undefined,
           feedbackCompare: opts?.feedbackCompare
             ? { ...opts.feedbackCompare, message: res.message || '' }
             : undefined,
@@ -1735,7 +1769,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
         return res;
       } catch (error) {
         if (isPermissionError(error)) {
-          clearStaleResults();
+          clearUnauthorizedGallery();
           setStatusNotice('查看权限已变化，请重新打开画廊。');
         } else {
           setStatusNotice('操作未完成，当前筛选已保留。请刷新后重试。');
@@ -1745,7 +1779,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
         setManaging(false);
       }
     },
-    [incognito, runBrowse, view, query, focus, photos.length, mode, clearStaleResults],
+    [incognito, runBrowse, view, query, focus, photos.length, mode, effectiveBrowseSeed, clearUnauthorizedGallery],
   );
 
   const handlePinCard = useCallback(
@@ -2043,7 +2077,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
           : '没有可继续核对的同模型索引。未分析的画面仍可在「未归类」浏览。';
       setReviewText(summary + (data.other_space ? ' 其他模型的旧索引已保留，需用对应模型核对。' : ''));
       if (data.tagged) await runBrowse({nextView:view,nextQuery:query,nextFocus:focus,
-        offset:0,limit:PAGE_SIZE,append:false,nextMode:mode});
+        offset:0,limit:PAGE_SIZE,append:false,nextMode:mode,seed:effectiveBrowseSeed || undefined});
     } catch {
       if (startSeq === requestSeqRef.current) setReviewText('暂时无法确认本批结果。请先刷新查看，不会自动重试。');
     } finally {
@@ -2112,6 +2146,13 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
       const controller = new AbortController();
       actorsAbortRef.current = controller;
       const seq = ++actorsReqSeqRef.current;
+      const scopeKey = currentActorsScopeKey;
+      if (!append) {
+        loadedActorsScopeRef.current = null;
+        setLoadedActorsScopeKey(null);
+        setActorsResp(null);
+        setActorCards([]);
+      }
       if (append) setActorsLoadingMore(true);
       else setActorsLoading(true);
       setActorsError(null);
@@ -2155,6 +2196,8 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
           }
         }
         if (seq !== actorsReqSeqRef.current || controller.signal.aborted) return;
+        loadedActorsScopeRef.current = scopeKey;
+        setLoadedActorsScopeKey(scopeKey);
         setActorsResp(res);
         setActorCards((prev) => {
           if (!append) return res.items;
@@ -2171,6 +2214,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
         });
       } catch (err) {
         if (seq !== actorsReqSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
+        if (isPermissionError(err)) return clearUnauthorizedGallery();
         setActorsError('演员造型墙暂时无法加载，请重试或切换「全部剧照」。');
       } finally {
         if (seq === actorsReqSeqRef.current) {
@@ -2179,7 +2223,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
         }
       }
     },
-    [view, query, actorSort, incognito],
+    [currentActorsScopeKey, query, actorSort, incognito, clearUnauthorizedGallery],
   );
 
   useEffect(() => {
@@ -2212,7 +2256,11 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
     }));
   }, [response?.terms, query.groups, combinatorFilter]);
 
-  const canShowEmpty = Boolean(response) && !errorMessage;
+  const displaySections = isCurrentBrowseLoaded ? visibleSections : [];
+  const displayPhotos = isCurrentBrowseLoaded ? photos : [];
+  const displayActorCards = isCurrentActorsLoaded ? actorCards : [];
+  const canShowEmpty = isCurrentBrowseLoaded && !loading && !errorMessage;
+  const canShowActorsEmpty = isCurrentActorsLoaded && !actorsLoading && !actorsError;
   const suggestedSaveName =
     (editingChannelId && activeCard?.name) ||
     response?.suggested_name ||
@@ -2281,7 +2329,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          {!showingResults && visibleSections.length > 0 ? (
+          {!showingResults && displaySections.length > 0 ? (
             <div
               role="group"
               aria-label="主题卡片大小"
@@ -2450,7 +2498,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0 text-xs">
-              {query.groups.length > 0 && response ? (
+              {query.groups.length > 0 && isCurrentBrowseLoaded && response ? (
                 <span className="text-[11px] text-[var(--text-dim)] tabular-nums">
                   共 <strong className="text-white">{response.total}</strong> 张画面 ·{' '}
                   <strong className="text-white">{response.works}</strong> 部作品
@@ -2620,6 +2668,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                   limit: Math.max(PAGE_SIZE, photos.length),
                   append: false,
                   nextMode: mode,
+                  seed: effectiveBrowseSeed || undefined,
                 },
               )
             }
@@ -2797,7 +2846,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
             </div>
           ) : null}
 
-          {visibleSections.length > 0 && view === 'featured' ? (
+          {displaySections.length > 0 && view === 'featured' ? (
             <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[var(--text-dim)]">
               <div className="flex flex-wrap items-center gap-2">
                 {coverage && coverage.works > 0 ? (
@@ -2856,7 +2905,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
               </div>
             </div>
           ) : null}
-          {loading && visibleSections.length === 0 ? (
+          {isBrowsePending && displaySections.length === 0 ? (
             <div className={`grid gap-3 ${themeGrids[density]}`}>
               {[0, 1, 2, 3, 4, 5].map((idx) => (
                 <div
@@ -2865,8 +2914,8 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                 />
               ))}
             </div>
-          ) : visibleSections.length > 0 ? (
-            visibleSections.map((sec) => (
+          ) : displaySections.length > 0 ? (
+            displaySections.map((sec) => (
               <div key={sec.id} className="space-y-2.5">
                 {sec.title ? (
                   <h2 className="text-sm font-semibold text-[var(--text-primary)]">{sec.title}</h2>
@@ -2931,7 +2980,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
         </div>
       ) : (
         <div className="space-y-3">
-          {canUseActorWall || (response && !loading && (!errorMessage || photos.length > 0)) ? (
+          {canUseActorWall || (isCurrentBrowseLoaded && response && !loading && (!errorMessage || displayPhotos.length > 0)) ? (
             <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
               <div className="flex flex-wrap items-center gap-2.5">
                 {canUseActorWall ? (
@@ -2972,12 +3021,12 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                 ) : null}
 
                 {effectiveResultView === 'actors' ? (
-                  actorsResp && !actorsLoading ? (
+                  isCurrentActorsLoaded && actorsResp && !actorsLoading ? (
                     <span className="text-[var(--text-dim)] tabular-nums">
                       共 {actorsResp.total_actors} 位演员有同款造型
                     </span>
                   ) : null
-                ) : response && !loading && (!errorMessage || photos.length > 0) ? (
+                ) : isCurrentBrowseLoaded && response && !loading && (!errorMessage || displayPhotos.length > 0) ? (
                   <span className="text-[var(--text-dim)] tabular-nums">
                     {response.works} 部作品 · {response.total} 张画面
                   </span>
@@ -3034,7 +3083,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                   </button>
                 </div>
               </div>
-            ) : actorsLoading && actorCards.length === 0 ? (
+            ) : isActorsPending && displayActorCards.length === 0 ? (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
                 {[0, 1, 2, 3, 4, 5, 6, 7].map((idx) => (
                   <div
@@ -3043,10 +3092,10 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                   />
                 ))}
               </div>
-            ) : actorCards.length > 0 ? (
+            ) : displayActorCards.length > 0 ? (
               <>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
-                  {actorCards.map((card) => {
+                  {displayActorCards.map((card) => {
                     const covers = card.covers ?? [];
                     return (
                       <article
@@ -3210,7 +3259,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                   </div>
                 ) : null}
               </>
-            ) : (
+            ) : !canShowActorsEmpty ? null : (
               <div className="glass-card edge-light-subtle rounded-2xl p-6 text-center space-y-3">
                 <div className="text-sm font-medium text-[var(--text-primary)]">
                   当前条件下暂无归属到单人的演员造型卡
@@ -3231,7 +3280,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                 </div>
               </div>
             )
-          ) : loading && photos.length === 0 ? (
+          ) : isBrowsePending && displayPhotos.length === 0 ? (
             <div className={`grid gap-2.5 ${photoGridClass(columns)}`}>
               {[0, 1, 2, 3, 4, 5, 6, 7].map((idx) => (
                 <div
@@ -3240,10 +3289,10 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                 />
               ))}
             </div>
-          ) : photos.length > 0 ? (
+          ) : displayPhotos.length > 0 ? (
             <>
               <div ref={resultGrid} className={`grid gap-2.5 ${photoGridClass(columns)}`}>
-                {photos.map((photo, index) => {
+                {displayPhotos.map((photo, index) => {
                   const isFocused = Boolean(focus && focus === photo.id);
                   return (
                     <figure
@@ -3473,6 +3522,7 @@ export const VisualExplorer: React.FC<VisualExplorerProps> = ({
                     limit: PAGE_SIZE,
                     append: false,
                     nextMode: mode,
+                    seed: effectiveBrowseSeed || undefined,
                   });
                 }}
               />

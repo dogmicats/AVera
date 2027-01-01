@@ -1,3 +1,4 @@
+import { CloudPermissions } from './CloudPermissions';
 import { PreviewScope } from './PreviewScope';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -763,6 +764,18 @@ export const CategorySourceConfigPanel: React.FC<{
           const catCount = catLibs.reduce((sum, l) => sum + Number(l.item_count || 0), 0);
           const pickerOpen = pickerCatId === cat.id;
           const activeLibInCat = catLibs.find((l) => l.library_key === selectedLibKey) || null;
+          const activeBaseDirty = Boolean(
+            activeLibInCat &&
+              draft &&
+              (draft.name.trim() !== (activeLibInCat.name || '').trim() ||
+                normalizeLocalDirPath(draft.root_path) !== (activeLibInCat.root_path || '').trim() ||
+                draft.is_cloud_mount !== Boolean(activeLibInCat.is_cloud_mount) ||
+                draft.read_only !== Boolean(activeLibInCat.read_only) ||
+                (draft.read_only ? false : draft.writeback_enabled) !==
+                  (Boolean(activeLibInCat.writeback_enabled) && !Boolean(activeLibInCat.read_only)) ||
+                draft.auto_scan_interval_sec !==
+                  Number(activeLibInCat.config?.auto_scan_interval_sec ?? (activeLibInCat.is_cloud_mount ? 0 : 600))),
+          );
 
           return (
             <div
@@ -1346,6 +1359,19 @@ export const CategorySourceConfigPanel: React.FC<{
                   </div>
                   {activeLibInCat.provider === 'strm' || activeLibInCat.is_cloud_mount ? (
                     <PreviewScope key={activeLibInCat.library_key} libraryKey={activeLibInCat.library_key} />
+                  ) : null}
+                  {activeLibInCat.provider === 'local' && activeLibInCat.is_cloud_mount ? (
+                    <CloudPermissions
+                      key={activeLibInCat.library_key}
+                      libraryKey={activeLibInCat.library_key}
+                      libraryName={activeLibInCat.name}
+                      baseDirty={activeBaseDirty}
+                      baseSyncKey={`${Number(Boolean(activeLibInCat.read_only))}:${Number(Boolean(activeLibInCat.writeback_enabled))}:${Number(Boolean(activeLibInCat.mount_read_only))}:${activeLibInCat.root_path || ''}`}
+                    />
+                  ) : activeLibInCat.provider === 'local' && !activeLibInCat.is_cloud_mount && draft.is_cloud_mount ? (
+                    <p className="border-t border-[var(--stroke)] pt-2.5 text-[11px] text-[var(--gold)] leading-relaxed break-words">
+                      切换为网盘模式后，请先点击「保存设置」，保存后即可展开配置网盘预览与网盘高级权限。
+                    </p>
                   ) : null}
                 </div>
               ) : null}

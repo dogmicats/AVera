@@ -1619,6 +1619,23 @@ class MediaExperienceDomainService:
                     urls.append(v.strip())
         return urls
 
+    @staticmethod
+    def _sample_still_ids(conn, joins, where, params, count, *, broad):
+        query = f"SELECT DISTINCT ci.id FROM catalog_items ci{joins} WHERE {' AND '.join(where)}"
+        draw = " ORDER BY RANDOM() LIMIT ?"
+        if broad:
+            # Draw uniformly from the narrow content_type index. Only this
+            # sample needs to read the potentially large artwork column.
+            # The same visibility and artwork predicates apply in both paths.
+            sample = (" AND ci.id IN (SELECT id FROM catalog_items "
+                      "WHERE coalesce(content_type, '') != 'clip'" + draw + ")")
+            ids = [row[0] for row in conn.execute(query + sample + draw, (*params, count * 4, count))]
+            if len(ids) == count:
+                return ids
+            # Success is symmetric in all eligible IDs. On a sparse draw,
+            # discard it entirely and redraw from the original population.
+        return [row[0] for row in conn.execute(query + draw, (*params, count))]
+
     def get_stills_gacha(
         self,
         *,
@@ -1723,13 +1740,12 @@ class MediaExperienceDomainService:
             where.append(f"ci.canonical_key IN ({ph})")
             params.extend(ck_list)
 
-        sql = (
-            f"SELECT DISTINCT ci.id "
-            f"FROM catalog_items ci{joins} WHERE {' AND '.join(where)} ORDER BY RANDOM() LIMIT ?"
-        )
-        params.append(max(lim * 2, 48))
         with self.db.catalog_db() as cconn:
-            ids = [r[0] for r in cconn.execute(sql, tuple(params))]
+            cconn.execute("BEGIN")
+            ids = self._sample_still_ids(
+                cconn, joins, where, params, max(lim * 2, 48),
+                broad=scope == "all" and allowed_item_ids is None and allowed is None,
+            )
             rows = list(cconn.execute(
                 "SELECT id,canonical_key,number,actors_json,tags_json,extrafanart_json FROM catalog_items "
                 "WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))) if ids else []
@@ -1750,24 +1766,30 @@ class MediaExperienceDomainService:
             if len(lanes) >= want:
                 break
 
+        rounds = 4
         dimensions = {}
-        with self.db.user_db() as uconn:
-            for ck, ref, raw in uconn.execute(
-                "SELECT canonical_key,still_ref,attrs_json FROM still_attrs "
-                "WHERE canonical_key IN (SELECT value FROM json_each(?))",
-                (json.dumps([lane[1] for lane in lanes]),),
-            ):
-                try:
-                    attrs = json.loads(raw or "{}")
-                    w, h = int(attrs.get("w") or 0), int(attrs.get("h") or 0)
-                    if w > 0 and h > 0:
-                        dimensions[(ck, ref)] = (w, h)
-                except (ValueError, TypeError, AttributeError):
-                    continue
+        # At most 72 lanes x 4 rounds. Fetch just those exact compound keys,
+        # not every still and its attributes for every sampled title.
+        pairs = {(ck, ref) for _, ck, _, urls in lanes for ref in urls[:rounds]}
+        if pairs:
+            values = ",".join("(?,?)" for _ in pairs)
+            with self.db.user_db() as uconn:
+                for ck, ref, raw in uconn.execute(
+                    "SELECT canonical_key,still_ref,attrs_json FROM still_attrs "
+                    f"WHERE (canonical_key,still_ref) IN (VALUES {values})",
+                    tuple(value for pair in pairs for value in pair),
+                ):
+                    try:
+                        attrs = json.loads(raw or "{}")
+                        w, h = int(attrs.get("w") or 0), int(attrs.get("h") or 0)
+                        if w > 0 and h > 0:
+                            dimensions[(ck, ref)] = (w, h)
+                    except (ValueError, TypeError, AttributeError):
+                        continue
         preferred: list[dict[str, Any]] = []
         unknown: list[dict[str, Any]] = []
         fallback: list[dict[str, Any]] = []
-        for round_no in range(4):
+        for round_no in range(rounds):
             for iid, ck, num, urls in lanes:
                 if round_no < len(urls):
                     u = urls[round_no]
@@ -1778,13 +1800,17 @@ class MediaExperienceDomainService:
                               dims[1] > dims[0] * 1.05 or dims[0] < 320 or dims[1] < 180 else preferred)
                     bucket.append({
                         "id": iid, "canonical_key": ck, "number": num,
-                        "url": self._pub_url(u), "ratio": ratio,
+                        "url": u, "ratio": ratio,
                     })
                     if len(preferred) >= lim:
                         break
             if len(preferred) >= lim:
                 break
         items = (preferred + unknown + fallback)[:lim]
+        # Signing a local still may resolve and stat the image and its WebP
+        # sibling. Only the final selection needs that work.
+        for item in items:
+            item["url"] = self._pub_url(item["url"])
         return {"scope": scope, "id": scope_id, "items": items, "candidates": len(lanes)}
 
     def list_liked_stills(

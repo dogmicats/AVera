@@ -17,7 +17,7 @@ const SUB_DIR: string = 'update';
  * - 仓库 main 分支的 updates/update.json：raw / jsDelivr 都能读，主源不通时回退。
  * 地址里绝不能写版本号，否则旧版 App 就永远指向那一份旧清单了。
  */
-const GITHUB_REPO: string = 'dogmicats/Amane-Harmony';
+const GITHUB_REPO: string = 'dogmicats/AVera';
 const MANIFEST_RELEASE: string =
   `https://github.com/${GITHUB_REPO}/releases/latest/download/update.json`;
 const MANIFEST_RAW: string =
@@ -463,12 +463,14 @@ export class Updater {
       out.publishedAt = str(o, 'published_at');
       const c = o.client as Record<string, Object> | undefined;
       if (c !== undefined && c !== null) {
-        out.clientLatest = str(c, 'version');
-        out.clientNotes = str(c, 'notes');
+        const rawVer: string = str(c, 'version');
         out.url = str(c, 'url');
         out.size = num(c, 'size');
         out.sha256 = str(c, 'sha256').toLowerCase();
-        out.clientUpdatable = isNewer(out.clientLatest, out.clientNow);
+        const hasPkg: boolean = out.url.length > 0 && out.sha256.length === 64;
+        out.clientLatest = rawVer === '0.0.0' ? '' : rawVer;
+        out.clientNotes = str(c, 'notes');
+        out.clientUpdatable = hasPkg && isNewer(out.clientLatest, out.clientNow);
       }
       const s = o.server as Record<string, Object> | undefined;
       if (s !== undefined && s !== null) {
@@ -536,7 +538,7 @@ export class Updater {
       return { ok: false, message: '建下载目录失败', path: '' };
     }
     const safe: string = version.replace(/[^\w.-]/g, '_');
-    const path: string = `${Updater.dir()}/Amane-${safe}.hap`;
+    const path: string = `${Updater.dir()}/AVera-${safe}.hap`;
     try {
       if (fs.accessSync(path)) {
         fs.unlinkSync(path);
@@ -626,7 +628,7 @@ export class Updater {
     }
     try {
       const opt = new picker.DocumentSaveOptions();
-      opt.newFileNames = [`Amane-${version}.hap`];
+      opt.newFileNames = [`AVera-${version}.hap`];
       opt.fileSuffixChoices = ['.hap'];
       const p = new picker.DocumentViewPicker(ctx);
       const uris: string[] = await p.save(opt);

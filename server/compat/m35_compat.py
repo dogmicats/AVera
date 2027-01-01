@@ -3032,8 +3032,45 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         return ctx.search_stats_tier.record_crash_report(str((body or {}).get("text") or ""))
 
     @router.get("/update/manifest")
-    def compat_update_manifest(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.search_stats_tier.get_update_manifest()
+    def compat_update_manifest(
+        request: Request,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip()
+        origin = ctx.search_stats_tier.safe_request_origin(
+            xf_proto or request.url.scheme,
+            request.headers.get("host", ""),
+            str(request.base_url),
+        )
+        return ctx.search_stats_tier.get_update_manifest(origin=origin, signer=ctx.signer)
+
+    @router.get("/update/harmony/{digest}")
+    @router.head("/update/harmony/{digest}", include_in_schema=False)
+    def compat_harmony_package(
+        digest: str,
+        request: Request,
+        exp: int = Query(default=0),
+        sig: str = Query(default=""),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        hdrs = {"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"}
+        if set(request.query_params.keys()) != {"exp", "sig"}:
+            raise HTTPException(status_code=400, detail="请从手机检查更新页面发起下载。", headers=hdrs)
+        clean_digest = (digest or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", clean_digest):
+            raise HTTPException(status_code=404, detail="安装包不存在，请重新检查更新。", headers=hdrs)
+        if not ctx.signer.verify(f"/api/user/update/harmony/{clean_digest}", exp, sig):
+            raise HTTPException(status_code=401, detail="下载链接已过期，请点「重试」重新检查更新。", headers=hdrs)
+        rel = ctx.search_stats_tier.verify_harmony_package(clean_digest)
+        if not rel:
+            raise HTTPException(status_code=409, detail="安装包已更新或尚未就绪，请重新检查更新。", headers=hdrs)
+        return FileResponse(
+            rel["path"],
+            media_type="application/octet-stream",
+            filename=f"AVera-{rel['version']}.hap",
+            headers=hdrs,
+        )
 
     # --- P1-10: Trailer Compat Endpoints & P1-7 Thin AI Compat Forwarding ---
 
@@ -3317,10 +3354,14 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/vision/engine")
     @router.get("/vision/engine/status")
     def compat_vision_engine_status(
+        onboarding_only: bool = False,
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.vision.vision_reader_status(resolve_allowed_library_keys(ctx, _user))
+        allowed = resolve_allowed_library_keys(ctx, _user)
+        if onboarding_only:
+            return ctx.vision.vision_onboarding_hint()
+        return ctx.vision.vision_reader_status(allowed)
 
     @router.post("/vision/engine/install")
     def compat_vision_install(_admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)):
@@ -3416,30 +3457,34 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         _, group_keys = resolve_group_scope(ctx, _u, group_key)
         if want.isdecimal() and len(want) <= 10:
             fid = int(want)
-            start = 0
-            while True:
-                labels = ctx.subtitles.list_plot_tags_summary(user_id=_u.user_id,
-                    limit=500, offset=start, include_candidates=True, sort="popular", allowed_library_keys=allowed,
-                    group_canonical_keys=group_keys,
-                )
-                found = next((row["tag"] for row in labels["items"]
-                              if stable_facet_id("plot_tag", row["tag"]) == fid), None)
-                if found is not None:
-                    want = found
-                    break
-                if not labels["has_more"] or not labels["items"]:
-                    break
-                start += len(labels["items"])
+            named = tag_name.strip()
+            valid_pair = named and stable_facet_id("plot_tag", named) == fid
+            if valid_pair:
+                with ctx.db.user_db() as conn:
+                    if conn.execute("SELECT 1 FROM media_plot_tags WHERE tag_name=? LIMIT 1", (named,)).fetchone():
+                        want = named
             if want == tag_key.strip():
-                if tag_name.strip() and stable_facet_id("plot_tag", tag_name.strip()) == fid:
-                    want = tag_name.strip()
-                else:
-                    with ctx.db.user_db() as conn:
-                        found = next((str(row[0]) for row in conn.execute(
-                            "SELECT DISTINCT tag_name FROM media_plot_tags")
-                            if row[0] and stable_facet_id("plot_tag", str(row[0])) == fid), None)
-                    if found:
-                        want = found
+                names = ctx.subtitles.plot_tag_names(fid)
+                if len(names) == 1:
+                    want = names[0]
+                elif len(names) > 1:
+                    # CRC collisions must keep the legacy first-visible popular match.
+                    start = 0
+                    while True:
+                        labels = ctx.subtitles.list_plot_tags_summary(
+                            user_id=_u.user_id, limit=500, offset=start, include_candidates=True, sort="popular",
+                            allowed_library_keys=allowed, group_canonical_keys=group_keys,
+                        )
+                        found = next((row["tag"] for row in labels["items"] if row["tag"] in names), None)
+                        if found is not None:
+                            want = found
+                            break
+                        if not labels["has_more"] or not labels["items"]:
+                            want = named if valid_pair else names[0]
+                            break
+                        start += len(labels["items"])
+                elif valid_pair:
+                    want = named
         eff_lim = max(1, min(100, int(limit or page_size or 40)))
         eff_off = max(0, (max(1, int(page or 1)) - 1) * eff_lim)
         return ctx.subtitles.list_plot_tag_scenes(
@@ -3552,6 +3597,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         ctx: AppContext = Depends(get_ctx),
         collection: bool = False,
         actor_name: str = "",
+        compact: bool = False,
+        take: int = 0,
     ) -> dict[str, Any]:
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
         res = ctx.search_curate.get_radar_feed(user_id=principal.user_id, group=False)
@@ -3572,10 +3619,22 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         with ctx.db.catalog_db() as cconn:
             if names:
                 ph = ",".join("?" * len(names))
-                for ar in cconn.execute(
+                candidates = cconn.execute(
                     f"SELECT id, canonical_name, avatar_path FROM actors WHERE lower(canonical_name) IN ({ph})", tuple(names),
-                ):
-                    if allowed_libs is None or ctx.discovery.is_actor_visible(int(ar["id"]), allowed_libs, user_id=principal.user_id):
+                ).fetchall()
+                visible = set()
+                if candidates and allowed_libs:
+                    # Same source test as is_actor_visible, on one account-scoped
+                    # reader for the entire roster. No grant means no actor IDs.
+                    with ctx.db.catalog_for_user(principal.user_id) as view:
+                        visible = {row[0] for row in view.execute(
+                            "SELECT DISTINCT ia.actor_id FROM item_actors ia "
+                            "JOIN catalog_sources cs ON cs.item_id=ia.item_id "
+                            "WHERE ia.actor_id IN (SELECT value FROM json_each(?)) "
+                            "AND cs.library_key IN (SELECT value FROM json_each(?))",
+                            (_json.dumps([a["id"] for a in candidates]), _json.dumps(sorted(allowed_libs))))}
+                for ar in candidates:
+                    if allowed_libs is None or ar["id"] in visible:
                         actors[ar["canonical_name"].lower()] = ar
             if actors:
                 ph = ",".join("?" * len(actors))
@@ -3595,9 +3654,12 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             ar = actors.get(key) if it["kind"] == "actor" else None
             it["actor_id"] = int(ar["id"]) if ar else 0
             it["actor_name"] = ar["canonical_name"] if ar else nm
-            it["cover"] = ctx.public_image_url(it["cover_url"])
-            it["cover_url"] = it["cover"]
-            it["stills"] = [ctx.public_image_url(url) for url in it["stills"] if url]
+            if compact:
+                it["cover"] = it["cover_url"]
+            else:
+                it["cover"] = ctx.public_image_url(it["cover_url"])
+                it["cover_url"] = it["cover"]
+                it["stills"] = [ctx.public_image_url(url) for url in it["stills"] if url]
             it["is_noise"] = it["is_compilation"] and it["state"] != "promoted_regular"
             release = it["release_date"][:10]
             if it["owned"]:
@@ -3663,27 +3725,41 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                     total = data["released_regular"]
                     follow.update(owned_count=owned, missing_count=total - owned, total_count=total)
         groups = {}
+        entries = None
         if (include_picks and items) or focus:
-            from server.ingest.work_cards import index
-            with ctx.db.user_db() as uconn:
-                uconn.execute("BEGIN")
-                groups = index(ctx.pool, uconn, principal.user_id).groups
-                for it in items:
-                    if it["owned"]:
-                        continue
-                    group = groups.get(it["canonical_key"])
-                    it["pick_state"] = (group.history or group.state) if group else "unlisted"
-                    if group and group.noise_reason:
-                        it["pick_reason"] = group.noise_reason
+            if compact:
+                from server.ai.radar_gaps import collection_entries, pick_states
+                keys = {it["canonical_key"] for it in items if not it["owned"]}
+                if focus:
+                    name = focus["actor_name"]
+                    with ctx.db.user_db() as uconn:
+                        entries = collection_entries(uconn, principal.user_id, name, catalogues[name])
+                    keys.update(row["number"] for row in entries)
+                groups = pick_states(ctx.pool, principal.user_id, keys)
+            else:
+                from server.ingest.work_cards import index
+                with ctx.db.user_db() as uconn:
+                    uconn.execute("BEGIN")
+                    groups = index(ctx.pool, uconn, principal.user_id).groups
+            for it in items:
+                if it["owned"]:
+                    continue
+                group = groups.get(it["canonical_key"])
+                it["pick_state"] = (group.history or group.state) if group else "unlisted"
+                if group and group.noise_reason:
+                    it["pick_reason"] = group.noise_reason
         for group in (items, noise_items):
             group.sort(key=lambda it: (it["release_date"], it["number"]), reverse=True)
         tabs = {k: [it for it in items if it["bucket"] == k] for k in ("upcoming", "missing_new", "missing_old")}
         tabs.update(all=[it for it in items if not it["owned"]], wanted=[it for it in items if it["state"] == "wanted"
                     or it.get("pick_state") in ("wanted", "queued", "verify")])
+        selected_tab = tab.strip().lower() or "all"
         if focus:
             from server.ai.radar_gaps import collection as actor_collection
-            tabs, res["collection"] = actor_collection(ctx, principal.user_id, focus, items, groups,
-                                                       catalogues[focus["actor_name"]])
+            tabs, res["collection"] = actor_collection(
+                ctx, principal.user_id, focus, items, groups, catalogues[focus["actor_name"]],
+                compact_tab=selected_tab if compact else None, take=take, entries=entries,
+            )
         counts = {k: len(group) for k, group in tabs.items()}
         tabs.update(new=tabs["missing_new"], missing=tabs["all"], noise=noise_items,
                     owned=[it for it in items if it["owned"]])
@@ -3705,10 +3781,35 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             })
 
         sync = ctx.search_curate.sync_state(principal.user_id)
+        selected = tabs.get(selected_tab, tabs["all"])
+        if compact:
+            # Only materialize private image URLs for returned cards. Raw provider
+            # references must never escape through the legacy duplicate arrays.
+            res.pop("regular_items", None)
+            res.pop("folded_compilations", None)
+            res["items_total"] = len(selected)
+            # A deep link without a matching follow has no collection pager.
+            if take > 0 and (not collection or focus):
+                selected = selected[:take]
+        if not collection and selected:
+            from server.ai.radar_artwork import attach_alert_alternatives
+            attach_alert_alternatives(ctx, principal.user_id, selected, compact=compact)
+        if compact:
+            for card in {id(row): row for row in [*selected, *noise_items]}.values():
+                original_cover = card.get("cover") or ""
+                card["cover"] = ctx.public_image_url(original_cover)
+                if "cover_url" in card:
+                    card["cover_url"] = (card["cover"] if card["cover_url"] == original_cover
+                                         else ctx.public_image_url(card["cover_url"]))
+                card["stills"] = [ctx.public_image_url(url) for url in card.get("stills", ()) if url]
+                if card.get("cover_alternatives"):
+                    card["cover_alternatives"] = [
+                        ctx.public_image_url(url) for url in card["cover_alternatives"] if url
+                    ]
         return {
-            **res, "items": tabs.get(tab.strip().lower() or "all", tabs["all"]),
+            **res, "items": selected,
             "follows": follows_objs, "tab_counts": counts,
-            "noise_count": len(noise_items), "noise_items": noise_items[:80],
+            "noise_count": len(noise_items), "noise_items": noise_items if compact else noise_items[:80],
             "providers": prov_out, "sync_state": sync, "syncing": sync["running"],
         }
 
@@ -3763,6 +3864,19 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             return dict(ok=True, followed=True, following=True, actor=actor_key, actor_id=aid, actor_name=actor_key)
         ctx.search_curate.unfollow_actor(actor_key, user_id=principal.user_id)
         return dict(ok=True, followed=False, following=False, actor=actor_key, actor_id=aid, actor_name=actor_key)
+
+    @router.post("/radar/cover-recovery")
+    def radar_cover_recovery(payload: dict[str, str], response: Response,
+                             principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        from server.ai.radar_artwork import recover
+        response.headers["Cache-Control"] = "private, no-store"
+        if principal.auth_mode not in ("cookie", "bearer"):
+            raise HTTPException(403, "请使用本人账号查看。")
+        try:
+            return recover(ctx, principal.user_id, payload.get("actor", "").strip(),
+                           payload.get("number", "").strip())
+        except LookupError as exc:
+            raise HTTPException(404, "清单已变化，请刷新后重试。") from exc
 
     @router.post("/radar/collection-choice")
     def radar_collection_choice(payload: dict[str, str], principal: AuthPrincipal = Depends(require_user),
