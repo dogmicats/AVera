@@ -61,7 +61,9 @@ const AppStorage = { setOrCreate: (k, v) => appMap.set(k, v), get: (k) => appMap
 const storeExports = {};
 const downloaderExports = {};
 const noop = () => {};
+let routeChanges = 0;
 const mocks = {
+  './ImgCache': { imgCacheRouteChanged: () => { routeChanges++; } },
   './Store': storeExports,
   './Downloader': downloaderExports,
   './Http': { httpGet: async () => '{"cached":[]}' },
@@ -118,7 +120,9 @@ Object.assign(Store.I, {
 });
 
 function signIn(tok, uid, uname, scope) {
+  const previousRoute = routeChanges;
   Store.I.replaceAccountSession(tok);
+  assert.ok(routeChanges > previousRoute, '切换账号时应通知图片缓存丢弃旧路由');
   Store.I.applyMe({
     user_id: uid, username: uname, display_name: uname, avatar_url: '', role: 'viewer',
     can_download: true, can_use_ai: false, ai_daily_budget_usd: null, can_cast: false,
